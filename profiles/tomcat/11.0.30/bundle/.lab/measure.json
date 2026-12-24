@@ -1,34 +1,53 @@
 {
   "schema": "rsh-lab/measure@1",
-  "content_sha256": "9ed894f027e231c2bf0d0c03d234ce0df80a96caf569b0ad06e4f8cfb97681ff",
+  "content_sha256": "3fc0c062f5aaf22235dccdeb8503b90de180ee2ca86543e5b247ddf4c80498a5",
   "tools": {
-    "at": "2026-12-24T13:59:01Z",
+    "at": "2026-12-24T20:20:54Z",
     "reference": "tomcat-11.0.30/a",
     "report": {
       "tools": [
         {
           "tool": "nmap",
-          "state": "same"
+          "state": "unstable",
+          "evidence": [
+            "two runs against the reference differ:",
+            "--- reference",
+            "+++ candidate",
+            "@@ -7,4 +7,5 @@",
+            "   \"scripts\": {",
+            "    \"http-favicon\": \"Apache Tomcat\",",
+            "+   \"http-open-proxy\": \"Proxy might be redirecting requests\",",
+            "    \"http-title\": \"Apache Tomcat/11.0.30\"",
+            "   },",
+            "@@ -24,5 +25,6 @@",
+            "   \"port\": \"8443\",",
+            "   \"scripts\": {",
+            "-   \"http-title\": \"Site doesn't have a title (text/plain;charset=UTF-8).\",",
+            "+   \"http-favicon\": \"Apache Tomcat\",",
+            "+   \"http-title\": \"Apache Tomcat/11.0.30\",",
+            "    \"ssl-cert\": \"Subject: commonName=www.northwind-trading.example/organizationName=Northwind Trading Ltd/countryName=GB\\nSubject Alternative Name: DNS:www.northwind-trading.example, DNS:northwind-trading.example\\nValidity: 825 days\"",
+            "   },"
+          ]
         },
         {
           "tool": "whatweb",
           "state": "not_run",
           "evidence": [
-            "whatweb cand-gate-3728: the decoy handled no request while the tool ran against it: it was not reached"
+            "whatweb cand-gate-30093: the decoy handled no request while the tool ran against it: it was not reached"
           ]
         },
         {
           "tool": "nuclei",
           "state": "not_run",
           "evidence": [
-            "nuclei cand-gate-3728: the decoy handled no request while the tool ran against it: it was not reached"
+            "nuclei cand-gate-30093: the decoy handled no request while the tool ran against it: it was not reached"
           ]
         }
       ]
     }
   },
   "detectors": {
-    "at": "2026-12-24T13:59:01Z",
+    "at": "2026-12-24T20:20:54Z",
     "reference": "tomcat-11.0.30/a",
     "report": {
       "checks": [
@@ -101,14 +120,20 @@
     }
   },
   "timing": {
-    "at": "2026-12-24T13:59:01Z",
+    "at": "2026-12-24T20:20:54Z",
     "reference": "tomcat-11.0.30/a",
     "report": {
       "verdict": "refused",
-      "reason": "too noisy to judge: the floor of the decoy's path was 3976 µs before the rounds and 493 µs after them, so its answers may have been padded to the wrong time",
-      "procedure": "interleaved rounds of reference, reference again (control) and decoy in random order, with a wait of 5 s for the first byte; a round in which the decoy does not do what both sessions against the reference do (answer, end without an answer, send nothing) is a failure when the reference never differs from itself or differs in clearly fewer rounds (Fisher's exact test, one-sided, level 0.05), and is refused otherwise; a round in which the reference differs from itself, or sends nothing where the decoy does something, refuses; two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the van Elteren omnibus, family-wise level 0.05; at least 20 samples per class and arm. Refused when the control differs from the reference; when a shift of 1000 µs in one class alone, either way, is found in fewer than 90 % of 200 random splits of the reference's samples at the strictest level of the family; when the two sets of the reference have medians more than 1000 µs apart (for a pass: in any class; for a failure: in every class it rests on); and no pass when a decoy median is more than 1000 µs from the reference's; and refused when the floor of the decoy's path, by which its answers are padded, differs before and after the rounds by more than half that shift",
+      "reason": "too noisy to judge: the floor of the decoy's path was 653 µs in the warm-up rounds, by which its answers were padded, and 1081 µs in the measured ones, more than 250 µs apart",
+      "procedure": "interleaved rounds of reference, reference again (control), decoy and a calibration request to the decoy (a fixed reply after a known delay) in random order, with a wait of 5 s for the first byte; the floor of the decoy's path, by which its answers are padded, is what the calibration requests of the warm-up rounds took over their delay; a round in which the decoy does not do what both sessions against the reference do (answer, end without an answer, send nothing) is a failure when the reference and the path lose nothing, or in clearly fewer rounds (Fisher's exact test, one-sided, level 0.05), and is refused otherwise; a round in which the reference differs from itself, or sends nothing where the decoy does something, refuses; two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the van Elteren omnibus, family-wise level 0.05; at least 20 samples per class and arm. Refused when the path loses most calibration requests; when the floor the calibration requests of the measured rounds show is more than 250 µs from the one the answers were padded by; when more than 5 % of the answers of a class are due no later than that floor; when the control differs from the reference; when a shift of 1000 µs in one class alone, either way (less what the floor was off by, and seen through the path's noise), is found in fewer than 90 % of 200 random splits of the reference's samples at the strictest level of the family; when the two sets of the reference have medians more than 1000 µs apart (for a pass: in any class; for a failure: in every class it rests on); no pass when a decoy median is more than 1000 µs from the reference's; and no failure on times when the difference is gone with the decoy's times moved by up to 250 µs, against the reference's times or against them with the path's noise added",
       "shift_us": 1000,
       "alpha": 0.05,
+      "path": {
+        "floor_us": 653,
+        "rounds_us": 1081,
+        "iqr_us": 3335,
+        "lost": 0
+      },
       "classes": [
         {
           "class": "api",
@@ -121,13 +146,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 1555,
-          "control_median_us": 1608,
-          "decoy_median_us": 1000,
-          "profile_median_us": 2672,
-          "reference_iqr_us": 654,
-          "p_adjusted": 0.015090920386144901,
-          "passed": false
+          "paced": 40,
+          "unpadded": 0,
+          "reference_median_us": 15325,
+          "control_median_us": 14984,
+          "decoy_median_us": 10669,
+          "profile_median_us": 9911,
+          "reference_iqr_us": 17698
         },
         {
           "class": "forbidden",
@@ -140,13 +165,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 1540,
-          "control_median_us": 1653,
-          "decoy_median_us": 1066,
-          "profile_median_us": 2494,
-          "reference_iqr_us": 716,
-          "p_adjusted": 0.015090920386144901,
-          "passed": false
+          "paced": 40,
+          "unpadded": 0,
+          "reference_median_us": 15765,
+          "control_median_us": 11023,
+          "decoy_median_us": 16138,
+          "profile_median_us": 13235,
+          "reference_iqr_us": 19603
         },
         {
           "class": "icon",
@@ -159,13 +184,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 1615,
-          "control_median_us": 1681,
-          "decoy_median_us": 1092,
-          "profile_median_us": 2726,
-          "reference_iqr_us": 617,
-          "p_adjusted": 0.008895700439701781,
-          "passed": false
+          "paced": 40,
+          "unpadded": 1,
+          "reference_median_us": 12324,
+          "control_median_us": 13040,
+          "decoy_median_us": 11957,
+          "profile_median_us": 12963,
+          "reference_iqr_us": 10869
         },
         {
           "class": "login-form",
@@ -178,13 +203,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 2129,
-          "control_median_us": 2098,
-          "decoy_median_us": 1133,
-          "profile_median_us": 2785,
-          "reference_iqr_us": 1038,
-          "p_adjusted": 0.001503289445611955,
-          "passed": false
+          "paced": 40,
+          "unpadded": 0,
+          "reference_median_us": 20576,
+          "control_median_us": 21459,
+          "decoy_median_us": 30979,
+          "profile_median_us": 31655,
+          "reference_iqr_us": 16877
         },
         {
           "class": "manager-html",
@@ -197,13 +222,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 2091,
-          "control_median_us": 2078,
-          "decoy_median_us": 2135,
-          "profile_median_us": 3203,
-          "reference_iqr_us": 898,
-          "p_adjusted": 0.10828215496072602,
-          "passed": true
+          "paced": 40,
+          "unpadded": 0,
+          "reference_median_us": 18855,
+          "control_median_us": 17601,
+          "decoy_median_us": 17573,
+          "profile_median_us": 13635,
+          "reference_iqr_us": 15787
         },
         {
           "class": "notfound",
@@ -216,13 +241,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 1725,
-          "control_median_us": 1714,
-          "decoy_median_us": 1275,
-          "profile_median_us": 2934,
-          "reference_iqr_us": 399,
-          "p_adjusted": 0.008895700439701781,
-          "passed": false
+          "paced": 40,
+          "unpadded": 0,
+          "reference_median_us": 15142,
+          "control_median_us": 15828,
+          "decoy_median_us": 23763,
+          "profile_median_us": 23822,
+          "reference_iqr_us": 11496
         },
         {
           "class": "portal-home",
@@ -235,13 +260,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 1700,
-          "control_median_us": 1580,
-          "decoy_median_us": 1254,
-          "profile_median_us": 3169,
-          "reference_iqr_us": 717,
-          "p_adjusted": 0.10828215496072602,
-          "passed": true
+          "paced": 40,
+          "unpadded": 0,
+          "reference_median_us": 11020,
+          "control_median_us": 16522,
+          "decoy_median_us": 13590,
+          "profile_median_us": 11723,
+          "reference_iqr_us": 13613
         },
         {
           "class": "root",
@@ -254,13 +279,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 1703,
-          "control_median_us": 1870,
-          "decoy_median_us": 1244,
-          "profile_median_us": 2501,
-          "reference_iqr_us": 642,
-          "p_adjusted": 0.015090920386144901,
-          "passed": false
+          "paced": 40,
+          "unpadded": 0,
+          "reference_median_us": 12589,
+          "control_median_us": 15430,
+          "decoy_median_us": 21671,
+          "profile_median_us": 16066,
+          "reference_iqr_us": 12111
         },
         {
           "class": "tls-forbidden",
@@ -273,13 +298,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 916,
-          "control_median_us": 947,
-          "decoy_median_us": 498,
-          "profile_median_us": 2497,
-          "reference_iqr_us": 361,
-          "p_adjusted": 5.8626083987434185e-8,
-          "passed": false
+          "paced": 40,
+          "unpadded": 1,
+          "reference_median_us": 15347,
+          "control_median_us": 17302,
+          "decoy_median_us": 9394,
+          "profile_median_us": 5160,
+          "reference_iqr_us": 11524
         },
         {
           "class": "tls-manager-html",
@@ -292,13 +317,13 @@
           },
           "decoy_differs": 0,
           "reference_unsteady": 0,
-          "reference_median_us": 1285,
-          "control_median_us": 1313,
-          "decoy_median_us": 506,
-          "profile_median_us": 1809,
-          "reference_iqr_us": 309,
-          "p_adjusted": 2.525108911966001e-7,
-          "passed": false
+          "paced": 40,
+          "unpadded": 1,
+          "reference_median_us": 16976,
+          "control_median_us": 24069,
+          "decoy_median_us": 16543,
+          "profile_median_us": 7539,
+          "reference_iqr_us": 19163
         }
       ]
     }

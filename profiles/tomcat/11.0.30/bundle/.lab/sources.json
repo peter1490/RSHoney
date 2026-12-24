@@ -58,10 +58,14 @@
     {
       "set": "tomcat",
       "version": 1,
-      "sha256": "ec1c4f52b07347aac78b6c5adb4e798752479d9579a7289407ba8b7e51606fc1",
+      "sha256": "619493b1f7696da89db5311c4800905be608f304a0b6d2877acb00ed21d40f60",
       "analysis": "lab/out/work/tomcat/tomcat.json",
       "captures": [
-        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T111239Z-a998"
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T164840Z-4b93",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T170707Z-9cf7",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T173924Z-0739",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T181122Z-2bde",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T182717Z-ca70"
       ]
     }
   ]

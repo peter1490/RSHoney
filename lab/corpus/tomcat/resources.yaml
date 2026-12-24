@@ -1897,3 +1897,213 @@ probes:
     steps:
       - send: 'GET /portal/api/products HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-manager-jmxproxy
+    description: "GET /manager/jmxproxy, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/jmxproxy HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-close-manager-jmxproxy
+    description: "GET /manager/jmxproxy, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/jmxproxy HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-manager-jmxproxy
+    description: "GET /manager/jmxproxy, Connection ka"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/jmxproxy HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-absent-manager-jmxproxy
+    description: "HEAD /manager/jmxproxy, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/jmxproxy HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-close-manager-jmxproxy
+    description: "HEAD /manager/jmxproxy, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/jmxproxy HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-10-manager-jmxproxy
+    description: "GET /manager/jmxproxy, HTTP/1.0, Connection absent"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/jmxproxy HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-10-manager-jmxproxy
+    description: "GET /manager/jmxproxy, HTTP/1.0, Connection ka"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/jmxproxy HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-manager-text
+    description: "GET /manager/text, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/text HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-close-manager-text
+    description: "GET /manager/text, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/text HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-manager-text
+    description: "GET /manager/text, Connection ka"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/text HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-absent-manager-text
+    description: "HEAD /manager/text, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/text HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-close-manager-text
+    description: "HEAD /manager/text, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/text HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-10-manager-text
+    description: "GET /manager/text, HTTP/1.0, Connection absent"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/text HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-10-manager-text
+    description: "GET /manager/text, HTTP/1.0, Connection ka"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/text HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-manager-status-all
+    description: "GET /manager/status/all, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/status/all HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-close-manager-status-all
+    description: "GET /manager/status/all, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/status/all HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-manager-status-all
+    description: "GET /manager/status/all, Connection ka"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/status/all HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-absent-manager-status-all
+    description: "HEAD /manager/status/all, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/status/all HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-close-manager-status-all
+    description: "HEAD /manager/status/all, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/status/all HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-10-manager-status-all
+    description: "GET /manager/status/all, HTTP/1.0, Connection absent"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/status/all HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-10-manager-status-all
+    description: "GET /manager/status/all, HTTP/1.0, Connection ka"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/status/all HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-manager-html-list
+    description: "GET /manager/html/list, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/html/list HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-close-manager-html-list
+    description: "GET /manager/html/list, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/html/list HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-manager-html-list
+    description: "GET /manager/html/list, Connection ka"
+    tags: [resource]
+    steps:
+      - send: 'GET /manager/html/list HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-absent-manager-html-list
+    description: "HEAD /manager/html/list, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/html/list HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-close-manager-html-list
+    description: "HEAD /manager/html/list, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /manager/html/list HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-10-manager-html-list
+    description: "GET /manager/html/list, HTTP/1.0, Connection absent"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/html/list HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-10-manager-html-list
+    description: "GET /manager/html/list, HTTP/1.0, Connection ka"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /manager/html/list HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-host-manager-html-add
+    description: "GET /host-manager/html/add, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'GET /host-manager/html/add HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-close-host-manager-html-add
+    description: "GET /host-manager/html/add, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'GET /host-manager/html/add HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-host-manager-html-add
+    description: "GET /host-manager/html/add, Connection ka"
+    tags: [resource]
+    steps:
+      - send: 'GET /host-manager/html/add HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-absent-host-manager-html-add
+    description: "HEAD /host-manager/html/add, Connection absent"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /host-manager/html/add HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: head-close-host-manager-html-add
+    description: "HEAD /host-manager/html/add, Connection close"
+    tags: [resource]
+    steps:
+      - send: 'HEAD /host-manager/html/add HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-absent-10-host-manager-html-add
+    description: "GET /host-manager/html/add, HTTP/1.0, Connection absent"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /host-manager/html/add HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: get-ka-10-host-manager-html-add
+    description: "GET /host-manager/html/add, HTTP/1.0, Connection ka"
+    tags: [resource, http10]
+    steps:
+      - send: 'GET /host-manager/html/add HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }

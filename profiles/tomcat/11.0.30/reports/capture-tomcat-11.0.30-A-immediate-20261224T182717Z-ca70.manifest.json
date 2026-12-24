@@ -1,0 +1,6374 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "tomcat-11.0.30-A-immediate-20261224T182717Z-ca70",
+  "created_at": "2026-12-24T18:27:17Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "tomcat-11.0.30",
+    "variant": "A",
+    "description": "Apache Tomcat 11.0.30 (official image), default web applications and a portal, persona northwind",
+    "product": {
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/www/cert.pem",
+        "compose": "lab/refs/tomcat-11.0.30/compose.yaml",
+        "internal_http": "tc-a:8080",
+        "internal_https": "tc-a:8443",
+        "network": "rshlab-tomcat-11-0-30_lab",
+        "persona_file": "lab/refs/tomcat-11.0.30/personas/northwind.env",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-tomcat-11-0-30-tc-a-1"
+        ],
+        "restart_settle_ms": 30000,
+        "service": "tc-a"
+      },
+      "image": "tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6",
+      "name": "tomcat",
+      "stack": "Apache Tomcat 11.0.30, Eclipse Temurin 21.0.13.1+2-LTS, Ubuntu 24.04; HTTPS through the JSSE connector",
+      "version": "11.0.30",
+      "version_env": "TOMCAT_VERSION"
+    },
+    "host": "www.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18300
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18301,
+        "sni": "www.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.30.2"
+      ],
+      "addresses.server": [
+        "10.231.30.10"
+      ],
+      "admin_email": [
+        "webmaster@northwind-trading.example"
+      ],
+      "admin_login": [
+        "nwt_admin"
+      ],
+      "city": [
+        "London"
+      ],
+      "content_mtime.epoch": [
+        "1773480413"
+      ],
+      "content_mtime.epoch_ms": [
+        "1773480413000"
+      ],
+      "content_mtime.http_date": [
+        "Sat, 14 Mar 2026 09:26:53 GMT"
+      ],
+      "content_mtime.iso": [
+        "2026-03-14T09:26:53Z"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-app01.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-app01"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "phone": [
+        "+44 20 7946 0321"
+      ],
+      "server_name": [
+        "www.northwind-trading.example"
+      ],
+      "site_title": [
+        "Northwind Trading"
+      ],
+      "tagline": [
+        "Wholesale coffee, tea and dry goods since 1998"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "www.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ],
+      "users.logins": [
+        "jsmith",
+        "mlopez",
+        "dpatel",
+        "ewright"
+      ]
+    }
+  },
+  "running": {
+    "name": "tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6",
+    "id": "sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6",
+    "repo_digests": [
+      "tomcat@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6"
+    ],
+    "version": "11.0.30"
+  },
+  "corpus": {
+    "set": "tomcat",
+    "version": 1,
+    "sha256": "619493b1f7696da89db5311c4800905be608f304a0b6d2877acb00ed21d40f60"
+  },
+  "reps": 5,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "query-get-close-word-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-portal-js-site-js",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-portal-img-logo-svg",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-portal-favicon-ico",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-portal-api-products",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-manager-jmxproxy",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-manager-text",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-manager-status-all",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-manager-html-list",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-pair-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-pair-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-pair-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-pair-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-pair-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-pair-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-absent-word-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-absent-word-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-close-word-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-close-word-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-get-ka-word-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-get-ka-word-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-pair-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-pair-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-absent-word-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-absent-word-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-head-close-word-host-manager-html-add",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-head-close-word-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-root",
+      "tags": [
+        "query",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-root",
+      "tags": [
+        "query",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-root",
+      "tags": [
+        "query",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-root",
+      "tags": [
+        "query",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-root",
+      "tags": [
+        "query",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-root",
+      "tags": [
+        "query",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-portal-slash",
+      "tags": [
+        "query",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-portal-slash",
+      "tags": [
+        "query",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-portal-slash",
+      "tags": [
+        "query",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-portal-slash",
+      "tags": [
+        "query",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-portal-slash",
+      "tags": [
+        "query",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-portal-slash",
+      "tags": [
+        "query",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-manager-html",
+      "tags": [
+        "query",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-manager-html",
+      "tags": [
+        "query",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-manager-html",
+      "tags": [
+        "query",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-manager-html",
+      "tags": [
+        "query",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-manager-html",
+      "tags": [
+        "query",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-manager-html",
+      "tags": [
+        "query",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-portal-css-site-css",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-absent-pair-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-portal-css-site-css",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-close-pair-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-portal-css-site-css",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-ka-pair-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-portal-css-site-css",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-absent-word-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-portal-css-site-css",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-close-word-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-portal-css-site-css",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-ka-word-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-absent-pair-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-close-pair-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-ka-pair-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-absent-word-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-close-word-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-portal-login-jsp",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-ka-word-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-favicon-ico",
+      "tags": [
+        "query",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-favicon-ico",
+      "tags": [
+        "query",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-favicon-ico",
+      "tags": [
+        "query",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-favicon-ico",
+      "tags": [
+        "query",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-favicon-ico",
+      "tags": [
+        "query",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-favicon-ico",
+      "tags": [
+        "query",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-docs-slash",
+      "tags": [
+        "query",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-docs-slash",
+      "tags": [
+        "query",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-docs-slash",
+      "tags": [
+        "query",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-docs-slash",
+      "tags": [
+        "query",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-docs-slash",
+      "tags": [
+        "query",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-docs-slash",
+      "tags": [
+        "query",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-portal-api-status",
+      "tags": [
+        "query",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-portal-api-status",
+      "tags": [
+        "query",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-portal-api-status",
+      "tags": [
+        "query",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-portal-api-status",
+      "tags": [
+        "query",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-portal-api-status",
+      "tags": [
+        "query",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-portal-api-status",
+      "tags": [
+        "query",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-pair-release-notes-txt",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-absent-pair-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-pair-release-notes-txt",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-close-pair-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-pair-release-notes-txt",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-ka-pair-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-absent-word-release-notes-txt",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-absent-word-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-close-word-release-notes-txt",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-close-word-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-post-ka-word-release-notes-txt",
+      "tags": [
+        "query"
+      ],
+      "route_class": "query-post-ka-word-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-root",
+      "tags": [
+        "resource",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-root",
+      "tags": [
+        "resource",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-root",
+      "tags": [
+        "resource",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-root",
+      "tags": [
+        "resource",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-root",
+      "tags": [
+        "resource",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-root",
+      "tags": [
+        "resource",
+        "http10",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-root",
+      "tags": [
+        "resource",
+        "http10",
+        "class:root"
+      ],
+      "route_class": "root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-index-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-index-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-favicon-ico",
+      "tags": [
+        "resource",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-favicon-ico",
+      "tags": [
+        "resource",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-favicon-ico",
+      "tags": [
+        "resource",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-favicon-ico",
+      "tags": [
+        "resource",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-favicon-ico",
+      "tags": [
+        "resource",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-favicon-ico",
+      "tags": [
+        "resource",
+        "http10",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-favicon-ico",
+      "tags": [
+        "resource",
+        "http10",
+        "class:icon"
+      ],
+      "route_class": "icon",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-tomcat-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-tomcat-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-tomcat-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-tomcat-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-tomcat-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-tomcat-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-tomcat-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-tomcat-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-tomcat-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-tomcat-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-tomcat-css",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-tomcat-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-tomcat-css",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-tomcat-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-tomcat-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-tomcat-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-asf-logo-wide-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-asf-logo-wide-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-asf-logo-wide-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-asf-logo-wide-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-asf-logo-wide-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-asf-logo-wide-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-asf-logo-wide-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-asf-logo-wide-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-asf-logo-wide-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-asf-logo-wide-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-asf-logo-wide-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-asf-logo-wide-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-asf-logo-wide-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-asf-logo-wide-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-bg-nav-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-bg-nav-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-bg-nav-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-bg-nav-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-bg-nav-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-bg-nav-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-bg-nav-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-bg-nav-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-bg-nav-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-bg-nav-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-bg-nav-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-bg-nav-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-bg-nav-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-bg-nav-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-bg-upper-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-bg-upper-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-bg-upper-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-bg-upper-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-bg-upper-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-bg-upper-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-bg-upper-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-bg-upper-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-bg-upper-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-bg-upper-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-bg-upper-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-bg-upper-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-bg-upper-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-bg-upper-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-bg-middle-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-bg-middle-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-bg-middle-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-bg-middle-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-bg-middle-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-bg-middle-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-bg-middle-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-bg-middle-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-bg-middle-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-bg-middle-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-bg-middle-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-bg-middle-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-bg-middle-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-bg-middle-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-bg-button-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-bg-button-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-bg-button-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-bg-button-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-bg-button-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-bg-button-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-bg-button-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-bg-button-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-bg-button-png",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-bg-button-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-bg-button-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-bg-button-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-bg-button-png",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-bg-button-png",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-release-notes-txt",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-release-notes-txt",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-release-notes-txt",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-release-notes-txt",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-release-notes-txt",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-release-notes-txt",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-release-notes-txt",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-release-notes-txt",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager",
+      "tags": [
+        "resource",
+        "class:manager-redirect"
+      ],
+      "route_class": "manager-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager",
+      "tags": [
+        "resource",
+        "class:manager-redirect"
+      ],
+      "route_class": "manager-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager",
+      "tags": [
+        "resource",
+        "class:manager-redirect"
+      ],
+      "route_class": "manager-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager",
+      "tags": [
+        "resource",
+        "class:manager-redirect"
+      ],
+      "route_class": "manager-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager",
+      "tags": [
+        "resource",
+        "class:manager-redirect"
+      ],
+      "route_class": "manager-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager",
+      "tags": [
+        "resource",
+        "http10",
+        "class:manager-redirect"
+      ],
+      "route_class": "manager-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager",
+      "tags": [
+        "resource",
+        "http10",
+        "class:manager-redirect"
+      ],
+      "route_class": "manager-redirect",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-html",
+      "tags": [
+        "resource",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-html",
+      "tags": [
+        "resource",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-html",
+      "tags": [
+        "resource",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-html",
+      "tags": [
+        "resource",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-html",
+      "tags": [
+        "resource",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-html",
+      "tags": [
+        "resource",
+        "http10",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-html",
+      "tags": [
+        "resource",
+        "http10",
+        "class:manager-html"
+      ],
+      "route_class": "manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-status",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-status",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-status",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-status",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-status",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-status",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-status",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-text-list",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-text-list",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-jmxproxy-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-jmxproxy-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-jmxproxy-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-jmxproxy-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-jmxproxy-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-jmxproxy-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-jmxproxy-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-jmxproxy-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-jmxproxy-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-jmxproxy-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-jmxproxy-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-jmxproxy-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-jmxproxy-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-jmxproxy-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-images-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-images-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-images-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-images-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-images-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-images-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-images-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-images-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-images-tomcat-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-images-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-images-tomcat-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-images-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-images-tomcat-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-images-tomcat-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-css-manager-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-css-manager-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-css-manager-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-css-manager-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-css-manager-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-css-manager-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-css-manager-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-css-manager-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-css-manager-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-css-manager-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-css-manager-css",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-css-manager-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-css-manager-css",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-css-manager-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-host-manager",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-host-manager",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-host-manager",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-host-manager",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-host-manager",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-host-manager",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-host-manager",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-host-manager",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-host-manager",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-host-manager",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-host-manager",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-host-manager",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-host-manager",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-host-manager",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-host-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-host-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-host-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-host-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-host-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-host-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-host-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-host-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-host-manager-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-host-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-host-manager-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-host-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-host-manager-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-host-manager-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-host-manager-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-host-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-host-manager-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-host-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-host-manager-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-host-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-host-manager-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-host-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-host-manager-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-host-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-host-manager-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-host-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-host-manager-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-host-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-host-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-host-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-host-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-host-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-host-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-host-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-host-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-host-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-host-manager-text-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-host-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-host-manager-text-list",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-host-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-host-manager-text-list",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-host-manager-text-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-docs",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-docs",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-docs",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-docs",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-docs",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-docs",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-docs",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-docs",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-docs",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs-slash",
+      "tags": [
+        "resource",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-slash",
+      "tags": [
+        "resource",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs-slash",
+      "tags": [
+        "resource",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs-slash",
+      "tags": [
+        "resource",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs-slash",
+      "tags": [
+        "resource",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-docs-slash",
+      "tags": [
+        "resource",
+        "http10",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-docs-slash",
+      "tags": [
+        "resource",
+        "http10",
+        "class:forbidden"
+      ],
+      "route_class": "forbidden",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-docs-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-docs-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-docs-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-docs-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-docs-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-docs-index-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-docs-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-docs-index-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-docs-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-docs-changelog-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-docs-changelog-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-docs-changelog-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-docs-changelog-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-docs-changelog-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-docs-changelog-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-docs-changelog-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-docs-changelog-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-docs-changelog-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-docs-changelog-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-docs-changelog-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-docs-changelog-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-docs-changelog-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-docs-changelog-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-examples",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-examples",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-examples",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-examples",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-examples",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-examples",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-examples",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-examples",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-examples",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-examples",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-examples",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-examples",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-examples",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-examples",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-examples-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-examples-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-examples-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-examples-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-examples-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-examples-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-examples-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-examples-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-examples-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-examples-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-examples-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-examples-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-examples-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-examples-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-examples-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-examples-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-examples-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-examples-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-examples-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-examples-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-examples-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-examples-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-examples-index-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-examples-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-examples-index-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-examples-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-examples-index-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-examples-index-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-examples-servlets-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-examples-servlets-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-examples-servlets-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-examples-servlets-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-examples-servlets-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-examples-servlets-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-examples-servlets-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-examples-servlets-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-examples-servlets-slash",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-examples-servlets-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-examples-servlets-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-examples-servlets-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-examples-servlets-slash",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-examples-servlets-slash",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-slash",
+      "tags": [
+        "resource",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-slash",
+      "tags": [
+        "resource",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-slash",
+      "tags": [
+        "resource",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-slash",
+      "tags": [
+        "resource",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-slash",
+      "tags": [
+        "resource",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-slash",
+      "tags": [
+        "resource",
+        "http10",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-slash",
+      "tags": [
+        "resource",
+        "http10",
+        "class:portal-home"
+      ],
+      "route_class": "portal-home",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-index-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-index-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-index-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-index-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-products-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-products-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-products-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-products-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-products-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-products-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-products-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-products-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-products-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-products-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-products-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-products-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-products-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-products-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-about-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-about-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-about-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-about-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-about-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-about-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-about-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-about-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-about-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-about-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-about-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-about-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-about-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-about-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-contact-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-contact-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-contact-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-contact-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-contact-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-contact-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-contact-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-contact-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-contact-html",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-contact-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-contact-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-contact-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-contact-html",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-contact-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-login-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-login-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-login-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-login-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-login-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-login-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-login-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-login-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-css-site-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-css-site-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-css-site-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-css-site-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-css-site-css",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-css-site-css",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-css-site-css",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-css-site-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-js-site-js",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-js-site-js",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-js-site-js",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-js-site-js",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-js-site-js",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-js-site-js",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-js-site-js",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-js-site-js",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-img-logo-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-img-logo-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-img-logo-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-img-logo-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-img-logo-svg",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-img-logo-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-img-logo-svg",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-img-logo-svg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-favicon-ico",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-favicon-ico",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-favicon-ico",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-favicon-ico",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-favicon-ico",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-favicon-ico",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-favicon-ico",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-favicon-ico",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-account-orders-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-account-orders-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-account-orders-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-account-orders-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-account-orders-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-account-orders-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-account-orders-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-account-orders-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-account-orders-jsp",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-account-orders-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-account-orders-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-account-orders-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-account-orders-jsp",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-account-orders-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-api-status",
+      "tags": [
+        "resource",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-api-status",
+      "tags": [
+        "resource",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-api-status",
+      "tags": [
+        "resource",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-api-status",
+      "tags": [
+        "resource",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-api-status",
+      "tags": [
+        "resource",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-api-status",
+      "tags": [
+        "resource",
+        "http10",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-api-status",
+      "tags": [
+        "resource",
+        "http10",
+        "class:api"
+      ],
+      "route_class": "api",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-portal-api-products",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-portal-api-products",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-portal-api-products",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-portal-api-products",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-portal-api-products",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-portal-api-products",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-portal-api-products",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-portal-api-products",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-jmxproxy",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-jmxproxy",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-jmxproxy",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-jmxproxy",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-jmxproxy",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-jmxproxy",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-jmxproxy",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-jmxproxy",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-text",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-text",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-text",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-text",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-text",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-text",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-text",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-text",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-status-all",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-status-all",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-status-all",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-status-all",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-status-all",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-status-all",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-status-all",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-status-all",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-manager-html-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-manager-html-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-manager-html-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-manager-html-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-manager-html-list",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-manager-html-list",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-manager-html-list",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-manager-html-list",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-host-manager-html-add",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-absent-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-close-host-manager-html-add",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-close-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-host-manager-html-add",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "get-ka-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-absent-host-manager-html-add",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-absent-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "head-close-host-manager-html-add",
+      "tags": [
+        "resource"
+      ],
+      "route_class": "head-close-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-absent-10-host-manager-html-add",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-absent-10-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-ka-10-host-manager-html-add",
+      "tags": [
+        "resource",
+        "http10"
+      ],
+      "route_class": "get-ka-10-host-manager-html-add",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plain-get-on-tls",
+      "tags": [
+        "tls-port"
+      ],
+      "route_class": "plain-get-on-tls",
+      "transport": "tcp",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plain-post-on-tls",
+      "tags": [
+        "tls-port"
+      ],
+      "route_class": "plain-post-on-tls",
+      "transport": "tcp",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "plain-10-on-tls",
+      "tags": [
+        "tls-port"
+      ],
+      "route_class": "plain-10-on-tls",
+      "transport": "tcp",
+      "service": "https",
+      "recv_steps": [
+        1
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 2515
+}

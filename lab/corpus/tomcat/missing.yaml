@@ -1655,25 +1655,25 @@ probes:
     description: "GET a drawn name (plain), Connection absent"
     tags: ["class:notfound"]
     steps:
-      - send: 'GET /{{rand.alnum:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - send: 'GET /{{rand.alnum:13}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-close-plain
     description: "GET a drawn name (plain), Connection close"
     tags: ["class:notfound"]
     steps:
-      - send: 'GET /{{rand.alnum:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - send: 'GET /{{rand.alnum:13}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-ka-plain
     description: "GET a drawn name (plain), Connection ka"
     tags: ["class:notfound"]
     steps:
-      - send: 'GET /{{rand.alnum:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - send: 'GET /{{rand.alnum:13}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-head-close-plain
     description: "HEAD a drawn name (plain)"
     tags: ["class:notfound"]
     steps:
-      - send: 'HEAD /{{rand.alnum:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - send: 'HEAD /{{rand.alnum:13}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-absent-html
     description: "GET a drawn name (html), Connection absent"
@@ -1751,25 +1751,25 @@ probes:
     description: "GET a drawn name (slash), Connection absent"
     tags: ["class:notfound"]
     steps:
-      - send: 'GET /{{rand.alnum:8}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - send: 'GET /{{rand.alnum:13}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-close-slash
     description: "GET a drawn name (slash), Connection close"
     tags: ["class:notfound"]
     steps:
-      - send: 'GET /{{rand.alnum:8}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - send: 'GET /{{rand.alnum:13}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-ka-slash
     description: "GET a drawn name (slash), Connection ka"
     tags: ["class:notfound"]
     steps:
-      - send: 'GET /{{rand.alnum:8}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - send: 'GET /{{rand.alnum:13}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-head-close-slash
     description: "HEAD a drawn name (slash)"
     tags: ["class:notfound"]
     steps:
-      - send: 'HEAD /{{rand.alnum:8}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - send: 'HEAD /{{rand.alnum:13}}/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-absent-portal
     description: "GET a drawn name (portal), Connection absent"
@@ -1799,19 +1799,19 @@ probes:
     description: "GET a drawn name under manager, Connection absent"
     tags: [scanner]
     steps:
-      - send: 'GET /manager/{{rand.alnum:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - send: 'GET /manager/{{rand.alnum:13}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-close-manager
     description: "GET a drawn name under manager, Connection close"
     tags: [scanner]
     steps:
-      - send: 'GET /manager/{{rand.alnum:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
+      - send: 'GET /manager/{{rand.alnum:13}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-ka-manager
     description: "GET a drawn name under manager, Connection ka"
     tags: [scanner]
     steps:
-      - send: 'GET /manager/{{rand.alnum:8}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - send: 'GET /manager/{{rand.alnum:13}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: rand-get-absent-docs
     description: "GET a drawn name under docs, Connection absent"

@@ -16,6 +16,9 @@ installation ends TLS is an assumption.
 The bundle has 831 routes (182 of them derived by the compiler from captured pairs). Its login page
 answers a wrong password with MariaDB's error for the user name sent; **no password logs in**.
 
+Work on this profile stopped here: the findings of its first review are open and the gate fails. Do
+not deploy it.
+
 ## Measured
 
 `reports/build.md` and `reports/measure.md`; the gate fails.

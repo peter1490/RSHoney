@@ -1,14 +1,14 @@
 # Build
 
-Bundle `profiles/tomcat/11.0.30/bundle` (manifest 779f0334b8d4), replica 127.0.0.1:42563: **Fail**. Runtime answers 5856, misses 12.
+Bundle `profiles/tomcat/11.0.30/bundle` (manifest cae987326401), replica 127.0.0.1:46667: **Fail**. Runtime answers 7986, misses 12.
 
 Timing: not measured (response times were not compared; run with `--timing`).
 
 | check | recorded in the bundle | detail |
 |---|---|---|
 | tools | not measured | build runs no external tool |
-| bytes | failed | 1828/1839 probes byte-identical after normalisation; replica answers 5856, misses 12 |
-| fingerprints | failed | 3715/3721 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/head-absent-portal-account-orders-jsp http_server_headers@1 |
+| bytes | failed | 2512/2523 probes byte-identical after normalisation; replica answers 7986, misses 12 |
+| fingerprints | failed | 4929/4935 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: tomcat/a-tls-head-absent-portal-account-orders-jsp http_server_headers@1 |
 | detectors | not measured | rsh-lab runs no honeypot detector |
 | consistency | passed | 3/3 relations between 2 services kept |
 | timing | not measured | response times were not measured |
@@ -16,19 +16,19 @@ Timing: not measured (response times were not compared; run with `--timing`).
 
 Release gate: **failed**.
 
-- tomcat: byte parity 1828/1839, timing not measured, gate Fail (bytes: failed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
+- tomcat: byte parity 2512/2523, timing not measured, gate Fail (bytes: failed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
 
-Probes: class 171, exact 1513, failed 12, parametric 136, policy 4, tls 3.
+Probes: class 359, exact 1547, failed 12, parametric 598, policy 4, tls 3.
 
 | probe | compiled | first difference |
 |---|---|---|
-| tomcat/tls-head-close-portal-account-orders-jsp | failed | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 \r\n, got HTTP/1.1 404 \r\n) |
-| tomcat/tls-head-absent-portal-account-orders-jsp | failed | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 \r\n, got HTTP/1.1 404 \r\n) |
-| tomcat/tls-partial-body | exact | : connection outcome differs (expected timeout by None, got fin by Server) |
-| tomcat/tls-keepalive-idle-open | exact | : connection outcome differs (expected timeout by None, got fin by Server) |
-| tomcat/tls-partial-request-line-open | failed | : connection outcome differs (expected timeout by None, got fin by Server) |
-| tomcat/tls-partial-headers-open | failed | : connection outcome differs (expected timeout by None, got fin by Server) |
-| tomcat/tls-partial-headers-close | failed | - |
+| tomcat/a-tls-head-close-portal-account-orders-jsp | failed | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 \r\n, got HTTP/1.1 404 \r\n) |
+| tomcat/a-tls-head-absent-portal-account-orders-jsp | failed | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 \r\n, got HTTP/1.1 404 \r\n) |
+| tomcat/a-tls-partial-body | exact | : connection outcome differs (expected timeout by None, got fin by Server) |
+| tomcat/a-tls-keepalive-idle-open | exact | : connection outcome differs (expected timeout by None, got fin by Server) |
+| tomcat/a-tls-partial-request-line-open | failed | : connection outcome differs (expected timeout by None, got fin by Server) |
+| tomcat/a-tls-partial-headers-open | failed | : connection outcome differs (expected timeout by None, got fin by Server) |
+| tomcat/a-tls-partial-headers-close | failed | - |
 | tomcat/tls-port-ehlo | tls | : the TLS flight differs (expected record 21 0303;alert 2 80;, got record 21 0301;alert 2 80;) |
 | tomcat/tls-port-rtsp | tls | : the TLS flight differs (expected record 21 0303;alert 2 80;, got HTTP/1.1 400 \r\nContent-Type: text/plain;charset=UTF-8\r\nConnection: close\r\n\r\nBad Request\r\nThis combin…(+38 bytes)) |
 | tomcat/tls-on-http | failed | : connection outcome differs (expected fin by Server, got timeout by None) |
@@ -43,7 +43,7 @@ Probes the compiler never saw.
 
 | probe | first difference |
 |---|---|
-| tomcat-holdout/tls-protected-http10 | m0/h/set-cookie/0 [tls-protected-http10/1/m0/h/set-cookie/0/0]: bytes differ at byte 23 (expected ; Path=/portal; Secure; HttpOnly\r\n, got 04DF0E6F4BB3B54D0A1FFD4CF44A3E58; Path=/portal; HttpOnly\r\n) |
+| tomcat-holdout/tls-protected-http10 | m0/h/set-cookie/0 [tls-protected-http10/1/m0/h/set-cookie/0/0]: bytes differ at byte 23 (expected ; Path=/portal; Secure; HttpOnly\r\n, got F226299B47D07AC471C53AF7160EDF77; Path=/portal; HttpOnly\r\n) |
 | tomcat-holdout/tls-missing | m0/h/content-length/0 : bytes differ at byte 0 (expected Content-Length: 776\r\n, got Content-Length: 762\r\n) |
 | tomcat-holdout/manager-path-parameter | m0/status : bytes differ at byte 0 (expected HTTP/1.1 400 \r\n, got HTTP/1.1 404 \r\n) |
 | tomcat-holdout/manager-trailing-parameter | m0/status : bytes differ at byte 0 (expected HTTP/1.1 302 \r\n, got HTTP/1.1 404 \r\n) |

@@ -117,57 +117,111 @@ probes:
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-absent-none
     description: "POST /manager/html/upload, credentials none, Connection absent"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-absent-drawn
     description: "POST /manager/html/upload, credentials drawn, Connection absent"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic {{rand.alnum:16}}\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-absent-pair
     description: "POST /manager/html/upload, credentials pair, Connection absent"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic dG9tY2F0OnMzY3JldA==\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-close-none
     description: "POST /manager/html/upload, credentials none, Connection close"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: close\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-close-drawn
     description: "POST /manager/html/upload, credentials drawn, Connection close"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic {{rand.alnum:16}}\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: close\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-close-pair
     description: "POST /manager/html/upload, credentials pair, Connection close"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic dG9tY2F0OnMzY3JldA==\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: close\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-ka-none
     description: "POST /manager/html/upload, credentials none, Connection ka"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: keep-alive\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-ka-drawn
     description: "POST /manager/html/upload, credentials drawn, Connection ka"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic {{rand.alnum:16}}\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: keep-alive\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: war-upload-ka-pair
     description: "POST /manager/html/upload, credentials pair, Connection ka"
-    tags: [attack, "class:war-upload"]
+    tags: [attack, "class:html-upload"]
     steps:
       - send: 'POST /manager/html/upload HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic dG9tY2F0OnMzY3JldA==\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: keep-alive\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-absent-none
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials none, Connection absent"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-absent-drawn
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials drawn, Connection absent"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic {{rand.alnum:16}}\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-absent-pair
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials pair, Connection absent"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic dG9tY2F0OnMzY3JldA==\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-close-none
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials none, Connection close"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: close\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-close-drawn
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials drawn, Connection close"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic {{rand.alnum:16}}\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: close\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-close-pair
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials pair, Connection close"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic dG9tY2F0OnMzY3JldA==\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: close\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-ka-none
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials none, Connection ka"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: keep-alive\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-ka-drawn
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials drawn, Connection ka"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic {{rand.alnum:16}}\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: keep-alive\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: war-upload-nonce-ka-pair
+    description: "POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}}, credentials pair, Connection ka"
+    tags: [attack, "class:html-upload-nonce"]
+    steps:
+      - send: 'POST /manager/html/upload?org.apache.catalina.filters.CSRF_NONCE={{rand.hex:32}} HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAuthorization: Basic dG9tY2F0OnMzY3JldA==\r\nContent-Type: multipart/form-data; boundary=x\r\nConnection: keep-alive\r\nContent-Length: 133\r\n\r\n--x\r\nContent-Disposition: form-data; name="deployWar"; filename="{{rand.alnum:8}}.war"\r\nContent-Type: application/octet-stream\r\n\r\nPK\r\n--x--\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
   - id: jmxproxy-absent-none
     description: "GET /manager/jmxproxy/?qry={{rand.alnum:6}}:type={{rand.alnum:5}}, credentials none, Connection absent"
@@ -348,4 +402,202 @@ probes:
     tags: [attack]
     steps:
       - send: 'DELETE /{{rand.alnum:5}}.jsp HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-1-absent
+    description: "PUT /{{rand.alnum:1}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:1}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-1-close
+    description: "PUT /{{rand.alnum:1}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:1}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-1-ka
+    description: "PUT /{{rand.alnum:1}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:1}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-2-absent
+    description: "PUT /{{rand.alnum:2}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:2}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-2-close
+    description: "PUT /{{rand.alnum:2}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:2}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-2-ka
+    description: "PUT /{{rand.alnum:2}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:2}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-3-absent
+    description: "PUT /{{rand.alnum:3}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:3}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-3-close
+    description: "PUT /{{rand.alnum:3}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:3}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-3-ka
+    description: "PUT /{{rand.alnum:3}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:3}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-4-absent
+    description: "PUT /{{rand.alnum:4}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:4}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-4-close
+    description: "PUT /{{rand.alnum:4}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:4}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-4-ka
+    description: "PUT /{{rand.alnum:4}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:4}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-6-absent
+    description: "PUT /{{rand.alnum:6}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:6}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-6-close
+    description: "PUT /{{rand.alnum:6}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:6}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-6-ka
+    description: "PUT /{{rand.alnum:6}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:6}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-7-absent
+    description: "PUT /{{rand.alnum:7}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:7}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-7-close
+    description: "PUT /{{rand.alnum:7}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:7}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-7-ka
+    description: "PUT /{{rand.alnum:7}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:7}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-8-absent
+    description: "PUT /{{rand.alnum:8}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:8}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-8-close
+    description: "PUT /{{rand.alnum:8}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:8}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-8-ka
+    description: "PUT /{{rand.alnum:8}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:8}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-9-absent
+    description: "PUT /{{rand.alnum:9}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:9}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-9-close
+    description: "PUT /{{rand.alnum:9}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:9}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-9-ka
+    description: "PUT /{{rand.alnum:9}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:9}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-10-absent
+    description: "PUT /{{rand.alnum:10}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:10}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-10-close
+    description: "PUT /{{rand.alnum:10}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:10}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-10-ka
+    description: "PUT /{{rand.alnum:10}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:10}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-11-absent
+    description: "PUT /{{rand.alnum:11}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:11}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-11-close
+    description: "PUT /{{rand.alnum:11}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:11}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-11-ka
+    description: "PUT /{{rand.alnum:11}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:11}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-12-absent
+    description: "PUT /{{rand.alnum:12}}.jsp/, Connection absent"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:12}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-12-close
+    description: "PUT /{{rand.alnum:12}}.jsp/, Connection close"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:12}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx'
+      - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
+  - id: drawn-put-jsp-slash-12-ka
+    description: "PUT /{{rand.alnum:12}}.jsp/, Connection ka"
+    tags: [attack]
+    steps:
+      - send: 'PUT /{{rand.alnum:12}}.jsp/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 6000 }
