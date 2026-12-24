@@ -596,6 +596,7 @@ limits:
   max_header_fields_hard: 200
   max_held_header_list_size: 4194304
   max_held_body_bytes: 8388608
+  max_output_buffer_bytes: 131072
 timeouts:
   preface_ms: 60000
   idle_ms: 60000

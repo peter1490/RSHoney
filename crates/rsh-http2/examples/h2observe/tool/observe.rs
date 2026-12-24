@@ -16,9 +16,16 @@ const PARALLEL: usize = 6;
 /// Close times that differ by no more than this are the same.
 pub const CLOSE_TOLERANCE_S: u64 = 2;
 
-/// Probes whose counts depend on how the server's reads happen to fall: only which kinds of
-/// frame came, and how the connection ended, are compared.
-pub const COARSE: [&str; 2] = ["flood-rapid-reset", "flood-rapid-reset-1001"];
+/// Probes whose counts depend on how the server's reads happen to fall, or on how much the
+/// sockets on the way hold: only which kinds of frame came, their order where they are
+/// listed, and how the connection ended are compared.
+pub const COARSE: [&str; 5] = [
+    "flood-rapid-reset",
+    "flood-rapid-reset-1001",
+    "burst-large-200",
+    "download-ping",
+    "download-cancel",
+];
 /// Probes that open and reset streams in one write: how many of the responses still carried
 /// their DATA depends on how far the server had got when it read the reset, so that count is
 /// ignored.

@@ -23,7 +23,7 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use super::client::{run_script, run_script_on};
+use super::client::{run_script, run_script_on, stalls};
 use super::model::{Act, Event, FrameRec, Observation, ProbeRecord, unpack_hex};
 use super::probes::{SITE_FILES, site_file};
 
@@ -400,7 +400,13 @@ pub struct Candidate {
 // The binary checks over TCP; the tests replay over a pipe.
 #[allow(dead_code)]
 pub async fn over_pipe(target: &Candidate, probe: &ProbeRecord) -> Vec<Event> {
-    let (client, server) = tokio::io::duplex(32 << 20);
+    // A client that stalls stands behind a path that does not take a whole download.
+    let room = if stalls(&probe.script) {
+        64 << 10
+    } else {
+        32 << 20
+    };
+    let (client, server) = tokio::io::duplex(room);
     let handler = Arc::new(Replay::new(target.site.clone(), probe, &target.persona));
     let task = tokio::spawn(serve(
         Box::new(server),

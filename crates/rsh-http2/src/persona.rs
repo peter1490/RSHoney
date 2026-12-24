@@ -605,6 +605,12 @@ pub struct DataPolicy {
     /// returned. Absent: the stream stays half-closed.
     #[serde(default)]
     pub reset_unfinished_request: Option<ErrorCode>,
+    /// Take what the client has sent between the parts of a response too large for
+    /// `limits.max_output_buffer_bytes`: a PING is answered and an RST_STREAM stops a
+    /// download under way. Absent: `false`, nothing is read until all that the client's
+    /// windows allow is written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_while_writing: bool,
 }
 
 /// How priority signals divide the connection between ready streams.
@@ -863,6 +869,12 @@ pub struct ErrorPolicy {
     /// out as it completes). Absent: `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goaway_apart_from_response: bool,
+    /// DATA that follows the END_STREAM of a request body, while the response is still
+    /// under way, is ignored (a server that threw the body away ignores what comes of it).
+    /// A request that ended with its HEADERS has no body: DATA behind it is
+    /// [`Violation::DataAfterEndStream`]. Absent: `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_data_after_body: bool,
 }
 
 /// A [`Reaction`] that applies to a violation only when it comes from a given frame type
@@ -993,6 +1005,12 @@ pub struct Limits {
     /// `meta.body_truncated` is set; nothing is seen on the wire. Absent: 8 MiB.
     #[serde(default = "default_held_body")]
     pub max_held_body_bytes: u32,
+    /// Response bytes gathered before they are written. Past it, responses wait in their
+    /// streams, which keep counting toward `max_concurrent_streams`, until what was
+    /// gathered has left. Without it one client makes the engine copy every response its
+    /// windows allow before the first byte is written. Absent: 128 KiB.
+    #[serde(default = "default_output_buffer")]
+    pub max_output_buffer_bytes: u32,
 }
 
 fn default_anomaly_events() -> u32 {
@@ -1009,6 +1027,10 @@ fn default_held_headers() -> u32 {
 
 fn default_held_body() -> u32 {
     8 << 20
+}
+
+fn default_output_buffer() -> u32 {
+    128 << 10
 }
 
 /// Timeouts. Each raises the matching [`Violation`].
@@ -1448,6 +1470,10 @@ impl H2Persona {
             (
                 "limits.max_held_body_bytes",
                 u64::from(l.max_held_body_bytes),
+            ),
+            (
+                "limits.max_output_buffer_bytes",
+                u64::from(l.max_output_buffer_bytes),
             ),
         ];
         for (name, v) in positive {

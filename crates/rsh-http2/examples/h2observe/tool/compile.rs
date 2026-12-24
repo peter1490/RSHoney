@@ -1069,6 +1069,19 @@ fn data(c: &mut Ctx) -> Result<DataPolicy, String> {
         "post-body (most common run): TLS records of the last DATA and of RST_STREAM",
     );
     let (cut_as_written, read_buffers) = cutting(c, max);
+    let download: Vec<&FrameRec> = frames(&c.need("download-ping")?.events).collect();
+    let answered = download.iter().position(|f| f.kind == "PING");
+    let ended = download
+        .iter()
+        .position(|f| f.kind == "DATA" && f.flags & 1 != 0);
+    let read_while_writing = answered
+        .zip(ended)
+        .map(|(answered, ended)| answered < ended)
+        .ok_or("download-ping has no PING ACK or no end of the download")?;
+    c.note(
+        "data.read_while_writing",
+        "download-ping: whether a PING sent during a 7 MB download is answered before it ends",
+    );
     c.assume(
         "data.scheduling",
         "the interleaving of concurrent responses changes from run to run",
@@ -1093,6 +1106,7 @@ fn data(c: &mut Ctx) -> Result<DataPolicy, String> {
         cut_as_written,
         reset_unfinished_request: reset,
         reset_joins_response,
+        read_while_writing,
     })
 }
 
@@ -1646,12 +1660,22 @@ fn abrupt(c: &Ctx, id: &str) -> bool {
     })
 }
 
+/// Whether nothing answered the DATA sent behind the END_STREAM of a body.
+fn late_data_ignored(c: &Ctx) -> bool {
+    c.probe("data-after-body").is_some_and(|p| {
+        !after_trigger(p)
+            .iter()
+            .any(|e| matches!(e, Event::Frame(f) if f.kind == "RST_STREAM" || f.kind == "GOAWAY"))
+    })
+}
+
 /// The error policy, and the probes whose answer is a `respond` reaction.
 fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTreeSet<String>) {
     let abrupt_close_when_held =
         abrupt(c, "error-while-blocked") && abrupt(c, "reset-blocked-then-error");
     let discard_queued_frames = discards(c).unwrap_or(false);
     let goaway_apart_from_response = goaway_apart(c);
+    let ignore_data_after_body = late_data_ignored(c);
     let mut refused_by = BTreeSet::new();
     let mut reactions: BTreeMap<Violation, Reaction> = BTreeMap::new();
     let mut overrides = Vec::new();
@@ -1807,6 +1831,10 @@ fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTre
         "error-after-request, error-after-bad-request: whether the GOAWAY is in another TLS record than the response",
     );
     c.note(
+        "errors.ignore_data_after_body",
+        "data-after-body: whether DATA behind the END_STREAM of a request body draws a reply while the response waits",
+    );
+    c.note(
         "errors.abrupt_close_when_held",
         "error-while-blocked, reset-blocked-then-error: whether the close came with a close_notify",
     );
@@ -1954,6 +1982,7 @@ fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTre
         abrupt_close_when_held,
         discard_queued_frames,
         goaway_apart_from_response,
+        ignore_data_after_body,
     };
     (policy, refused_by)
 }
@@ -2235,6 +2264,12 @@ fn limits(
             "the engine's own bound over all streams",
         ),
         ("limits.max_held_body_bytes", "the engine's own bound"),
+        (
+            "limits.max_output_buffer_bytes",
+            "the engine's own bound on response bytes gathered for a write; burst-large-200: \
+             how many of 200 requests nginx answers beside its limit of 128 depends on what \
+             the sockets on the way hold",
+        ),
     ] {
         c.assume(field, why);
     }
@@ -2297,6 +2332,7 @@ fn limits(
         max_header_fields_hard,
         max_held_header_list_size: 4 << 20,
         max_held_body_bytes: 8 << 20,
+        max_output_buffer_bytes: 128 << 10,
     }
 }
 

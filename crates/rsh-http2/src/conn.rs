@@ -40,6 +40,14 @@ use crate::types::{
 const READ_CHUNK: usize = 16 * 1024;
 /// Most input gathered before it is processed when new streams are counted by batch.
 const BATCH_BYTES: usize = 256 * 1024;
+/// The plaintext of a full TLS record.
+const TLS_RECORD: usize = 16 * 1024;
+/// Parts of a streamed request body that wait for the handler one by one. What arrives
+/// beyond them is joined into one: a part of its own costs some 70 bytes besides what it
+/// holds, and a DATA frame may hold one byte.
+const QUEUED_BODY_PARTS: u32 = 32;
+/// Messages of the handler tasks taken between two parts of a large response.
+const CTL_PER_WRITE: usize = 256;
 /// Largest stream identifier (31 bits).
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 
@@ -97,6 +105,42 @@ struct Rates {
     late_reset: Window,
 }
 
+impl Stream {
+    /// Keeps `data` for the handler of a streamed body. False when the handler has given
+    /// the body up.
+    fn queue_body(&mut self, data: &[u8]) -> bool {
+        let Some(tx) = &self.body_tx else {
+            return false;
+        };
+        if self.queued_parts < QUEUED_BODY_PARTS {
+            // A copy of its own: a slice would keep the whole read buffer while the part
+            // waits for the handler.
+            let sent = tx
+                .send(BodyChunk::Data(Bytes::copy_from_slice(data)))
+                .is_ok();
+            self.queued_parts += u32::from(sent);
+            sent
+        } else if tx.is_closed() {
+            false
+        } else {
+            self.joined.extend_from_slice(data);
+            true
+        }
+    }
+
+    /// Sends what was joined behind the queued parts, if anything.
+    fn send_joined(&mut self) {
+        if let Some(tx) = &self.body_tx
+            && !self.joined.is_empty()
+            && tx
+                .send(BodyChunk::Data(self.joined.split().freeze()))
+                .is_ok()
+        {
+            self.queued_parts = self.queued_parts.saturating_add(1);
+        }
+    }
+}
+
 struct Stream {
     /// The client may still send on the stream.
     remote_open: bool,
@@ -118,6 +162,10 @@ struct Stream {
     abort: Option<AbortHandle>,
     /// Streamed request: where body parts go.
     body_tx: Option<mpsc::UnboundedSender<BodyChunk>>,
+    /// Streamed body parts sent and not yet taken by the handler.
+    queued_parts: u32,
+    /// Streamed body bytes that wait for one of them to be taken.
+    joined: BytesMut,
     /// Streamed body bytes delivered and not yet taken by the handler.
     outstanding: u64,
     /// Response bytes a streaming handler may still queue.
@@ -245,6 +293,8 @@ enum StepResult {
     Wrote,
     Blocked,
     Finished,
+    /// The output holds `limits.max_output_buffer_bytes`: the next frame waits for a write.
+    Full,
 }
 
 enum DataOutcome {
@@ -431,6 +481,10 @@ struct Engine {
     response_abandoned: bool,
     /// A response ended in the output since the last write boundary.
     response_ended_in_write: bool,
+    /// A response had more to write than `limits.max_output_buffer_bytes` takes.
+    output_cut: bool,
+    /// The stream whose turn it was then, under `scheduling: round_robin`.
+    resume_at: Option<u32>,
     /// Highest client stream handed to the handler or answered by the engine.
     last_answered: u32,
     /// Stream of the HEADERS frame whose header has arrived and whose payload has not
@@ -470,6 +524,8 @@ impl Engine {
             protected: 0,
             response_abandoned: false,
             response_ended_in_write: false,
+            output_cut: false,
+            resume_at: None,
             last_answered: 0,
             partial_headers: None,
             timed_out_block: None,
@@ -599,34 +655,18 @@ impl Engine {
                     continue;
                 }
             }
-            let deadline = self.next_deadline(now);
             let reading = !self.peer_eof && !self.uploads_full();
+            if std::mem::take(&mut self.output_cut) {
+                // More of the responses is ready: it follows before anything is waited for.
+                if self.persona.data.read_while_writing {
+                    self.between_writes(rd, tmp, reading).await;
+                }
+                continue;
+            }
+            let deadline = self.next_deadline(now);
             let has_handlers = !self.handlers.is_empty();
             tokio::select! {
-                r = rd.read(tmp), if reading => match r {
-                    Ok(0) => {
-                        self.peer_eof = true;
-                        self.current_frame = None;
-                        if let Some(code) = self.persona.goaway.on_peer_close
-                            && self.first_frame_seen
-                        {
-                            self.send_goaway(code, b"");
-                            self.drain_reason = CloseReason::PeerClosed;
-                        }
-                    }
-                    Ok(n) => {
-                        self.summary.bytes_received += n as u64;
-                        self.rbuf.extend_from_slice(tmp.get(..n).unwrap_or_default());
-                        self.last_input = Instant::now();
-                        // What came with the preface has had its answers written.
-                        self.split_response = false;
-                        self.process_batch(rd, tmp);
-                        if let Some(message) = self.input_error.take() {
-                            self.stop_with(CloseReason::IoError { message });
-                        }
-                    }
-                    Err(e) => self.stop_with(CloseReason::IoError { message: e.to_string() }),
-                },
+                r = rd.read(tmp), if reading => self.on_read(r, rd, tmp),
                 Some(res) = self.handlers.next(), if has_handlers => {
                     if let Ok((sid, plan)) = res {
                         self.on_plan(sid, plan);
@@ -639,6 +679,80 @@ impl Engine {
                     self.on_timer(Instant::now());
                 }
             }
+        }
+    }
+
+    fn on_read<R: AsyncRead + Unpin>(
+        &mut self,
+        read: std::io::Result<usize>,
+        rd: &mut R,
+        tmp: &mut [u8],
+    ) {
+        match read {
+            Ok(0) => {
+                self.peer_eof = true;
+                self.current_frame = None;
+                if let Some(code) = self.persona.goaway.on_peer_close
+                    && self.first_frame_seen
+                {
+                    self.send_goaway(code, b"");
+                    self.drain_reason = CloseReason::PeerClosed;
+                }
+            }
+            Ok(n) => {
+                self.summary.bytes_received += n as u64;
+                self.rbuf
+                    .extend_from_slice(tmp.get(..n).unwrap_or_default());
+                self.last_input = Instant::now();
+                // What came with the preface has had its answers written.
+                self.split_response = false;
+                self.process_batch(rd, tmp);
+                if let Some(message) = self.input_error.take() {
+                    self.stop_with(CloseReason::IoError { message });
+                }
+            }
+            Err(e) => self.stop_with(CloseReason::IoError {
+                message: e.to_string(),
+            }),
+        }
+    }
+
+    /// Between two parts of a large response (`data.read_while_writing`): takes what the
+    /// client has sent, what the handlers have answered and the timers that are due,
+    /// without waiting for any of it.
+    async fn between_writes<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+        tmp: &mut [u8],
+        reading: bool,
+    ) {
+        // Writes that never wait would otherwise hide that input has arrived.
+        tokio::task::yield_now().await;
+        if reading
+            && self.stop.is_none()
+            && let Some(read) = tokio::task::unconstrained(rd.read(tmp)).now_or_never()
+        {
+            self.on_read(read, rd, tmp);
+        }
+        while self.stop.is_none()
+            && let Some(Some(res)) = self.handlers.next().now_or_never()
+        {
+            if let Ok((sid, plan)) = res {
+                self.on_plan(sid, plan);
+            }
+        }
+        for _ in 0..CTL_PER_WRITE {
+            if self.stop.is_some() {
+                return;
+            }
+            let Ok(msg) = self.ctl_rx.try_recv() else {
+                break;
+            };
+            self.on_ctl(msg);
+        }
+        let now = Instant::now();
+        if self.stop.is_none() && self.next_deadline(now) <= now {
+            self.on_timer(now);
         }
     }
 
@@ -1230,9 +1344,23 @@ impl Engine {
             self.boundaries.clear();
             return false;
         }
-        let data = self.out.split().freeze();
-        self.protected = 0;
-        self.response_ended_in_write = false;
+        let keep = if self.output_cut && self.stop.is_none() {
+            self.record_remainder()
+        } else {
+            0
+        };
+        let end = self.out.len().saturating_sub(keep);
+        // Where the frames that may still be dropped start in what stays.
+        let mut frame = self.protected;
+        while keep > 0 && frame < end {
+            let Some(h) = self.out.get(frame..).and_then(FrameHeader::parse) else {
+                break;
+            };
+            frame = frame.saturating_add(FRAME_HEADER_LEN + h.length as usize);
+        }
+        let data = self.out.split_to(end).freeze();
+        self.protected = frame.saturating_sub(end);
+        self.response_ended_in_write &= keep > 0;
         let cuts = std::mem::take(&mut self.boundaries);
         self.summary.bytes_sent += data.len() as u64;
         let write = async {
@@ -1271,6 +1399,20 @@ impl Engine {
                 false
             }
         }
+    }
+
+    /// The bytes at the end of the output that stay for the next write when a response
+    /// goes on in it. What leaves then ends where a TLS record of one large write would,
+    /// so the records are those of one write.
+    fn record_remainder(&self) -> usize {
+        let from = self.boundaries.last().copied().unwrap_or(0);
+        let rest = self.out.len().saturating_sub(from) % TLS_RECORD;
+        if rest < self.out.len() { rest } else { 0 }
+    }
+
+    /// The output holds `limits.max_output_buffer_bytes` or more.
+    fn output_full(&self) -> bool {
+        self.out.len() >= self.persona.limits.max_output_buffer_bytes as usize
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1329,6 +1471,8 @@ impl Engine {
             body_limit_hit: false,
             abort: None,
             body_tx: None,
+            queued_parts: 0,
+            joined: BytesMut::new(),
             outstanding: 0,
             budget: None,
             priority: None,
@@ -1609,6 +1753,15 @@ impl Engine {
                     .unwrap_or(Resolved::Close)
             }
         }
+    }
+
+    /// Records a violation that the server is known to pass over in silence.
+    fn ignored(&mut self, v: Violation, sid: u32, detail: &str) {
+        self.summary.violations_total = self.summary.violations_total.saturating_add(1);
+        if self.summary.violations.len() < self.tel() {
+            self.summary.violations.push(v);
+        }
+        self.emit_anomaly(v, Some(sid), detail.into(), AppliedReaction::Ignore);
     }
 
     /// Applies the persona's reaction to `v`. `fatal` means the connection cannot continue
@@ -2847,6 +3000,7 @@ impl Engine {
                 return;
             }
             if let Some(s) = self.streams.get_mut(&sid) {
+                s.send_joined();
                 match &s.body_tx {
                     Some(tx) => {
                         let _ = tx.send(BodyChunk::Trailers(decoded.fields));
@@ -3310,6 +3464,16 @@ impl Engine {
             }
             Some(false) => {
                 self.credit_connection();
+                // Only DATA frames of the request count: `ignore_data_after_body`.
+                if self.persona.errors.ignore_data_after_body
+                    && self
+                        .streams
+                        .get(&sid)
+                        .is_some_and(|s| s.meta.data_frames > 0)
+                {
+                    self.ignored(Violation::DataAfterEndStream, sid, "DATA after the body");
+                    return;
+                }
                 let v = if self.listed(Violation::DataAfterEndStream) {
                     Violation::DataAfterEndStream
                 } else {
@@ -3351,14 +3515,8 @@ impl Engine {
             exceeded_cl = s
                 .content_length
                 .is_some_and(|cl| s.meta.body_bytes_received > cl);
-            if let Some(tx) = &s.body_tx {
-                // A copy of its own: a slice would keep the whole read buffer while the
-                // chunk waits for the handler.
-                if !data.is_empty()
-                    && tx
-                        .send(BodyChunk::Data(Bytes::copy_from_slice(&data)))
-                        .is_ok()
-                {
+            if s.body_tx.is_some() {
+                if !data.is_empty() && s.queue_body(&data) {
                     deferred = data.len() as u64;
                     s.outstanding = s.outstanding.saturating_add(deferred);
                     self.buffered_body += deferred;
@@ -3524,8 +3682,11 @@ impl Engine {
                 _ => return,
             }
         }
-        if let Some(tx) = self.streams.get_mut(&sid).and_then(|s| s.body_tx.take()) {
-            let _ = tx.send(BodyChunk::End);
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.send_joined();
+            if let Some(tx) = s.body_tx.take() {
+                let _ = tx.send(BodyChunk::End);
+            }
         }
         let dispatched = self.streams.get(&sid).is_none_or(|s| s.dispatched);
         if !dispatched {
@@ -3631,6 +3792,8 @@ impl Engine {
                     // Credited when the stream was dropped.
                     return;
                 };
+                s.queued_parts = s.queued_parts.saturating_sub(1);
+                s.send_joined();
                 let n = n.min(s.outstanding);
                 s.outstanding -= n;
                 s.recv_unacked = s.recv_unacked.saturating_add(n);
@@ -3985,7 +4148,14 @@ impl Engine {
         // Responses that all wait, for a window or for their time, cost one look and not a
         // turn each: this runs after every frame where `data.respond_inline` is set.
         let waits = |j: &Job| j.blocked || j.wake_at.is_some_and(|w| now < w);
-        if !self.preface_sent || self.jobs.values().all(waits) {
+        if !self.preface_sent || self.jobs.is_empty() {
+            return;
+        }
+        if self.output_full() {
+            self.output_cut = true;
+            return;
+        }
+        if self.jobs.values().all(waits) {
             return;
         }
         if self.persona.data.priority_share == PriorityShare::Proportional
@@ -3994,22 +4164,34 @@ impl Engine {
             self.pump_shared(now);
             return;
         }
-        let ids = self.job_order();
+        let mut ids = self.job_order();
         match self.persona.data.scheduling {
-            Scheduling::RoundRobin => loop {
-                let mut progress = false;
-                for &sid in &ids {
-                    if self.stop.is_some() {
-                        return;
+            Scheduling::RoundRobin => {
+                if let Some(next) = self.resume_at.take()
+                    && let Some(i) = ids.iter().position(|&sid| sid == next)
+                {
+                    ids.rotate_left(i);
+                }
+                loop {
+                    let mut progress = false;
+                    for &sid in &ids {
+                        if self.stop.is_some() {
+                            return;
+                        }
+                        match self.step_job(sid, now) {
+                            StepResult::Wrote => progress = true,
+                            StepResult::Full => {
+                                self.resume_at = Some(sid);
+                                return;
+                            }
+                            StepResult::Blocked | StepResult::Finished => {}
+                        }
                     }
-                    if matches!(self.step_job(sid, now), StepResult::Wrote) {
-                        progress = true;
+                    if !progress {
+                        break;
                     }
                 }
-                if !progress {
-                    break;
-                }
-            },
+            }
             Scheduling::Sequential => {
                 for sid in ids {
                     loop {
@@ -4018,6 +4200,7 @@ impl Engine {
                         }
                         match self.step_job(sid, now) {
                             StepResult::Wrote => {}
+                            StepResult::Full => return,
                             StepResult::Blocked | StepResult::Finished => break,
                         }
                     }
@@ -4057,6 +4240,7 @@ impl Engine {
                 StepResult::Blocked => {
                     blocked.insert(sid);
                 }
+                StepResult::Full => return,
                 StepResult::Finished => {}
             }
         }
@@ -4392,6 +4576,15 @@ impl Engine {
                     return StepResult::Blocked;
                 }
                 job.wake_at = None;
+            }
+            if self.out.len() >= self.persona.limits.max_output_buffer_bytes as usize
+                && matches!(
+                    job.steps.front(),
+                    Some(Step::Headers { .. } | Step::Data { .. } | Step::PushPromise { .. })
+                )
+            {
+                self.output_cut = true;
+                return StepResult::Full;
             }
             let Some(step) = job.steps.pop_front() else {
                 self.jobs.remove(&sid);

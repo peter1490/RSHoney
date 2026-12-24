@@ -23,7 +23,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::Instant;
 
 use super::model::{Act, Event, FieldRec, FloodKind, FrameRec, Until, unpack_hex};
@@ -313,6 +313,8 @@ struct Session {
     events: Vec<Event>,
     counts: BTreeMap<(String, u8, Option<String>), u32>,
     compact: bool,
+    /// The script stalls: see [`Act::Stall`].
+    ordered: bool,
     slow: bool,
     plain: BytesMut,
     /// (record index, bytes of it still in `plain`).
@@ -489,7 +491,11 @@ impl Session {
             }
             Ok(_) => {}
         }
+        let ordered = self.ordered
+            && (matches!(rec.kind.as_str(), "HEADERS" | "PING" | "RST_STREAM")
+                || (rec.kind == "DATA" && end_stream));
         if self.compact
+            && !ordered
             && matches!(
                 rec.kind.as_str(),
                 "HEADERS" | "DATA" | "RST_STREAM" | "CONTINUATION" | "PING" | "SETTINGS"
@@ -664,6 +670,7 @@ impl Session {
                     });
                     self.flood(kind, *count, *per_record).await;
                 }
+                Act::Stall { ms } => tokio::time::sleep(Duration::from_millis(*ms)).await,
                 Act::Conditional {
                     label,
                     stream,
@@ -794,6 +801,26 @@ fn flood_frame(out: &mut BytesMut, kind: &FloodKind, i: u32) {
     }
 }
 
+/// The receive buffer of a client whose script stalls.
+const STALL_BUFFER: u32 = 64 * 1024;
+
+/// Whether the script stops reading at some point ([`Act::Stall`]).
+pub fn stalls(script: &[Act]) -> bool {
+    script.iter().any(|a| matches!(a, Act::Stall { .. }))
+}
+
+async fn connect(addr: SocketAddr, small_buffer: bool) -> std::io::Result<TcpStream> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    if small_buffer {
+        socket.set_recv_buffer_size(STALL_BUFFER)?;
+    }
+    socket.connect(addr).await
+}
+
 /// Runs `script` on a new connection to `addr` and returns what happened.
 pub async fn run_script(
     addr: SocketAddr,
@@ -802,7 +829,7 @@ pub async fn run_script(
     compact: bool,
     slow: bool,
 ) -> Vec<Event> {
-    let connect = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr));
+    let connect = tokio::time::timeout(Duration::from_secs(10), connect(addr, stalls(script)));
     let failed = |detail: String| vec![Event::HandshakeFailed { detail }];
     let sock = match connect.await {
         Ok(Ok(sock)) => sock,
@@ -834,6 +861,7 @@ pub async fn run_script_on(
         events: Vec::new(),
         counts: BTreeMap::new(),
         compact,
+        ordered: stalls(script),
         slow,
         plain: BytesMut::new(),
         records: VecDeque::new(),

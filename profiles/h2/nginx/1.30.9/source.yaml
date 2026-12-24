@@ -34,3 +34,8 @@ tool: "rsh-http2 h2observe 1"
 # age, authorization, cookie values of 19 and 20 bytes and other common fields),
 # `/fields/large` (table entries of 3072, 3073 and 3500 bytes) and `/fields/small` (750 and
 # 751 bytes).
+# 2026-12-24T19:14Z to 19:31Z, 4 probes (5 runs each) from a further private copy, its site
+# with a fourth generated file (h2-7m.bin): 200 requests for h2-40k.bin in one write
+# (`burst-large-200`), a PING and a RST_STREAM while a 7 MB download is not read (the
+# client's receive buffer is 64 KiB: `download-ping`, `download-cancel`), and DATA behind
+# the END_STREAM of a request body (`data-after-body`).

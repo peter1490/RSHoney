@@ -51,7 +51,9 @@ pub fn h1_request_view_with(req: &H2Request, opts: &H1ViewOptions) -> H1RequestV
 ```
 
 Streamed bodies stay under flow control: DATA bytes are credited back (WINDOW_UPDATE per
-`flow_control`) only when `next()` returns them, so memory is bounded by the windows. A
+`flow_control`) only when `next()` returns them, so memory is bounded by the windows. A part
+is what one DATA frame brought, until 32 of them wait for the handler: what arrives after
+that is joined into one part. A
 response writer queues at most `limits.max_queued_response_bytes` per stream; `data()` waits
 beyond that. CONNECT tunnels and RFC 8441 extended CONNECT (`:protocol`) use this path.
 
@@ -105,7 +107,7 @@ and off by default, so a persona written before it loads unchanged.
 | `ping` | `respond`, `delay_ms` | PING ACKs |
 | `goaway` | `last_stream` (`highest_processed`, `highest_seen`, `zero`), `linger_ms`, `on_client_goaway` (`close`, `finish_streams`, `reply{code,debug}`) | GOAWAY contents and closing |
 | `errors` | `fallback` reaction, `reactions: {violation: reaction}` | the visible reaction to each of the 87 `Violation`s |
-| `limits` | concurrent streams, streams per connection, header list size, header block bytes, CONTINUATION frames, request body bytes, HTTP/1 head bytes, rate limits `{max, window_ms}` for rapid reset, SETTINGS, PING, PRIORITY, WINDOW_UPDATE, empty frames, provoked resets; pending control frames; telemetry items; `max_anomaly_events_per_kind` (default 32); `max_queued_response_bytes` (default 65536); over all streams of a connection, `max_held_header_list_size` (default 4 MiB) and `max_held_body_bytes` (default 8 MiB) | abuse bounds (CVE-2023-44487, CVE-2019-9512/9513/9514/9515/9518, CONTINUATION floods) |
+| `limits` | concurrent streams, streams per connection, header list size, header block bytes, CONTINUATION frames, request body bytes, HTTP/1 head bytes, rate limits `{max, window_ms}` for rapid reset, SETTINGS, PING, PRIORITY, WINDOW_UPDATE, empty frames, provoked resets; pending control frames; telemetry items; `max_anomaly_events_per_kind` (default 32); `max_queued_response_bytes` (default 65536); over all streams of a connection, `max_held_header_list_size` (default 4 MiB) and `max_held_body_bytes` (default 8 MiB); `max_output_buffer_bytes` (default 128 KiB), the response bytes gathered for one write | abuse bounds (CVE-2023-44487, CVE-2019-9512/9513/9514/9515/9518, CONTINUATION floods) |
 | `timeouts` | `preface_ms`, `idle_ms`, `send_stall_ms`, `write_ms`, `lifetime_ms`, `settings_ack_ms` (optional; `settings_timeout` violation) | bounded time |
 | `cleartext` | `prior_knowledge`, `h2c_upgrade: {response: raw 101 bytes}` or absent | h2c behaviour |
 | `http1_on_h2_endpoint` | `close`, `respond{raw}`, `goaway{code,debug}` | answer to an HTTP/1 request that is not upgraded |
@@ -127,6 +129,7 @@ Options a capture showed to be needed:
 | `hpack.rules[].never_indexed_below` | bytes | a value of the field shorter than this is written never indexed |
 | `response_headers.last_fields` | names | fields written after all others, whatever order the handler gave (not on the engine's own refusals) |
 | `data.respond_inline` | bool | a response ready at once is written before the next client frame is read |
+| `data.read_while_writing` | bool | between the parts of a response larger than `limits.max_output_buffer_bytes` the client's frames are read: a PING is answered and RST_STREAM stops the download. Off: all that the windows allow is written first |
 | `data.read_buffers` | `buffer`, `count` | DATA frames bounded by the buffers a server reads a file into |
 | `data.cut_as_written` | bool | frames cut when written, so a small window leaves no short remainder |
 | `data.reset_unfinished_request`, `data.reset_joins_response` | error code; bool | RST_STREAM after a response that ends before the request, and whether it shares the response's write |
@@ -140,6 +143,7 @@ Options a capture showed to be needed:
 | `errors.abrupt_close_when_held` | bool | the same for any violation that ends the connection while a response waits for window, or after the client reset one that was not all written |
 | `errors.discard_queued_frames` | bool | a connection error drops what is queued and not yet written: only the server preface and the GOAWAY go out. The same for a client GOAWAY under `reply_when_idle` while no request is answered yet |
 | `errors.goaway_apart_from_response` | bool | the GOAWAY has a transport write of its own when a response ended in the unwritten output |
+| `errors.ignore_data_after_body` | bool | DATA behind the END_STREAM of a request body, while the response is under way, draws no reply (`data_after_end_stream` is still recorded) |
 | reaction `goaway.followed_by` | error code | a second GOAWAY, last stream 0, in its own write |
 | reaction `refuse_streams` | | every further stream is refused, until `limits.max_refused_streams` ends the connection |
 | reaction `respond{status, headers, body}` | | the engine answers the request; `{date}` in a header value is the current date |
@@ -167,17 +171,31 @@ Violations that a persona only raises when it lists a reaction for them:
 (PROTOCOL_ERROR and REFUSED_STREAM), `held_headers_exceeded` to RST_STREAM
 (REFUSED_STREAM).
 
-**What one connection holds.** The header lists of requests whose body has not ended or
-whose handler has not returned stay within `limits.max_held_header_list_size` over all
-streams (name + value + 32 a field, trailers included; in memory at most about 80 bytes a
-field besides names and values, twice that for spare room, so about 20 MiB at the default).
-A block above it is `held_headers_exceeded` and counts toward `max_refused_streams`; a
-connection that holds nothing takes a block of any size `max_header_list_size` allows. Body
-bytes kept for requests that are not streamed stay within `max_held_body_bytes`; past it a
-body is cut short (`meta.body_truncated`), with nothing on the wire. Besides these: a header
-block of up to `max_header_block_bytes` while it arrives, a frame of up to the advertised
-`SETTINGS_MAX_FRAME_SIZE` (16 MiB with the nginx personas), `max_queued_response_bytes` of
-a streamed response on each stream, and whatever the handler keeps of what it was given.
+**What one connection holds.**
+
+* **Requests not yet answered.** The header lists of requests whose body has not ended or
+  whose handler has not returned stay within `limits.max_held_header_list_size` over all
+  streams (name + value + 32 a field, trailers included). In memory a field takes at most
+  about 80 bytes besides name and value, twice that for spare room, and each name and value
+  is an allocation of its own: with fields of one byte, the default 4 MiB of list came to
+  some 30 MiB resident. A block above the limit is `held_headers_exceeded`; one that opens a
+  stream also counts toward `max_refused_streams`, trailers do not. A connection that holds
+  nothing takes a block of any size `max_header_list_size` allows.
+* **Request bodies.** Bytes kept for requests that are not streamed stay within
+  `max_held_body_bytes`; past it a body is cut short (`meta.body_truncated`), with nothing
+  on the wire. Streamed bytes that wait for a handler are bounded by the stream windows
+  (with `maximum_on_read`, reading stops at `max_request_body_bytes` over all streams), in at
+  most 33 parts a stream.
+* **Output.** Response frames are gathered up to `max_output_buffer_bytes`, plus one frame
+  or header block, and written before more are gathered. What does not fit waits with its
+  stream, which stays open and counts toward `max_concurrent_streams`. So the responses the
+  engine holds are those of at most that many streams, as the handler returned them (a body
+  the handler shares between responses is held once).
+* **Besides:** a header block of up to `max_header_block_bytes` while it arrives, a frame of
+  up to the advertised `SETTINGS_MAX_FRAME_SIZE` (16 MiB with the nginx personas),
+  `max_queued_response_bytes` of a streamed response on each stream, and whatever the
+  handler keeps of what it was given.
+
 A credential repeated in one request by table references is reported once, and a request
 reports at most `max_telemetry_items` of them.
 
@@ -235,7 +253,7 @@ written for tests, not captured from any product.**
 `examples/h2observe` is a frame-level client over TLS with ALPN `h2`, built on this crate's
 codec. A probe is a script of writes and waits; what the server does is recorded per TLS
 record: frames, SETTINGS in order, each header field with its HPACK representation, index
-and Huffman use, DATA sizes, how and when the connection ends. There are 293 probes:
+and Huffman use, DATA sizes, how and when the connection ends. There are 297 probes:
 connection start, request and response forms (GET, HEAD, 404, 304, ranges, POST), header
 encoding and the dynamic table, flow control, PING, PRIORITY, one probe per protocol error,
 field-name bytes, limits (streams, header list, stream ids, rapid reset in one burst, in
@@ -243,14 +261,16 @@ batches and one at a time, floods), push, uploads that an application behind a p
 connection errors behind queued output and behind held responses, the forms of CONNECT,
 fields sent twice, empty values, schemes and control bytes, slow input, idle (also with
 PINGs) and graceful close, how response fields are written (by name, value and size), a
-GOAWAY in the write of its request, a fault before an empty field value and the `:path` of a
-CONNECT. A probe runs three times, those added later five (the slow ones
+GOAWAY in the write of its request, a fault before an empty field value, the `:path` of a
+CONNECT, 200 requests for a 40 000 byte file in one write, a PING and a RST_STREAM while a
+7 MB download is not being read, and DATA behind the END_STREAM of a body. A probe runs
+three times, those added later five (the slow ones
 three), the floods ten; runs that differ are kept as variants.
 
 ```
 cd crates/rsh-http2
 H=../../profiles/h2/nginx/1.30.9
-cargo run --example h2observe -- site <docroot>          # adds the three large files
+cargo run --example h2observe -- site <docroot>          # adds the four large files
 cargo run --example h2observe -- observe --addr <ip:port> --authority <name> --out obs.json
 cargo run --example h2observe -- stability obs.json      # probes whose runs disagree
 cargo run --example h2observe -- compare $H/observation.json obs.json   # observed again
@@ -269,9 +289,9 @@ observed by the same tool: what differs).
 
 | Profile | Reference | Probes that differ |
 |---|---|---|
-| `profiles/h2/nginx/1.30.9` | `nginx:1.30.9-alpine`, TLS port | 4 of 293 |
-| `profiles/h2/nginx/1.28.3` | `nginx:1.28.3-alpine`, TLS port | 4 of 293 |
-| `profiles/h2/apache-httpd/2.4.72` | `httpd:2.4.72-alpine`, TLS port, `mod_http2` enabled | 7 of 293 |
+| `profiles/h2/nginx/1.30.9` | `nginx:1.30.9-alpine`, TLS port | 4 of 297 |
+| `profiles/h2/nginx/1.28.3` | `nginx:1.28.3-alpine`, TLS port | 4 of 297 |
+| `profiles/h2/apache-httpd/2.4.72` | `httpd:2.4.72-alpine`, TLS port, `mod_http2` enabled | 7 of 297 |
 
 The Apache reference of the lab does not offer `h2` and its TLS persona offers `http/1.1`
 only: the Apache persona is for a deployment that enables HTTP/2, not for a replica of that
@@ -283,9 +303,12 @@ HTTP/2 request is answered 404 (`profiles/h2/README.md`).
 
 A comparison ignores what a server cannot repeat (dates and times, header block bytes, how
 the frames of concurrent streams interleave within a record, multipart boundaries), compares
-DATA payloads by digest, allows 2 s on close and frame times, zeroes the counts of the two
-rapid-reset floods, and the DATA count of the probes that open and reset streams in one
-write (`normalise` in `examples/h2observe/tool/observe.rs`).
+DATA payloads by digest, allows 2 s on close and frame times, zeroes the frame counts of the
+two rapid-reset floods, of the burst of large files and of the two downloads that are not
+read (how many depends on what the sockets on the way hold), and the DATA count of the probes
+that open and reset streams in one write (`normalise` in
+`examples/h2observe/tool/observe.rs`). A probe that stops reading runs with a small receive
+buffer, and in the tests over a 64 KiB pipe.
 
 ### What the reset probes showed
 
@@ -315,8 +338,8 @@ the engine writes it.
   capture. Of the 28 probes added later, 21 (all but the floods, two of the bursts and the
   timeouts) were observed a second time: all behaved as before on both nginx,
   and 20 on Apache (the increment returned for a proxied upload was 40000 instead of 32768,
-  which one of ten runs also showed). The 21 probes added last were observed a second time
-  (one run each): all behaved as before on the three references.
+  which one of ten runs also showed). The 21 probes of 2026-12-24T15:59Z were observed a
+  second time (one run each): all behaved as before on the three references.
 * `tests/observed_limits.rs` and `tests/observed_faults.rs` pin the behaviours the captures
   added to the engine with a fixture persona.
 * About 200 further variations of the probes of connection errors, CONNECT, fields sent
@@ -324,6 +347,13 @@ the engine writes it.
   (with each captured persona) and to the three references, comparing statuses, frame types
   and error codes (no test repeats this). Apart from what the handler decides and the gaps
   listed below, they agreed.
+* Behind the output bound and `read_while_writing`, measured on the three references with a
+  script of its own besides the probes (2026-12-24, two series of five runs): of 200 requests
+  in one write nginx answered 178 to 200 for the 1380 byte start page, 132 to 172 for 20 000
+  bytes, 130 to 138 for 40 000 and 128 to 135 from 100 000 bytes on, and refused the rest;
+  Apache answered 100 to 134. With a 16 MB download read slowly, nginx answered a PING after
+  1.2 to 1.8 MB more and stopped after a RST_STREAM within 1.3 MB; Apache did both only
+  after the whole file.
 * The captured personas serve the `h2` crate and `curl --http2` over TLS (GET, a 200 000
   byte file, HEAD).
 * A farm (`rsh-farm`, the nginx 1.30.9 bundle) with the configuration of
@@ -346,7 +376,9 @@ the engine writes it.
   empty-frame and provoked-reset floods, resets of an already closed stream (rate-limited by
   `limits.reset_flood`) and repeated GOAWAYs (events capped at
   `limits.max_telemetry_items`; `H2Summary::client_goaways` counts them all), header lists
-  and bodies held over all streams, a credential repeated 10 000 times, 300 000 ignored
+  and bodies held over all streams, 250 requests for 1 MB from a client that opens wide
+  windows and reads nothing, 20 000 one-byte DATA frames for a handler that reads late, a
+  credential repeated 10 000 times, 300 000 ignored
   frames beside 127 responses that wait, 160 000
   repeated fields (the checks cost in proportion to the number of fields), frames and
   lingering input that are always ready against
@@ -368,14 +400,21 @@ the engine writes it.
   30 s (the reference ended a burst of 1001 cancellations; over what time it counts was not
   probed), the order and interleaving of concurrent responses, and the engine's own memory
   bounds.
+* `limits.max_output_buffer_bytes` (128 KiB) is the engine's choice. It decides how many of a
+  burst of large responses are refused and how much is written before a PING is heard; on the
+  references both follow from the socket buffers of the host, so they vary with it.
+* `errors.ignore_data_after_body` was observed where nginx does not read the body (a static
+  file, a refused request). The engine applies it to every request that brought DATA; what
+  nginx does behind a body it forwards (`proxy_pass`) was not observed.
 * nginx's bound on new streams per batch was observed as 256 of 300 streams sent in one
   write (one of five runs of 1.28.3 took 243); what nginx takes as one batch when the input
   arrives in pieces over a slow network was not observed.
 * `maximum_on_read` was observed with a buffering `proxy_pass` location; for a buffered
   request the engine sends the update later than nginx would for a location that reads.
 * Not observed at all: cleartext h2c, anything with the client's `ENABLE_CONNECT_PROTOCOL`,
-  server push (none of the three pushed in these configurations), CGI, and anything proxied
-  but the upload probes.
+  server push (none of the three pushed in these configurations), CGI, anything proxied but
+  the upload probes, and a client that half-closes during a large download (the nginx
+  personas finish it).
 * How a response field is written was observed only for the names the probes' responses
   brought (`hpack.rules`, and `hpack.default_literal` in `provenance.json`). Any other name
   is written by the persona's default (Apache: added to the table; nginx: not added), which
@@ -401,7 +440,8 @@ the engine writes it.
   the HTTP/1.1 form of a route, or HTTP/2 forms in the bundles from an HTTP/2 capture of
   the HTTP corpus.
 * **How many requests of one burst are served depends on the handler.** A request counts
-  toward the concurrent-stream limit until its response is written. With
+  toward the concurrent-stream limit until its response is written (or, past
+  `max_output_buffer_bytes`, has found room in the output). With
   `data.respond_inline` a response that is ready at the first poll is written before the
   next frame is read, as a server does for a file; a handler that waits for anything
   (`rsh-farm`'s records each exchange) leaves its streams open while the rest of the same
@@ -419,6 +459,9 @@ the engine writes it.
 * Apache drops what is queued when the faulty frame comes in the same read of 8 KiB as what
   queued it; the engine reads 16 KiB at once, so a write between the two sizes gets a PING
   answer from Apache and none from the engine.
+* Apache refuses streams over its limit of 100 with REFUSED_STREAM while the client has not
+  acknowledged the server's SETTINGS, and closes with GOAWAY(PROTOCOL_ERROR) once it has
+  (seen 2026-12-24); the persona has the second only, so the engine closes in both.
 * **Apache can end the connection when a request it has just refused gets another frame in
   the same write**; the engine only resets the stream. Each of these did so in ten runs of
   ten: RST_STREAM after a request with an uppercase field name or without `:path`
@@ -463,6 +506,8 @@ the engine writes it.
 * Apache's GOAWAY for a **stream** window that WINDOW_UPDATE pushes past 2^31-1 carries the
   debug text `WINDOW_UPDATE: window size overflow`; the engine's carries none (the persona
   has one text for both windows, and Apache's for the connection window is empty).
+* Trailers on a GET whose response waits for window draw RST_STREAM(INTERNAL_ERROR) from
+  Apache (seen 2026-12-24); the engine takes them.
 * `max_held_header_list_size` and `max_held_body_bytes` are the engine's own bounds, not
   observed on the references: a client that keeps more than 4 MiB of header lists open
   across its streams gets RST_STREAM(REFUSED_STREAM) on the next request.

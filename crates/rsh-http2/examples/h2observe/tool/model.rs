@@ -82,6 +82,11 @@ pub enum Act {
     },
     /// Reads until the condition holds, the connection closes or the time is up.
     Wait { until: Until, timeout_ms: u64 },
+    /// Reads nothing for this long, so that what the server writes backs up. In a script
+    /// with a stall the client's receive buffer is small, and in a compact one the frames
+    /// whose order shows when the server read (HEADERS, PING, RST_STREAM and the last
+    /// DATA of a stream) are listed all the same.
+    Stall { ms: u64 },
     /// TLS close_notify, then a TCP FIN; the client keeps reading.
     CloseWrite,
 }

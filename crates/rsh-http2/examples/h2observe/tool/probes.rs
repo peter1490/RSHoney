@@ -13,8 +13,12 @@ use super::model::{Act, FloodKind, Until};
 pub const LARGE: &str = "/h2-200k.bin";
 pub const MEDIUM: &str = "/h2-40k.bin";
 pub const SMALL: &str = "/h2-20k.bin";
+/// Larger than what the sockets on the way hold, so that its download waits for a client
+/// that does not read.
+pub const HUGE: &str = "/h2-7m.bin";
 /// Their sizes; the content is [`site_file`].
-pub const SITE_FILES: [(&str, usize); 3] = [
+pub const SITE_FILES: [(&str, usize); 4] = [
+    ("h2-7m.bin", 7_000_000),
     ("h2-200k.bin", 200_000),
     ("h2-40k.bin", 40_000),
     ("h2-20k.bin", 20_000),
@@ -196,6 +200,11 @@ impl B {
     /// A raw header list, sent as given.
     fn raw_headers(&self, stream: u32, fields: &[(&str, &str)], end: bool) -> Vec<u8> {
         headers_frame(stream, &encode_block(&pairs(fields)), end)
+    }
+
+    fn stall(mut self, ms: u64) -> Self {
+        self.script.push(Act::Stall { ms });
+        self
     }
 
     fn do_get(self, stream: u32, path: &str) -> Self {
@@ -2561,6 +2570,66 @@ fn abuse_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B) {
             .after_flood()
             .compact("burst-requests-300", "300 complete requests in one write"),
     );
+    {
+        let x = b().open_with(&[(SettingId::INITIAL_WINDOW_SIZE, 10)], None);
+        let open = headers_frame(1, &x.request_block("GET", "/robots.txt", &[]), false);
+        let mut late = data(1, b"", true);
+        late.extend(data(1, b"zzzzzzzzzz", true));
+        p.push(
+            x.send("GET without END_STREAM", open)
+                .quiet(600)
+                .send("DATA END_STREAM, DATA END_STREAM", late)
+                .quiet(600)
+                .send("PING", ping(0x53))
+                .wait(pong_of(0x53), T)
+                .done(
+                    "data-after-body",
+                    "DATA behind the END_STREAM of a body while the response waits for window",
+                ),
+        );
+    }
+    let big_window = [(SettingId::INITIAL_WINDOW_SIZE, 1 << 30)];
+    {
+        let x = b().open_with(&big_window, Some(1 << 30));
+        let gets: Vec<u8> = (0..200).flat_map(|i| x.get(1 + 2 * i, MEDIUM)).collect();
+        p.push(
+            x.send("200 GETs", gets)
+                .quiet(600)
+                .compact("burst-large-200", "200 GETs of 40000 bytes in one write"),
+        );
+    }
+    {
+        let x = b().open_with(&big_window, Some(1 << 30));
+        let get = x.get(1, HUGE);
+        p.push(
+            x.send(&format!("GET {HUGE}"), get)
+                .stall(700)
+                .send("PING", ping(0x51))
+                .ended(&[1])
+                .wait(pong_of(0x51), T)
+                .compact(
+                    "download-ping",
+                    "PING while a large download is not being read",
+                ),
+        );
+    }
+    {
+        let x = b().open_with(&big_window, Some(1 << 30));
+        let get = x.get(1, HUGE);
+        let mut cancel = raw_frame(3, 0, 1, &8u32.to_be_bytes());
+        cancel.extend(ping(0x52));
+        p.push(
+            x.send(&format!("GET {HUGE}"), get)
+                .stall(700)
+                .send("RST_STREAM(CANCEL)+PING", cancel)
+                .wait(pong_of(0x52), T)
+                .quiet(600)
+                .compact(
+                    "download-cancel",
+                    "RST_STREAM while a large download is not being read",
+                ),
+        );
+    }
     for (id, what, kind) in [
         ("flood-ping-60000", "60000 PINGs", FloodKind::Ping),
         (

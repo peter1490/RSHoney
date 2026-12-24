@@ -98,6 +98,7 @@ data:
   cut_as_written: false
   reset_joins_response: false
   reset_unfinished_request: NO_ERROR
+  read_while_writing: true
 flow_control:
   connection:
     mode: threshold
@@ -548,6 +549,7 @@ errors:
   - refused_streams_exceeded
   abrupt_close_when_held: true
   goaway_apart_from_response: true
+  ignore_data_after_body: true
 limits:
   max_concurrent_streams: 128
   max_streams_per_connection: 2000
@@ -592,6 +594,7 @@ limits:
   max_header_fields_hard: null
   max_held_header_list_size: 4194304
   max_held_body_bytes: 8388608
+  max_output_buffer_bytes: 131072
 timeouts:
   preface_ms: 60000
   idle_ms: 60000
