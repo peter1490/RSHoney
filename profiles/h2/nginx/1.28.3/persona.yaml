@@ -14,6 +14,7 @@ preface:
   - frame: window_update
     increment: 2147418112
   join_pending_input: true
+  split_early_response: true
   reject_mismatch: true
 settings_ack:
   send: true
@@ -94,8 +95,7 @@ flow_control:
     mode: threshold
     bytes: 1073741824
   stream:
-    mode: threshold
-    bytes: 32768
+    mode: maximum_on_read
 ping:
   respond: true
   delay_ms: 0
@@ -306,8 +306,6 @@ errors:
       action: goaway
       code: ENHANCE_YOUR_CALM
       debug: ''
-    rapid_reset:
-      action: refuse_streams
     priority_flood:
       action: goaway
       code: ENHANCE_YOUR_CALM
@@ -442,7 +440,40 @@ errors:
       action: goaway
       code: PROTOCOL_ERROR
       debug: ''
-  overrides: []
+    new_streams_exceeded:
+      action: rst_stream
+      code: REFUSED_STREAM
+    empty_pseudo_header:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.28.3
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.28.3</center>\r\n</body>\r\n</html>\r\n"
+      goaway_on_later_literal_names: PROTOCOL_ERROR
+    request_trailers:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    empty_headers_fragment:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: ''
+  overrides:
+  - violation: invalid_setting_value
+    setting: 8
+    reaction:
+      action: ignore
+  - violation: invalid_setting_value
+    setting: 9
+    reaction:
+      action: ignore
   abrupt_close:
   - refused_streams_exceeded
 limits:
@@ -453,14 +484,13 @@ limits:
   max_continuation_frames: 100000
   max_request_body_bytes: 1048576
   max_http1_head_bytes: 8192
-  rapid_reset:
-    max: 255
-    window_ms: 30000
+  rapid_reset: null
+  max_new_streams_per_batch: 256
   settings_flood:
-    max: 20000
+    max: 100000
     window_ms: 1000
   ping_flood:
-    max: 20000
+    max: 100000
     window_ms: 1000
   priority_flood:
     max: 127
@@ -483,7 +513,7 @@ limits:
   max_header_fields: null
   max_refused_streams: 129
   priority_flood_per_stream: 128
-  rapid_reset_counts_closed_streams: true
+  rapid_reset_counts_closed_streams: false
   max_header_line_bytes: null
   max_path_bytes: null
   max_header_field_bytes_hard: null
@@ -497,6 +527,7 @@ timeouts:
   settings_ack_ms: null
   idle_after_request_ms: 65000
   header_block_ms: 61000
+  idle_resets_on_input: false
 cleartext:
   prior_knowledge: false
   h2c_upgrade: null
@@ -519,3 +550,8 @@ request_checks:
   authority_token: true
   host_matches_authority: true
   scheme_http_or_https: false
+  name_bytes:
+  - 21-39
+  - 3b-40
+  - 5b-7e
+  - 80-ff

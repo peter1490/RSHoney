@@ -1,7 +1,27 @@
 [
   {
-    "field": "close-write-early: event 8",
-    "reference": "{\"event\":\"frame\",\"record\":0,\"type\":\"GOAWAY\",\"flags\":0,\"stream\":0,\"length\":8,\"code\":\"NO_ERROR\",\"last_stream\":1,\"debug\":\"\"}",
-    "candidate": "{\"event\":\"frame\",\"record\":0,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":1380}"
+    "field": "close-write-early: event 7",
+    "reference": "{\"event\":\"frame\",\"record\":1,\"type\":\"HEADERS\",\"flags\":4,\"stream\":1,\"length\":0,\"fields\":[{\"name\":\":status\",\"value\":\"200\",\"repr\":\"indexed\",\"index\":8},{\"name\":\"last-modified\",\"value\":\"Sat, 14 Mar 2026 09:26:53 GMT\",\"repr\":\"incremental_indexing\",\"index\":44,\"huff_value\":true},{\"name\":\"etag\",\"value\":\"\\\"564-64cf896087140\\\"\",\"repr\":\"without_indexing\",\"index\":34,\"huff_value\":true},{\"name\":\"accept-ranges\",\"value\":\"bytes\",\"repr\":\"incremental_indexing\",\"index\":18,\"huff_value\":true},{\"name\":\"content-length\",\"value\":\"1380\",\"repr\":\"without_indexing\",\"index\":28,\"huff_value\":true},{\"name\":\"content-type\",\"value\":\"text/html\",\"repr\":\"incremental_indexing\",\"index\":31,\"huff_value\":true},{\"name\":\"date\",\"value\":\"<date>\",\"repr\":\"incremental_indexing\",\"index\":33},{\"name\":\"server\",\"value\":\"Apache/2.4.72 (Unix) OpenSSL/3.5.10\",\"repr\":\"incremental_indexing\",\"index\":54,\"huff_value\":true}]}",
+    "candidate": "{\"event\":\"frame\",\"record\":1,\"type\":\"GOAWAY\",\"flags\":0,\"stream\":0,\"length\":8,\"code\":\"NO_ERROR\",\"last_stream\":1,\"debug\":\"\"}"
+  },
+  {
+    "field": "cancel-paced: event 8",
+    "reference": "{\"event\":\"count\",\"frame\":\"HEADERS\",\"flags\":4,\"count\":691}",
+    "candidate": "{\"event\":\"count\",\"frame\":\"HEADERS\",\"flags\":4,\"count\":1100}"
+  },
+  {
+    "field": "cancel-paced-open: event 6",
+    "reference": "{\"event\":\"count\",\"frame\":\"HEADERS\",\"flags\":4,\"count\":1}",
+    "candidate": "{\"event\":\"count\",\"frame\":\"HEADERS\",\"flags\":4,\"count\":300}"
+  },
+  {
+    "field": "post-proxied: event 10",
+    "reference": "{\"event\":\"frame\",\"record\":1,\"type\":\"HEADERS\",\"flags\":4,\"stream\":1,\"length\":0,\"fields\":[{\"name\":\":status\",\"value\":\"200\",\"repr\":\"indexed\",\"index\":8},{\"name\":\"server\",\"value\":\"nginx/1.30.9\",\"repr\":\"incremental_indexing\",\"index\":54,\"huff_value\":true},{\"name\":\"date\",\"value\":\"<date>\",\"repr\":\"incremental_indexing\",\"index\":33},{\"name\":\"content-type\",\"value\":\"text/plain\",\"repr\":\"incremental_indexing\",\"index\":31,\"huff_value\":true},{\"name\":\"content-length\",\"value\":\"9\",\"repr\":\"without_indexing\",\"index\":28}]}",
+    "candidate": "{\"event\":\"frame\",\"record\":1,\"type\":\"HEADERS\",\"flags\":4,\"stream\":1,\"length\":0,\"fields\":[{\"name\":\":status\",\"value\":\"200\",\"repr\":\"indexed\",\"index\":8},{\"name\":\"content-type\",\"value\":\"text/plain\",\"repr\":\"incremental_indexing\",\"index\":31,\"huff_value\":true},{\"name\":\"content-length\",\"value\":\"9\",\"repr\":\"without_indexing\",\"index\":28},{\"name\":\"date\",\"value\":\"<date>\",\"repr\":\"incremental_indexing\",\"index\":33},{\"name\":\"server\",\"value\":\"nginx/1.30.9\",\"repr\":\"incremental_indexing\",\"index\":54,\"huff_value\":true}]}"
+  },
+  {
+    "field": "post-proxied-trailers: event 8",
+    "reference": "{\"event\":\"frame\",\"record\":1,\"type\":\"HEADERS\",\"flags\":4,\"stream\":1,\"length\":0,\"fields\":[{\"name\":\":status\",\"value\":\"200\",\"repr\":\"indexed\",\"index\":8},{\"name\":\"server\",\"value\":\"nginx/1.30.9\",\"repr\":\"incremental_indexing\",\"index\":54,\"huff_value\":true},{\"name\":\"date\",\"value\":\"<date>\",\"repr\":\"incremental_indexing\",\"index\":33},{\"name\":\"content-type\",\"value\":\"text/plain\",\"repr\":\"incremental_indexing\",\"index\":31,\"huff_value\":true},{\"name\":\"content-length\",\"value\":\"9\",\"repr\":\"without_indexing\",\"index\":28}]}",
+    "candidate": "{\"event\":\"frame\",\"record\":1,\"type\":\"HEADERS\",\"flags\":4,\"stream\":1,\"length\":0,\"fields\":[{\"name\":\":status\",\"value\":\"200\",\"repr\":\"indexed\",\"index\":8},{\"name\":\"content-type\",\"value\":\"text/plain\",\"repr\":\"incremental_indexing\",\"index\":31,\"huff_value\":true},{\"name\":\"content-length\",\"value\":\"9\",\"repr\":\"without_indexing\",\"index\":28},{\"name\":\"date\",\"value\":\"<date>\",\"repr\":\"incremental_indexing\",\"index\":33},{\"name\":\"server\",\"value\":\"nginx/1.30.9\",\"repr\":\"incremental_indexing\",\"index\":54,\"huff_value\":true}]}"
   }
 ]

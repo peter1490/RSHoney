@@ -18,3 +18,22 @@ they are edited by hand.
 A farm uses a persona through `catalog.h2_personas` (name to path) and
 `catalog.h2_by_profile` (profile to name). `h2_personas_dir` cannot address these
 directories: a persona name with a `/` is not looked up in a directory.
+
+```yaml
+catalog:
+  h2_personas:
+    nginx-1.30.9: /path/to/profiles/h2/nginx/1.30.9/persona.yaml
+    nginx-1.28.3: /path/to/profiles/h2/nginx/1.28.3/persona.yaml
+  h2_by_profile:
+    "nginx-1.30.9@1.30.9": nginx-1.30.9
+    "nginx-1.28.3@1.28.3": nginx-1.28.3
+```
+
+**Do not put this into service yet: HTTP/2 requests are answered 404.** A farm with this
+configuration passes `--check`, offers `h2` and serves the connection as the persona says,
+but the routes of the compiled nginx bundles list HTTP/1.0 and HTTP/1.1 forms only, and
+`rsh-profile` matches the request version. Observed with a farm and the nginx 1.30.9 bundle:
+`curl --http1.1` of `/` gets 200, `curl --http2` gets 404. It needs a change in
+`rsh-profile` or `rsh-farm` (an HTTP/2 request matching the HTTP/1.1 form of a route) or
+bundles rebuilt with HTTP/2 forms. Until then a TLS persona that offers `http/1.1` only
+serves the content, at the price of an ALPN answer the reference would not give.

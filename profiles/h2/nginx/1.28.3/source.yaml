@@ -12,3 +12,12 @@ tool: "rsh-http2 h2observe 1"
 # The observation was rewritten in the tool's stored form after the capture
 # (`h2observe trim`): runs of one byte in the scripts abbreviated, and the payloads that
 # are slices of the generated files dropped (their length and SHA-256 are kept).
+# Later observations of the same images, with 5 runs for each probe added or changed:
+# 2026-12-24T03:30Z to 03:47Z, the probes that replaced the single-burst model of request
+# cancellation, the idle timer with PINGs, field-name bytes, preface order, trailers and
+# a GOAWAY during a download; 04:00Z, the three floods with 10 runs, because the outcome
+# of each depends on how fast the client reads.
+# The probes `post-proxied` and `post-proxied-trailers` were taken from a second copy of the
+# reference whose configuration adds a location `/app/` with `proxy_pass` to an
+# application behind it (`nginx:1.30.9-alpine` answering 200 "received"), so that the server
+# reads the request body.

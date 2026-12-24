@@ -10,7 +10,7 @@ use rsh_http2::hpack::{
 };
 use rsh_http2::hpack::{huffman, table};
 use rsh_http2::persona::{
-    CleartextPolicy, ClientGoawayReaction, ConnectPolicy, DataPolicy, DecoderPolicy,
+    ByteSet, CleartextPolicy, ClientGoawayReaction, ConnectPolicy, DataPolicy, DecoderPolicy,
     EmptyBodyPolicy, EndStreamPlacement, ErrorPolicy, FlowControlPolicy, FlushPolicy, GoawayPolicy,
     Http1Reaction, LastStreamPolicy, Limits, NameCase, PingPolicy, PrefaceFrame, PrefacePolicy,
     PrefaceTiming, PriorityMode, PriorityShare, PseudoPlacement, RateLimit, Reaction,
@@ -360,11 +360,29 @@ fn preface(c: &mut Ctx) -> Result<PrefacePolicy, String> {
         "preface.reject_mismatch",
         "preface-garbage: 24 bytes that are no preface and no HTTP/1 line are answered at once (that the first differing byte is enough is assumed)",
     );
+    // Whether HEADERS and DATA of `GET /` share a record, pipelined and not.
+    let shared = |id: &str| {
+        let frames = c.frames_of(id);
+        let of = |kind: &str| {
+            frames
+                .iter()
+                .find(|f| f.kind == kind && f.stream == 1)
+                .map(|f| f.record)
+        };
+        of("HEADERS").zip(of("DATA")).map(|(h, d)| h == d)
+    };
+    let split_early_response =
+        shared("get-root") == Some(true) && shared("get-pipelined") == Some(false);
+    c.note(
+        "preface.split_early_response",
+        "get-pipelined against get-root: whether HEADERS and DATA share a TLS record when the request came with the preface",
+    );
     Ok(PrefacePolicy {
         timing,
         settings,
         then,
         join_pending_input: joined && timing == PrefaceTiming::OnConnect,
+        split_early_response,
         reject_mismatch,
     })
 }
@@ -624,8 +642,12 @@ fn hpack(c: &mut Ctx) -> HpackEncoderPolicy {
 fn response_headers(c: &mut Ctx, refused: &BTreeSet<String>) -> ResponseHeaderPolicy {
     let mut blocks = 0usize;
     let mut date_server_last = true;
-    // The answers to refused requests keep their own order (they are `respond` reactions).
-    for (_, events) in c.runs().filter(|(p, _)| !refused.contains(p.id.as_str())) {
+    // The answers to refused requests keep their own order (they are `respond` reactions),
+    // and those of a proxied location the order of the application behind it.
+    for (_, events) in c
+        .runs()
+        .filter(|(p, _)| !refused.contains(p.id.as_str()) && !p.id.starts_with("post-proxied"))
+    {
         for f in frames(events).filter(|f| f.kind == "HEADERS") {
             let names: Vec<&str> = f.fields.iter().flatten().map(|x| x.name.as_str()).collect();
             if names.contains(&"date") && names.contains(&"server") {
@@ -1123,8 +1145,26 @@ fn sources() -> Vec<(Violation, Vec<Source>)> {
                 ("settings-push-2", None, Some(2)),
                 ("settings-frame-low", None, Some(5)),
                 ("settings-frame-high", None, Some(5)),
+                ("settings-connect-protocol-2", None, Some(8)),
+                ("settings-no-rfc7540-2", None, Some(9)),
             ],
         ),
+        (
+            EmptyPseudoHeader,
+            vec![
+                any("method-empty-last"),
+                any("path-empty-last"),
+                any("scheme-empty"),
+                any("authority-empty"),
+                any("method-empty-then-indexed-name"),
+            ],
+        ),
+        (
+            RequestTrailers,
+            vec![any("post-proxied-trailers"), any("trailers-at-once")],
+        ),
+        (SettingsAckFirst, vec![any("first-frame-settings-ack")]),
+        (EmptyHeadersFragment, vec![any("headers-empty-continued")]),
         (InitialWindowTooLarge, vec![any("settings-window-2g")]),
         (ZeroWindowIncrement, vec![f("wu-zero-connection", 8)]),
         (ZeroIncrementOnClosedStream, vec![any("wu-zero-stream")]),
@@ -1242,6 +1282,7 @@ fn reaction_for(v: Violation, seen: &Seen) -> Reaction {
             status: *status,
             headers: headers.clone(),
             body: body.clone(),
+            goaway_on_later_literal_names: None,
         },
         // A response already under way when the violation came.
         Seen::Response { .. } => Reaction::Ignore,
@@ -1268,6 +1309,36 @@ fn refused(c: &Ctx, id: &str) -> u32 {
                 .sum()
         })
         .unwrap_or(0)
+}
+
+/// How many streams of one write the server took before it refused the rest: fewer than were
+/// sent, more than it lets be open, and with no end of the connection. Absent: no such limit.
+fn stream_batch(c: &Ctx, max_concurrent: u32) -> Option<u32> {
+    let id = "burst-requests-300";
+    let taken = c.frames_of_count(id, "HEADERS");
+    let throttled = refused(c, id) > 0
+        && matches!(flood_seen(c, id), Some(Seen::Served { .. }))
+        && taken > max_concurrent;
+    throttled.then_some(taken)
+}
+
+/// Whether any run of the compact probe `id` got `count` frames of `kind`.
+fn all_answered(c: &Ctx, id: &str, kind: &str, count: u32) -> bool {
+    c.probe(id).is_some_and(|p| {
+        std::iter::once(&p.events)
+            .chain(p.variants.iter())
+            .any(|run| {
+                run.iter()
+                    .map(|e| match e {
+                        Event::Count {
+                            frame, count: n, ..
+                        } if frame == kind => *n,
+                        _ => 0,
+                    })
+                    .sum::<u32>()
+                    >= count
+            })
+    })
 }
 
 /// The GOAWAY or close of a compact probe.
@@ -1298,7 +1369,7 @@ fn abrupt(c: &Ctx, id: &str) -> bool {
 }
 
 /// The error policy, and the probes whose answer is a `respond` reaction.
-fn errors(c: &mut Ctx, max_frame: u32) -> (ErrorPolicy, BTreeSet<String>) {
+fn errors(c: &mut Ctx, max_frame: u32, batch: Option<u32>) -> (ErrorPolicy, BTreeSet<String>) {
     let mut refused_by = BTreeSet::new();
     let mut reactions: BTreeMap<Violation, Reaction> = BTreeMap::new();
     let mut overrides = Vec::new();
@@ -1339,10 +1410,59 @@ fn errors(c: &mut Ctx, max_frame: u32) -> (ErrorPolicy, BTreeSet<String>) {
                 Some(_) => {}
             }
         }
-        if let Some(r) = base {
-            c.note(&format!("errors.reactions.{name}"), said.join("; "));
-            reactions.insert(v, r);
+        let optional = matches!(
+            v,
+            Violation::RequestTrailers
+                | Violation::SettingsAckFirst
+                | Violation::EmptyHeadersFragment
+        );
+        match base {
+            Some(Reaction::Ignore | Reaction::Deliver) if optional => {
+                c.note(
+                    &format!("errors.reactions.{name}"),
+                    format!("not listed, accepted: {}", said.join("; ")),
+                );
+            }
+            Some(r) => {
+                c.note(&format!("errors.reactions.{name}"), said.join("; "));
+                reactions.insert(v, r);
+            }
+            None => {}
         }
+    }
+
+    // The GOAWAY that follows the response to an empty pseudo-header when the server
+    // cannot go on reading the block.
+    let later = c
+        .probe("method-empty-then-literal-name")
+        .map(after_trigger)
+        .filter(|run| frames(run).any(|f| status(f).is_some_and(|s| s >= 400)))
+        .and_then(goaway_in);
+    if let Some(Seen::Goaway { code, .. }) = later
+        && let Some(Reaction::Respond {
+            goaway_on_later_literal_names,
+            ..
+        }) = reactions.get_mut(&Violation::EmptyPseudoHeader)
+    {
+        *goaway_on_later_literal_names = Some(code);
+        c.note(
+            "errors.reactions.empty_pseudo_header.goaway_on_later_literal_names",
+            "method-empty-then-literal-name (none with a name added to the table: method-empty-then-indexed-name)",
+        );
+    }
+    if let Some(taken) = batch {
+        reactions.insert(
+            Violation::NewStreamsExceeded,
+            Reaction::RstStream {
+                code: ErrorCode::REFUSED_STREAM,
+            },
+        );
+        c.note(
+            "errors.reactions.new_streams_exceeded",
+            format!(
+                "burst-requests-300: {taken} streams answered, the rest RST_STREAM REFUSED_STREAM"
+            ),
+        );
     }
 
     // Violations raised by limits: only where a bracket shows the server has the limit.
@@ -1418,35 +1538,18 @@ fn errors(c: &mut Ctx, max_frame: u32) -> (ErrorPolicy, BTreeSet<String>) {
         (RapidReset, "flood-rapid-reset-1001"),
         (PriorityFlood, "flood-priority-128"),
     ] {
-        let seen = match v {
-            RapidReset => flood_seen(c, "flood-rapid-reset")
-                .filter(|s| !matches!(s, Seen::Served { .. }))
-                .or_else(|| flood_seen(c, id)),
-            _ => flood_seen(c, id),
-        };
-        if let Some(seen) = seen.filter(|s| !matches!(s, Seen::Served { .. })) {
+        // A server that throttles by batch has no rate of cancellations to react to.
+        if v == RapidReset && batch.is_some() {
+            continue;
+        }
+        if let Some(seen) = flood_seen(c, id).filter(|s| !matches!(s, Seen::Served { .. })) {
             let name = rsh_http2::violation_name(v);
-            // Refusals before the end: the server throttles and the refusals end it.
-            let throttles = v == RapidReset && refused(c, "flood-rapid-reset") > 0;
             c.note(
                 &format!("errors.reactions.{name}"),
-                if throttles {
-                    format!(
-                        "flood-rapid-reset: {} streams refused with REFUSED_STREAM, then {}",
-                        refused(c, "flood-rapid-reset"),
-                        seen.describe()
-                    )
-                } else {
-                    format!("{id} and its neighbours: {}", seen.describe())
-                },
+                format!("{id} and its neighbours: {}", seen.describe()),
             );
-            let reaction = if throttles {
-                Reaction::RefuseStreams
-            } else {
-                reaction_for(v, &seen)
-            };
-            reactions.insert(v, reaction);
-            if abrupt(c, "flood-rapid-reset") && v == RapidReset {
+            reactions.insert(v, reaction_for(v, &seen));
+            if abrupt(c, id) && v == RapidReset {
                 abrupt_close.insert(v);
             }
         }
@@ -1493,6 +1596,7 @@ fn errors(c: &mut Ctx, max_frame: u32) -> (ErrorPolicy, BTreeSet<String>) {
 }
 
 fn request_checks(c: &mut Ctx) -> RequestChecks {
+    let name_bytes = name_bytes(c);
     let refused = |id: &str| !matches!(c.seen(id), None | Some(Seen::Served { .. }));
     let status_of = |id: &str| match c.seen(id) {
         Some(Seen::Response { status, .. }) => Some(status),
@@ -1509,6 +1613,7 @@ fn request_checks(c: &mut Ctx) -> RequestChecks {
         authority_token: refused("authority-bad"),
         host_matches_authority: refused("host-differs"),
         scheme_http_or_https: refused("scheme-ftp"),
+        name_bytes,
     };
     c.note(
         "request_checks.method_uppercase",
@@ -1524,7 +1629,35 @@ fn request_checks(c: &mut Ctx) -> RequestChecks {
     checks
 }
 
-fn limits(c: &mut Ctx, max_concurrent: u32, after_streams: Option<u32>) -> Limits {
+/// The bytes a field name may hold, where the server takes more than the token characters.
+fn name_bytes(c: &mut Ctx) -> Option<ByteSet> {
+    let probe = c.probe("field-name-bytes")?;
+    let served: ByteSet = (0..=u8::MAX)
+        .filter(|&b| {
+            // One HEAD request for each byte, on streams 1, 3, 5, ...
+            let stream = 1 + 2 * u32::from(b);
+            frames(&probe.events).any(|f| f.stream == stream && status(f).is_some_and(|s| s < 400))
+        })
+        .collect();
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let beyond = (0..=u8::MAX).any(|b| served.contains(b) && !token(b));
+    c.note(
+        "request_checks.name_bytes",
+        if beyond {
+            "field-name-bytes: the bytes x?y was served with"
+        } else {
+            "field-name-bytes: no byte beyond the token characters is served"
+        },
+    );
+    beyond.then_some(served)
+}
+
+fn limits(
+    c: &mut Ctx,
+    max_concurrent: u32,
+    after_streams: Option<u32>,
+    batch: Option<u32>,
+) -> Limits {
     let differs = |c: &Ctx, a: &str, b: &str| match (c.seen(a), c.seen(b)) {
         (Some(x), Some(y)) => x.key() != y.key(),
         _ => false,
@@ -1645,24 +1778,40 @@ fn limits(c: &mut Ctx, max_concurrent: u32, after_streams: Option<u32>) -> Limit
         "priority-after-request-255/256",
     );
 
-    // Rapid reset: what was served before the connection was ended.
+    // Rapid reset: a server that throttles by batch has no rate of cancellations; else
+    // what ended a burst of them.
     let reset_end = |id: &str| !matches!(flood_seen(c, id), Some(Seen::Served { .. }) | None);
-    let served = c.frames_of_count("flood-rapid-reset", "HEADERS");
-    // The limit is exceeded by the reset after `max` of them: the reset of the last
-    // request answered.
-    let (rapid_max, counts_closed) = if reset_end("flood-rapid-reset") && served > 0 {
-        (served - 1, true)
-    } else if reset_end("flood-rapid-reset") || reset_end("flood-rapid-reset-1001") {
-        (1000, false)
+    let paced = c.frames_of_count("cancel-paced", "HEADERS");
+    let (rapid_reset, note) = if batch.is_some() {
+        (
+            None,
+            format!(
+                "cancel-paced: {paced} requests cancelled one at a time were all answered; a burst is bounded by max_new_streams_per_batch"
+            ),
+        )
     } else {
-        (100_000, false)
+        let max = if reset_end("flood-rapid-reset") || reset_end("flood-rapid-reset-1001") {
+            1000
+        } else {
+            100_000
+        };
+        (
+            Some(RateLimit {
+                max,
+                window_ms: 30_000,
+            }),
+            format!(
+                "flood-rapid-reset tolerated 1000, -1001 did not (where the server ends it); {paced} paced cancellations answered; {ASSUMED}: the window"
+            ),
+        )
     };
-    c.note(
-        "limits.rapid_reset",
-        format!(
-            "flood-rapid-reset(-1001): {served} of 1000 requests were answered before the end; the window is assumed"
-        ),
-    );
+    c.note("limits.rapid_reset", note);
+    if batch.is_some() {
+        c.note(
+            "limits.max_new_streams_per_batch",
+            "burst-requests-300: the streams answered of 300 sent in one write",
+        );
+    }
     let max_streams = after_streams.map_or(1 << 30, |n| n.saturating_add(1000));
     c.assume(
         "limits.max_streams_per_connection",
@@ -1682,14 +1831,6 @@ fn limits(c: &mut Ctx, max_concurrent: u32, after_streams: Option<u32>) -> Limit
             "bodies are never large in the probes",
         ),
         ("limits.max_http1_head_bytes", "h2c is not used over TLS"),
-        (
-            "limits.settings_flood",
-            "10000 tolerated (flood-settings); the limit is not found",
-        ),
-        (
-            "limits.ping_flood",
-            "10000 tolerated (flood-ping); the limit is not found",
-        ),
         (
             "limits.window_update_flood",
             "10000 tolerated (flood-window-update); the limit is not found",
@@ -1716,9 +1857,25 @@ fn limits(c: &mut Ctx, max_concurrent: u32, after_streams: Option<u32>) -> Limit
         max,
         window_ms: 1000,
     };
-    c.note(
+    // A limit the server does not show is set above what it was seen to take. PING and
+    // SETTINGS each draw one frame in reply, so a run that took all of either shows that
+    // no count of replies ends the connection by itself.
+    let taken = all_answered(c, "flood-ping-60000", "PING", 60_000)
+        || all_answered(c, "flood-settings-60000", "SETTINGS", 60_000);
+    for field in ["limits.settings_flood", "limits.ping_flood"] {
+        c.assume(
+            field,
+            if taken {
+                "flood-ping-60000, flood-settings-60000: a run took all 60000 while other runs may have closed at counts that differ; no limit found, set above that"
+            } else {
+                "10000 tolerated; the limit is not found"
+            },
+        );
+    }
+    let control_flood = per_second(if taken { 100_000 } else { 20_000 });
+    c.assume(
         "limits.rapid_reset_counts_closed_streams",
-        "flood-rapid-reset: whether requests already answered count when reset",
+        "no probe cancels answered requests past a limit",
     );
     Limits {
         max_concurrent_streams,
@@ -1728,12 +1885,10 @@ fn limits(c: &mut Ctx, max_concurrent: u32, after_streams: Option<u32>) -> Limit
         max_continuation_frames,
         max_request_body_bytes: 1 << 20,
         max_http1_head_bytes: 8192,
-        rapid_reset: RateLimit {
-            max: rapid_max,
-            window_ms: 30_000,
-        },
-        settings_flood: per_second(20_000),
-        ping_flood: per_second(20_000),
+        rapid_reset,
+        max_new_streams_per_batch: batch,
+        settings_flood: control_flood,
+        ping_flood: control_flood,
         priority_flood: RateLimit {
             max: priority_max,
             window_ms: 3_600_000,
@@ -1750,7 +1905,7 @@ fn limits(c: &mut Ctx, max_concurrent: u32, after_streams: Option<u32>) -> Limit
         max_header_fields,
         max_refused_streams,
         priority_flood_per_stream: per_stream,
-        rapid_reset_counts_closed_streams: counts_closed,
+        rapid_reset_counts_closed_streams: false,
         max_header_line_bytes,
         max_path_bytes,
         max_header_field_bytes_hard,
@@ -1800,6 +1955,27 @@ fn timeouts(c: &mut Ctx) -> Timeouts {
         "timeouts.settings_ack_ms",
         "timeout-no-settings-ack: no end of its own before the idle timeout",
     );
+    // PINGs all along: the server that does not restart its idle time still ends.
+    let pinged_ends = |id: &str| {
+        c.probe(id)
+            .map(|p| goaway_in(&p.events).is_some() || c.closed_at(id).is_some())
+    };
+    let idle_resets_on_input = match (
+        pinged_ends("timeout-idle-new-pinged"),
+        pinged_ends("timeout-idle-after-response-pinged"),
+    ) {
+        (Some(a), Some(b)) => {
+            c.note(
+                "timeouts.idle_resets_on_input",
+                "timeout-idle-new-pinged, timeout-idle-after-response-pinged: whether PINGs held the end off",
+            );
+            !(a || b)
+        }
+        _ => {
+            c.assume("timeouts.idle_resets_on_input", "no probe pings while idle");
+            true
+        }
+    };
     c.assume(
         "timeouts.write_ms",
         "a client that stops reading is not probed",
@@ -1817,6 +1993,39 @@ fn timeouts(c: &mut Ctx) -> Timeouts {
         settings_ack_ms: None,
         idle_after_request_ms: after_ms,
         header_block_ms: block.map(|s| s.max(1) * 1000),
+        idle_resets_on_input,
+    }
+}
+
+/// The stream window policy: what came back for a body that an application read.
+fn stream_window(c: &mut Ctx, initial: u32) -> WindowUpdatePolicy {
+    let increment = c
+        .frames_of("post-proxied")
+        .into_iter()
+        .find(|f| f.kind == "WINDOW_UPDATE" && f.stream == 1)
+        .and_then(|f| f.increment);
+    match increment {
+        Some(n) if n == (1u32 << 31) - 1 - initial => {
+            c.note(
+                "flow_control.stream",
+                "post-proxied: one update that opens the window to 2^31-1 when the body is read",
+            );
+            WindowUpdatePolicy::MaximumOnRead
+        }
+        Some(bytes) => {
+            c.note(
+                "flow_control.stream",
+                "post-proxied: the increment returned",
+            );
+            WindowUpdatePolicy::Threshold { bytes }
+        }
+        None => {
+            c.assume(
+                "flow_control.stream",
+                "no probe made the server return window on a stream it still read",
+            );
+            WindowUpdatePolicy::Threshold { bytes: 32_768 }
+        }
     }
 }
 
@@ -1839,11 +2048,12 @@ pub fn compile(label: &str, obs: &Observation) -> Result<Compiled, String> {
         .iter()
         .find(|s| s.id == SettingId::MAX_FRAME_SIZE)
         .map_or(16_384, |s| s.value);
-    let (errors, refused) = errors(&mut c, max_frame);
+    let batch = stream_batch(&c, advertised);
+    let (errors, refused) = errors(&mut c, max_frame, batch);
     let response_headers = response_headers(&mut c, &refused);
     let data = data(&mut c)?;
     let request_checks = request_checks(&mut c);
-    let limits = limits(&mut c, advertised, goaway.after_streams);
+    let limits = limits(&mut c, advertised, goaway.after_streams, batch);
     let timeouts = timeouts(&mut c);
 
     let ping = PingPolicy {
@@ -1868,7 +2078,12 @@ pub fn compile(label: &str, obs: &Observation) -> Result<Compiled, String> {
         "get-root: an acknowledgement of the client's SETTINGS",
     );
 
-    let flow = WindowUpdatePolicy::Threshold { bytes: 32_768 };
+    let initial = preface
+        .settings
+        .iter()
+        .find(|s| s.id == SettingId::INITIAL_WINDOW_SIZE)
+        .map_or(65_535, |s| s.value);
+    let flow = stream_window(&mut c, initial);
     // The connection window: what came back while 60 000 bytes of an upload were sent.
     let returned = c
         .frames_of("post-body-60000")
@@ -1892,11 +2107,6 @@ pub fn compile(label: &str, obs: &Observation) -> Result<Compiled, String> {
             WindowUpdatePolicy::Threshold { bytes: 1 << 30 }
         }
     };
-    c.assume(
-        "flow_control.stream",
-        "no probe made the server return window on a stream it still read",
-    );
-
     let decoder = DecoderPolicy {
         allow_long_huffman_padding: matches!(
             c.seen("hpack-huffman-padding"),

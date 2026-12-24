@@ -849,6 +849,7 @@ async fn a_request_refused_by_the_persona_is_recorded() {
                 ("date".into(), "{date}".into()),
             ],
             body: "bad".into(),
+            goaway_on_later_literal_names: None,
         },
     );
     let handler = TestHandler::hello();

@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::frame::{
     self, ErrorCode, FRAME_HEADER_LEN, Frame, FrameError, FrameHeader, MAX_WINDOW, PREFACE,
-    PrioritySpec, SettingEntry, SettingId, kind,
+    PrioritySpec, SettingEntry, SettingId, flags, kind,
 };
 use crate::hpack::{DecodeError, DecodedField, Decoder, EncField, Encoder, FieldRepresentation};
 use crate::http1::{self, Sniff};
@@ -38,6 +38,8 @@ use crate::types::{
 };
 
 const READ_CHUNK: usize = 16 * 1024;
+/// Most input gathered before it is processed when new streams are counted by batch.
+const BATCH_BYTES: usize = 256 * 1024;
 /// Largest stream identifier (31 bits).
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 
@@ -130,6 +132,8 @@ struct Stream {
     push_source: Option<PushSource>,
     /// Promises planned for this stream (bounded by `push.max_per_response`).
     promised: u32,
+    /// The receive window has been opened fully (`flow_control.stream: maximum_on_read`).
+    window_opened: bool,
 }
 
 /// The parts of a request that its promised requests reuse.
@@ -172,6 +176,8 @@ enum Step {
     },
     Rst(ErrorCode),
     Goaway(ErrorCode, String),
+    /// GOAWAY for a violation found in the request this stream answers.
+    GoawayFor(ErrorCode, Violation),
     Close,
     /// A PUSH_PROMISE on this stream; the promised stream id is chosen when it is written.
     PushPromise {
@@ -281,6 +287,8 @@ struct Refusal {
     status: u16,
     headers: Vec<(String, String)>,
     body: String,
+    /// GOAWAY with this code once the response is written.
+    goaway: Option<ErrorCode>,
 }
 
 enum ReadResult {
@@ -389,6 +397,19 @@ struct Engine {
     refused: u32,
     /// Every further stream is refused (`refuse_streams`).
     refusing: bool,
+    /// New streams taken since the input last ran dry (`limits.max_new_streams_per_batch`).
+    batch_streams: u32,
+    /// The input read last had nothing more behind it: the next read starts a batch.
+    batch_done: bool,
+    /// The next response HEADERS end a write (`preface.split_early_response`).
+    split_response: bool,
+    /// A read error met while gathering a batch, to act on once the batch is processed.
+    input_error: Option<String>,
+    /// The request being judged has, after the empty pseudo-header, a field with a
+    /// literal name that is not added to the dynamic table.
+    later_literal_names: bool,
+    /// The GOAWAY to send when the responses under way are done (`reply_when_idle`).
+    goaway_when_drained: Option<(ErrorCode, String)>,
     /// Type of the frame being processed, for `errors.overrides`.
     current_frame: Option<u8>,
     /// Identifier of the SETTINGS parameter being processed.
@@ -465,6 +486,12 @@ impl Engine {
             write_failed: false,
             rates: Rates::default(),
             buffered_body: 0,
+            batch_streams: 0,
+            batch_done: true,
+            split_response: false,
+            input_error: None,
+            later_literal_names: false,
+            goaway_when_drained: None,
             fp: FpBuilder::default(),
             settings_count: 0,
             unknown_count: 0,
@@ -508,6 +535,12 @@ impl Engine {
                 self.fire_timed(now);
                 self.pump(now);
                 if (self.draining || self.peer_eof) && !self.has_work() {
+                    if let Some((code, debug)) = self.goaway_when_drained.take() {
+                        // In a write of its own, after the last response.
+                        self.end_write();
+                        self.send_goaway(code, debug.as_bytes());
+                        self.linger = true;
+                    }
                     let reason = if self.draining {
                         self.drain_reason.clone()
                     } else {
@@ -529,7 +562,7 @@ impl Engine {
                 }
             }
             let deadline = self.next_deadline(now);
-            let reading = !self.peer_eof;
+            let reading = !self.peer_eof && !self.uploads_full();
             let has_handlers = !self.handlers.is_empty();
             tokio::select! {
                 r = rd.read(tmp), if reading => match r {
@@ -547,7 +580,12 @@ impl Engine {
                         self.summary.bytes_received += n as u64;
                         self.rbuf.extend_from_slice(tmp.get(..n).unwrap_or_default());
                         self.last_input = Instant::now();
-                        self.process_input();
+                        // What came with the preface has had its answers written.
+                        self.split_response = false;
+                        self.process_batch(rd, tmp);
+                        if let Some(message) = self.input_error.take() {
+                            self.stop_with(CloseReason::IoError { message });
+                        }
                     }
                     Err(e) => self.stop_with(CloseReason::IoError { message: e.to_string() }),
                 },
@@ -564,6 +602,47 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Processes the input read, together with what the client has already sent behind it
+    /// where streams are counted per batch.
+    fn process_batch<R: AsyncRead + Unpin>(&mut self, rd: &mut R, tmp: &mut [u8]) {
+        if self.batch_done {
+            self.batch_streams = 0;
+        }
+        self.batch_done =
+            self.persona.limits.max_new_streams_per_batch.is_none() || self.gather_input(rd, tmp);
+        self.process_input();
+    }
+
+    /// Adds to the input what the client has already sent, without waiting. True when
+    /// nothing more is ready, false when [`BATCH_BYTES`] stopped the gathering.
+    fn gather_input<R: AsyncRead + Unpin>(&mut self, rd: &mut R, tmp: &mut [u8]) -> bool {
+        while self.rbuf.len() < BATCH_BYTES {
+            // Unconstrained: a spent cooperative budget would look like no input.
+            match tokio::task::unconstrained(rd.read(tmp)).now_or_never() {
+                Some(Ok(n)) if n > 0 => {
+                    self.summary.bytes_received += n as u64;
+                    self.rbuf
+                        .extend_from_slice(tmp.get(..n).unwrap_or_default());
+                }
+                Some(Err(e)) => {
+                    self.input_error = Some(e.to_string());
+                    return true;
+                }
+                // Nothing yet, or the end, which the next read sees again.
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// Under `maximum_on_read` the client is not held back by a stream window, so reading
+    /// pauses while this much of the request bodies waits for the handlers.
+    fn uploads_full(&self) -> bool {
+        self.persona.flow_control.stream == WindowUpdatePolicy::MaximumOnRead
+            && self.streams.values().map(|s| s.outstanding).sum::<u64>()
+                >= u64::from(self.persona.limits.max_request_body_bytes)
     }
 
     async fn finish<R, W>(mut self, rd: &mut R, wr: &mut W, tmp: &mut [u8]) -> H2Summary
@@ -689,7 +768,12 @@ impl Engine {
                     if self.persona.preface.timing == PrefaceTiming::AfterClientPreface {
                         self.send_preface();
                     }
-                    self.process_input();
+                    // Holds for the requests read so far, with the preface.
+                    self.split_response = self.persona.preface.split_early_response;
+                    self.process_batch(rd, tmp);
+                    if let Some(message) = self.input_error.take() {
+                        self.stop_with(CloseReason::IoError { message });
+                    }
                     return self.stop.is_none();
                 }
                 Sniff::Preface | Sniff::Http1 => {
@@ -1024,7 +1108,7 @@ impl Engine {
             FlushPolicy::Batch => false,
             FlushPolicy::AfterHeaders => headers,
             FlushPolicy::PerFrame => true,
-        };
+        } || (headers && std::mem::take(&mut self.split_response));
         if mark && self.boundaries.last() != Some(&self.out.len()) {
             self.boundaries.push(self.out.len());
         }
@@ -1180,6 +1264,7 @@ impl Engine {
             incremental: false,
             push_source: None,
             promised: 0,
+            window_opened: false,
         }
     }
 
@@ -1236,7 +1321,13 @@ impl Engine {
         } else {
             t.idle_ms
         };
-        Some(self.last_input.max(self.last_stream_closed) + ms(limit))
+        let incomplete = !self.rbuf.is_empty() || !self.first_frame_seen;
+        let from = if t.idle_resets_on_input || incomplete {
+            self.last_input.max(self.last_stream_closed)
+        } else {
+            self.last_stream_closed
+        };
+        Some(from + ms(limit))
     }
 
     fn on_timer(&mut self, now: Instant) {
@@ -1384,6 +1475,7 @@ impl Engine {
             status,
             headers,
             body,
+            goaway_on_later_literal_names,
         } = &configured
             && v.is_request_level()
             && let Some(sid) = stream
@@ -1395,6 +1487,7 @@ impl Engine {
                     status: *status,
                     headers: headers.clone(),
                     body: body.clone(),
+                    goaway: goaway_on_later_literal_names.filter(|_| self.later_literal_names),
                 }),
             );
         }
@@ -1431,6 +1524,7 @@ impl Engine {
         let resolved = self.resolve(v, stream);
         if matches!(resolved, Resolved::Goaway(..) | Resolved::Close)
             && self.persona.errors.abrupt_close.contains(&v)
+            && !self.streams.is_empty()
         {
             self.abrupt = true;
             // Input left unread would turn the close into a reset.
@@ -1539,6 +1633,11 @@ impl Engine {
             response = response.body(r.body);
         }
         self.on_plan(sid, ResponsePlan::Respond(response));
+        if let Some(code) = r.goaway
+            && let Some(job) = self.jobs.get_mut(&sid)
+        {
+            job.steps.push_back(Step::GoawayFor(code, v));
+        }
     }
 
     /// Emits an `Anomaly` event unless this kind already reached
@@ -1659,6 +1758,18 @@ impl Engine {
                     return;
                 }
                 self.send_preface();
+            } else if h.flags & flags::ACK != 0
+                && self.listed(Violation::SettingsAckFirst)
+                && !self
+                    .violation(
+                        Violation::SettingsAckFirst,
+                        None,
+                        "first frame is a SETTINGS acknowledgement".into(),
+                        false,
+                    )
+                    .proceed()
+            {
+                return;
             }
         }
         if let Some(p) = &self.pending_block
@@ -1977,12 +2088,26 @@ impl Engine {
             }
             ClientGoawayReaction::Ignore => {}
             ClientGoawayReaction::ReplyWhenIdle { code, debug } => {
+                // Responses under way are finished first; requests with none are dropped.
+                let unanswered: Vec<u32> = self
+                    .streams
+                    .keys()
+                    .copied()
+                    .filter(|sid| !self.jobs.contains_key(sid))
+                    .collect();
                 if self.streams.is_empty() {
                     self.send_goaway(code, debug.as_bytes());
                     self.linger = true;
                     self.drain_reason = CloseReason::ClientGoaway;
-                } else {
+                } else if unanswered.len() == self.streams.len() {
                     self.stop_with(CloseReason::ClientGoaway);
+                } else {
+                    for sid in unanswered {
+                        self.drop_stream(sid);
+                    }
+                    self.draining = true;
+                    self.drain_reason = CloseReason::ClientGoaway;
+                    self.goaway_when_drained = Some((code, debug));
                 }
             }
         }
@@ -2078,9 +2203,10 @@ impl Engine {
                 && sid % 2 == 1
                 && !self.recently_reset.contains(&sid)
                 && self
-                    .rates
+                    .persona
+                    .limits
                     .rapid_reset
-                    .hit(now, self.persona.limits.rapid_reset)
+                    .is_some_and(|limit| self.rates.rapid_reset.hit(now, limit))
             {
                 self.violation(
                     Violation::RapidReset,
@@ -2120,9 +2246,10 @@ impl Engine {
             }
             let now = self.env.monotonic();
             if self
-                .rates
+                .persona
+                .limits
                 .rapid_reset
-                .hit(now, self.persona.limits.rapid_reset)
+                .is_some_and(|limit| self.rates.rapid_reset.hit(now, limit))
             {
                 self.violation(
                     Violation::RapidReset,
@@ -2345,6 +2472,20 @@ impl Engine {
         if fragment.is_empty() && !end_headers && !self.empty_frame() {
             return;
         }
+        if fragment.is_empty()
+            && !end_headers
+            && self.listed(Violation::EmptyHeadersFragment)
+            && !self
+                .violation(
+                    Violation::EmptyHeadersFragment,
+                    Some(sid),
+                    "HEADERS with no fragment and no END_HEADERS".into(),
+                    false,
+                )
+                .proceed()
+        {
+            return;
+        }
         if fragment.len() > self.persona.limits.max_header_block_bytes as usize {
             self.violation(
                 Violation::HeaderBlockTooLarge,
@@ -2469,6 +2610,18 @@ impl Engine {
                 return;
             }
             // Trailers.
+            if self.listed(Violation::RequestTrailers)
+                && !self
+                    .violation(
+                        Violation::RequestTrailers,
+                        Some(sid),
+                        "a second header block".into(),
+                        false,
+                    )
+                    .proceed()
+            {
+                return;
+            }
             if !p.end_stream
                 && !self
                     .violation(
@@ -2558,25 +2711,29 @@ impl Engine {
         // Pushed (even) streams count against the client's limit, not ours.
         let open = self.open_client_streams();
         if self.refusing || open >= self.persona.limits.max_concurrent_streams as usize {
-            if let Some(max) = self.persona.limits.max_refused_streams {
-                if self.refused >= max {
+            if self.count_refused() {
+                self.violation(
+                    Violation::ConcurrentStreamsExceeded,
+                    Some(sid),
+                    format!("{open} streams open"),
+                    false,
+                );
+            }
+            return;
+        }
+        if let Some(max) = self.persona.limits.max_new_streams_per_batch {
+            if self.batch_streams >= max {
+                if self.count_refused() {
                     self.violation(
-                        Violation::RefusedStreamsExceeded,
-                        None,
-                        format!("{} streams refused", self.refused),
+                        Violation::NewStreamsExceeded,
+                        Some(sid),
+                        format!("more than {max} new streams at once"),
                         false,
                     );
-                    return;
                 }
-                self.refused = self.refused.saturating_add(1);
+                return;
             }
-            self.violation(
-                Violation::ConcurrentStreamsExceeded,
-                Some(sid),
-                format!("{open} streams open"),
-                false,
-            );
-            return;
+            self.batch_streams += 1;
         }
         if let Some(pr) = p.priority
             && pr.dependency == sid
@@ -2615,9 +2772,35 @@ impl Engine {
             empty_name: self.listed(Violation::EmptyHeaderName),
             value_whitespace: self.listed(Violation::HeaderValueWhitespace),
             connect: self.listed(Violation::ConnectRequest),
+            empty_pseudo: self.listed(Violation::EmptyPseudoHeader),
         };
         let (mut problems, content_length) = validate_request_with(&decoded.fields, rules);
         self.check_sizes(&decoded.fields, &mut problems);
+        self.later_literal_names = false;
+        if rules.empty_pseudo
+            && let Some(at) = decoded.fields.iter().position(|f| {
+                matches!(
+                    &f.name[..],
+                    b":method" | b":scheme" | b":authority" | b":path"
+                ) && f.value.is_empty()
+            })
+        {
+            // A server that has it stops at that field.
+            problems.insert(
+                0,
+                (
+                    Violation::EmptyPseudoHeader,
+                    "an empty pseudo-header".into(),
+                ),
+            );
+            self.later_literal_names = decoded.fields.iter().skip(at + 1).any(|f| {
+                f.index.is_none()
+                    && matches!(
+                        f.representation,
+                        FieldRepresentation::WithoutIndexing | FieldRepresentation::NeverIndexed
+                    )
+            });
+        }
         if self.persona.data.priority == PriorityMode::Rfc9218 {
             let values = || {
                 decoded
@@ -2690,6 +2873,25 @@ impl Engine {
         {
             self.dispatch_streaming(sid);
         }
+    }
+
+    /// Counts a stream about to be refused against `limits.max_refused_streams`. False
+    /// when the limit was used up, and the connection has had its reaction.
+    fn count_refused(&mut self) -> bool {
+        let Some(max) = self.persona.limits.max_refused_streams else {
+            return true;
+        };
+        if self.refused >= max {
+            self.violation(
+                Violation::RefusedStreamsExceeded,
+                None,
+                format!("{} streams refused", self.refused),
+                false,
+            );
+            return false;
+        }
+        self.refused = self.refused.saturating_add(1);
+        true
     }
 
     /// The request-size limits that are not the header list size.
@@ -2963,7 +3165,8 @@ impl Engine {
     fn credit_connection(&mut self) {
         let unacked = self.recv_conn_unacked;
         let send = match self.persona.flow_control.connection {
-            WindowUpdatePolicy::Never => false,
+            // For streams only; the persona is refused with it.
+            WindowUpdatePolicy::Never | WindowUpdatePolicy::MaximumOnRead => false,
             WindowUpdatePolicy::EveryFrame => unacked > 0,
             WindowUpdatePolicy::Threshold { bytes } => unacked >= u64::from(bytes.max(1)),
         };
@@ -2985,9 +3188,17 @@ impl Engine {
         if !s.remote_open {
             return;
         }
+        // A buffered request (the engine reads it) gets its one update only when the
+        // client would run short.
+        if policy == WindowUpdatePolicy::MaximumOnRead {
+            if !s.dispatched && s.recv_window < i64::from(self.local.initial_window_size) / 2 {
+                self.open_stream_window(sid);
+            }
+            return;
+        }
         let unacked = s.recv_unacked;
         let send = match policy {
-            WindowUpdatePolicy::Never => false,
+            WindowUpdatePolicy::Never | WindowUpdatePolicy::MaximumOnRead => false,
             WindowUpdatePolicy::EveryFrame => unacked > 0,
             WindowUpdatePolicy::Threshold { bytes } => unacked >= u64::from(bytes.max(1)),
         };
@@ -2998,6 +3209,24 @@ impl Engine {
             frame::encode_window_update(&mut self.out, sid, inc);
             self.summary.frames_sent += 1;
         }
+    }
+
+    /// `maximum_on_read`: the request body of `sid` is being read for the first time.
+    fn open_stream_window(&mut self, sid: u32) {
+        if self.persona.flow_control.stream != WindowUpdatePolicy::MaximumOnRead {
+            return;
+        }
+        let increment = MAX_WINDOW.saturating_sub(self.local.initial_window_size);
+        let Some(s) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        if !s.remote_open || s.window_opened || increment == 0 {
+            return;
+        }
+        s.window_opened = true;
+        s.recv_window = (s.recv_window + i64::from(increment)).min(i64::from(MAX_WINDOW));
+        frame::encode_window_update(&mut self.out, sid, increment);
+        self.summary.frames_sent += 1;
     }
 
     /// The client finished sending the request: check its length and dispatch it.
@@ -3120,6 +3349,7 @@ impl Engine {
     /// A message from a body stream or a response writer.
     fn on_ctl(&mut self, msg: Ctl) {
         match msg {
+            Ctl::Reading { sid } => self.open_stream_window(sid),
             Ctl::Consumed { sid, n } => {
                 let n = n as u64;
                 let Some(s) = self.streams.get_mut(&sid) else {
@@ -3935,6 +4165,14 @@ impl Engine {
                     self.drain_reason = CloseReason::Handler;
                     return StepResult::Wrote;
                 }
+                Step::GoawayFor(code, violation) => {
+                    // In a write of its own, after the response.
+                    self.end_write();
+                    self.send_goaway(code, b"");
+                    self.linger = true;
+                    self.drain_reason = CloseReason::Violation { violation };
+                    return StepResult::Wrote;
+                }
                 Step::Close => {
                     self.jobs.remove(&sid);
                     self.stop_with(CloseReason::Handler);
@@ -4156,6 +4394,16 @@ fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
+impl RequestChecks {
+    /// Whether a regular field name may hold `byte` (uppercase letters are judged apart).
+    fn name_holds(&self, byte: u8) -> bool {
+        match &self.name_bytes {
+            None => is_tchar(byte),
+            Some(set) => byte.is_ascii_uppercase() || set.contains(byte),
+        }
+    }
+}
+
 /// Checks a request header list against RFC 9113 §8. Returns the problems found (each kind
 /// once) and the declared content length.
 #[cfg(test)]
@@ -4173,6 +4421,7 @@ struct Refinements {
     empty_name: bool,
     value_whitespace: bool,
     connect: bool,
+    empty_pseudo: bool,
 }
 
 /// [`validate_request`] with the persona's refinements; `:protocol` is allowed on CONNECT
@@ -4213,7 +4462,7 @@ fn validate_request_with(
             seen_regular = true;
             if name.is_empty() && rules.empty_name {
                 add(Violation::EmptyHeaderName, lossy());
-            } else if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            } else if name.is_empty() || !name.iter().all(|&b| rules.checks.name_holds(b)) {
                 add(Violation::InvalidHeaderName, lossy());
             } else if name.iter().any(u8::is_ascii_uppercase) {
                 add(Violation::UppercaseHeaderName, lossy());

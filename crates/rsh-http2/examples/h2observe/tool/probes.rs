@@ -251,6 +251,26 @@ impl B {
         self
     }
 
+    fn cancel_each(mut self, path: &str, count: u32, gap_ms: u64) -> Self {
+        self.script.push(Act::CancelEach {
+            label: format!("{count} GETs of {path}, each cancelled"),
+            path: path.into(),
+            first_stream: 1,
+            count,
+            gap_ms,
+        });
+        self
+    }
+
+    fn pinged(mut self, every_ms: u64, timeout_ms: u64) -> Self {
+        self.script.push(Act::Pinged {
+            label: "PINGs".into(),
+            every_ms,
+            timeout_ms,
+        });
+        self
+    }
+
     fn after_flood(self) -> Self {
         self.quiet(500)
             .send("PING", ping(0x71))
@@ -1810,5 +1830,357 @@ pub fn probes(authority: &str) -> Vec<Probe> {
                 .slow("timeout-partial-frame", "half a frame header"),
         );
     }
+    abuse_probes(&mut p, &b);
+    request_probes(&mut p, &b, authority);
+    idle_and_close_probes(&mut p, &b);
     p
+}
+
+/// Cancelled requests and floods, paced and in bursts: what limits the server has on them.
+fn abuse_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B) {
+    p.push(
+        b().open()
+            .cancel_each("/robots.txt", 1100, 1)
+            .after_flood()
+            .compact(
+                "cancel-paced",
+                "1100 requests one at a time, each cancelled after its response HEADERS",
+            ),
+    );
+    p.push(
+        b().open_with(&[(SettingId::INITIAL_WINDOW_SIZE, 0)], None)
+            .cancel_each(LARGE, 300, 2)
+            .after_flood()
+            .compact(
+                "cancel-paced-open",
+                "the same with a zero window, so that each response is still under way",
+            ),
+    );
+    let reset = |x: B, first_stream: u32, count: u32| {
+        x.flood(
+            "streams opened and reset",
+            FloodKind::RapidReset { first_stream },
+            count,
+            count,
+        )
+    };
+    for (id, what, count) in [
+        (
+            "burst-reset-240",
+            "240 streams opened and reset in one write",
+            240,
+        ),
+        (
+            "burst-reset-300",
+            "300 streams opened and reset in one write",
+            300,
+        ),
+    ] {
+        p.push(reset(b().open(), 1, count).after_flood().compact(id, what));
+    }
+    let twice = reset(reset(b().open(), 1, 200).quiet(700), 401, 200);
+    p.push(twice.after_flood().compact(
+        "burst-reset-200-twice",
+        "200 streams opened and reset, a pause, 200 more",
+    ));
+    let thrice = reset(
+        reset(reset(b().open(), 1, 300).quiet(700), 601, 300).quiet(700),
+        1201,
+        300,
+    );
+    p.push(thrice.after_flood().compact(
+        "burst-reset-300-thrice",
+        "three bursts of 300 streams opened and reset, pauses between",
+    ));
+    p.push(
+        b().open()
+            .flood(
+                "requests",
+                FloodKind::Requests {
+                    first_stream: 1,
+                    path: "/robots.txt".into(),
+                },
+                300,
+                300,
+            )
+            .after_flood()
+            .compact("burst-requests-300", "300 complete requests in one write"),
+    );
+    for (id, what, kind) in [
+        ("flood-ping-60000", "60000 PINGs", FloodKind::Ping),
+        (
+            "flood-settings-60000",
+            "60000 empty SETTINGS",
+            FloodKind::Settings,
+        ),
+        (
+            "flood-window-update-60000",
+            "60000 WINDOW_UPDATEs",
+            FloodKind::WindowUpdate,
+        ),
+    ] {
+        p.push(
+            b().open()
+                .flood(what, kind, 60_000, 100)
+                .after_flood()
+                .compact(id, what),
+        );
+    }
+}
+
+/// Field names byte by byte, trailers, and other requests the first set does not make.
+fn request_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B, authority: &str) {
+    // `x?y` for every byte, each in a HEAD of its own.
+    let mut x = b().open();
+    let bytes: Vec<u8> = (0..=0xff).collect();
+    let mut stream = 1u32;
+    for batch in bytes.chunks(32) {
+        let mut out = Vec::new();
+        let mut streams = Vec::new();
+        for &byte in batch {
+            let name = [b'x', byte, b'y'];
+            let block = encode_block(&[
+                (b":method", b"HEAD"),
+                (b":scheme", b"https"),
+                (b":authority", authority.as_bytes()),
+                (b":path", b"/robots.txt"),
+                (&name, b"1"),
+            ]);
+            out.extend(headers_frame(stream, &block, true));
+            streams.push(stream);
+            stream += 2;
+        }
+        x = x
+            .send("HEADs with one odd field name each", out)
+            .ended(&streams);
+    }
+    p.push(
+        x.send("PING", ping(0x70))
+            .wait(pong_of(0x70), 5_000)
+            .done("field-name-bytes", "a field name x?y for every byte"),
+    );
+
+    let a = authority;
+    let base = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", a),
+        (":path", "/"),
+    ];
+    let swap = |name: &str, value: &'static str| {
+        base.iter()
+            .copied()
+            .map(|(n, v)| if n == name { (n, value) } else { (n, v) })
+            .collect::<Vec<_>>()
+    };
+    for (id, what, fields) in [
+        ("scheme-empty", "an empty :scheme", swap(":scheme", "")),
+        (
+            "authority-empty",
+            "an empty :authority",
+            swap(":authority", ""),
+        ),
+        (
+            "method-empty-last",
+            "an empty :method as the last field",
+            vec![base[1], base[2], base[3], (":method", "")],
+        ),
+        (
+            "path-empty-last",
+            "an empty :path as the last field",
+            vec![base[0], base[1], base[2], (":path", "")],
+        ),
+    ] {
+        let x = b().open();
+        let f = x.raw_headers(1, &fields, true);
+        p.push(
+            x.send(what, f)
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(id, what),
+        );
+    }
+    // An empty :method, then a field with a new name, added to the table or not.
+    for (id, what, representation) in [
+        (
+            "method-empty-then-literal-name",
+            "an empty :method, then a new name not added to the table",
+            0x00u8,
+        ),
+        (
+            "method-empty-then-indexed-name",
+            "an empty :method, then a new name added to the table",
+            0x40,
+        ),
+    ] {
+        let x = b().open();
+        let mut block = encode_block(&pairs(&swap(":method", "")));
+        block.extend([representation, 7]);
+        block.extend_from_slice(b"x-after");
+        block.extend([1, b'1']);
+        p.push(
+            x.send(what, headers_frame(1, &block, true))
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(id, what),
+        );
+    }
+    {
+        let x = b().open();
+        let block = x.request_block("GET", "/", &[]);
+        let frames = [raw_frame(1, 1, 1, &[]), raw_frame(9, 4, 1, &block)].concat();
+        p.push(
+            x.send("empty HEADERS, then CONTINUATION", frames)
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(
+                    "headers-empty-continued",
+                    "a HEADERS frame with no fragment, the block in a CONTINUATION",
+                ),
+        );
+    }
+    {
+        let x = b();
+        let mut first = PREFACE.to_vec();
+        first.extend(settings_ack());
+        first.extend(settings_frame(&[]));
+        first.extend(x.get(1, "/"));
+        p.push(
+            x.send("preface, SETTINGS ACK, SETTINGS, GET", first)
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(
+                    "first-frame-settings-ack",
+                    "a SETTINGS ACK before the client's SETTINGS",
+                ),
+        );
+    }
+    {
+        let x = b();
+        let mut first = PREFACE.to_vec();
+        first.extend(settings_frame(&[]));
+        first.extend(x.get(1, "/"));
+        p.push(
+            x.send("preface, SETTINGS, GET", first)
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done("get-pipelined", "a GET sent along with the preface"),
+        );
+    }
+    for (id, what, setting) in [
+        (
+            "settings-connect-protocol-2",
+            "SETTINGS_ENABLE_CONNECT_PROTOCOL 2",
+            8u16,
+        ),
+        (
+            "settings-no-rfc7540-2",
+            "SETTINGS_NO_RFC7540_PRIORITIES 2",
+            9,
+        ),
+    ] {
+        p.push(
+            b().open()
+                .probe_then_ping(what, settings_frame(&[(SettingId(setting), 2)]))
+                .done(id, what),
+        );
+    }
+    {
+        let x = b().open();
+        let block = x.request_block("POST", "/", &[]);
+        let frames = [
+            headers_frame(1, &block, false),
+            data(1, b"abc", false),
+            headers_frame(1, &encode_block(&[(b"x-trailer", b"1")]), true),
+        ]
+        .concat();
+        p.push(
+            x.send("POST, DATA and trailers", frames)
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(
+                    "trailers-at-once",
+                    "a request with trailers, all in one write",
+                ),
+        );
+    }
+    {
+        // Needs a location under `/app/` that hands the request to an application (a
+        // reverse proxy), which reads the body.
+        let x = b().open();
+        let block = x.request_block("POST", "/app/submit", &[("content-length", "40000")]);
+        let mut y = x.send("POST", headers_frame(1, &block, false)).quiet(700);
+        y = y
+            .send("DATA 16384", data(1, &[b'a'; 16_384], false))
+            .send("DATA 16384", data(1, &[b'a'; 16_384], false))
+            .send("DATA 7232", data(1, &[b'a'; 7232], true));
+        p.push(y.ended(&[1]).quiet(500).done(
+            "post-proxied",
+            "a 40000-byte body for a location served by an application",
+        ));
+    }
+    {
+        let x = b().open();
+        let block = x.request_block("POST", "/app/submit", &[]);
+        p.push(
+            x.send("POST", headers_frame(1, &block, false))
+                .quiet(700)
+                .send("DATA 3", data(1, b"abc", false))
+                .quiet(300)
+                .send(
+                    "trailers",
+                    headers_frame(1, &encode_block(&[(b"x-trailer", b"1")]), true),
+                )
+                .wait(Until::Ended { streams: vec![1] }, 3_000)
+                .send("PING", ping(0x70))
+                .wait(pong_of(0x70), 5_000)
+                .done(
+                    "post-proxied-trailers",
+                    "trailers for a request an application is reading",
+                ),
+        );
+    }
+}
+
+/// PINGs while idle, and a client GOAWAY while a response is under way.
+fn idle_and_close_probes(p: &mut Vec<Probe>, b: &dyn Fn() -> B) {
+    p.push(
+        b().open()
+            .pinged(2000, 100_000)
+            .slow("timeout-idle-new-pinged", "no request, a PING every 2 s"),
+    );
+    p.push(
+        b().open()
+            .do_get(1, "/robots.txt")
+            .pinged(2000, 100_000)
+            .slow(
+                "timeout-idle-after-response-pinged",
+                "idle after a response, a PING every 2 s",
+            ),
+    );
+    {
+        let x = b().open_with(&[(SettingId::INITIAL_WINDOW_SIZE, 30_000)], None);
+        let get = x.get(1, LARGE);
+        p.push(
+            x.send("GET large", get)
+                .quiet(600)
+                .send("GOAWAY", goaway(0, ErrorCode::NO_ERROR))
+                .quiet(600)
+                .send(
+                    "WINDOW_UPDATE both",
+                    [window_update(1, 200_000), window_update(0, 200_000)].concat(),
+                )
+                .closed()
+                .done(
+                    "goaway-mid-download",
+                    "client GOAWAY while a response waits for window",
+                ),
+        );
+    }
 }

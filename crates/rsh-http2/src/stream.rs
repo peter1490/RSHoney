@@ -18,6 +18,10 @@ use crate::types::{H2Request, ResponseField};
 
 /// Messages from handler-side objects to the connection engine.
 pub(crate) enum Ctl {
+    /// The handler has begun to read the body of stream `sid`.
+    Reading {
+        sid: u32,
+    },
     /// The handler took `n` body bytes of stream `sid`.
     Consumed {
         sid: u32,
@@ -77,6 +81,8 @@ pub struct RequestBodyStream {
     rx: mpsc::UnboundedReceiver<BodyChunk>,
     ctl: mpsc::UnboundedSender<Ctl>,
     limit: usize,
+    /// The engine has been told the body is being read.
+    reading: bool,
 }
 
 impl RequestBodyStream {
@@ -91,6 +97,7 @@ impl RequestBodyStream {
             rx,
             ctl,
             limit,
+            reading: false,
         }
     }
 
@@ -107,6 +114,10 @@ impl RequestBodyStream {
     /// The next part of the body. `None` once the stream ended without END_STREAM (client
     /// reset, connection closed) or after [`BodyChunk::End`].
     pub async fn next(&mut self) -> Option<BodyChunk> {
+        if !self.reading {
+            self.reading = true;
+            let _ = self.ctl.send(Ctl::Reading { sid: self.sid });
+        }
         let chunk = self.rx.recv().await?;
         if let BodyChunk::Data(d) = &chunk
             && !d.is_empty()

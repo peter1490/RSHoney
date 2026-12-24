@@ -63,6 +63,23 @@ pub enum Act {
         from_stream: u32,
         from_field: String,
     },
+    /// `count` `GET`s of `path`, one at a time on increasing streams from `first_stream`:
+    /// each is cancelled with RST_STREAM(CANCEL) once its response HEADERS are in, and
+    /// `gap_ms` pass before the next.
+    CancelEach {
+        label: String,
+        path: String,
+        first_stream: u32,
+        count: u32,
+        gap_ms: u64,
+    },
+    /// A PING every `every_ms` until the server closes or `timeout_ms` pass. The answers are
+    /// not recorded (how many come depends on when the close falls).
+    Pinged {
+        label: String,
+        every_ms: u64,
+        timeout_ms: u64,
+    },
     /// Reads until the condition holds, the connection closes or the time is up.
     Wait { until: Until, timeout_ms: u64 },
     /// TLS close_notify, then a TCP FIN; the client keeps reading.

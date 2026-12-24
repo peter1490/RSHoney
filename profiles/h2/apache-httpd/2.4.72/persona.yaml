@@ -393,6 +393,13 @@ errors:
       debug: 'DATA: stream in half-closed(remote)'
     zero_increment_on_closed_stream:
       action: ignore
+    empty_pseudo_header:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    settings_ack_first:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: SETTINGS expected
   overrides:
   - violation: stream_id_required
     frame: 1
@@ -450,6 +457,18 @@ errors:
       action: goaway
       code: PROTOCOL_ERROR
       debug: 'SETTINGS: invalid SETTINGS_MAX_FRAME_SIZE'
+  - violation: invalid_setting_value
+    setting: 8
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'SETTINGS: invalid SETTINGS_ENABLE_CONNECT_PROTOCOL'
+  - violation: invalid_setting_value
+    setting: 9
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'SETTINGS: invalid SETTINGS_NO_RFC7540_PRIORITIES'
 limits:
   max_concurrent_streams: 100
   max_streams_per_connection: 1073741824
@@ -462,10 +481,10 @@ limits:
     max: 1000
     window_ms: 30000
   settings_flood:
-    max: 20000
+    max: 100000
     window_ms: 1000
   ping_flood:
-    max: 20000
+    max: 100000
     window_ms: 1000
   priority_flood:
     max: 100000
@@ -502,6 +521,7 @@ timeouts:
   settings_ack_ms: null
   idle_after_request_ms: 5000
   header_block_ms: 6000
+  idle_resets_on_input: true
 cleartext:
   prior_knowledge: false
   h2c_upgrade: null

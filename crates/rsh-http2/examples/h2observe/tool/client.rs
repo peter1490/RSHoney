@@ -324,7 +324,11 @@ struct Session {
     acks: u32,
     server_settings: bool,
     ended: BTreeSet<u32>,
+    /// Streams whose response HEADERS have come.
+    answered: BTreeSet<u32>,
     pongs: BTreeSet<String>,
+    /// PING answers are not recorded ([`Act::Pinged`]).
+    hide_pongs: bool,
     /// Response fields by stream, for conditional requests.
     responses: BTreeMap<u32, Vec<FieldRec>>,
 }
@@ -441,6 +445,9 @@ impl Session {
                 rec.opaque = Some(hex_of(&opaque));
                 if ack {
                     self.pongs.insert(hex_of(&opaque));
+                    if self.hide_pongs {
+                        return;
+                    }
                 }
             }
             Ok(frame::Frame::Data { data, .. }) => {
@@ -453,6 +460,7 @@ impl Session {
                 }
             }
             Ok(frame::Frame::Headers { fragment, .. }) => {
+                self.answered.insert(h.stream_id);
                 self.block = BytesMut::from(&fragment[..]);
                 if end_headers {
                     self.finish_block(&mut rec);
@@ -542,6 +550,69 @@ impl Session {
         }
     }
 
+    /// Reads until `stream` has response HEADERS or has ended. False when the connection
+    /// closed or nothing came in time.
+    async fn answered(&mut self, stream: u32, timeout: Duration) -> Result<bool, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.answered.contains(&stream) || self.ended.contains(&stream) {
+                return Ok(true);
+            }
+            match self.tls.next_record(deadline).await? {
+                Some(p) => self.feed(&p),
+                None => return Ok(false),
+            }
+        }
+    }
+
+    async fn cancel_each(
+        &mut self,
+        authority: &str,
+        path: &str,
+        first_stream: u32,
+        count: u32,
+        gap: Duration,
+    ) -> Result<(), String> {
+        for i in 0..count {
+            let stream = first_stream + 2 * i;
+            let block = encode_block(&[
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", authority.as_bytes()),
+                (b":path", path.as_bytes()),
+            ]);
+            let mut out = BytesMut::new();
+            frame::encode_header_block(&mut out, stream, &block, true, 16_384);
+            self.tls.write(&out).await;
+            if !self.answered(stream, Duration::from_secs(5)).await? {
+                break;
+            }
+            out.clear();
+            frame::encode_rst_stream(&mut out, stream, ErrorCode::CANCEL);
+            self.tls.write(&out).await;
+            if !gap.is_zero() {
+                self.wait(&Until::Closed, gap).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn pinged(&mut self, every: Duration, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        self.hide_pongs = true;
+        let mut n = 0u64;
+        while Instant::now() < deadline && self.tls.closed.is_none() {
+            n += 1;
+            let mut out = BytesMut::new();
+            frame::encode_ping(&mut out, false, n.to_be_bytes());
+            self.tls.write(&out).await;
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.wait(&Until::Closed, every.min(left)).await?;
+        }
+        self.hide_pongs = false;
+        Ok(())
+    }
+
     async fn flood(&mut self, kind: &FloodKind, count: u32, per_record: u32) {
         let per_record = per_record.max(1);
         let mut out = BytesMut::new();
@@ -618,6 +689,34 @@ impl Session {
                         label: label.clone(),
                     });
                     self.tls.write(&out).await;
+                }
+                Act::CancelEach {
+                    label,
+                    path,
+                    first_stream,
+                    count,
+                    gap_ms,
+                } => {
+                    self.push(Event::Sent {
+                        label: label.clone(),
+                    });
+                    let gap = Duration::from_millis(*gap_ms);
+                    self.cancel_each(authority, path, *first_stream, *count, gap)
+                        .await?;
+                }
+                Act::Pinged {
+                    label,
+                    every_ms,
+                    timeout_ms,
+                } => {
+                    self.push(Event::Sent {
+                        label: label.clone(),
+                    });
+                    self.pinged(
+                        Duration::from_millis(*every_ms),
+                        Duration::from_millis(*timeout_ms),
+                    )
+                    .await?;
                 }
                 Act::Wait { until, timeout_ms } => {
                     self.wait(until, Duration::from_millis(*timeout_ms)).await?;
@@ -745,7 +844,9 @@ pub async fn run_script_on(
         acks: 0,
         server_settings: false,
         ended: BTreeSet::new(),
+        answered: BTreeSet::new(),
         pongs: BTreeSet::new(),
+        hide_pongs: false,
         responses: BTreeMap::new(),
     };
     // The handshake may have brought the first records with it.

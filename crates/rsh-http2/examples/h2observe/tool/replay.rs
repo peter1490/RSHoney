@@ -13,6 +13,7 @@ use bytes::{Bytes, BytesMut};
 use rsh_base::{BoxFuture, BoxedIo, ConnInfo, SystemEnv, TlsSummary};
 use rsh_http2::frame::{self, FrameHeader, PREFACE};
 use rsh_http2::hpack::Decoder;
+use rsh_http2::persona::WindowUpdatePolicy;
 use rsh_http2::{
     BodyFraming, H2Handler, H2Persona, H2Request, Response, ResponseField, ResponsePlan,
     StreamingRequest, serve_connection,
@@ -208,10 +209,23 @@ impl Site {
 pub struct Replay {
     site: Arc<Site>,
     by_stream: BTreeMap<u32, Reply>,
+    /// The persona opens a stream window when the body is first read.
+    read_opens_window: bool,
+}
+
+/// The request is for the reference's reverse proxy.
+fn proxied(request: &H2Request) -> bool {
+    request
+        .field(":path")
+        .is_some_and(|p| p.starts_with(b"/app/"))
+}
+
+fn opens_on_read(persona: &H2Persona) -> bool {
+    persona.flow_control.stream == WindowUpdatePolicy::MaximumOnRead
 }
 
 impl Replay {
-    pub fn new(site: Arc<Site>, probe: &ProbeRecord) -> Replay {
+    pub fn new(site: Arc<Site>, probe: &ProbeRecord, persona: &H2Persona) -> Replay {
         let mut by_stream = BTreeMap::new();
         for (stream, target) in requests(&probe.script) {
             if let Some((mut r, complete)) = reply(&probe.events, stream, &target.0) {
@@ -221,7 +235,11 @@ impl Replay {
                 by_stream.insert(stream, r);
             }
         }
-        Replay { site, by_stream }
+        Replay {
+            site,
+            by_stream,
+            read_opens_window: opens_on_read(persona),
+        }
     }
 
     fn answer(&self, request: &H2Request) -> ResponsePlan {
@@ -283,6 +301,7 @@ pub async fn listen(target: &Candidate) -> Result<std::net::SocketAddr, String> 
             let handler = Arc::new(Replay {
                 site: site.clone(),
                 by_stream: BTreeMap::new(),
+                read_opens_window: opens_on_read(&persona),
             });
             tokio::spawn(serve(
                 Box::new(socket),
@@ -305,9 +324,13 @@ impl H2Handler for Replay {
         Box::pin(async move { plan })
     }
 
-    /// Like the reference, answers before the body has arrived.
-    fn stream_request(&self, _conn: &ConnInfo, _request: &H2Request) -> bool {
-        true
+    /// Like the reference, answers before the body has arrived. Where a location served by
+    /// an application (`/app/`, the reference's reverse proxy) reads it first, a server
+    /// that opens the window when it starts to read is followed by a handler that reads;
+    /// for one that returns what it has read, the engine collects the body itself, so that
+    /// the updates do not depend on how soon a handler runs.
+    fn stream_request(&self, _conn: &ConnInfo, request: &H2Request) -> bool {
+        !proxied(request) || self.read_opens_window
     }
 
     fn handle_stream<'a>(
@@ -316,8 +339,15 @@ impl H2Handler for Replay {
         stream: StreamingRequest,
     ) -> BoxFuture<'a, ResponsePlan> {
         let plan = self.answer(&stream.request);
-        // The body is dropped, so the engine credits it back as it arrives.
-        Box::pin(async move { plan })
+        let read = proxied(&stream.request);
+        // Elsewhere the body is dropped, so the engine credits it back as it arrives.
+        Box::pin(async move {
+            if read {
+                let limit = stream.body.collect_limit();
+                stream.body.collect(limit).await;
+            }
+            plan
+        })
     }
 }
 
@@ -371,7 +401,7 @@ pub struct Candidate {
 #[allow(dead_code)]
 pub async fn over_pipe(target: &Candidate, probe: &ProbeRecord) -> Vec<Event> {
     let (client, server) = tokio::io::duplex(32 << 20);
-    let handler = Arc::new(Replay::new(target.site.clone(), probe));
+    let handler = Arc::new(Replay::new(target.site.clone(), probe, &target.persona));
     let task = tokio::spawn(serve(
         Box::new(server),
         target.tls.clone(),
@@ -396,7 +426,7 @@ pub async fn over_tcp(target: &Candidate, probe: &ProbeRecord) -> Result<Vec<Eve
         .await
         .map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let handler = Arc::new(Replay::new(target.site.clone(), probe));
+    let handler = Arc::new(Replay::new(target.site.clone(), probe, &target.persona));
     let (tls, persona) = (target.tls.clone(), target.persona.clone());
     let task = tokio::spawn(async move {
         if let Ok((socket, _)) = listener.accept().await {

@@ -91,6 +91,89 @@ pub struct RequestChecks {
     /// `:scheme` of a request other than CONNECT must be `http` or `https`
     /// ([`Violation::InvalidScheme`]).
     pub scheme_http_or_https: bool,
+    /// Bytes a regular field name may hold besides the uppercase letters, which are
+    /// judged on their own ([`Violation::UppercaseHeaderName`]); any other byte raises
+    /// [`Violation::InvalidHeaderName`]. Absent: the token characters of RFC 9110 §5.6.2.
+    /// A server that only ignores a field with an odd name lists that byte here, and the
+    /// request is served.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_bytes: Option<ByteSet>,
+}
+
+/// A set of byte values, written as a list of hexadecimal bytes and inclusive ranges
+/// (`["21", "23-27", "80-ff"]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    /// Adds `byte`.
+    pub fn insert(&mut self, byte: u8) {
+        if let Some(word) = self.0.get_mut(usize::from(byte / 64)) {
+            *word |= 1 << (byte % 64);
+        }
+    }
+
+    /// Whether `byte` is in the set.
+    pub fn contains(&self, byte: u8) -> bool {
+        self.0
+            .get(usize::from(byte / 64))
+            .is_some_and(|word| word & (1 << (byte % 64)) != 0)
+    }
+}
+
+impl FromIterator<u8> for ByteSet {
+    fn from_iter<I: IntoIterator<Item = u8>>(bytes: I) -> Self {
+        let mut set = ByteSet::default();
+        for byte in bytes {
+            set.insert(byte);
+        }
+        set
+    }
+}
+
+impl TryFrom<Vec<String>> for ByteSet {
+    type Error = String;
+
+    fn try_from(entries: Vec<String>) -> Result<Self, String> {
+        let byte = |text: &str| {
+            u8::from_str_radix(text, 16).map_err(|_| format!("not a hexadecimal byte: {text:?}"))
+        };
+        let mut set = ByteSet::default();
+        for entry in &entries {
+            let (first, last) = entry.split_once('-').unwrap_or((entry, entry));
+            let (first, last) = (byte(first)?, byte(last)?);
+            if first > last {
+                return Err(format!("empty byte range: {entry:?}"));
+            }
+            for b in first..=last {
+                set.insert(b);
+            }
+        }
+        Ok(set)
+    }
+}
+
+impl From<ByteSet> for Vec<String> {
+    fn from(set: ByteSet) -> Self {
+        let mut ranges: Vec<(u8, u8)> = Vec::new();
+        for b in (0..=u8::MAX).filter(|&b| set.contains(b)) {
+            match ranges.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(b) => *last = b,
+                _ => ranges.push((b, b)),
+            }
+        }
+        ranges
+            .into_iter()
+            .map(|(first, last)| {
+                if first == last {
+                    format!("{first:02x}")
+                } else {
+                    format!("{first:02x}-{last:02x}")
+                }
+            })
+            .collect()
+    }
 }
 
 /// Server push: which responses carry promises, what the promised requests look like and
@@ -371,6 +454,11 @@ pub struct PrefacePolicy {
     /// the preface is written first.
     #[serde(default)]
     pub join_pending_input: bool,
+    /// The response to a request that arrived in the same input as the client preface has
+    /// its HEADERS and its DATA in separate writes. Absent: they follow `data.flush`, as
+    /// those of later requests do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_early_response: bool,
     /// On a TLS connection: bytes that differ from the client preface are a bad preface as
     /// soon as they arrive, instead of being read as an HTTP/1 request. Absent: `false`.
     #[serde(default)]
@@ -532,6 +620,13 @@ pub enum WindowUpdatePolicy {
     EveryFrame,
     /// Credit everything consumed once it reaches `bytes`.
     Threshold { bytes: u32 },
+    /// For streams only: one WINDOW_UPDATE that opens the window to 2^31-1 when the
+    /// request body is read, and nothing afterwards. A streaming handler reads it at its
+    /// first call of [`crate::RequestBodyStream::next`]; a buffered request (which a real
+    /// server may discard unread) has the window opened only once less than half of the
+    /// initial window is left. The engine stops reading from the client while
+    /// `limits.max_request_body_bytes` of streamed body wait for their handlers.
+    MaximumOnRead,
 }
 
 /// Receive-side flow control.
@@ -586,7 +681,9 @@ pub enum ClientGoawayReaction {
     },
     /// Take no notice: the connection goes on as before.
     Ignore,
-    /// With no stream open, `reply`; with streams open, `close` (they are not finished).
+    /// With no stream open, `reply` and close. With streams open, those whose response is
+    /// under way are finished first, then `reply` and close; requests not yet answered are
+    /// dropped, and with no response under way the connection is closed without a GOAWAY.
     ReplyWhenIdle {
         code: ErrorCode,
         #[serde(default)]
@@ -665,6 +762,12 @@ pub enum Reaction {
         headers: Vec<(String, String)>,
         #[serde(default)]
         body: String,
+        /// A server that cannot go on reading the header block after it has refused the
+        /// request: for [`Violation::EmptyPseudoHeader`], GOAWAY with this code follows
+        /// the response when a later field is a literal with a literal name that is not
+        /// added to the dynamic table. Absent: never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goaway_on_later_literal_names: Option<ErrorCode>,
     },
 }
 
@@ -677,6 +780,7 @@ impl Reaction {
             status,
             headers,
             body,
+            goaway_on_later_literal_names: _,
         } = self
         else {
             return Ok(());
@@ -712,8 +816,9 @@ pub struct ErrorPolicy {
     /// precedence over `reactions`; the first that matches applies.
     #[serde(default)]
     pub overrides: Vec<ReactionOverride>,
-    /// When the reaction to one of these violations ends the connection, the transport is
-    /// dropped without being shut down (over TLS: no `close_notify`).
+    /// When the reaction to one of these violations ends the connection while a response
+    /// is still under way, the transport is dropped without being shut down (over TLS: no
+    /// `close_notify`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abrupt_close: Vec<Violation>,
 }
@@ -758,8 +863,16 @@ pub struct Limits {
     pub max_request_body_bytes: u32,
     /// HTTP/1 request head read before giving up (h2c detection and rejection).
     pub max_http1_head_bytes: u32,
-    /// Client RST_STREAM on streams still in progress (CVE-2023-44487).
-    pub rapid_reset: RateLimit,
+    /// Client RST_STREAM on streams still in progress (CVE-2023-44487). `null`: the server
+    /// counts no such rate (it must be written, one way or the other).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rapid_reset: Option<RateLimit>,
+    /// New streams taken from what the client has sent at once: the count starts again
+    /// only when no more input is waiting to be read. Each further one raises
+    /// [`Violation::NewStreamsExceeded`] and counts toward `max_refused_streams`. Absent:
+    /// no such limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_new_streams_per_batch: Option<u32>,
     /// Client SETTINGS frames (CVE-2019-9515).
     pub settings_flood: RateLimit,
     /// Client PING frames (CVE-2019-9512).
@@ -840,7 +953,8 @@ fn default_queued_response() -> u32 {
 pub struct Timeouts {
     /// Time allowed for the client preface (or the HTTP/1 request head).
     pub preface_ms: u64,
-    /// Time without client input while no request is in progress.
+    /// Time without client input while no request is in progress (see
+    /// `idle_resets_on_input`).
     pub idle_ms: u64,
     /// Time a response may wait for flow-control window.
     pub send_stall_ms: u64,
@@ -861,6 +975,12 @@ pub struct Timeouts {
     /// no separate limit.
     #[serde(default)]
     pub header_block_ms: Option<u64>,
+    /// Whether bytes from the client restart the idle time. `false`: it runs from the
+    /// start of the connection or the end of the last stream, so PING and other frames
+    /// that open no stream do not extend it (a half received frame or a missing SETTINGS
+    /// is still judged by the last input). Absent: `true`.
+    #[serde(default = "default_true")]
+    pub idle_resets_on_input: bool,
 }
 
 /// HTTP/2 over cleartext TCP.
@@ -1017,6 +1137,17 @@ pub enum Violation {
     DataAfterEndStream,
     /// A WINDOW_UPDATE of 0 on a stream that is closed (else: `zero_window_increment`).
     ZeroIncrementOnClosedStream,
+    /// `limits.max_new_streams_per_batch` exceeded.
+    NewStreamsExceeded,
+    /// A `:method`, `:scheme`, `:authority` or `:path` with an empty value (else: as the
+    /// other checks judge it).
+    EmptyPseudoHeader,
+    /// A second header block on a stream, the request trailers (else: accepted).
+    RequestTrailers,
+    /// The first frame is a SETTINGS acknowledgement (else: accepted).
+    SettingsAckFirst,
+    /// A HEADERS frame with neither a fragment nor END_HEADERS (else: accepted).
+    EmptyHeadersFragment,
 }
 
 /// What RFC 9113 prescribes for a violation.
@@ -1080,7 +1211,10 @@ impl Violation {
             | InvalidAuthority
             | HostMismatch
             | InvalidScheme => Stream(ErrorCode::PROTOCOL_ERROR),
-            ConnectRequest | HeadersAfterReset => Ignore,
+            ConnectRequest | HeadersAfterReset | RequestTrailers | EmptyHeadersFragment => Ignore,
+            SettingsAckFirst => Connection(ErrorCode::PROTOCOL_ERROR),
+            EmptyPseudoHeader => Stream(ErrorCode::PROTOCOL_ERROR),
+            NewStreamsExceeded => Stream(ErrorCode::REFUSED_STREAM),
             DataAfterEndStream => Stream(ErrorCode::STREAM_CLOSED),
             ZeroIncrementOnClosedStream => Either(ErrorCode::PROTOCOL_ERROR),
             ZeroWindowIncrement => Either(ErrorCode::PROTOCOL_ERROR),
@@ -1136,6 +1270,7 @@ impl Violation {
                 | EmptyHeaderName
                 | HeaderValueWhitespace
                 | ConnectRequest
+                | EmptyPseudoHeader
                 | InvalidMethod
                 | InvalidPath
                 | MissingAuthority
@@ -1208,8 +1343,13 @@ impl H2Persona {
                 return Err(format!("{name} must be greater than zero"));
             }
         }
+        if l.rapid_reset.is_some_and(|r| r.window_ms == 0) {
+            return Err("limits.rapid_reset.window_ms must be greater than zero".into());
+        }
+        if self.flow_control.connection == WindowUpdatePolicy::MaximumOnRead {
+            return Err("flow_control.connection: maximum_on_read is for streams only".into());
+        }
         for (name, r) in [
-            ("rapid_reset", l.rapid_reset),
             ("settings_flood", l.settings_flood),
             ("ping_flood", l.ping_flood),
             ("priority_flood", l.priority_flood),
@@ -1236,6 +1376,10 @@ impl H2Persona {
             ),
             ("limits.max_header_fields_hard", l.max_header_fields_hard),
             ("limits.max_refused_streams", l.max_refused_streams),
+            (
+                "limits.max_new_streams_per_batch",
+                l.max_new_streams_per_batch,
+            ),
             ("goaway.after_streams", self.goaway.after_streams),
         ] {
             if v == Some(0) {

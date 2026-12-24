@@ -19,6 +19,15 @@ pub const CLOSE_TOLERANCE_S: u64 = 2;
 /// Probes whose counts depend on how the server's reads happen to fall: only which kinds of
 /// frame came, and how the connection ended, are compared.
 pub const COARSE: [&str; 2] = ["flood-rapid-reset", "flood-rapid-reset-1001"];
+/// Probes that open and reset streams in one write: how many of the responses still carried
+/// their DATA depends on how far the server had got when it read the reset, so that count is
+/// ignored.
+pub const RACING: [&str; 4] = [
+    "burst-reset-240",
+    "burst-reset-300",
+    "burst-reset-200-twice",
+    "burst-reset-300-thrice",
+];
 
 /// Index of the first dynamic table entry (RFC 7541 §2.3.3).
 const FIRST_DYNAMIC: u32 = 62;
@@ -173,11 +182,11 @@ pub fn normalise(events: &[Event]) -> Vec<Event> {
 /// [`normalise`] for the probe `id` (see [`COARSE`]).
 pub fn normalise_for(id: &str, events: &[Event]) -> Vec<Event> {
     let mut out = normalise(events);
-    if COARSE.contains(&id) {
-        for e in &mut out {
-            if let Event::Count { count, .. } = e {
-                *count = 0;
-            }
+    for e in &mut out {
+        if let Event::Count { frame, count, .. } = e
+            && (COARSE.contains(&id) || (RACING.contains(&id) && frame == "DATA"))
+        {
+            *count = 0;
         }
     }
     out
