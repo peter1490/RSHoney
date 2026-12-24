@@ -10,6 +10,7 @@ restart changed (engine boots and time, uptimes) and walks the tree a second tim
 """
 
 import argparse
+import hmac
 import json
 import os
 import random
@@ -22,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import snmp as s  # noqa: E402
+import survey  # noqa: E402
 
 PORT = 161
 RO, RW, PUBLIC = "monitor", "private", "public"
@@ -490,6 +492,210 @@ def rows(c):
     q("vtf_multi_destroy", [(other(6, "multi"), s.integer(6))])
 
 
+def v3_malformed(c):
+    """SNMPv3 messages that are wrong in one place each."""
+    v = V3(c)
+    g = "v3_malformed"
+    get = s.pdu(s.GET, 77, [s.varbind(OID_NAME)])
+    eid = v.engine_id
+
+    def header(msg_id=77, size=65507, flags=b"\x04", model=3, extra=b""):
+        return s.seq(s.integer(msg_id), s.integer(size), s.octets(flags), s.integer(model), extra)
+
+    def usm(engine_id=None, user=b"noauthuser", boots=None, t=None, auth=b"", priv=b"", extra=b"",
+            after=b"", priv_tag=s.OCTETS):
+        fields = [s.octets(eid if engine_id is None else engine_id),
+                  s.integer(v.boots if boots is None else boots),
+                  s.integer(v.time() if t is None else t), s.octets(user), s.octets(auth),
+                  s.octets(priv, priv_tag)]
+        return s.octets(s.seq(*fields, extra) + after)
+
+    def scoped(cei=None, name=b"", cei_tag=s.OCTETS, name_tag=s.OCTETS, extra=b""):
+        return s.seq(s.octets(eid if cei is None else cei, cei_tag), s.octets(name, name_tag), get, extra)
+
+    def send(name, u=None, d=None, h=None):
+        msg = s.seq(s.integer(3), h or header(), u or usm(), scoped() if d is None else d)
+        c.send(g, name, msg, wait=0.6)
+
+    send("good")
+    send("flags_empty", h=header(flags=b""))
+    send("flags_two_octets", h=header(flags=b"\x04\x00"))
+    send("header_fifth_element", h=header(extra=s.integer(0)))
+    send("msg_id_negative", h=header(msg_id=-1))
+    send("msg_max_size_483", h=header(size=483))
+    send("msg_max_size_484", h=header(size=484))
+    send("model_zero", h=header(model=0))
+    send("model_negative", h=header(model=-1))
+    send("octets_after_usm", u=usm(after=s.null()))
+    send("usm_seventh_element", u=usm(extra=s.null()))
+    send("boots_negative", u=usm(boots=-1))
+    send("time_negative", u=usm(t=-1))
+    send("boots_2_32", u=usm(boots=2**32))
+    send("user_32", u=usm(user=b"u" * 32))
+    send("user_33", u=usm(user=b"u" * 33))
+    send("engine_id_33_context_33", u=usm(engine_id=b"\x80" * 33), d=scoped(cei=b"\x80" * 33))
+    send("engine_id_33", u=usm(engine_id=b"\x80" * 33))
+    send("engine_id_65", u=usm(engine_id=b"\x80" * 65))
+    send("auth_params_48", u=usm(auth=b"\x01" * 48))
+    send("auth_params_64", u=usm(auth=b"\x01" * 64))
+    send("priv_params_17", u=usm(priv=b"\x01" * 17))
+    send("priv_params_wrong_type", u=usm(priv_tag=s.INTEGER, priv=b"\x01"))
+    send("context_engine_id_33", d=scoped(cei=b"\x80" * 33))
+    send("context_engine_id_opaque", d=scoped(cei_tag=0x44))
+    send("context_engine_id_integer", d=scoped(cei_tag=s.INTEGER))
+    send("context_name_ipaddress", d=scoped(name_tag=0x40))
+    send("context_name_257", d=scoped(name=b"c" * 257))
+    send("scoped_extra_field", d=scoped(extra=s.null()))
+    send("scoped_as_octet_string", d=s.octets(scoped()))
+    send("unknown_user_unreadable_scoped", u=usm(user=b"nobody"), d=s.seq(b"\x01\x02\x03"))
+    send("unknown_user_no_scoped", u=usm(user=b"nobody"), d=b"")
+    send("unknown_engine_scoped_integer", u=usm(engine_id=b"\x80\x00\x00\x01"), d=s.integer(5))
+    send("known_user_unreadable_scoped", d=s.seq(b"\x01\x02\x03"))
+    send("priv_flag_plain_scoped", u=usm(user=b"shauser", auth=b"\x01" * 12, priv=b"\x01" * 8),
+         h=header(flags=b"\x07"))
+    send("short_salt_unknown_engine", u=usm(engine_id=b"\x80\x00\x00\x01", user=b"shauser",
+                                             priv=b"\x01" * 7),
+         d=s.octets(b"\x01" * 40), h=header(flags=b"\x07"))
+    send("short_salt_not_reportable", u=usm(user=b"shauser", priv=b"\x01" * 7),
+         d=s.octets(b"\x01" * 40), h=header(flags=b"\x03"))
+
+    # Correctly authenticated messages with something too many.
+    def authed(name, user, flags, extra=b"", after=b""):
+        u = s.USERS[user]
+        ak, pk = u.keys(eid)
+        salt = os.urandom(8) if flags & 2 else b""
+        now = v.time()
+        plain = scoped()
+        data = s.octets(s.aes_cfb(pk, v.boots, now, salt, plain, True)) if flags & 2 else plain
+        blank = bytes(s.MAC_LEN[u.auth])
+        params = usm(user=user.encode(), t=now, auth=blank, priv=salt, extra=extra, after=after)
+        msg = s.seq(s.integer(3), header(flags=bytes([flags])), params, data)
+        at = msg.index(s.octets(blank)) + 2
+        mac = hmac.new(ak, msg, s.HASH[u.auth]).digest()[: len(blank)]
+        c.send(g, name, msg[:at] + mac + msg[at + len(blank):], wait=0.6, user=user)
+
+    authed("auth_good", "shauser", 5)
+    authed("auth_usm_seventh_element", "shauser", 5, extra=s.null())
+    authed("auth_octets_after_usm", "shauser", 5, after=s.null())
+    authed("priv_good", "shauser", 7)
+    authed("priv_usm_seventh_element", "shauser", 7, extra=s.null())
+
+
+def value_types(c):
+    """A get whose (ignored) value is of each type and length the decoder has to judge."""
+    g = "value_types"
+
+    def q(name, value):
+        pdu = s.pdu(s.GET, rid(), [s.varbind(OID_NAME, value)])
+        c.send(g, name, s.community(1, RO, pdu), wait=0.6)
+
+    for n in (0, 1, 8, 9):
+        q(f"integer_{n}", s.tlv(s.INTEGER, b"\x01" * n))
+    for tag, label in ((0x41, "counter32"), (0x42, "gauge32"), (0x43, "timeticks"), (0x46, "counter64"),
+                       (0x47, "uinteger32")):
+        for n in (0, 5, 8):
+            q(f"{label}_{n}", s.tlv(tag, b"\x01" * n))
+        q(f"{label}_9_leading_zero", s.tlv(tag, b"\x00" + b"\x01" * 8))
+        q(f"{label}_9", s.tlv(tag, b"\x01" * 9))
+        q(f"{label}_10", s.tlv(tag, b"\x00" * 2 + b"\x01" * 8))
+    q("bit_string_empty", s.tlv(0x03, b""))
+    q("bit_string", s.tlv(0x03, b"\x00\x80"))
+    q("opaque", s.tlv(0x44, b"\x01\x02"))
+    q("nsap", s.tlv(0x45, b"\x01\x02"))
+    for n in (0, 3, 4, 5):
+        q(f"ip_address_{n}", s.tlv(0x40, b"\x01" * n))
+    for tag in (0x05, 0x80, 0x81, 0x82):
+        q(f"tag_{tag:02x}_with_content", s.tlv(tag, b"\x01"))
+    q("oid_empty", s.tlv(s.OID, b""))
+    q("float_4", s.tlv(0x78, b"\x3f\x80\x00\x00"))
+    q("float_3", s.tlv(0x78, b"\x3f\x80\x00"))
+    q("double_8", s.tlv(0x79, b"\x3f\xf0" + bytes(6)))
+    for tag in (0x01, 0x07, 0x09, 0x0A, 0x13, 0x16, 0x20, 0x24, 0x48, 0x49, 0x4F, 0x60, 0x83, 0xA0):
+        q(f"tag_{tag:02x}", s.tlv(tag, b"\x01\x02\x03\x04"))
+
+
+COUNTERS = ([f"1.3.6.1.2.1.11.{i}.0" for i in (1, 2, 3, 4, 5, 6, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+                                               22, 24, 28, 29, 31, 32)]
+            + ["1.3.6.1.6.3.11.2.1.1.0", "1.3.6.1.6.3.11.2.1.2.0", "1.3.6.1.6.3.11.2.1.3.0",
+               "1.3.6.1.6.3.12.1.4.0", "1.3.6.1.6.3.12.1.5.0"]
+            + [f"{USMSTATS}.{i}.0" for i in range(1, 7)])
+
+
+def counters(c):
+    """The statistics counters before and after one message of each kind."""
+    v = V3(c)
+    g = "counters"
+    name = s.pdu(s.GET, 88, [s.varbind(OID_NAME)])
+
+    def read(label):
+        c.send(g, label, s.get(1, RO, rid(), COUNTERS), wait=2)
+
+    def act(label, message, **extra):
+        c.send(g, f"do_{label}", message, wait=0.6, **extra)
+        read(f"after_{label}")
+
+    def v3(label, user, flags, pdu_bytes, **kw):
+        act(label, v.build(user, flags, pdu_bytes, **kw), user=user)
+
+    def pdu(tag, vbs, a=0, b=0):
+        return s.tlv(tag, s.integer(rid()) + s.integer(a) + s.integer(b) + s.seq(*vbs))
+
+    def community(label, p, comm=RO, version=1):
+        act(label, s.community(version, comm, p))
+
+    read("start")
+    community("get", get_pdu([OID_NAME, OID_CONTACT, OID_LOCATION]))
+    community("getnext", get_pdu(["1.3.6.1.2.1.1"], tag=s.GETNEXT))
+    community("bulk", bulk_pdu(["1.3.6.1.2.1.1"], 0, 10))
+    community("bulk_past_end", bulk_pdu(["1.3.6.1.6.3.16.1.5.2.1.6"], 0, 100))
+    community("get_missing", get_pdu(["1.3.6.1.4.1.99999.1.0"]))
+    community("v1_get_missing", get_pdu(["1.3.6.1.4.1.99999.1.0"]), version=0)
+    community("v1_getnext_end", get_pdu(["2.0"], tag=s.GETNEXT), version=0)
+    community("set_ok", set_pdu([(OID_NAME, s.octets("nwt-mon01"))]), comm=RW)
+    community("set_two", set_pdu([(OID_NAME, s.octets("nwt-mon01"))] * 2), comm=RW)
+    community("set_read_only", set_pdu([(OID_NAME, s.octets("x"))]))
+    community("set_public", set_pdu([(OID_NAME, s.octets("x"))]), comm=PUBLIC)
+    community("set_wrong_type", set_pdu([(OID_NAME, s.integer(1))]), comm=RW)
+    community("set_not_writable", set_pdu([(OID_SYSDESCR, s.octets("x"))]), comm=RW)
+    community("set_gen_err", set_pdu([("1.3.6.1.2.1.2.2.1.7.1", s.integer(1))]), comm=RW)
+    community("v1_set_wrong_type", set_pdu([(OID_NAME, s.integer(1))]), comm=RW, version=0)
+    community("v1_set_not_writable", set_pdu([(OID_SYSDESCR, s.octets("x"))]), comm=RW, version=0)
+    community("too_big", get_pdu([OID_SYSDESCR] * 800))
+    community("bad_community", name, comm="wrong")
+    community("bad_version", name, version=7)
+    act("garbage", b"\x30\x03\x02\x01")
+    act("unknown_pdu", s.community(1, RO, s.tlv(0xA9, s.integer(1) + s.integer(0) + s.integer(0) + s.seq())))
+    trap = pdu(s.TRAPV2, [s.varbind(OID_UPTIME, s.unsigned(s.TIMETICKS, 1))])
+    community("trap", trap, comm="public")
+    community("trap_wrong_community", trap, comm="wrong")
+    community("inform", pdu(s.INFORM, [s.varbind(OID_UPTIME, s.unsigned(s.TIMETICKS, 1))]), comm="wrong")
+    community("response_pdu", pdu(s.RESPONSE, []))
+    community("report_pdu", pdu(s.REPORT, []))
+    community("response_wrong_community", pdu(s.RESPONSE, []), comm="wrong")
+    community("bulk_in_v1", bulk_pdu(["1.3.6.1.2.1.1"], 0, 10), version=0)
+
+    v3("v3_get", "shauser", 5, name)
+    v3("v3_bulk", "shauser", 5, bulk_pdu(["1.3.6.1.2.1.1"], 0, 5))
+    v3("v3_discovery", "", 4, s.pdu(s.GET, 1, []), engine_id=b"")
+    v3("v3_unknown_user", "nobody", 4, name)
+    v3("v3_unknown_user_silent", "nobody", 0, name)
+    v3("v3_wrong_digest", "shauser", 5, name, auth_override=b"\x01" * 12)
+    v3("v3_unsupported_level", "noauthuser", 5, name, auth=("sha", bytes(20)))
+    v3("v3_not_in_time", "shauser", 5, name, boots=v.boots + 7)
+    v3("v3_decryption_error", "shauser", 7, name, priv_override=b"\x01" * 4)
+    v3("v3_unknown_context", "shauser", 5, name, context_name=b"nope")
+    v3("v3_unknown_context_engine", "shauser", 5, name, context_engine_id=b"\x80\x00\x00\x01\x02")
+    v3("v3_access_denied", "rwuser", 5, name)
+    v3("v3_msg_id_negative", "noauthuser", 4, name, msg_id=-5)
+    v3("v3_msg_max_size_483", "noauthuser", 4, name, max_size=483)
+    v3("v3_unknown_model", "noauthuser", 4, name, model=9)
+    v3("v3_priv_without_auth", "noauthuser", 6, name)
+    v3("v3_set", "rwuser", 7, set_pdu([(OID_NAME, s.octets("nwt-mon01"))]))
+    v3("v3_set_refused", "shauser", 5, set_pdu([(OID_NAME, s.octets("x"))]))
+    v3("v3_trap", "shauser", 1, s.pdu(s.TRAPV2, rid(), [s.varbind(OID_UPTIME, s.unsigned(s.TIMETICKS, 1))]))
+    v3("v3_response_pdu", "shauser", 5, s.pdu(s.RESPONSE, rid(), []))
+
+
 def discover(c, walk_pairs):
     """Which names are registered objects: GET of the children of every prefix of the walked
     instances and of every registration the module table lists, to tell noSuchInstance
@@ -779,6 +985,7 @@ def tcp_session(target, name, steps, idle_probe=None):
     """A scripted TCP conversation: ("send", bytes), ("recv", seconds), ("sleep", s),
     ("half_close",). Records what arrives and how the server ends."""
     events = []
+    started = time.time()
     sock = socket.create_connection((target, PORT), timeout=3)
     t0 = time.monotonic()
 
@@ -830,7 +1037,8 @@ def tcp_session(target, name, steps, idle_probe=None):
             events.append({"at": stamp(), "close": f"send failed: {type(e).__name__}"})
             alive = False
     sock.close()
-    note({"group": "tcp", "name": name, "transport": "tcp", "t": round(time.time(), 3), "events": events})
+    # The time the conversation began: what the replay's clock starts from.
+    note({"group": "tcp", "name": name, "transport": "tcp", "t": round(started, 3), "events": events})
     summary = []
     for e in events:
         if "recv" in e:
@@ -849,7 +1057,7 @@ def tcp_probes(target):
     tcp_session(target, "two_writes", [("send", a), ("recv", 1), ("send", b), ("recv", 1)])
     tcp_session(target, "split_header", [("send", a[:1]), ("sleep", 0.3), ("send", a[1:2]), ("sleep", 0.3), ("send", a[2:]), ("recv", 1)])
     tcp_session(target, "split_body", [("send", a[:10]), ("sleep", 1.0), ("send", a[10:]), ("recv", 1)])
-    tcp_session(target, "three_versions", [("send", v1 + a), ("recv", 1)])
+    tcp_session(target, "v1_then_v2c", [("send", v1 + a), ("recv", 1)])
     tcp_session(target, "wrong_community_then_good", [("send", s.get(1, "wrong", 1, [OID_NAME]) + a), ("recv", 1.5)])
     tcp_session(target, "malformed_then_good", [("send", s.seq(s.integer(1), s.integer(5)) + a), ("recv", 1.5)])
     tcp_session(target, "garbage_text", [("send", b"GET / HTTP/1.1\r\n\r\n"), ("recv", 3)])
@@ -868,6 +1076,33 @@ def tcp_probes(target):
     tcp_session(target, "stray_octet_then_wait", [("send", s.get(1, RO, 6004, [OID_NAME]) + b"\x00"), ("recv", 4)])
     tcp_session(target, "indefinite_wait", [("send", b"\x30\x80\x02\x01\x01"), ("recv", 6)])
     tcp_session(target, "bulk_101_repeaters", [("send", s.bulk(RO, 6003, ["1.3.6.1.2.1.25.6"] * 101, 0, 1)), ("recv", 3)])
+
+
+def tcp_v3(c, target):
+    """SNMPv3 over TCP, and lengths in more octets than four."""
+    v = V3(c)
+    a = s.get(1, RO, 5101, [OID_NAME])
+    b = s.get(1, RO, 5102, [OID_SERVICES])
+    get = s.pdu(s.GET, 5103, [s.varbind(OID_NAME)])
+    discovery = s.v3_message(5104, 4, b"", 0, 0, b"", s.pdu(s.GET, 5105, []))
+    tcp_session(target, "v3_discovery", [("send", discovery), ("recv", 1)])
+    tcp_session(target, "v3_report", [("send", v.build("nobody", 4, get, msg_id=5106)), ("recv", 1)])
+    tcp_session(target, "v3_auth_priv", [("send", v.build("shauser", 7, get, msg_id=5107)), ("recv", 1)])
+    tcp_session(target, "v3_bulk", [("send", v.build("shauser", 5, bulk_pdu(["1.3.6.1.2.1.1"], 0, 8),
+                                                     msg_id=5108)), ("recv", 1)])
+    tcp_session(target, "three_versions", [("send", s.get(0, "public", 5109, [OID_NAME]) + a
+                                            + v.build("noauthuser", 4, get, msg_id=5110)), ("recv", 1)])
+    hello = b"hello"
+    for n in (5, 8):
+        frame = bytes([0x30, 0x80 | n]) + len(hello).to_bytes(n, "big") + hello
+        tcp_session(target, f"length_{n}_octets", [("send", frame + a), ("recv", 1.5), ("send", b),
+                                                   ("recv", 1)])
+        whole = bytes([0x30, 0x80 | n]) + (len(a) - 2).to_bytes(n, "big") + a[2:]
+        tcp_session(target, f"get_with_length_{n}_octets", [("send", whole), ("recv", 1.5)])
+    for n in (9, 16, 127):
+        frame = bytes([0x30, 0x80 | n]) + bytes(n) + hello
+        tcp_session(target, f"length_{n}_octets", [("send", frame + a), ("recv", 2), ("send", b),
+                                                   ("recv", 1)])
 
 
 def hang(c):
@@ -898,8 +1133,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default="10.231.23.10")
     ap.add_argument("--out", default="/out")
-    ap.add_argument("--phase", choices=["a", "b"], default="a")
+    ap.add_argument("--phase", choices=["a", "b", "r", "s"], default="a")
     args = ap.parse_args()
+    if args.phase == "s":
+        survey.set_survey(args.target, args.out)
+        return
     c = Client(args.target)
     walks = {}
     if args.phase == "a":
@@ -920,7 +1158,15 @@ def main():
         relay_tools(c, args.target, args.out)
         tcp_probes(args.target)
         malformed(c)
+        value_types(c)
+        v3_malformed(c)
+        tcp_v3(c, args.target)
+        counters(c)
         walks["monitor_late"] = walk(c, "walk_late", RO, 1, "", 20, s.GETBULK)
+    elif args.phase == "r":
+        engine_id = V3(c).engine_id
+        survey.fresh_rows(c, set_pdu, rid)
+        survey.row_admin(c, engine_id, set_pdu, rid)
     else:
         restart_time(c, "restarted")
         walks["monitor"] = walk(c, "walk_b", RO, 1, "", 20, s.GETBULK)

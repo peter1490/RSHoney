@@ -27,22 +27,42 @@ AGENT_BIN="${AGENT_BIN:-$(cd "$ROOT/crates/rsh-proto-snmp" && cargo metadata --f
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" "$HERE/../client"
 
 project="$(lab_project "$REF")"
-cleanup() {
-  docker logs rsh-proto-snmp-decoy >"$OUT/decoy.log" 2>&1 || true
+decoy_down() {
+  docker logs rsh-proto-snmp-decoy >>"$OUT/decoy.log" 2>&1 || true
   docker rm -f rsh-proto-snmp-decoy >/dev/null 2>&1 || true
+}
+cleanup() {
+  decoy_down
   "$LAB_DIR/down.sh" "$REF" >/dev/null 2>&1 || true
 }
-"$LAB_DIR/down.sh" "$REF" >/dev/null 2>&1 || true
-"$LAB_DIR/up.sh" "$REF" --no-build >&2
+
+# The platform's cap on what one address may leave in the overlay is raised for the set
+# survey, which comes from one address; it is not something the reference has.
+mkdir -p "$OUT/decoy-persona"
+sed 's/max_entries_per_source: 64,/max_entries_per_source: 100000,/' "$FIXTURE/persona.yaml" >"$OUT/decoy-persona/persona.yaml"
+grep -q 'max_entries_per_source: 100000' "$OUT/decoy-persona/persona.yaml"
+cp "$FIXTURE/tree.yaml" "$OUT/decoy-persona/"
+: >"$OUT/decoy.log"
 trap cleanup EXIT
 
-docker run -d --name rsh-proto-snmp-decoy --network "${project}_lab" --ip 10.231.23.30 -m 256m \
-  -v "$AGENT_BIN:/udp_agent:ro" -v "$FIXTURE:/persona:ro" "$BASE" \
-  /udp_agent /persona/persona.yaml /persona/tree.yaml 10.231.23.30:161 >/dev/null
-sleep 2
-docker ps -q -f name=rsh-proto-snmp-decoy -f status=running | grep -q . ||
-  { docker logs rsh-proto-snmp-decoy >&2; exit 1; }
+# The reference and the decoy, both new: sets of an earlier phase would be left in them.
+start() {
+  cleanup
+  "$LAB_DIR/up.sh" "$REF" --no-build >&2
+  docker run -d --name rsh-proto-snmp-decoy --network "${project}_lab" --ip 10.231.23.30 -m 256m \
+    -v "$AGENT_BIN:/udp_agent:ro" -v "$OUT/decoy-persona:/persona:ro" "$BASE" \
+    /udp_agent /persona/persona.yaml /persona/tree.yaml 10.231.23.30:161 >/dev/null
+  sleep 2
+  docker ps -q -f name=rsh-proto-snmp-decoy -f status=running | grep -q . ||
+    { docker logs rsh-proto-snmp-decoy >&2; exit 1; }
+}
 
-docker run --rm --name rsh-proto-snmp-compare --network "${project}_lab" --ip 10.231.23.20 \
-  -v "$HERE:/capture:ro" -v "$OUT:/out" -v "$FIXTURE/tree.yaml:/tree.yaml:ro" -e MIBS= "$IMAGE" \
-  python3 -I -B /capture/compare.py --reference 10.231.23.10 --decoy 10.231.23.30 --out /out
+status=0
+for phase in cases survey; do
+  start
+  docker run --rm --name rsh-proto-snmp-compare --network "${project}_lab" --ip 10.231.23.20 \
+    -v "$HERE:/capture:ro" -v "$OUT:/out" -v "$FIXTURE/tree.yaml:/tree.yaml:ro" -e MIBS= "$IMAGE" \
+    python3 -I -B /capture/compare.py --phase "$phase" \
+    --reference 10.231.23.10 --decoy 10.231.23.30 --out /out || status=1
+done
+exit "$status"

@@ -60,12 +60,22 @@ fn row_persona() -> SnmpPersona {
                 value_type: ValueType::OctetString,
                 required: true,
                 default: None,
+                checks: Vec::new(),
+                missing_row: None,
+                read_only: false,
+                from_index: None,
+                error: None,
             },
             RowColumnDesc {
                 column: LIMIT,
                 value_type: ValueType::Integer,
                 required: false,
                 default: None,
+                checks: Vec::new(),
+                missing_row: None,
+                read_only: false,
+                from_index: None,
+                error: None,
             },
         ],
         max_index_arcs: 2,
@@ -73,6 +83,9 @@ fn row_persona() -> SnmpPersona {
         wrong_value: err(3, WRONG_VALUE),
         no_creation: err(2, NO_CREATION),
         unknown_column: None,
+        incomplete_create_and_go: false,
+        repeated_status: false,
+        clone: None,
     }];
     p
 }

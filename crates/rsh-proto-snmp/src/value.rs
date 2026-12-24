@@ -208,7 +208,11 @@ impl Value {
             tag::OID => Value::ObjectId(ber::decode_oid(c, off, ctx)?),
             tag::IP_ADDRESS => {
                 if c.len() != 4 {
-                    ctx.note(AnomalyKind::IpAddressLength, off, ber::Tolerance::Accept)?;
+                    ctx.note(
+                        AnomalyKind::IpAddressLength,
+                        off,
+                        ctx.opts.ip_address_length.unwrap_or(ber::Tolerance::Accept),
+                    )?;
                 }
                 Value::IpAddress(bytes())
             }
@@ -217,19 +221,32 @@ impl Value {
             tag::TIMETICKS => Value::TimeTicks(ber::decode_unsigned(c, off, 32, ctx)? as u32),
             tag::OPAQUE => Value::Opaque(bytes()),
             tag::COUNTER64 => Value::Counter64(ber::decode_unsigned(c, off, 64, ctx)?),
-            t if t & 0x20 != 0 => {
-                // Constructed encodings are never valid for an SNMP value.
-                return Err(BerError::UnexpectedTag {
-                    offset: tlv.start,
-                    found: t,
-                });
-            }
             t => {
-                ctx.note(
-                    AnomalyKind::UnexpectedValueType,
-                    tlv.start,
-                    ctx.opts.unknown_value_type,
-                )?;
+                let rules = ctx.opts.other_value_types.as_deref();
+                let listed = rules.is_some_and(|rules| {
+                    rules.iter().any(|r| {
+                        r.tag == t
+                            && c.len() >= r.min_octets
+                            && r.max_octets.is_none_or(|max| c.len() <= max)
+                            && !(r.unsigned
+                                && r.max_octets == Some(c.len())
+                                && c.first().is_some_and(|&b| b != 0))
+                    })
+                });
+                // Constructed encodings are never valid for an SNMP value unless the persona
+                // names them.
+                if t & 0x20 != 0 && !listed {
+                    return Err(BerError::UnexpectedTag {
+                        offset: tlv.start,
+                        found: t,
+                    });
+                }
+                let tolerance = match rules {
+                    Some(_) if listed => ber::Tolerance::Accept,
+                    Some(_) => ber::Tolerance::Reject,
+                    None => ctx.opts.unknown_value_type,
+                };
+                ctx.note(AnomalyKind::UnexpectedValueType, tlv.start, tolerance)?;
                 Value::Other {
                     tag: t,
                     content: bytes(),

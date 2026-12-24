@@ -68,7 +68,32 @@ decoding:
   inner_trailing_bytes: accept
   varbind_trailing_bytes: reject
   unknown_value_type: reject
+  # Values of types RFC 3416 does not have, and the lengths they took (the value type probes):
+  # BIT STRING, NsapAddress, UInteger32, opaque float and double.
+  other_value_types:
+    - { tag: 3, min_octets: 1 }
+    - { tag: 69 }
+    - { tag: 71, min_octets: 1, max_octets: 9, unsigned: true }
+    - { tag: 120, min_octets: 4, max_octets: 4 }
+    - { tag: 121, min_octets: 8, max_octets: 8 }
+  ip_address_length: reject
+  max_unsigned_octets: 9
+  zero_length_counter64: accept
   max_oid_arcs: 128
+  # As the SNMPv3 malformation probes showed (net-snmp's snmpv3_parse and usmusm bounds).
+  v3:
+    exact_msg_flags: true
+    closed_header: true
+    max_engine_id: 64
+    max_user_name: 32
+    max_auth_params: 48
+    max_priv_params: 16
+    max_context_engine_id: 32
+    max_context_name: 256
+    unsigned31_boots_and_time: true
+    context_string_tags: [64, 68, 69]
+    bad_priv_params_are_decryption_errors: true
+    scoped_after_security: true
 limits:
   max_message_size: 65507
   max_request_size: 65535
@@ -97,51 +122,20 @@ errors:
   v1_error_index: last
 writes:
   mode: overlay
-  writable:
-    - "1.3.6.1.2.1.1.5"           # sysName (contact and location are set in snmpd.conf)
-    - "1.3.6.1.2.1.11.30"         # snmpEnableAuthenTraps
-    - "1.3.6.1.2.1.2.2.1.7"       # ifAdminStatus
-    - "1.3.6.1.6.3.16.1.5.2.1"    # vacmViewTreeFamilyEntry
   denied: { v1: 2, v2: 6 }
   refused: { v1: 2, v2: 17 }
   no_such: { v1: 2, v2: 11 }
-  no_such_in: ["1.3.6.1.2.1.1.5", "1.3.6.1.2.1.2.2.1", "1.3.6.1.6.3.16.1.5.2.1"]
   no_such_elsewhere: { v1: 2, v2: 17 }
   wrong_type: { v1: 3, v2: 7 }
   wrong_length: { v1: 3, v2: 8 }
   wrong_value: { v1: 3, v2: 10 }
   overlay_full: { v1: 5, v2: 13 }
-  constraints:
-    - { oid: "1.3.6.1.2.1.1.5", printable: true }
-    - { oid: "1.3.6.1.2.1.11.30", integer: [1, 2] }
-    - { oid: "1.3.6.1.2.1.2.2.1.7", integer: [1, 3] }
-    - { oid: "1.3.6.1.6.3.16.1.5.2.1.4", integer: [1, 2] }
-  fail:
-    # snmpd runs unprivileged: it cannot change an interface.
-    - { oid: "1.3.6.1.2.1.2.2.1.7", error: { v1: 5, v2: 5 } }
-    # nsExtendConfigTable without `extend` in snmpd.conf: every settable column, genErr.
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.2", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.3", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.4", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.5", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.6", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.7", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.20", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.21", error: { v1: 5, v2: 5 }, missing: true }
   empty_set_succeeds: true
   count_bad_community_use: false
-  rows:
-    - entry: "1.3.6.1.6.3.16.1.5.2.1"
-      status_column: 6
-      columns:
-        - { column: 3, type: octet-string, default: "0400" }
-        - { column: 4, type: integer, default: "020101" }
-        - { column: 5, type: integer, default: "020103" }
-      max_index_arcs: 32
-      inconsistent_value: { v1: 3, v2: 12 }
-      wrong_value: { v1: 3, v2: 10 }
-      no_creation: { v1: 2, v2: 18 }
-      unknown_column: { v1: 2, v2: 17 }
+  # Everything below is derived from the set survey and the row table conversations
+  # (capture/derive.py), except the nsExtend rules and the view tree family rows, which the
+  # set and row probes of the conversation showed.
+@WRITES@
 timing:
   # Deciles of the response times seen from a client on the lab network.
   response: { empirical: { samples_us: [@DELAYS@] } }
@@ -155,6 +149,7 @@ v3:
   engine_boots: 1
   engine_time_clock: agent
   max_message_size: 65507
+  stream_max_message_size: 2147483647
   time_window_secs: 150
   # net-snmp 5.9.4 as built by Debian; only HMAC-SHA, HMAC-SHA-256, AES-128 and AES-256
   # were exercised.
@@ -204,7 +199,21 @@ v3:
     unknown_context_engine: silence
     request_id_when_unknown: zero
     ignore_reportable_flag: true
+    priv_params_length_first: true
   access_denied: { respond: { error_status: 16, keep_error_index: true } }
+# How snmpd's statistics advanced around one message of each kind (the counter probes).
+counting:
+  request_vars_when_answered: true
+  set_vars_never: true
+  set_requests_need_write_access: true
+  bulk_is_not_get_next: true
+  error_status_counters: true
+  unexpected_pdus_are_unknown_handlers: true
+  reports_not_counted_out: true
+  unknown_pdu_parse_errors: 2
+  header_range_is_parse_error: true
+  access_denied_not_get_response: true
+  unsendable_responses_count_as_sent: true
 stats_initial: {}
 safety:
   # This platform's limits, not the reference's (which has none).
@@ -216,7 +225,7 @@ safety:
   max_sources: 4096
   source_idle_secs: 300
   max_pending: 1024
-  overlay: { max_sources: 1024, max_entries_per_source: 64, max_value_len: 255, ttl_secs: 3600 }
+  overlay: { max_sources: 1024, max_entries_per_source: 64, max_value_len: 1024, ttl_secs: 3600 }
   max_walk_samples: 32
   max_scan_per_request: 100000
   max_event_oids: 16
@@ -227,3 +236,5 @@ safety:
     max_delay_ms: 1000
     max_request_size: 1048576
     wait_on_unfinished_header: true
+    # Up to eight length octets are a length; more are waited on for ever.
+    max_length_octets: 8

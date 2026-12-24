@@ -728,12 +728,20 @@ async fn container_net_snmp_creates_rows_and_walks_over_tcp() {
                 value_type: ValueType::OctetString,
                 required: true,
                 default: None,
+                checks: Vec::new(),
+                missing_row: None,
+                read_only: false,
+                from_index: None,
+                error: None,
             }],
             max_index_arcs: 1,
             inconsistent_value: VersionedError { v1: 3, v2: 12 },
             wrong_value: VersionedError { v1: 3, v2: 10 },
             no_creation: VersionedError { v1: 2, v2: 11 },
             unknown_column: None,
+            incomplete_create_and_go: false,
+            repeated_status: false,
+            clone: None,
         }];
     })
     .await;

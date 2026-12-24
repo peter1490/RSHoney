@@ -6,8 +6,11 @@
 Runs in the client image on the reference's lab network (capture/compare.sh). Each case is a
 command line with `{t}` for the target; its output is normalised (the target's address,
 times, uptimes) and must then be equal, except for walks, which are compared instance by
-instance: the same identifiers and types, and values equal outside what changes from one
-start of net-snmp to the next. Exit status 1 when a case differs.
+instance: the same identifiers and types, values equal outside what changes from one
+start of net-snmp to the next, and the numbers that do change of the same order of
+magnitude. Last, the set survey (survey.py) runs against both, and its answers are compared
+probe by probe. A case listed in KNOWN is expected to differ, for the reason given there.
+Exit status 1 when a case differs that is not listed, or a listed one no longer does.
 """
 
 import argparse
@@ -16,6 +19,9 @@ import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import survey  # noqa: E402
 
 # Subtrees whose instances are the containers' own: connections, neighbours, sockets,
 # processes. Only their presence differs; they are left out of the walk comparison.
@@ -31,6 +37,15 @@ EPHEMERAL = [
 HOST_STATE = {
     "1.3.6.1.2.1.1.1": "kernel release (replaced in the fixture)",
     "1.3.6.1.2.1.2.2.1.6": "MAC address of the container",
+    # The loopback interface counts what the health check and the container itself send.
+    "1.3.6.1.2.1.2.2.1.10.1": "loopback octets in",
+    "1.3.6.1.2.1.2.2.1.11.1": "loopback packets in",
+    "1.3.6.1.2.1.2.2.1.16.1": "loopback octets out",
+    "1.3.6.1.2.1.2.2.1.17.1": "loopback packets out",
+    "1.3.6.1.2.1.31.1.1.1.6.1": "loopback octets in, 64-bit",
+    "1.3.6.1.2.1.31.1.1.1.7.1": "loopback packets in, 64-bit",
+    "1.3.6.1.2.1.31.1.1.1.10.1": "loopback octets out, 64-bit",
+    "1.3.6.1.2.1.31.1.1.1.11.1": "loopback packets out, 64-bit",
     "1.3.6.1.2.1.4.33": "ipAddressSpinLock, random at each start",
     "1.3.6.1.2.1.5": "ICMP counters of the container",
     "1.3.6.1.2.1.25.1.4": "kernel command line (replaced in the fixture)",
@@ -57,6 +72,12 @@ V2 = ["-v2c", "-c", "monitor"]
 BASE = ["-On", "-t", "2", "-r", "0"]
 
 SYSDESCR, NAME, UPTIME = "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0", "1.3.6.1.2.1.1.3.0"
+
+# Cases that are expected to differ, with why.
+KNOWN = {
+    "snmpget_as_created_user": "a user made through usmUserTable cannot authenticate on the "
+                               "decoy: the row is kept, no key is derived from it",
+}
 
 
 def cases():
@@ -95,6 +116,24 @@ def cases():
     add("snmpset_row_create", ["snmpset", *BASE, "-v2c", "-c", "private", "{t}", row, "i", "4"])
     add("snmpset_row_create_again", ["snmpset", *BASE, "-v2c", "-c", "private", "{t}", row, "i", "4"])
     add("snmpset_row_destroy", ["snmpset", *BASE, "-v2c", "-c", "private", "{t}", row, "i", "6"])
+    # A user and a view access made and removed as an intruder would.
+    usm = ["snmpusm", *BASE, *RW, "{t}"]
+    vacm = ["snmpvacm", *BASE, "-v2c", "-c", "private", "{t}"]
+    add("snmpusm_create", [*usm, "create", "backdoor", "shauser"])
+    add("snmpget_as_created_user", ["snmpget", *BASE, "-v3", "-u", "backdoor", "-l", "authPriv",
+                                    "-a", "SHA", "-A", "Northwind-auth-2026", "-x", "AES",
+                                    "-X", "Northwind-priv-2026", "{t}", NAME])
+    add("snmpusm_create_again", [*usm, "create", "backdoor", "shauser"])
+    add("snmpusm_delete", [*usm, "delete", "backdoor"])
+    add("snmpusm_delete_missing", [*usm, "delete", "backdoor"])
+    add("snmpvacm_createSec2Group", [*vacm, "createSec2Group", "2", "intruder", "intruders"])
+    add("snmpvacm_createSec2Group_again", [*vacm, "createSec2Group", "2", "intruder", "intruders"])
+    add("snmpvacm_createView", [*vacm, "createView", "everything", ".1", "80"])
+    add("snmpvacm_createAccess", [*vacm, "createAccess", "intruders", "2", "1", "1", "everything",
+                                  "everything", "none"])
+    add("snmpvacm_deleteAccess", [*vacm, "deleteAccess", "intruders", "2", "1"])
+    add("snmpvacm_deleteView", [*vacm, "deleteView", "everything", ".1"])
+    add("snmpvacm_deleteSec2Group", [*vacm, "deleteSec2Group", "2", "intruder"])
     add("snmpwalk_tcp_system_objects", ["snmpwalk", *BASE, *V2, "tcp:{t}:161", "1.3.6.1.2.1.1.9.1.3"])
     add("snmpget_tcp_v3", ["snmpget", *BASE, *SHA, "tcp:{t}:161", SYSDESCR])
     for script in ("snmp-info", "snmp-sysdescr", "snmp-interfaces", "snmp-processes", "snmp-netstat",
@@ -174,6 +213,61 @@ def under(oid, prefixes):
     return any(oid == p or oid.startswith(p + ".") for p in prefixes)
 
 
+# The decoy does not check the shape of a row index: for an index that cannot be, the
+# reference answers inconsistentName or noCreation and the decoy wrongValue.
+BAD_INDEX = {(oid + ".250", "own") for oid in (
+    "1.3.6.1.6.3.15.1.2.2.1.8", "1.3.6.1.6.3.15.1.2.2.1.13", "1.3.6.1.6.3.16.1.2.1.5",
+    "1.3.6.1.6.3.16.1.4.1.9", "1.3.6.1.6.3.16.1.5.2.1.6")}
+
+
+def far_apart(a, b):
+    """Two readings of a changing number that are not of the same order of magnitude."""
+    numbers = [re.fullmatch(r"(\d+)(?: \S+)?", v) for v in (a[1], b[1])]
+    if a[0] not in ("Counter32", "Counter64", "Gauge32", "INTEGER") or not all(numbers):
+        return False
+    low, high = sorted(int(m.group(1)) for m in numbers)
+    return high > 100 * low + 10_000_000
+
+
+def set_answers(target, out):
+    """The set survey of one target: (instance, probe) -> error-status."""
+    os.makedirs(out, exist_ok=True)
+    survey.set_survey(target, out)
+    with open(os.path.join(out, "survey.json")) as f:
+        data = json.load(f)
+    survey.drop_repeats(data)
+    answers = {}
+    spins = set(data["spin"])
+    for part in ("instances", "missing"):
+        for oid, inst in data[part].items():
+            obj = survey.object_of(oid)
+            if oid in spins or any(oid.startswith(s.rsplit(".", 1)[0] + ".") for s in spins):
+                continue
+            for probe, status in inst["r"].items():
+                status = status[0] if isinstance(status, list) else status
+                # net-snmp's answers for these depend on the sets before (survey.STATEFUL).
+                if not survey.settled(obj, probe, status):
+                    continue
+                answers[(oid, probe)] = status
+    return answers, data["spin"]
+
+
+def compare_surveys(reference, decoy, out):
+    a, spin_a = set_answers(reference, os.path.join(out, "survey-reference"))
+    b, spin_b = set_answers(decoy, os.path.join(out, "survey-decoy"))
+    common = set(a) & set(b)
+    differs = {(o, p) for o, p in common if a[o, p] != b[o, p]}
+    differ = sorted(f"{o} {p}: reference {a[o, p]}, decoy {b[o, p]}" for o, p in differs - BAD_INDEX)
+    spins = sorted(o for o in spin_a if spin_a[o] != spin_b.get(o))
+    return {"case": "set_survey", "kind": "survey", "probes": [len(a), len(b)], "common": len(common),
+            "only_reference": len(set(a) - set(b)), "only_decoy": len(set(b) - set(a)),
+            "differ": differ, "spin_differs": spins,
+            "bad_index": sorted(o for o, p in differs & BAD_INDEX),
+            # The listed probes must still differ: a fixed one comes off the list.
+            "same": not differ and not spins and BAD_INDEX <= differs
+            and len(common) > 9 * len(a) // 10}
+
+
 def compare_walks(name, argv, reference, decoy, volatile):
     a_status, a = run(argv, reference)
     b_status, b = run(argv, decoy)
@@ -188,15 +282,17 @@ def compare_walks(name, argv, reference, decoy, volatile):
     values = sorted(o for o in common if A[o] != B[o])
     static = sorted(o for o in values if o not in volatile)
     stable = [o for o in static if not under(o, HOST_STATE)]
+    apart = sorted(o for o in values if o in volatile and far_apart(A[o], B[o]))
     return {"case": name, "kind": "walk", "status": [a_status, b_status],
             "instances": [len(A), len(B)], "common": len(common),
             "only_reference": only_ref, "only_decoy": only_decoy, "type_differs": types,
             "value_differs": len(values), "value_differs_stable": stable,
+            "far_apart": {o: [list(A[o]), list(B[o])] for o in apart},
             "engine_indexed": engine_indexed,
             "host_state": [o for o in static if under(o, HOST_STATE)],
             "differences": {o: [list(A[o]), list(B[o])] for o in static},
             "same": a_status == b_status and not only_ref and not only_decoy and not types
-            and not stable}
+            and not stable and not apart}
 
 
 def main():
@@ -205,6 +301,8 @@ def main():
     p.add_argument("--decoy", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--tree", default="/tree.yaml")
+    # The survey needs agents nothing has been set on: compare.sh runs it on fresh ones.
+    p.add_argument("--phase", choices=("cases", "survey"), default="cases")
     args = p.parse_args()
     with open(os.path.join(args.out, "communities.txt"), "w") as f:
         f.write("public\nprivate\nmonitor\nsecret\ncisco\nmanager\n")
@@ -215,7 +313,7 @@ def main():
             if line.startswith("  - {") and '"dynamic"' in line:
                 volatile.add(json.loads(line[4:])["oid"])
     results = []
-    for name, argv in cases():
+    for name, argv in cases() if args.phase == "cases" else []:
         a_status, a = run(argv, args.reference)
         b_status, b = run(argv, args.decoy)
         a, b = normalise(a, args.reference, args.reference), normalise(b, args.decoy, args.reference)
@@ -223,29 +321,42 @@ def main():
             a, b = "\n".join(sorted(a.splitlines())), "\n".join(sorted(b.splitlines()))
         results.append({"case": name, "kind": "output", "status": [a_status, b_status],
                         "same": a_status == b_status and a == b, "reference": a, "decoy": b})
-    for name, argv in WALKS:
+    for name, argv in WALKS if args.phase == "cases" else []:
         results.append(compare_walks(name, argv, args.reference, args.decoy, volatile))
-    with open(os.path.join(args.out, "compare.json"), "w") as f:
+    if args.phase == "survey":
+        results.append(compare_surveys(args.reference, args.decoy, args.out))
+    name = "compare.json" if args.phase == "cases" else "compare-survey.json"
+    with open(os.path.join(args.out, name), "w") as f:
         json.dump(results, f, indent=1)
     failed = 0
     for r in results:
-        if r["kind"] == "walk":
+        if r["kind"] == "survey":
+            print(f"{'same  ' if r['same'] else 'DIFFER'} {r['case']}: probes {r['probes']}, common "
+                  f"{r['common']}, differ {len(r['differ'])}, spin locks differ "
+                  f"{len(r['spin_differs'])}, expected (row index shape) {len(r['bad_index'])}")
+        elif r["kind"] == "walk":
             print(f"{'same  ' if r['same'] else 'DIFFER'} {r['case']}: instances {r['instances']}, "
                   f"only reference {len(r['only_reference'])}, only decoy {len(r['only_decoy'])}, "
                   f"types {len(r['type_differs'])}, values {r['value_differs']} "
                   f"(static: {len(r['host_state'])} of the machine's state, "
-                  f"{len(r['value_differs_stable'])} other)")
+                  f"{len(r['value_differs_stable'])} other; {len(r['far_apart'])} changing numbers "
+                  f"far apart)")
         else:
             print(f"{'same  ' if r['same'] else 'DIFFER'} {r['case']} (exit {r['status'][0]}/{r['status'][1]})")
-        failed += not r["same"]
+        if r["case"] in KNOWN:
+            print(f"       expected to differ: {KNOWN[r['case']]}")
+        failed += r["same"] == (r["case"] in KNOWN)
     for r in results:
-        if not r["same"] and r["kind"] == "output":
+        if r["kind"] == "survey":
+            print("\n".join(r["differ"][:30] + r["spin_differs"]))
+        elif not r["same"] and r["kind"] == "output":
             print(f"--- {r['case']} reference\n{r['reference'][:900]}\n--- {r['case']} decoy\n{r['decoy'][:900]}")
         elif not r["same"]:
             print(f"--- {r['case']}: only reference {r['only_reference'][:10]} only decoy "
                   f"{r['only_decoy'][:10]} types {r['type_differs'][:10]} values "
-                  f"{r['value_differs_stable'][:10]}")
-    print(f"{len(results) - failed} of {len(results)} cases the same")
+                  f"{r['value_differs_stable'][:10]} far apart {list(r['far_apart'].items())[:5]}")
+    same = sum(r["same"] for r in results)
+    print(f"{same} of {len(results)} cases the same; {failed} not as expected")
     sys.exit(1 if failed else 0)
 
 

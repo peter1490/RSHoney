@@ -5,9 +5,15 @@
 //! Compared exactly: the number of datagrams and every element of every answer (tags,
 //! contents, order, minimal or long length forms), after decrypting SNMPv3 payloads.
 //! Not exactly: values the tree declares dynamic (type only; uptimes, engine time and the
-//! dates within a tolerance), the digest and salt of SNMPv3 (the digest is verified), and
-//! USM counters in reports (same offset from the reference throughout). Every exchange that
-//! differs beyond that is listed in [`DIVERGENCES`] with its reason, and must differ.
+//! dates within a tolerance, traffic counters within two orders of magnitude), the digest
+//! and salt of SNMPv3 (the digest is verified), USM counters in reports (same offset from
+//! the reference throughout), and the statistics counters, of which the advance between two
+//! reads of the counter probes is compared. Every exchange that differs beyond that is
+//! listed in [`DIVERGENCES`] with its reason, and must differ.
+//!
+//! Two more replays: the conversations with the creatable tables, and the set survey (every
+//! instance of the tree set to its own value, to a value of another type, and, where it is
+//! writable, to a sweep of values), whose requests are rebuilt from the recorded values.
 
 mod common;
 
@@ -36,6 +42,18 @@ const DIR: &str = concat!(
 
 /// Exchanges whose answers differ from the reference's, each with why.
 const DIVERGENCES: &[(&str, &str, &str)] = &[];
+/// Probes of the set survey the decoy answers otherwise, with why.
+const SURVEY_DIVERGENCES: &[(&str, &str, &str)] = &[
+    ("1.3.6.1.6.3.15.1.2.2.1.8.250", "own", BAD_INDEX),
+    ("1.3.6.1.6.3.15.1.2.2.1.13.250", "own", BAD_INDEX),
+    ("1.3.6.1.6.3.16.1.2.1.5.250", "own", BAD_INDEX),
+    ("1.3.6.1.6.3.16.1.4.1.9.250", "own", BAD_INDEX),
+    ("1.3.6.1.6.3.16.1.5.2.1.6.250", "own", BAD_INDEX),
+];
+const BAD_INDEX: &str = "the decoy does not check the shape of a row index: the reference \
+                         answers inconsistentName or noCreation for one that cannot be";
+/// The same for the conversations with the creatable tables.
+const TABLE_DIVERGENCES: &[(&str, &str, &str)] = &[];
 
 fn read(name: &str) -> String {
     std::fs::read_to_string(format!("{DIR}/{name}")).expect("captured fixture")
@@ -49,6 +67,7 @@ struct Fixture {
     restart: f64,
     first: Vec<Exchange>,
     restarted: Vec<Exchange>,
+    tables: Vec<Exchange>,
     hang: Vec<Exchange>,
 }
 
@@ -193,6 +212,8 @@ struct Rules {
     engine_id: Vec<u8>,
     /// Instances whose values the tree declares dynamic.
     volatile: BTreeSet<Vec<u32>>,
+    /// Of those, the counters of a series.
+    series: BTreeSet<Vec<u32>>,
     auth_keys: Mutex<BTreeMap<Vec<u8>, KeyPair>>,
 }
 
@@ -238,10 +259,22 @@ impl Rules {
             .filter(|i| i.dynamic.is_some())
             .map(|i| i.oid.arcs().to_vec())
             .collect();
+        let series = tree
+            .instances
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.dynamic,
+                    Some(rsh_proto_snmp::store::DynamicRule::Series { .. })
+                )
+            })
+            .map(|i| i.oid.arcs().to_vec())
+            .collect();
         Rules {
             users,
             engine_id,
             volatile,
+            series,
             auth_keys: Mutex::new(BTreeMap::new()),
         }
     }
@@ -387,9 +420,52 @@ fn strip_values(
 /// moment. The decoy keeps the value of the capture's walk; only the type is compared.
 const NS_CACHE_STATUS: [u32; 12] = [1, 3, 6, 1, 4, 1, 8072, 1, 5, 3, 1, 3];
 
-/// Offsets (decoy minus reference) of the USM counters seen in reports.
+/// Offsets (decoy minus reference) of the USM counters seen in reports, and the last read of
+/// the counter probes (decoy, reference).
 #[derive(Default)]
-struct Counters(BTreeMap<Vec<u32>, i64>);
+struct Counters(BTreeMap<Vec<u32>, i64>, Option<(Read, Read)>);
+
+/// The values one answer holds, by name.
+type Read = BTreeMap<Vec<u32>, u64>;
+
+/// Whether this exchange reads the statistics between two messages of the counter probes.
+fn counter_read(x: &Exchange) -> bool {
+    x.group == "counters" && (x.name == "start" || x.name.starts_with("after_"))
+}
+
+/// The counters that advanced differently since the last read.
+fn advances(ours: &[u8], theirs: &[u8], rules: &Rules, counters: &mut Counters) -> Option<String> {
+    let read = |b: &[u8]| -> Read {
+        canonical(b, rules)
+            .map(|c| {
+                c.dynamic
+                    .iter()
+                    .map(|(n, v)| (n.clone(), uint(v)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let now = (read(ours), read(theirs));
+    assert!(now.1.len() > 30, "a read of the counters");
+    let before = counters.1.replace(now.clone())?;
+    let step = |new: &Read, old: &Read, n: &Vec<u32>| {
+        i64::try_from(new[n]).unwrap_or(0) - i64::try_from(old[n]).unwrap_or(0)
+    };
+    let wrong: Vec<String> = now
+        .1
+        .keys()
+        .filter(|n| step(&now.0, &before.0, n) != step(&now.1, &before.1, n))
+        .map(|n| {
+            format!(
+                "{} +{} (reference +{})",
+                dotted(n),
+                step(&now.0, &before.0, n),
+                step(&now.1, &before.1, n)
+            )
+        })
+        .collect();
+    (!wrong.is_empty()).then(|| wrong.join(", "))
+}
 
 const USM_STATS: [u32; 9] = [1, 3, 6, 1, 6, 3, 15, 1, 1];
 
@@ -429,6 +505,10 @@ fn differs(ours: &[u8], theirs: &[u8], rules: &Rules, counters: &mut Counters) -
                     && (date_and_time(x) - date_and_time(y)).abs() <= 3
             }
             "1.3.6.1.4.1.2021.100.4.0" => x.len() == y.len() && x.get(..10) == y.get(..10),
+            _ if rules.series.contains(name) => {
+                let (a, b) = (uint(x), uint(y));
+                a.max(b) <= a.min(b).saturating_mul(100).saturating_add(10_000_000)
+            }
             _ => true,
         };
         if !ok {
@@ -479,6 +559,9 @@ fn first_difference(a: &Node, b: &Node, path: String) -> String {
 }
 
 // ------------------------------------------------------------------------- replay
+
+/// One behaviour of the persona changed, and what it is called.
+type Change = (&'static str, fn(&mut SnmpPersona));
 
 /// The captured persona without what would pace or cap a replay (the platform's limits,
 /// which the reference does not have; `the_captured_persona_keeps_its_cap` covers them).
@@ -655,6 +738,10 @@ fn replay(
                 .zip(&theirs)
                 .find_map(|(a, b)| differs(a, b, &rules, &mut counters))
         };
+        let difference = difference.or_else(|| {
+            let (a, b) = (ours.first()?, theirs.first()?);
+            counter_read(x).then(|| advances(a, b, &rules, &mut counters))?
+        });
         if let Some(d) = difference {
             bad.push((x.group.clone(), x.name.clone(), d));
         }
@@ -688,6 +775,360 @@ fn the_captured_conversation_is_answered_as_the_reference_answered() {
     let (bad, compared) = replay(replay_persona(), f.start, &f.first);
     println!("compared {compared} exchanges, {} differ", bad.len());
     check(bad, DIVERGENCES);
+}
+
+#[test]
+fn the_creatable_tables_are_answered_as_the_reference_answered() {
+    let f = fixture();
+    assert!(f.tables.len() > 500, "fixture is incomplete");
+    let (bad, compared) = replay(replay_persona(), f.start, &f.tables);
+    println!("compared {compared} exchanges, {} differ", bad.len());
+    check(bad, TABLE_DIVERGENCES);
+
+    // The replay must notice a row table that behaves differently.
+    let changes: [Change; 4] = [
+        ("two statuses in one set", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .for_each(|r| r.repeated_status = false);
+        }),
+        ("incomplete createAndGo", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .for_each(|r| r.incomplete_create_and_go = false);
+        }),
+        ("cloned columns", |p| {
+            p.writes.rows.iter_mut().for_each(|r| r.clone = None);
+        }),
+        ("cells of a missing row", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .flat_map(|r| &mut r.columns)
+                .for_each(|c| c.missing_row = None);
+        }),
+    ];
+    for (what, change) in changes {
+        let mut p = replay_persona();
+        change(&mut p);
+        let (bad, _) = replay(p, f.start, &f.tables);
+        assert!(!bad.is_empty(), "changing the {what} went unnoticed");
+    }
+}
+
+#[derive(Deserialize)]
+struct Survey {
+    /// Value elements by probe name.
+    values: BTreeMap<String, String>,
+    spin: BTreeMap<String, Spin>,
+    groups: Vec<Group>,
+}
+
+#[derive(Deserialize)]
+struct Spin {
+    steps: Vec<(String, i32)>,
+    advanced_by: i64,
+}
+
+#[derive(Deserialize)]
+struct Group {
+    /// Error-status by probe name; `own` sends the instance's own value.
+    answers: BTreeMap<String, Option<i32>>,
+    /// Instance and its own value element.
+    instances: Vec<(String, String)>,
+}
+
+/// error-status and error-index of the answer to a set by the community `private`.
+fn set_as(h: &mut Harness, from: u32, name: &str, value: &[u8]) -> Option<(i32, i64)> {
+    let request = raw_request(0xA3, &[(name, value)]);
+    let [a, b, c, d] = (0x0A00_0000 + from).to_be_bytes();
+    let from = std::net::SocketAddr::from(([a, b, c, d], 40_000));
+    let answer = h.ask_from(from, &request)?;
+    let tree = whole(&answer).expect("BER");
+    let pdu = &tree.kids[2];
+    Some((
+        i32::try_from(uint(&pdu.kids[1].content)).expect("status"),
+        i64::try_from(uint(&pdu.kids[2].content)).expect("index"),
+    ))
+}
+
+/// A v2c request by `private` whose values are given as whole elements.
+fn raw_request(tag: u8, varbinds: &[(&str, &[u8])]) -> Vec<u8> {
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            n @ 0..128 => out.push(n as u8),
+            n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+        }
+        out.extend_from_slice(content);
+        out
+    }
+    let list: Vec<u8> = varbinds
+        .iter()
+        .flat_map(|(name, value)| {
+            let mut vb = tlv(0x06, &rsh_proto_snmp_oid(name));
+            vb.extend_from_slice(value);
+            tlv(0x30, &vb)
+        })
+        .collect();
+    let mut pdu = [0x02, 0x01, 0x09, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00].to_vec();
+    pdu.extend(tlv(0x30, &list));
+    let mut message = vec![0x02, 0x01, 0x01];
+    message.extend(tlv(0x04, b"private"));
+    message.extend(tlv(tag, &pdu));
+    tlv(0x30, &message)
+}
+
+/// The content octets of an object identifier.
+fn rsh_proto_snmp_oid(name: &str) -> Vec<u8> {
+    let oid: Oid = name.parse().expect("oid");
+    let a = oid.arcs();
+    let mut out = Vec::new();
+    let first = a[0] * 40 + a[1];
+    for &sub in std::iter::once(&first).chain(&a[2..]) {
+        let mut groups = vec![(sub & 0x7F) as u8];
+        let mut rest = sub >> 7;
+        while rest > 0 {
+            groups.push((rest & 0x7F) as u8 | 0x80);
+            rest >>= 7;
+        }
+        out.extend(groups.iter().rev());
+    }
+    out
+}
+
+/// Every probe of the set survey that the decoy answers otherwise than the reference did.
+fn replay_survey(persona: SnmpPersona, survey: &Survey) -> (Vec<String>, usize) {
+    let tree = tree();
+    let mut h = Harness::with(persona, &tree);
+    let mut wrong = Vec::new();
+    let mut sent = 0;
+    // One source for each probe: none sees what another set.
+    let mut source = 0;
+    for group in &survey.groups {
+        for (name, own) in &group.instances {
+            for (probe, &expected) in &group.answers {
+                let value = if probe == "own" {
+                    own
+                } else {
+                    &survey.values[probe]
+                };
+                source += 1;
+                sent += 1;
+                let got = set_as(&mut h, source, name, &hex::decode(value).expect("hex"));
+                let expected = expected.map(|s| (s, i64::from(s != 0)));
+                if got != expected {
+                    wrong.push(format!("{name} {probe}: {got:?}, reference {expected:?}"));
+                }
+            }
+        }
+    }
+    for (name, spin) in &survey.spin {
+        source += 1;
+        let [a, b, c, d] = (0x0A00_0000u32 + source).to_be_bytes();
+        let from = std::net::SocketAddr::from(([a, b, c, d], 40_000));
+        let read = |h: &mut Harness| {
+            let request = raw_request(0xA0, &[(name, &[0x05, 0x00])]);
+            let answer = whole(&h.ask_from(from, &request).expect("answer")).expect("BER");
+            uint(&answer.kids[2].kids[3].kids[0].kids[1].content) as i64
+        };
+        let current = read(&mut h);
+        for (step, expected) in &spin.steps {
+            let integer = |v: i64| {
+                let mut e = vec![0x02, 0x08];
+                e.extend(v.to_be_bytes());
+                e
+            };
+            let value = match step.as_str() {
+                "str" => vec![0x04, 0x01, b'x'],
+                "next" | "advanced" => integer(current + 1),
+                _ => integer(current),
+            };
+            sent += 1;
+            let got = set_as(&mut h, source, name, &value).map(|a| a.0);
+            if got != Some(*expected) {
+                wrong.push(format!("{name} {step}: {got:?}, reference {expected}"));
+            }
+        }
+        let advanced = read(&mut h) - current;
+        if advanced != spin.advanced_by {
+            wrong.push(format!(
+                "{name} advanced by {advanced}, reference {}",
+                spin.advanced_by
+            ));
+        }
+    }
+    (wrong, sent)
+}
+
+#[test]
+fn sets_are_answered_as_the_set_survey_of_the_reference_was() {
+    let survey: Survey = serde_json::from_str(&read("set_survey.json")).expect("survey");
+    let (wrong, sent) = replay_survey(replay_persona(), &survey);
+    println!("{sent} sets, {} answered otherwise", wrong.len());
+    assert!(sent > 15_000, "fixture is incomplete");
+    let listed = |w: &str| {
+        SURVEY_DIVERGENCES
+            .iter()
+            .position(|(o, p, _)| w.starts_with(&format!("{o} {p}:")))
+    };
+    let unexpected: Vec<&String> = wrong.iter().filter(|w| listed(w).is_none()).collect();
+    assert!(
+        unexpected.is_empty(),
+        "{} of {sent} sets differ: {:#?}",
+        unexpected.len(),
+        unexpected.get(..unexpected.len().min(25))
+    );
+    for (i, (o, p, why)) in SURVEY_DIVERGENCES.iter().enumerate() {
+        assert!(
+            wrong.iter().any(|w| listed(w) == Some(i)),
+            "{o} {p} no longer differs ({why}): remove it from the list"
+        );
+    }
+    // The rules are what make it so.
+    let mut bare = replay_persona();
+    bare.writes.constraints.clear();
+    bare.writes.fail.clear();
+    let (wrong, _) = replay_survey(bare, &survey);
+    assert!(wrong.len() > 500, "{}", wrong.len());
+}
+
+/// Sets of any shape into every table the manager may write, the creatable ones above all:
+/// no panic, and the fields the persona added are checked when it is loaded.
+#[test]
+fn arbitrary_sets_of_writable_objects_never_panic() {
+    let persona = replay_persona();
+    let entries: Vec<Vec<u32>> = persona
+        .writes
+        .rows
+        .iter()
+        .map(|r| r.entry.arcs().to_vec())
+        .chain(persona.writes.writable.iter().map(|o| o.arcs().to_vec()))
+        .collect();
+    let harness = RefCell::new(Harness::with(persona, &tree()));
+    let value = prop_oneof![
+        any::<i64>().prop_map(|v| (0x02u8, v.to_be_bytes().to_vec())),
+        (-3i64..9).prop_map(|v| (0x02u8, vec![v as u8])),
+        proptest::collection::vec(any::<u8>(), 0..1100).prop_map(|v| (0x04u8, v)),
+        proptest::collection::vec(any::<u8>(), 0..200).prop_map(|v| (0x06u8, v)),
+        (any::<u8>(), proptest::collection::vec(any::<u8>(), 0..12)),
+    ];
+    let name = (
+        any::<prop::sample::Index>(),
+        0u32..16,
+        proptest::collection::vec(prop_oneof![0u32..40, any::<u32>()], 0..140),
+    );
+    let varbinds = proptest::collection::vec((name, value), 0..6);
+    TestRunner::new(Config {
+        cases: 2000,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&(varbinds, 0u8..3), |(varbinds, source)| {
+        let named: Vec<(String, Vec<u8>)> = varbinds
+            .into_iter()
+            .map(|((which, column, index), (tag, content))| {
+                let mut arcs = entries[which.index(entries.len())].clone();
+                arcs.push(column);
+                arcs.extend(index);
+                let mut element = vec![tag, 0x82];
+                element.extend((content.len() as u16).to_be_bytes());
+                element.extend(content);
+                (dotted(&arcs), element)
+            })
+            .filter(|(name, _)| name.parse::<Oid>().is_ok())
+            .collect();
+        let borrowed: Vec<(&str, &[u8])> = named
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+        let from = std::net::SocketAddr::from(([10, 9, 9, source], 4000));
+        let request = raw_request(0xA3, &borrowed);
+        let mut h = harness.borrow_mut();
+        h.env.advance(Duration::from_millis(10));
+        h.ask_from(from, &request);
+        Ok(())
+    })
+    .expect("no case fails");
+    assert!(harness.borrow().agent.overlay_sources() <= 3);
+}
+
+#[test]
+fn the_new_persona_fields_are_validated() {
+    let changes: [Change; 4] = [
+        ("length octets", |p| {
+            p.safety.stream.max_length_octets = Some(9)
+        }),
+        ("stream msgMaxSize", |p| {
+            p.v3.as_mut().unwrap().stream_max_message_size = Some(483)
+        }),
+        ("index arcs", |p| p.writes.rows[0].max_index_arcs = 129),
+        ("cloned column", |p| {
+            for r in &mut p.writes.rows {
+                if let Some(c) = &mut r.clone {
+                    c.column = 4000;
+                }
+            }
+        }),
+    ];
+    for (what, change) in changes {
+        let mut p = replay_persona();
+        p.validate().expect("the captured persona is valid");
+        change(&mut p);
+        assert!(p.validate().is_err(), "{what} was accepted");
+    }
+}
+
+/// The reference's UCD memory objects of 64 bits are gauges: taken for counters, they once
+/// grew by 10^16 a second.
+#[test]
+fn memory_gauges_are_not_counters() {
+    let (persona, tree) = (replay_persona(), tree());
+    for (name, series) in &persona.series {
+        assert!(
+            series.rate_per_sec <= 1.25e9,
+            "series {name}: {} a second",
+            series.rate_per_sec
+        );
+    }
+    let value = |sub: u32| {
+        let name = oid(&format!("1.3.6.1.4.1.2021.4.{sub}.0"));
+        let i = tree
+            .instances
+            .iter()
+            .find(|i| i.oid == name)
+            .unwrap_or_else(|| panic!("{sub} is in the tree"));
+        assert!(i.dynamic.is_none(), "{sub} must not move");
+        i.clone()
+    };
+    let octets = |sub: u32| {
+        let i = value(sub);
+        let (store, _) = ObjectStore::from_descriptor(&tree, &persona.encoding.values).expect("st");
+        let at = store.find(i.oid.arcs()).expect("instance");
+        uint(
+            &element(store.at(at).expect("record").encoded)
+                .expect("BER")
+                .0
+                .content,
+        )
+    };
+    for (wide, narrow) in [
+        (18, 3),
+        (19, 4),
+        (20, 5),
+        (21, 6),
+        (22, 11),
+        (23, 12),
+        (24, 13),
+        (25, 14),
+        (26, 15),
+    ] {
+        assert_eq!(octets(wide), octets(narrow), "{wide} and {narrow}");
+    }
+    // memSysAvail has no 32 bit twin: it only must not move.
+    value(27);
 }
 
 /// What a restart changes: the boots counter; engine time and sysUpTime start again, the
@@ -894,8 +1335,7 @@ fn damaged_captured_requests_never_panic_or_exceed_the_cap() {
 #[test]
 fn the_replay_notices_each_changed_behaviour() {
     let f = fixture();
-    type Change = (&'static str, fn(&mut SnmpPersona));
-    let changes: [Change; 14] = [
+    let changes: [Change; 24] = [
         ("v1 error index", |p| {
             p.errors.v1_error_index = V1ErrorIndex::First
         }),
@@ -912,7 +1352,9 @@ fn the_replay_notices_each_changed_behaviour() {
         ("empty set", |p| p.writes.empty_set_succeeds = false),
         ("printable names", |p| p.writes.constraints.clear()),
         ("row defaults", |p| {
-            p.writes.rows[0].columns[0].default = None
+            for r in &mut p.writes.rows {
+                r.columns.iter_mut().for_each(|c| c.default = None);
+            }
         }),
         ("class counting", |p| {
             p.v3.as_mut().unwrap().count_unreportable_classes = false;
@@ -932,7 +1374,34 @@ fn the_replay_notices_each_changed_behaviour() {
         ("time window", |p| {
             p.v3.as_mut().unwrap().time_window_secs = 155
         }),
+        ("msgMaxSize on a stream", |p| {
+            p.v3.as_mut().unwrap().stream_max_message_size = None
+        }),
+        ("request variables counted", |p| {
+            p.counting.request_vars_when_answered = false
+        }),
+        ("reports counted as sent", |p| {
+            p.counting.reports_not_counted_out = false
+        }),
+        ("unexpected PDUs counted", |p| {
+            p.counting.unexpected_pdus_are_unknown_handlers = false
+        }),
+        ("other value types", |p| p.decoding.other_value_types = None),
+        ("v3 header", |p| p.decoding.v3.closed_header = false),
+        ("user name bound", |p| p.decoding.v3.max_user_name = None),
+        ("order of v3 checks", |p| {
+            p.decoding.v3.scoped_after_security = false
+        }),
+        ("salt length first", |p| {
+            p.v3.as_mut().unwrap().reports.priv_params_length_first = false
+        }),
+        ("long lengths on a stream", |p| {
+            p.safety.stream.max_length_octets = None
+        }),
     ];
+    // Unchanged, nothing differs: otherwise every change below would look noticed.
+    let (bad, _) = replay(replay_persona(), f.start, &f.first);
+    assert!(bad.is_empty(), "the captured persona differs: {bad:?}");
     for (what, change) in changes {
         let mut p = replay_persona();
         change(&mut p);

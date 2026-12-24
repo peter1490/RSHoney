@@ -29,8 +29,10 @@ The lab gateway forwards TCP only. UDP clients run in a container on the lab net
 
 | File | What it does |
 |---|---|
-| `capture/run.sh [OUT]` | builds the client image, starts the stack fresh, records phase a, restarts `snmpd`, records phase b and the notification behaviour |
+| `capture/run.sh [OUT]` | builds the client image, starts the stack fresh, records phase a, restarts `snmpd`, records phase b and the notification behaviour; then, each on a fresh stack, the set survey (s) and the creatable tables (r) |
 | `capture/capture.py`, `capture/snmp.py` | the probes, with hand-built BER and USM so that malformed requests can be sent |
+| `capture/survey.py` | what a set of every instance is answered, and the conversations with each table whose rows a manager can create; lists the sets this `snmpd` cannot be sent |
+| `capture/derive.py` | the `writes` rules of the persona, derived from the survey and those conversations |
 | `capture/notify.py` | what `snmptrap` and `snmpinform` send, and which answers `snmpinform` accepts |
 | `capture/compile.py CAPTURE FIXTURE` | builds the persona, tree and replay fixtures from a capture |
 | `capture/persona.template.yaml` | the behaviour part of the persona |
@@ -45,6 +47,10 @@ A new capture has another engine id, other start times and other machine state.
 * Some v3 get-bulk requests with a small `msgMaxSize` leave `snmpd` looping; it has to be
   restarted. `capture.py` sends one last (group `hang`).
 * A v3 request for an unknown context gets no answer.
+* Some sets end `snmpd` with a segmentation fault (`laConfig` text of 8 octets or more,
+  `nsCacheStatus` 3, destroy of a kernel route or address row); `survey.py` leaves them out.
+* A user with write access can create USM users and VACM rows, which change who may read.
+* `rshlab.conf` fixes the engine id, so that every fresh stack of one capture has the same.
 * `snmpd` allows at most 100 repeater variable bindings per get-bulk
   (`maxGetbulkResponses`'s default), shared between the repeaters.
 

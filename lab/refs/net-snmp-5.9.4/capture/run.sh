@@ -4,8 +4,9 @@
 #   lab/refs/net-snmp-5.9.4/capture/run.sh [OUT_DIR]     default lab/out/net-snmp-5.9.4
 #
 # Builds the client image, starts the stack fresh, records phase a, restarts snmpd (engine
-# boots go up), records phase b, records what net-snmp sends as a notification originator,
-# and takes the stack down again. Needs an image of the reference (lab/up.sh net-snmp-5.9.4
+# boots go up), records phase b, records what net-snmp sends as a notification originator;
+# then, each on a fresh stack because sets leave their marks, the set survey (phase s) and
+# the row tables (phase r). Takes the stack down again. Needs an image of the reference (lab/up.sh net-snmp-5.9.4
 # builds it). The client container keeps NET_RAW (nmap's UDP scan); the reference never has it.
 set -euo pipefail
 REF=net-snmp-5.9.4
@@ -37,6 +38,12 @@ for _ in $(seq 60); do
 done
 client python3 -I -B /capture/capture.py --out /out --phase b
 client python3 -I -B /capture/notify.py --out /out
+docker logs "$project-snmpd-1" >"$OUT/snmpd.log" 2>&1
+for phase in s r; do
+  "$LAB_DIR/down.sh" "$REF" >/dev/null 2>&1
+  "$LAB_DIR/up.sh" "$REF" --no-build >&2
+  client python3 -I -B /capture/capture.py --out /out --phase "$phase"
+done
 
 {
   docker exec "$project-snmpd-1" dpkg-query -W -f '${Package} ${Version}\n' snmpd libsnmp40t64 libsnmp-base
@@ -47,5 +54,4 @@ client python3 -I -B /capture/notify.py --out /out
   echo "snmpd command line: /usr/sbin/snmpd -LOw -u Debian-snmp -g Debian-snmp -I -smux,mteTrigger,mteTriggerConf -f"
   date -u +'captured %Y-%m-%dT%H:%M:%SZ'
 } >"$OUT/versions.txt"
-docker logs "$project-snmpd-1" >"$OUT/snmpd.log" 2>&1
 echo "lab: captured into $OUT" >&2

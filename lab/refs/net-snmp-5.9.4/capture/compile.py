@@ -3,7 +3,7 @@
 
     compile.py CAPTURE_DIR FIXTURE_DIR
 
-Writes persona.yaml, tree.yaml, exchanges.json and classify.json. Everything in them comes
+Writes persona.yaml, tree.yaml, exchanges.json, classify.json and set_survey.json. Everything in them comes
 from the capture or from the reference's configuration files in this directory's parent;
 what the capture does not show is marked in the persona's comments and in PROVENANCE.md.
 
@@ -18,7 +18,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import derive  # noqa: E402
 import snmp as s  # noqa: E402
+import survey  # noqa: E402
 
 LAB_RELEASE = b"6.12.0-lab-amd64"
 LAB_CMDLINE = (b"BOOT_IMAGE=/boot/vmlinuz-6.12.0-lab-amd64 root=UUID=5b0c1a2e-9d4f-4c7a-8e31-2f6a7b9c0d1e "
@@ -26,7 +28,8 @@ LAB_CMDLINE = (b"BOOT_IMAGE=/boot/vmlinuz-6.12.0-lab-amd64 root=UUID=5b0c1a2e-9d
 
 # Groups replayed, in capture order (the set and row groups change state).
 REPLAY_GROUPS = ["time_first", "walk", "basic", "missing", "end", "toobig", "community", "set",
-                 "rows", "v3", "tools", "tcp", "malformed", "walk_public", "walk_v1_ifx"]
+                 "rows", "v3", "tools", "tcp", "malformed", "value_types", "v3_malformed",
+                 "counters", "walk_public", "walk_v1_ifx"]
 
 SYS_UPTIME = "1.3.6.1.2.1.1.3.0"
 HR_UPTIME = "1.3.6.1.2.1.25.1.1.0"
@@ -71,6 +74,13 @@ TYPES = {0x02: "integer", 0x04: "octet-string", 0x05: "null", 0x06: "oid", 0x40:
          0x46: "counter64"}
 
 HOST_STRINGS = []  # (captured, replacement), filled from the walk
+
+
+# memTotalSwapX .. memCachedX (UCD-SNMP-MIB) and the 32 bit objects they widen.
+UCD_MEMORY = "1.3.6.1.4.1.2021.4."
+MEMORY_TWINS = {f"{UCD_MEMORY}{wide}.0": f"{UCD_MEMORY}{narrow}.0"
+                for wide, narrow in ((18, 3), (19, 4), (20, 5), (21, 6), (22, 11), (23, 12),
+                                     (24, 13), (25, 14), (26, 15), (27, 27))}
 
 
 def key(n):
@@ -213,10 +223,10 @@ def paired(entries):
     return out
 
 
-def exchanges(entries, start):
+def exchanges(entries, start, groups=REPLAY_GROUPS):
     out = []
     entries = paired(entries)
-    for group in REPLAY_GROUPS:
+    for group in groups:
         for i, e in enumerate(entries):
             if e["group"] != group:
                 continue
@@ -336,13 +346,20 @@ def tree(walks, entries, names, start):
             rule = {"rule": ENGINE[name]}
         elif name in STATS:
             rule = {"rule": "stat", "counter": STATS[name]}
-        elif tag in (0x41, 0x46) and name in late and late[name] != h:
+        elif name in MEMORY_TWINS:
+            # UCD's 64 bit memory objects are gauges, whatever their type says: they are the
+            # memory figures of their 32 bit twins.
+            content = element(dict(early)[MEMORY_TWINS[name]])[1]
+            inst["raw"] = s.tlv(tag, content).hex()
+            instances.append(inst)
+            continue
+        elif (tag in (0x41, 0x46) and name in late and late[name] != h
+              and int.from_bytes(element(late[name])[1], "big") > int.from_bytes(content, "big")):
             before = int.from_bytes(content, "big")
             after = int.from_bytes(element(late[name])[1], "big")
-            wrap = 1 << (32 if tag == 0x41 else 64)
             dt = max(t_late.get(name, t_early[name]) - t_early[name], 1.0)
             sid = f"c{len(series) + 1}"
-            series[sid] = {"initial": before, "rate_per_sec": round((after - before) % wrap / dt, 3)}
+            series[sid] = {"initial": before, "rate_per_sec": round((after - before) / dt, 3)}
             rule = {"rule": "series", "series": sid}
         if rule:
             inst["dynamic"] = rule
@@ -359,7 +376,104 @@ def flow(value):
     return json.dumps(value, separators=(", ", ": "))
 
 
-def persona(engine_id, series, host_up, delays):
+# The view tree family table and nsExtend, as the conversation's set and row probes showed.
+VTF = "1.3.6.1.6.3.16.1.5.2.1"
+VTF_ROWS = {"entry": VTF, "status_column": 6,
+            "columns": [{"column": 3, "type": "octet-string", "default": "0400"},
+                        {"column": 4, "type": "integer", "default": "020101",
+                         "checks": [{"values": [[1, 2]]}]},
+                        {"column": 5, "type": "integer", "default": "020103"}],
+            "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12},
+            "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18},
+            "unknown_column": {"v1": 2, "v2": 17}}
+NSEXTEND_FAIL = [{"oid": f"1.3.6.1.4.1.8072.1.3.2.2.1.{c}", "error": {"v1": 5, "v2": 5},
+                  "missing": True} for c in (2, 3, 4, 5, 6, 7, 20, 21)]
+
+
+def write_rules(survey_data, row_entries_log, walked, engine_id):
+    """The derived part of the persona's `writes`, as YAML."""
+    tables = derive.rows(row_entries_log, bytes.fromhex(engine_id)) + [VTF_ROWS]
+    writable, constraints, fails, spin_locks = derive.writes(survey_data, walked)
+    entries = [t["entry"] for t in tables]
+    under = lambda name: any(name == e or name.startswith(e + ".") for e in entries)
+    # A creatable table is writable as a whole; what it refuses is then said outright.
+    refused = [o for o, r in derive.instance_rules(survey_data).items() if r is None and under(o)]
+    fails += [{"oid": o, "error": {"v1": 2, "v2": 17}, "any_type": True} for o in refused]
+    writable = [w for w in writable if not under(w)] + entries
+    lines = [f"  writable: {flow(writable)}",
+             f"  no_such_in: {flow(sorted(set(derive.missing_objects(survey_data, entries) + derive.ALSO_NO_SUCH), key=key))}"]
+    for name, items in (("constraints", constraints), ("fail", fails + NSEXTEND_FAIL),
+                        ("spin_locks", spin_locks), ("rows", tables)):
+        lines.append(f"  {name}:")
+        lines += [f"    - {flow(i)}" for i in items]
+    return "\n".join(lines)
+
+
+def freshen(survey_data, entries):
+    """For the objects whose answers depend on what was set before (survey.STATEFUL): keeps
+    the refusals by type, length and value, and each instance's own value (asked first), and
+    takes every other answer from the sets of untouched rows (survey.fresh_rows)."""
+    fresh = {}
+    for e in entries:
+        if e["group"] != "fresh_rows":
+            continue
+        name, value = e["name"].split(" ")
+        status = s.decode(bytes.fromhex(e["resp"][0]))["pdu"]["error_status"]
+        fresh.setdefault(survey.object_of(name), {})[f"i{value}"] = status
+    survey.drop_repeats(survey_data)
+    for oid, inst in survey_data["instances"].items():
+        obj = survey.object_of(oid)
+        if obj not in survey.STATEFUL:
+            continue
+        kept = {k: v for k, v in inst["r"].items()
+                if k == "own" or k.startswith("wt_") or v in (derive.WRONG_TYPE, derive.WRONG_LENGTH,
+                                                              derive.WRONG_VALUE)}
+        if any(k.startswith("i") for k in inst["r"]):
+            kept.update(fresh[obj])
+        inst["r"] = kept
+
+
+def set_survey(survey_data, walked):
+    """The survey as the fixture the tests replay: instances grouped by their answers.
+    Instances that are not in the tree (the capture's own TCP connections) are left out, as
+    are the TestAndIncr objects, which the `spin` part replays."""
+    groups = {}
+    values = {}
+    locks = [o.rsplit(".", 1)[0] + "." for o in survey_data["spin"]]
+    for part in ("instances", "missing"):
+        for oid, inst in survey_data[part].items():
+            if (part == "instances" and oid not in walked) or oid in survey_data["spin"]:
+                continue
+            if part == "missing" and oid.startswith(tuple(locks)):
+                continue
+            own = bytes.fromhex(inst["own"])
+            tag = own[0]
+            answers = {}
+            for name, status in inst["r"].items():
+                if name == "own":
+                    answers[name] = status
+                    continue
+                # "wv" and the unsigned samples differ with the type of the instance.
+                key = f"{name}:{tag:02x}" if name == "wv" or name.startswith("u") else name
+                if name == "wv":
+                    value = survey.implausible(tag, own)
+                elif name.startswith("wt_"):
+                    value = s.octets("x") if tag == s.INTEGER else s.integer(1)
+                else:
+                    value = dict(survey.probes_for(tag)).get(name, s.integer(int(name[1:]))
+                                                            if name.startswith("i") else None)
+                values[key] = value.hex()
+                answers[key] = status
+            groups.setdefault(json.dumps(answers, sort_keys=True), []).append(
+                [oid, scrub_plain(own).hex()])
+    lines = [f'{{"answers":{json.dumps(json.loads(k), separators=(",", ":"))},'
+             f'"instances":{json.dumps(v, separators=(",", ":"))}}}' for k, v in groups.items()]
+    return ('{"values":' + json.dumps(dict(sorted(values.items())), separators=(",", ":"))
+            + ',\n"spin":' + json.dumps(survey_data["spin"], separators=(",", ":"))
+            + ',\n"groups":[\n' + ",\n".join(lines) + "\n]}\n")
+
+
+def persona(engine_id, series, host_up, delays, writes):
     lines = []
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona.template.yaml")) as f:
         template = f.read()
@@ -367,6 +481,7 @@ def persona(engine_id, series, host_up, delays):
         lines.append(f"  {sid}: {{ initial: {desc['initial']}, clock: null, "
                      f"rate_per_sec: {float(desc['rate_per_sec'])}, jitter: 0.1 }}")
     return (template
+            .replace("@WRITES@", writes)
             .replace("@ENGINE_ID@", engine_id)
             .replace("@HOST_UP@", str(host_up))
             .replace("@SERIES@", "\n".join(lines))
@@ -394,8 +509,15 @@ def main():
     delays = [rtts[i * (len(rtts) - 1) // 10] for i in range(10)]
 
     os.makedirs(out_dir, exist_ok=True)
+    survey_data, r = load("survey.json"), load("transcripts_r.json")
+    freshen(survey_data, r)
+    row_engine = next(s.decode(bytes.fromhex(e["resp"][0]))["engine_id"].hex()
+                      for e in r if e["group"] == "v3")
+    writes = write_rules(survey_data, r, [i["oid"] for i in instances], row_engine)
     with open(os.path.join(out_dir, "persona.yaml"), "w") as f:
-        f.write(persona(engine_id, series, host_up, delays))
+        f.write(persona(engine_id, series, host_up, delays, writes))
+    with open(os.path.join(out_dir, "set_survey.json"), "w") as f:
+        f.write(set_survey(survey_data, {i["oid"] for i in instances}))
     with open(os.path.join(out_dir, "tree.yaml"), "w") as f:
         f.write("# Generated by lab/refs/net-snmp-5.9.4/capture/compile.py; see PROVENANCE.md.\n")
         f.write("format: rsh-snmp-tree/1\n")
@@ -417,11 +539,18 @@ def main():
              "req": compact(scrub(bytes.fromhex(e["req"]))),
              "resp": [compact(scrub(bytes.fromhex(r))) for r in e["resp"]]}
             for e in b if e["group"] == "hang"]
+    # The row table conversations: one conversation on a fresh agent.
+    groups = [g for g in dict.fromkeys(e["group"] for e in r)
+              if g.startswith(("fresh_rows", "rows_", "values_"))]
+    start_r = start_estimate(r) if any(e["group"] == "v3" for e in r) else start_a
+    tables = [x for x in exchanges(r, start_r, groups)]
     with open(os.path.join(out_dir, "exchanges.json"), "w") as f:
         f.write('{\n"start": %s,\n"restart": %s,\n"first": [\n' % (start_a, start_b))
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in replayed))
         f.write('\n],\n"restarted": [\n')
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in restarted))
+        f.write('\n],\n"tables": [\n')
+        f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in tables))
         f.write('\n],\n"hang": [\n')
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in hang))
         f.write("\n]\n}\n")
@@ -430,7 +559,8 @@ def main():
         f.write("\n")
 
     leaked = []
-    for name in ("persona.yaml", "tree.yaml", "exchanges.json", "classify.json"):
+    for name in ("persona.yaml", "tree.yaml", "exchanges.json", "classify.json",
+                 "set_survey.json"):
         with open(os.path.join(out_dir, name), "rb") as f:
             text = f.read()
         for old, _ in HOST_STRINGS:

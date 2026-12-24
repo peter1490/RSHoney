@@ -222,6 +222,7 @@ pub fn response_pdu(bytes: &[u8]) -> Pdu {
                 AnyPdu::TrapV1(_) => panic!("trap"),
             },
             ScopedData::Encrypted(_) => panic!("encrypted"),
+            ScopedData::Unreadable => panic!("unreadable"),
         },
     }
 }
@@ -410,6 +411,7 @@ impl Manager {
                     message::decode_scoped_pdu(&Bytes::from(pt), &DecodeOptions::strict(), 10_000);
                 r.expect("scoped pdu")
             }
+            ScopedData::Unreadable => panic!("unreadable"),
         };
         let pdu = match scoped.pdu {
             AnyPdu::Standard(p) => p,

@@ -9,79 +9,72 @@ name: captured-net-snmp-5.9.4
 facts: {}
 clocks:
   agent: { up_for_secs: 0 }
-  host: { up_for_secs: 10940 }
+  host: { up_for_secs: 48543 }
 series:
-  c1: { initial: 979, clock: null, rate_per_sec: 2437.37, jitter: 0.1 }
-  c2: { initial: 13, clock: null, rate_per_sec: 4.961, jitter: 0.1 }
-  c3: { initial: 961, clock: null, rate_per_sec: 3665.591, jitter: 0.1 }
-  c4: { initial: 9, clock: null, rate_per_sec: 5.164, jitter: 0.1 }
-  c5: { initial: 17, clock: null, rate_per_sec: 4.951, jitter: 0.1 }
-  c6: { initial: 16, clock: null, rate_per_sec: 4.608, jitter: 0.1 }
-  c7: { initial: 15, clock: null, rate_per_sec: 4.284, jitter: 0.1 }
-  c8: { initial: 0, clock: null, rate_per_sec: 0.387, jitter: 0.1 }
-  c9: { initial: 0, clock: null, rate_per_sec: 0.044, jitter: 0.1 }
-  c10: { initial: 0, clock: null, rate_per_sec: 0.083, jitter: 0.1 }
-  c11: { initial: 0, clock: null, rate_per_sec: 0.95, jitter: 0.1 }
-  c12: { initial: 20, clock: null, rate_per_sec: 4.588, jitter: 0.1 }
-  c13: { initial: 20, clock: null, rate_per_sec: 4.588, jitter: 0.1 }
-  c14: { initial: 1642, clock: null, rate_per_sec: 2282.366, jitter: 0.1 }
-  c15: { initial: 1642, clock: null, rate_per_sec: 2282.366, jitter: 0.1 }
-  c16: { initial: 0, clock: null, rate_per_sec: 0.387, jitter: 0.1 }
-  c17: { initial: 0, clock: null, rate_per_sec: 0.044, jitter: 0.1 }
-  c18: { initial: 19, clock: null, rate_per_sec: 4.245, jitter: 0.1 }
-  c19: { initial: 19, clock: null, rate_per_sec: 4.245, jitter: 0.1 }
-  c20: { initial: 18, clock: null, rate_per_sec: 4.009, jitter: 0.1 }
-  c21: { initial: 18, clock: null, rate_per_sec: 4.009, jitter: 0.1 }
-  c22: { initial: 0, clock: null, rate_per_sec: 0.083, jitter: 0.1 }
-  c23: { initial: 0, clock: null, rate_per_sec: 0.083, jitter: 0.1 }
-  c24: { initial: 0, clock: null, rate_per_sec: 0.95, jitter: 0.1 }
-  c25: { initial: 18, clock: null, rate_per_sec: 4.876, jitter: 0.1 }
-  c26: { initial: 18, clock: null, rate_per_sec: 4.876, jitter: 0.1 }
-  c27: { initial: 5021, clock: null, rate_per_sec: 3503.969, jitter: 0.1 }
-  c28: { initial: 5021, clock: null, rate_per_sec: 3503.969, jitter: 0.1 }
-  c29: { initial: 1, clock: null, rate_per_sec: 0.062, jitter: 0.1 }
-  c30: { initial: 6, clock: null, rate_per_sec: 0.387, jitter: 0.1 }
-  c31: { initial: 6, clock: null, rate_per_sec: 0.439, jitter: 0.1 }
-  c32: { initial: 23, clock: null, rate_per_sec: 4.222, jitter: 0.1 }
-  c33: { initial: 22, clock: null, rate_per_sec: 4.001, jitter: 0.1 }
-  c34: { initial: 979, clock: null, rate_per_sec: 2437.219, jitter: 0.1 }
-  c35: { initial: 13, clock: null, rate_per_sec: 4.961, jitter: 0.1 }
-  c36: { initial: 961, clock: null, rate_per_sec: 3665.353, jitter: 0.1 }
-  c37: { initial: 9, clock: null, rate_per_sec: 5.163, jitter: 0.1 }
-  c38: { initial: 7892200, clock: null, rate_per_sec: 4.7862277816286824e+16, jitter: 0.1 }
-  c39: { initial: 4198432, clock: null, rate_per_sec: 4.786227781627781e+16, jitter: 0.1 }
-  c40: { initial: 12090632, clock: null, rate_per_sec: 4.786488581917438e+16, jitter: 0.1 }
-  c41: { initial: 34132, clock: null, rate_per_sec: 147.652, jitter: 0.1 }
-  c42: { initial: 189412, clock: null, rate_per_sec: 4.786240199199697e+16, jitter: 0.1 }
-  c43: { initial: 9810696, clock: null, rate_per_sec: 4.7862401991995064e+16, jitter: 0.1 }
-  c44: { initial: 13826428, clock: null, rate_per_sec: 4.786240199198584e+16, jitter: 0.1 }
-  c45: { initial: 3794359, clock: null, rate_per_sec: 315.088, jitter: 0.1 }
-  c46: { initial: 211742, clock: null, rate_per_sec: 16.288, jitter: 0.1 }
-  c47: { initial: 346160, clock: null, rate_per_sec: 66.095, jitter: 0.1 }
-  c48: { initial: 6613, clock: null, rate_per_sec: 0.4, jitter: 0.1 }
-  c49: { initial: 362477576, clock: null, rate_per_sec: 27432.96, jitter: 0.1 }
-  c50: { initial: 211829782, clock: null, rate_per_sec: 9403.776, jitter: 0.1 }
-  c51: { initial: 45303306, clock: null, rate_per_sec: 3424.624, jitter: 0.1 }
-  c52: { initial: 145093276, clock: null, rate_per_sec: 5511.834, jitter: 0.1 }
-  c53: { initial: 9970, clock: null, rate_per_sec: 0.594, jitter: 0.1 }
-  c54: { initial: 141066, clock: null, rate_per_sec: 2.595, jitter: 0.1 }
-  c55: { initial: 580253, clock: null, rate_per_sec: 8.062, jitter: 0.1 }
-  c56: { initial: 5176, clock: null, rate_per_sec: 0.049, jitter: 0.1 }
-  c57: { initial: 686187520, clock: null, rate_per_sec: 4739020.733, jitter: 0.1 }
-  c58: { initial: 300729344, clock: null, rate_per_sec: 6588.763, jitter: 0.1 }
-  c59: { initial: 87409664, clock: null, rate_per_sec: 64102.285, jitter: 0.1 }
-  c60: { initial: 905760768, clock: null, rate_per_sec: 2904349.796, jitter: 0.1 }
-  c61: { initial: 2230511, clock: null, rate_per_sec: 110.845, jitter: 0.1 }
-  c62: { initial: 7408, clock: null, rate_per_sec: 0.467, jitter: 0.1 }
-  c63: { initial: 1411, clock: null, rate_per_sec: 1.793, jitter: 0.1 }
-  c64: { initial: 1036996, clock: null, rate_per_sec: 103.531, jitter: 0.1 }
-  c65: { initial: 108060369920, clock: null, rate_per_sec: 4739033.031, jitter: 0.1 }
-  c66: { initial: 300729344, clock: null, rate_per_sec: 6588.78, jitter: 0.1 }
-  c67: { initial: 87409664, clock: null, rate_per_sec: 64102.452, jitter: 0.1 }
-  c68: { initial: 185589354496, clock: null, rate_per_sec: 14048256.555, jitter: 0.1 }
-  c69: { initial: 321600000, clock: null, rate_per_sec: 12682.598, jitter: 0.1 }
-  c70: { initial: 284000, clock: null, rate_per_sec: 31.136, jitter: 0.1 }
-  c71: { initial: 44000, clock: null, rate_per_sec: 41.514, jitter: 0.1 }
+  c1: { initial: 979, clock: null, rate_per_sec: 2104.64, jitter: 0.1 }
+  c2: { initial: 13, clock: null, rate_per_sec: 4.631, jitter: 0.1 }
+  c3: { initial: 961, clock: null, rate_per_sec: 3197.164, jitter: 0.1 }
+  c4: { initial: 9, clock: null, rate_per_sec: 4.656, jitter: 0.1 }
+  c5: { initial: 17, clock: null, rate_per_sec: 4.625, jitter: 0.1 }
+  c6: { initial: 16, clock: null, rate_per_sec: 4.333, jitter: 0.1 }
+  c7: { initial: 15, clock: null, rate_per_sec: 3.855, jitter: 0.1 }
+  c8: { initial: 0, clock: null, rate_per_sec: 0.33, jitter: 0.1 }
+  c9: { initial: 0, clock: null, rate_per_sec: 0.038, jitter: 0.1 }
+  c10: { initial: 0, clock: null, rate_per_sec: 0.069, jitter: 0.1 }
+  c11: { initial: 0, clock: null, rate_per_sec: 0.86, jitter: 0.1 }
+  c12: { initial: 20, clock: null, rate_per_sec: 4.534, jitter: 0.1 }
+  c13: { initial: 20, clock: null, rate_per_sec: 4.534, jitter: 0.1 }
+  c14: { initial: 1642, clock: null, rate_per_sec: 2019.002, jitter: 0.1 }
+  c15: { initial: 1642, clock: null, rate_per_sec: 2019.002, jitter: 0.1 }
+  c16: { initial: 0, clock: null, rate_per_sec: 0.33, jitter: 0.1 }
+  c17: { initial: 0, clock: null, rate_per_sec: 0.038, jitter: 0.1 }
+  c18: { initial: 19, clock: null, rate_per_sec: 4.242, jitter: 0.1 }
+  c19: { initial: 19, clock: null, rate_per_sec: 4.242, jitter: 0.1 }
+  c20: { initial: 18, clock: null, rate_per_sec: 3.782, jitter: 0.1 }
+  c21: { initial: 18, clock: null, rate_per_sec: 3.782, jitter: 0.1 }
+  c22: { initial: 0, clock: null, rate_per_sec: 0.069, jitter: 0.1 }
+  c23: { initial: 0, clock: null, rate_per_sec: 0.069, jitter: 0.1 }
+  c24: { initial: 0, clock: null, rate_per_sec: 0.86, jitter: 0.1 }
+  c25: { initial: 18, clock: null, rate_per_sec: 4.572, jitter: 0.1 }
+  c26: { initial: 18, clock: null, rate_per_sec: 4.572, jitter: 0.1 }
+  c27: { initial: 5021, clock: null, rate_per_sec: 3104.882, jitter: 0.1 }
+  c28: { initial: 5021, clock: null, rate_per_sec: 3104.882, jitter: 0.1 }
+  c29: { initial: 1, clock: null, rate_per_sec: 0.076, jitter: 0.1 }
+  c30: { initial: 6, clock: null, rate_per_sec: 0.477, jitter: 0.1 }
+  c31: { initial: 6, clock: null, rate_per_sec: 0.465, jitter: 0.1 }
+  c32: { initial: 23, clock: null, rate_per_sec: 3.855, jitter: 0.1 }
+  c33: { initial: 22, clock: null, rate_per_sec: 3.519, jitter: 0.1 }
+  c34: { initial: 979, clock: null, rate_per_sec: 2118.055, jitter: 0.1 }
+  c35: { initial: 13, clock: null, rate_per_sec: 4.716, jitter: 0.1 }
+  c36: { initial: 961, clock: null, rate_per_sec: 3238.596, jitter: 0.1 }
+  c37: { initial: 9, clock: null, rate_per_sec: 4.737, jitter: 0.1 }
+  c38: { initial: 17010035, clock: null, rate_per_sec: 370.22, jitter: 0.1 }
+  c39: { initial: 5556, clock: null, rate_per_sec: 7.77, jitter: 0.1 }
+  c40: { initial: 1208164, clock: null, rate_per_sec: 19.313, jitter: 0.1 }
+  c41: { initial: 1061691, clock: null, rate_per_sec: 0.654, jitter: 0.1 }
+  c42: { initial: 23757, clock: null, rate_per_sec: 0.13, jitter: 0.1 }
+  c43: { initial: 1405816892, clock: null, rate_per_sec: 20673.983, jitter: 0.1 }
+  c44: { initial: 936946178, clock: null, rate_per_sec: 16153.364, jitter: 0.1 }
+  c45: { initial: 274555133, clock: null, rate_per_sec: 5109.484, jitter: 0.1 }
+  c46: { initial: 793049317, clock: null, rate_per_sec: 8974.63, jitter: 0.1 }
+  c47: { initial: 64196, clock: null, rate_per_sec: 0.898, jitter: 0.1 }
+  c48: { initial: 3340698, clock: null, rate_per_sec: 76.678, jitter: 0.1 }
+  c49: { initial: 8475073, clock: null, rate_per_sec: 165.3, jitter: 0.1 }
+  c50: { initial: 20077, clock: null, rate_per_sec: 0.679, jitter: 0.1 }
+  c51: { initial: 2713605120, clock: null, rate_per_sec: 28993.548, jitter: 0.1 }
+  c52: { initial: 1097528320, clock: null, rate_per_sec: 4385.651, jitter: 0.1 }
+  c53: { initial: 2609221632, clock: null, rate_per_sec: 1369693.328, jitter: 0.1 }
+  c54: { initial: 14201274, clock: null, rate_per_sec: 274.746, jitter: 0.1 }
+  c55: { initial: 117738, clock: null, rate_per_sec: 1.59, jitter: 0.1 }
+  c56: { initial: 50648, clock: null, rate_per_sec: 0.478, jitter: 0.1 }
+  c57: { initial: 9847518, clock: null, rate_per_sec: 181.476, jitter: 0.1 }
+  c58: { initial: 475903874048, clock: null, rate_per_sec: 8225189.854, jitter: 0.1 }
+  c59: { initial: 2713605120, clock: null, rate_per_sec: 28993.731, jitter: 0.1 }
+  c60: { initial: 1097528320, clock: null, rate_per_sec: 4385.679, jitter: 0.1 }
+  c61: { initial: 719868760064, clock: null, rate_per_sec: 10404975.338, jitter: 0.1 }
+  c62: { initial: 1496408000, clock: null, rate_per_sec: 29746.377, jitter: 0.1 }
+  c63: { initial: 5848000, clock: null, rate_per_sec: 58.904, jitter: 0.1 }
+  c64: { initial: 712000, clock: null, rate_per_sec: 8.415, jitter: 0.1 }
 versions: { v1: true, v2c: true, v3: true, unsupported: silence }
 communities:
   # rocommunity public default -V systemonly (stock), rocommunity monitor, rwcommunity private
@@ -138,7 +131,32 @@ decoding:
   inner_trailing_bytes: accept
   varbind_trailing_bytes: reject
   unknown_value_type: reject
+  # Values of types RFC 3416 does not have, and the lengths they took (the value type probes):
+  # BIT STRING, NsapAddress, UInteger32, opaque float and double.
+  other_value_types:
+    - { tag: 3, min_octets: 1 }
+    - { tag: 69 }
+    - { tag: 71, min_octets: 1, max_octets: 9, unsigned: true }
+    - { tag: 120, min_octets: 4, max_octets: 4 }
+    - { tag: 121, min_octets: 8, max_octets: 8 }
+  ip_address_length: reject
+  max_unsigned_octets: 9
+  zero_length_counter64: accept
   max_oid_arcs: 128
+  # As the SNMPv3 malformation probes showed (net-snmp's snmpv3_parse and usmusm bounds).
+  v3:
+    exact_msg_flags: true
+    closed_header: true
+    max_engine_id: 64
+    max_user_name: 32
+    max_auth_params: 48
+    max_priv_params: 16
+    max_context_engine_id: 32
+    max_context_name: 256
+    unsigned31_boots_and_time: true
+    context_string_tags: [64, 68, 69]
+    bad_priv_params_are_decryption_errors: true
+    scoped_after_security: true
 limits:
   max_message_size: 65507
   max_request_size: 65535
@@ -167,64 +185,212 @@ errors:
   v1_error_index: last
 writes:
   mode: overlay
-  writable:
-    - "1.3.6.1.2.1.1.5"           # sysName (contact and location are set in snmpd.conf)
-    - "1.3.6.1.2.1.11.30"         # snmpEnableAuthenTraps
-    - "1.3.6.1.2.1.2.2.1.7"       # ifAdminStatus
-    - "1.3.6.1.6.3.16.1.5.2.1"    # vacmViewTreeFamilyEntry
   denied: { v1: 2, v2: 6 }
   refused: { v1: 2, v2: 17 }
   no_such: { v1: 2, v2: 11 }
-  no_such_in: ["1.3.6.1.2.1.1.5", "1.3.6.1.2.1.2.2.1", "1.3.6.1.6.3.16.1.5.2.1"]
   no_such_elsewhere: { v1: 2, v2: 17 }
   wrong_type: { v1: 3, v2: 7 }
   wrong_length: { v1: 3, v2: 8 }
   wrong_value: { v1: 3, v2: 10 }
   overlay_full: { v1: 5, v2: 13 }
-  constraints:
-    - { oid: "1.3.6.1.2.1.1.5", printable: true }
-    - { oid: "1.3.6.1.2.1.11.30", integer: [1, 2] }
-    - { oid: "1.3.6.1.2.1.2.2.1.7", integer: [1, 3] }
-    - { oid: "1.3.6.1.6.3.16.1.5.2.1.4", integer: [1, 2] }
-  fail:
-    # snmpd runs unprivileged: it cannot change an interface.
-    - { oid: "1.3.6.1.2.1.2.2.1.7", error: { v1: 5, v2: 5 } }
-    # nsExtendConfigTable without `extend` in snmpd.conf: every settable column, genErr.
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.2", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.3", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.4", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.5", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.6", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.7", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.20", error: { v1: 5, v2: 5 }, missing: true }
-    - { oid: "1.3.6.1.4.1.8072.1.3.2.2.1.21", error: { v1: 5, v2: 5 }, missing: true }
   empty_set_succeeds: true
   count_bad_community_use: false
+  # Everything below is derived from the set survey and the row table conversations
+  # (capture/derive.py), except the nsExtend rules and the view tree family rows, which the
+  # set and row probes of the conversation showed.
+  writable: ["1.3.6.1.2.1.1.4", "1.3.6.1.2.1.1.5", "1.3.6.1.2.1.1.6", "1.3.6.1.2.1.2.2.1.7", "1.3.6.1.2.1.4.1", "1.3.6.1.2.1.4.2", "1.3.6.1.2.1.4.24.7.1.7", "1.3.6.1.2.1.4.24.7.1.8", "1.3.6.1.2.1.4.24.7.1.11", "1.3.6.1.2.1.4.24.7.1.12", "1.3.6.1.2.1.4.24.7.1.13", "1.3.6.1.2.1.4.24.7.1.14", "1.3.6.1.2.1.4.24.7.1.15", "1.3.6.1.2.1.4.24.7.1.16", "1.3.6.1.2.1.4.24.7.1.17", "1.3.6.1.2.1.4.33", "1.3.6.1.2.1.4.34.1.3.1.4.10.231.23.10", "1.3.6.1.2.1.4.34.1.3.1.4.10.231.23.255", "1.3.6.1.2.1.4.34.1.3.1.4.127.0.0.1", "1.3.6.1.2.1.4.34.1.4", "1.3.6.1.2.1.4.34.1.7", "1.3.6.1.2.1.4.34.1.10", "1.3.6.1.2.1.4.34.1.11", "1.3.6.1.2.1.4.35.1.4", "1.3.6.1.2.1.4.35.1.6", "1.3.6.1.2.1.4.35.1.8", "1.3.6.1.2.1.11.30", "1.3.6.1.2.1.31.1.1.1.16", "1.3.6.1.2.1.31.1.1.1.18", "1.3.6.1.2.1.88.1.3.1.1.3", "1.3.6.1.2.1.88.1.3.1.1.4", "1.3.6.1.2.1.88.1.3.1.1.5", "1.3.6.1.2.1.88.1.4.2.1.2", "1.3.6.1.2.1.88.1.4.2.1.3", "1.3.6.1.2.1.88.1.4.2.1.4", "1.3.6.1.2.1.88.1.4.2.1.5", "1.3.6.1.2.1.88.1.4.3.1.1", "1.3.6.1.2.1.88.1.4.3.1.2", "1.3.6.1.2.1.88.1.4.3.1.3", "1.3.6.1.2.1.92.1.1.1", "1.3.6.1.2.1.92.1.1.2", "1.3.6.1.4.1.2021.10.1.4", "1.3.6.1.4.1.2021.100.10", "1.3.6.1.4.1.2021.100.11", "1.3.6.1.4.1.2021.100.12", "1.3.6.1.4.1.2021.100.13", "1.3.6.1.4.1.2021.100.20", "1.3.6.1.4.1.8072.1.2.1.1.4", "1.3.6.1.4.1.8072.1.2.1.1.5", "1.3.6.1.4.1.8072.1.2.1.1.6", "1.3.6.1.4.1.8072.1.5.1", "1.3.6.1.4.1.8072.1.5.2", "1.3.6.1.4.1.8072.1.5.3.1.2", "1.3.6.1.4.1.8072.1.5.3.1.3", "1.3.6.1.4.1.8072.1.7.1.1", "1.3.6.1.4.1.8072.1.7.1.2", "1.3.6.1.4.1.8072.1.7.1.3", "1.3.6.1.4.1.8072.1.7.2.1.1.3", "1.3.6.1.4.1.8072.1.7.2.1.1.4", "1.3.6.1.4.1.8072.1.7.2.1.1.5", "1.3.6.1.4.1.8072.1.9.1.1.2", "1.3.6.1.4.1.8072.1.9.1.1.3", "1.3.6.1.4.1.8072.1.9.1.1.4", "1.3.6.1.4.1.8072.1.9.1.1.5", "1.3.6.1.6.3.1.1.6.1", "1.3.6.1.6.3.12.1.1", "1.3.6.1.6.3.15.1.2.1", "1.3.6.1.6.3.16.1.5.1", "1.3.6.1.6.3.15.1.2.2.1", "1.3.6.1.6.3.16.1.2.1", "1.3.6.1.6.3.16.1.4.1", "1.3.6.1.6.3.12.1.2.1", "1.3.6.1.6.3.12.1.3.1", "1.3.6.1.6.3.13.1.1.1", "1.3.6.1.6.3.16.1.5.2.1"]
+  no_such_in: ["1.3.6.1.2.1.1.4", "1.3.6.1.2.1.1.5", "1.3.6.1.2.1.1.6", "1.3.6.1.2.1.2.2.1", "1.3.6.1.2.1.2.2.1.7", "1.3.6.1.2.1.4.1", "1.3.6.1.2.1.4.2", "1.3.6.1.2.1.4.24.7.1.7", "1.3.6.1.2.1.4.24.7.1.8", "1.3.6.1.2.1.4.24.7.1.11", "1.3.6.1.2.1.4.24.7.1.12", "1.3.6.1.2.1.4.24.7.1.13", "1.3.6.1.2.1.4.24.7.1.14", "1.3.6.1.2.1.4.24.7.1.15", "1.3.6.1.2.1.4.24.7.1.16", "1.3.6.1.2.1.4.24.7.1.17", "1.3.6.1.2.1.4.33", "1.3.6.1.2.1.4.34.1.3", "1.3.6.1.2.1.4.34.1.4", "1.3.6.1.2.1.4.34.1.7", "1.3.6.1.2.1.4.34.1.10", "1.3.6.1.2.1.4.34.1.11", "1.3.6.1.2.1.4.35.1.4", "1.3.6.1.2.1.4.35.1.6", "1.3.6.1.2.1.4.35.1.8", "1.3.6.1.2.1.6.19.1.7", "1.3.6.1.2.1.31.1.1.1.16", "1.3.6.1.2.1.31.1.1.1.18", "1.3.6.1.2.1.88.1.3.1.1.3", "1.3.6.1.2.1.88.1.3.1.1.4", "1.3.6.1.2.1.88.1.3.1.1.5", "1.3.6.1.2.1.88.1.4.2.1.2", "1.3.6.1.2.1.88.1.4.2.1.3", "1.3.6.1.2.1.88.1.4.2.1.4", "1.3.6.1.2.1.88.1.4.2.1.5", "1.3.6.1.2.1.88.1.4.3.1.1", "1.3.6.1.2.1.88.1.4.3.1.2", "1.3.6.1.2.1.88.1.4.3.1.3", "1.3.6.1.4.1.8072.1.2.1.1.4", "1.3.6.1.4.1.8072.1.2.1.1.5", "1.3.6.1.4.1.8072.1.2.1.1.6", "1.3.6.1.4.1.8072.1.5.1", "1.3.6.1.4.1.8072.1.5.2", "1.3.6.1.4.1.8072.1.5.3.1.2", "1.3.6.1.4.1.8072.1.5.3.1.3", "1.3.6.1.4.1.8072.1.7.1.1", "1.3.6.1.4.1.8072.1.7.1.2", "1.3.6.1.4.1.8072.1.7.1.3", "1.3.6.1.4.1.8072.1.7.2.1.1.3", "1.3.6.1.4.1.8072.1.7.2.1.1.4", "1.3.6.1.4.1.8072.1.7.2.1.1.5", "1.3.6.1.4.1.8072.1.9.1.1.2", "1.3.6.1.4.1.8072.1.9.1.1.3", "1.3.6.1.4.1.8072.1.9.1.1.4", "1.3.6.1.4.1.8072.1.9.1.1.5", "1.3.6.1.6.3.1.1.6.1"]
+  constraints:
+    - {"oid": "1.3.6.1.2.1.1.4", "length": [0, 255], "printable": true}
+    - {"oid": "1.3.6.1.2.1.1.5", "length": [0, 255], "printable": true}
+    - {"oid": "1.3.6.1.2.1.1.6", "length": [0, 255], "printable": true}
+    - {"oid": "1.3.6.1.2.1.2.2.1.7", "values": [[1, 3]]}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.7", "values": [[0, 2147483647]]}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.8", "values": [[1, 5]]}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.17", "values": [[1, 2], [4, 5]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.3.1.4.10.231.23.10", "values": [[2, 2]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.3.1.4.10.231.23.255", "values": [[2, 2]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.3.1.4.127.0.0.1", "values": [[1, 1]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.4", "values": [[1, 1]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.7", "values": [[1, 1]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.10", "values": [[1, 2], [4, 4]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.11", "values": [[2, 2]]}
+    - {"oid": "1.3.6.1.2.1.4.35.1.6", "values": [[1, 5]]}
+    - {"oid": "1.3.6.1.2.1.4.35.1.8", "values": [[0, 2], [4, 6]]}
+    - {"oid": "1.3.6.1.2.1.11.30", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.2.1.31.1.1.1.18", "length": [0, 64]}
+    - {"oid": "1.3.6.1.2.1.88.1.3.1.1.4", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.2.1.88.1.3.1.1.5", "values": [[1, 2], [4, 6]]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.2.1.2", "length": [0, 32]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.2.1.3", "length": [1, 1]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.2.1.4", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.2.1.5", "values": [[1, 2], [4, 6]]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.3.1.2", "length": [0, 32]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.3.1.3", "length": [0, 32]}
+    - {"oid": "1.3.6.1.4.1.2021.10.1.4", "length": [1, 65535], "number": [0, 65536]}
+    - {"oid": "1.3.6.1.4.1.8072.1.5.1", "values": [[0, 2147483647]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.5.2", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.5.3.1.2", "values": [[0, 2147483647]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.5.3.1.3", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.1.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.1.2", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.1.3", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.2.1.1.3", "values": [[0, 2147483647]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.2.1.1.4", "values": [[0, 7]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.2.1.1.5", "values": [[1, 2], [4, 6]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.9.1.1.2", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.9.1.1.3", "length": [0, 32]}
+    - {"oid": "1.3.6.1.4.1.8072.1.9.1.1.4", "values": [[0, 5]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.9.1.1.5", "values": [[1, 2], [4, 6]]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.4", "length": [0, 64]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.5.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.6.3.10.1.1.3"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.5.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.6.3.10.1.1.3"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.5.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.6.3.10.1.1.1"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.5.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.6.3.10.1.1.5"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "length": [40, 40]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "length": [40, 40]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "length": [1, 65535]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "length": [1, 65535]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "length": [40, 40]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "length": [40, 40]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "length": [1, 65535]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "length": [1, 65535]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.8.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.6.3.10.1.2.4"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.8.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.6.3.10.1.2.4"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.8.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.6.3.10.1.2.1"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.8.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "length": [0, 64], "oids": ["1.3.6.1.4.1.14832.1.4"], "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.9.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "length": [32, 32]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.9.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "length": [32, 32]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.9.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "length": [64, 64]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.10.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "length": [32, 32]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.10.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "length": [32, 32]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.10.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "length": [64, 64]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.11", "length": [0, 32]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.12", "values": [[2, 3]]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.13", "values": [[1, 2], [4, 6]]}
+    - {"oid": "1.3.6.1.6.3.16.1.2.1.3", "length": [1, 32]}
+    - {"oid": "1.3.6.1.6.3.16.1.2.1.5", "values": [[1, 2], [4, 5]]}
+    - {"oid": "1.3.6.1.6.3.16.1.4.1.5", "length": [0, 32]}
+    - {"oid": "1.3.6.1.6.3.16.1.4.1.6", "length": [0, 32]}
+    - {"oid": "1.3.6.1.6.3.16.1.4.1.7", "length": [0, 32]}
+    - {"oid": "1.3.6.1.6.3.16.1.4.1.9", "values": [[1, 2], [4, 6]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.3", "length": [0, 16]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.5.95.97.108.108.95.1.0", "values": [[1, 1]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.5.95.97.108.108.95.1.1", "values": [[1, 1]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.5.95.97.108.108.95.1.2", "values": [[1, 1]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.6.95.110.111.110.101.95.1.0", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.6.95.110.111.110.101.95.1.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.6.95.110.111.110.101.95.1.2", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.8.118.105.101.119.85.83.77.54.1.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.8.118.105.101.119.85.83.77.55.1.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.8.118.105.101.119.85.83.77.56.1.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.8.118.105.101.119.85.83.77.57.1.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.10.115.121.115.116.101.109.111.110.108.121.7.1.3.6.1.2.1.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.4.10.115.121.115.116.101.109.111.110.108.121.8.1.3.6.1.2.1.25.1", "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.6", "values": [[1, 2], [4, 5]]}
+  fail:
+    - {"oid": "1.3.6.1.2.1.1.4", "error": {"v1": 2, "v2": 17}}
+    - {"oid": "1.3.6.1.2.1.1.6", "error": {"v1": 2, "v2": 17}}
+    - {"oid": "1.3.6.1.2.1.2.2.1.7", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.1", "error": {"v1": 5, "v2": 15}, "any_type": true}
+    - {"oid": "1.3.6.1.2.1.4.2", "error": {"v1": 5, "v2": 15}, "any_type": true}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.7", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.8", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.11", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.12", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.13", "error": {"v1": 3, "v2": 10}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.14", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.15", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.16", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.17", "error": {"v1": 5, "v2": 5}, "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.2.1.4.24.7.1.17", "error": {"v1": 3, "v2": 12}, "values": [[4, 5]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.4", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.34.1.7", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.34.1.10", "error": {"v1": 5, "v2": 5}, "values": [[1, 2]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.10", "error": {"v1": 3, "v2": 12}, "values": [[4, 4]]}
+    - {"oid": "1.3.6.1.2.1.4.34.1.11", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.35.1.4", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.35.1.6", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.4.35.1.8", "error": {"v1": 5, "v2": 5}}
+    - {"oid": "1.3.6.1.2.1.31.1.1.1.16", "error": {"v1": 3, "v2": 8}}
+    - {"oid": "1.3.6.1.2.1.88.1.3.1.1.3", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.88.1.3.1.1.4", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.88.1.3.1.1.5", "error": {"v1": 3, "v2": 12}, "values": [[2, 2], [4, 5]]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.2.1.2", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.88.1.4.2.1.3", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.88.1.4.2.1.5", "error": {"v1": 3, "v2": 12}, "values": [[2, 2], [4, 5]]}
+    - {"oid": "1.3.6.1.2.1.88.1.4.3.1.1", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.88.1.4.3.1.2", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.2.1.88.1.4.3.1.3", "error": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.4.1.8072.1.2.1.1.4", "error": {"v1": 0, "v2": 0}, "any_type": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.2.1.1.5", "error": {"v1": 0, "v2": 0}, "any_type": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.2.1.1.6", "error": {"v1": 0, "v2": 0}, "any_type": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.2.1.1.3", "error": {"v1": 2, "v2": 17}}
+    - {"oid": "1.3.6.1.4.1.8072.1.7.2.1.1.5", "error": {"v1": 3, "v2": 12}, "values": [[4, 4]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.9.1.1.4", "error": {"v1": 3, "v2": 12}, "values": [[4, 5]]}
+    - {"oid": "1.3.6.1.4.1.8072.1.9.1.1.5", "error": {"v1": 3, "v2": 12}, "values": [[4, 5]]}
+    - {"oid": "1.3.6.1.6.3.1.1.6.1", "error": {"v1": 3, "v2": 8}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.4", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.6.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.7.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.9.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.9.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.9.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "error": {"v1": 3, "v2": 8}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.9.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.10.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.10.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.10.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "error": {"v1": 3, "v2": 8}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.10.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "error": {"v1": 2, "v2": 18}}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.13", "error": {"v1": 3, "v2": 12}, "values": [[1, 1], [4, 5]]}
+    - {"oid": "1.3.6.1.6.3.16.1.2.1.5", "error": {"v1": 3, "v2": 12}, "values": [[4, 5]]}
+    - {"oid": "1.3.6.1.6.3.16.1.4.1.9", "error": {"v1": 3, "v2": 12}, "values": [[4, 5]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.5", "error": {"v1": 3, "v2": 12}, "values": [[-2147483648, 3], [5, 2147483647]]}
+    - {"oid": "1.3.6.1.6.3.16.1.5.2.1.6", "error": {"v1": 3, "v2": 12}, "values": [[4, 5]]}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.3.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.6.114.119.117.115.101.114", "error": {"v1": 2, "v2": 17}, "any_type": true}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.3.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.7.115.104.97.117.115.101.114", "error": {"v1": 2, "v2": 17}, "any_type": true}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.3.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.110.111.97.117.116.104.117.115.101.114", "error": {"v1": 2, "v2": 17}, "any_type": true}
+    - {"oid": "1.3.6.1.6.3.15.1.2.2.1.3.17.128.0.31.136.128.1.246.82.87.174.195.44.107.0.0.0.0.10.115.104.97.50.53.54.117.115.101.114", "error": {"v1": 2, "v2": 17}, "any_type": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.2", "error": {"v1": 5, "v2": 5}, "missing": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.3", "error": {"v1": 5, "v2": 5}, "missing": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.4", "error": {"v1": 5, "v2": 5}, "missing": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.5", "error": {"v1": 5, "v2": 5}, "missing": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.6", "error": {"v1": 5, "v2": 5}, "missing": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.7", "error": {"v1": 5, "v2": 5}, "missing": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.20", "error": {"v1": 5, "v2": 5}, "missing": true}
+    - {"oid": "1.3.6.1.4.1.8072.1.3.2.2.1.21", "error": {"v1": 5, "v2": 5}, "missing": true}
+  spin_locks:
+    - {"oid": "1.3.6.1.2.1.4.33.0", "wrong_value": {"v1": 3, "v2": 12}, "wrong_type": {"v1": 3, "v2": 12}}
+    - {"oid": "1.3.6.1.6.3.12.1.1.0", "wrong_value": {"v1": 3, "v2": 12}, "wrong_type": {"v1": 3, "v2": 7}, "any_instance": true}
+    - {"oid": "1.3.6.1.6.3.15.1.2.1.0", "wrong_value": {"v1": 3, "v2": 12}, "wrong_type": {"v1": 3, "v2": 7}}
+    - {"oid": "1.3.6.1.6.3.16.1.5.1.0", "wrong_value": {"v1": 3, "v2": 12}, "wrong_type": {"v1": 3, "v2": 7}}
   rows:
-    - entry: "1.3.6.1.6.3.16.1.5.2.1"
-      status_column: 6
-      columns:
-        - { column: 3, type: octet-string, default: "0400" }
-        - { column: 4, type: integer, default: "020101" }
-        - { column: 5, type: integer, default: "020103" }
-      max_index_arcs: 32
-      inconsistent_value: { v1: 3, v2: 12 }
-      wrong_value: { v1: 3, v2: 10 }
-      no_creation: { v1: 2, v2: 18 }
-      unknown_column: { v1: 2, v2: 17 }
+    - {"entry": "1.3.6.1.6.3.15.1.2.2.1", "status_column": 13, "columns": [{"column": 3, "type": "octet-string", "read_only": true, "from_index": 1}, {"column": 4, "type": "oid", "default": "060100", "required": true}, {"column": 5, "type": "oid", "default": "06092b060106030a010101", "checks": [{"length": [0, 64]}], "error": {"v1": 3, "v2": 12}}, {"column": 6, "type": "octet-string", "default": "0400", "checks": [{"length": [1, 65535]}], "error": {"v1": 2, "v2": 18}, "missing_row": {"v1": 3, "v2": 8}}, {"column": 7, "type": "octet-string", "default": "0400", "checks": [{"length": [1, 65535]}], "error": {"v1": 2, "v2": 18}, "missing_row": {"v1": 3, "v2": 8}}, {"column": 8, "type": "oid", "default": "06092b060106030a010201", "checks": [{"length": [0, 64]}, {"oids": ["1.3.6.1.6.3.10.1.2.1"], "error": {"v1": 3, "v2": 12}}]}, {"column": 9, "type": "octet-string", "default": "0400", "error": {"v1": 3, "v2": 8}, "missing_row": {"v1": 3, "v2": 8}}, {"column": 10, "type": "octet-string", "default": "0400", "error": {"v1": 3, "v2": 8}, "missing_row": {"v1": 3, "v2": 8}}, {"column": 11, "type": "octet-string", "default": "0400", "checks": [{"length": [0, 32]}], "missing_row": {"v1": 0, "v2": 0}}, {"column": 12, "type": "integer", "default": "020103", "checks": [{"values": [[2, 3]]}]}], "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12}, "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18}, "unknown_column": {"v1": 2, "v2": 17}, "incomplete_create_and_go": false, "repeated_status": true, "clone": {"column": 4, "copy": [5, 8], "no_source": {"v1": 2, "v2": 18}}}
+    - {"entry": "1.3.6.1.6.3.16.1.2.1", "status_column": 5, "columns": [{"column": 3, "type": "octet-string", "default": "0400", "required": true, "checks": [{"length": [1, 32]}]}, {"column": 4, "type": "integer", "default": "020103", "missing_row": {"v1": 0, "v2": 0}}], "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12}, "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18}, "unknown_column": {"v1": 2, "v2": 17}, "incomplete_create_and_go": false, "repeated_status": true}
+    - {"entry": "1.3.6.1.6.3.16.1.4.1", "status_column": 9, "columns": [{"column": 4, "type": "integer", "default": "020101", "missing_row": {"v1": 0, "v2": 0}}, {"column": 5, "type": "octet-string", "default": "0400", "checks": [{"length": [0, 32]}]}, {"column": 6, "type": "octet-string", "default": "0400", "checks": [{"length": [0, 32]}]}, {"column": 7, "type": "octet-string", "default": "0400", "checks": [{"length": [0, 32]}]}, {"column": 8, "type": "integer", "default": "020103", "missing_row": {"v1": 0, "v2": 0}}], "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12}, "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18}, "unknown_column": {"v1": 2, "v2": 17}, "incomplete_create_and_go": false, "repeated_status": true}
+    - {"entry": "1.3.6.1.6.3.12.1.2.1", "status_column": 9, "columns": [{"column": 2, "type": "oid", "required": true}, {"column": 3, "type": "octet-string", "required": true, "checks": [{"length": [1, 255]}]}, {"column": 4, "type": "integer", "default": "020205dc", "checks": [{"values": [[0, 2147483647]]}], "missing_row": {"v1": 2, "v2": 2}}, {"column": 5, "type": "integer", "default": "020103", "checks": [{"values": [[0, 255]]}]}, {"column": 6, "type": "octet-string", "default": "0400", "checks": [{"length": [0, 255], "no_leading_space": true, "non_empty": true}]}, {"column": 7, "type": "octet-string", "required": true, "checks": [{"length": [1, 32]}]}, {"column": 8, "type": "integer", "default": "020103", "checks": [{"values": [[1, 3]]}]}], "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12}, "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18}, "unknown_column": {"v1": 2, "v2": 17}, "incomplete_create_and_go": true, "repeated_status": true}
+    - {"entry": "1.3.6.1.6.3.12.1.3.1", "status_column": 7, "columns": [{"column": 2, "type": "integer", "required": true, "checks": [{"values": [[0, 2147483647]], "error": {"v1": 3, "v2": 12}}]}, {"column": 3, "type": "integer", "required": true, "checks": [{"values": [[1, 2147483647]]}, {"values": [[-2147483648, 4]], "error": {"v1": 3, "v2": 12}}]}, {"column": 4, "type": "octet-string", "required": true, "checks": [{"length": [0, 255]}]}, {"column": 5, "type": "integer", "required": true, "checks": [{"values": [[1, 3]]}]}, {"column": 6, "type": "integer", "default": "020103", "checks": [{"values": [[1, 3]]}]}], "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12}, "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18}, "unknown_column": {"v1": 2, "v2": 17}, "incomplete_create_and_go": true, "repeated_status": true}
+    - {"entry": "1.3.6.1.6.3.13.1.1.1", "status_column": 5, "columns": [{"column": 2, "type": "octet-string", "default": "0400", "checks": [{"length": [0, 255], "no_leading_space": true}], "missing_row": {"v1": 2, "v2": 2}}, {"column": 3, "type": "integer", "default": "020101", "checks": [{"values": [[1, 2]]}], "missing_row": {"v1": 2, "v2": 2}}, {"column": 4, "type": "integer", "default": "020103", "checks": [{"values": [[1, 3]]}], "missing_row": {"v1": 2, "v2": 2}}], "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12}, "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18}, "unknown_column": {"v1": 2, "v2": 17}, "incomplete_create_and_go": false, "repeated_status": true}
+    - {"entry": "1.3.6.1.6.3.16.1.5.2.1", "status_column": 6, "columns": [{"column": 3, "type": "octet-string", "default": "0400"}, {"column": 4, "type": "integer", "default": "020101", "checks": [{"values": [[1, 2]]}]}, {"column": 5, "type": "integer", "default": "020103"}], "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12}, "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18}, "unknown_column": {"v1": 2, "v2": 17}}
 timing:
   # Deciles of the response times seen from a client on the lab network.
-  response: { empirical: { samples_us: [233, 288, 304, 306, 331, 349, 363, 370, 379, 419] } }
+  response: { empirical: { samples_us: [215, 249, 252, 262, 278, 285, 298, 332, 465, 542] } }
   per_varbind_us: 0
   report: null
   set: null
 notifications: { inform: silence }
 v3:
   # Captured: enterprise 8072, a random part and the start time. Change it for each decoy.
-  engine_id: { literal: { hex: "80001f88805fbf0b4c413f2c6b00000000" } }
+  engine_id: { literal: { hex: "80001f888001f65257aec32c6b00000000" } }
   engine_boots: 1
   engine_time_clock: agent
   max_message_size: 65507
+  stream_max_message_size: 2147483647
   time_window_secs: 150
   # net-snmp 5.9.4 as built by Debian; only HMAC-SHA, HMAC-SHA-256, AES-128 and AES-256
   # were exercised.
@@ -274,7 +440,21 @@ v3:
     unknown_context_engine: silence
     request_id_when_unknown: zero
     ignore_reportable_flag: true
+    priv_params_length_first: true
   access_denied: { respond: { error_status: 16, keep_error_index: true } }
+# How snmpd's statistics advanced around one message of each kind (the counter probes).
+counting:
+  request_vars_when_answered: true
+  set_vars_never: true
+  set_requests_need_write_access: true
+  bulk_is_not_get_next: true
+  error_status_counters: true
+  unexpected_pdus_are_unknown_handlers: true
+  reports_not_counted_out: true
+  unknown_pdu_parse_errors: 2
+  header_range_is_parse_error: true
+  access_denied_not_get_response: true
+  unsendable_responses_count_as_sent: true
 stats_initial: {}
 safety:
   # This platform's limits, not the reference's (which has none).
@@ -286,7 +466,7 @@ safety:
   max_sources: 4096
   source_idle_secs: 300
   max_pending: 1024
-  overlay: { max_sources: 1024, max_entries_per_source: 64, max_value_len: 255, ttl_secs: 3600 }
+  overlay: { max_sources: 1024, max_entries_per_source: 64, max_value_len: 1024, ttl_secs: 3600 }
   max_walk_samples: 32
   max_scan_per_request: 100000
   max_event_oids: 16
@@ -297,3 +477,5 @@ safety:
     max_delay_ms: 1000
     max_request_size: 1048576
     wait_on_unfinished_header: true
+    # Up to eight length octets are a length; more are waited on for ever.
+    max_length_octets: 8
