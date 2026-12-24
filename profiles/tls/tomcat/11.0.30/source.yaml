@@ -1,0 +1,47 @@
+reference: lab/refs/tomcat-11.0.30
+variant: a
+image: "tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6 (JSSE connector, JVM 21.0.13.1+2-LTS)"
+address: "127.0.0.1:18301"
+observed_at: "2026-12-24T06:44:32Z"
+tool: "rsh-lab 0.1.0"
+command: "rsh-lab tls --addr 127.0.0.1:18301 --sni www.northwind-trading.example --name tomcat-11.0.30 --lifetime-wait 400 --out profiles/tls/tomcat/11.0.30"
+platform: x86_64
+# check.json: what the engine serving persona.yaml does differently from the reference (39 fields).
+# The persona file holds what the compiler can say; the rest is behaviour of the engine or of
+# the compiler. The `strict.*` observations belong to a section of the observation that was
+# being added to rsh-lab when this persona was taken.
+differences:
+  - fields: "legacy_hello.no_extensions_hello.*, legacy_hello.bare_hello.*, legacy_hello.empty_extensions_block, legacy_hello.unoffered_extensions"
+    reason: >-
+      JSSE answers a ClientHello that has no extensions block, or an empty one, with a TLS 1.2
+      ServerHello, but refuses a hello that has extensions and no signature_algorithms. The engine
+      has one setting (tls12_missing_signature_algorithms: refuse) and applies it to both, so the
+      replica answers these two hellos with alert handshake_failure.
+  - fields: "reactions.no_null_compression.*"
+    reason: >-
+      JSSE answers a ClientHello whose compression methods lack null with a ServerHello. The engine
+      always treats it as an error (the persona chooses only how it fails).
+  - fields: "framing.tls13_one_read"
+    reason: >-
+      The reference's TLS 1.3 first flight arrived in more than one read over loopback; the engine
+      writes it at once. Record layout is otherwise as observed.
+  - fields: "strict.alert_versions.*"
+    reason: >-
+      The record version of the alerts answering broken or unusual hellos: JSSE writes TLS 1.2
+      (0x0303) where the engine writes TLS 1.0 or 1.1 (0x0301, 0x0302).
+  - fields: "strict.encrypted_extensions_*, strict.fragment_tls13"
+    reason: >-
+      JSSE lists all its groups in EncryptedExtensions and sends TLS 1.3 handshake fragments of
+      495 bytes when asked for max_fragment_length 512; the engine lists the groups it uses and
+      sends 512.
+  - fields: "strict.replies.first_application_data, first_ccs, first_heartbeat, first_broken_handshake"
+    reason: >-
+      The alert (or silence) JSSE answers to a first record that is not a hello differs from the
+      engine's (internal_error against unexpected_message or internal_error, or no answer at all).
+  - fields: "strict.alert_versions.bad_key_share, strict.replies.bad_key_share.*"
+    reason: >-
+      JSSE answers a hello whose key share is not valid with a TLS 1.3 hello; the engine
+      answers it with alert illegal_parameter.
+  - fields: "strict.replies.server_name_twice.*"
+    reason: >-
+      JSSE closes on a hello that names two servers; the engine answers it with a ServerHello.

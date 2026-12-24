@@ -1,0 +1,235 @@
+[
+  {
+    "field": "framing.tls13_one_read",
+    "reference": false,
+    "candidate": true
+  },
+  {
+    "field": "legacy_hello.bare_hello.description",
+    "reference": null,
+    "candidate": 40
+  },
+  {
+    "field": "legacy_hello.bare_hello.kind",
+    "reference": "hello",
+    "candidate": "alert"
+  },
+  {
+    "field": "legacy_hello.bare_hello.level",
+    "reference": null,
+    "candidate": 2
+  },
+  {
+    "field": "legacy_hello.bare_hello.version",
+    "reference": "tls1.2",
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.empty_extensions_block",
+    "reference": false,
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.no_extensions_hello.description",
+    "reference": null,
+    "candidate": 40
+  },
+  {
+    "field": "legacy_hello.no_extensions_hello.kind",
+    "reference": "hello",
+    "candidate": "alert"
+  },
+  {
+    "field": "legacy_hello.no_extensions_hello.level",
+    "reference": null,
+    "candidate": 2
+  },
+  {
+    "field": "legacy_hello.no_extensions_hello.version",
+    "reference": "tls1.2",
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.unoffered_extensions",
+    "reference": [],
+    "candidate": null
+  },
+  {
+    "field": "reactions.no_null_compression.description",
+    "reference": null,
+    "candidate": 47
+  },
+  {
+    "field": "reactions.no_null_compression.kind",
+    "reference": "hello",
+    "candidate": "alert"
+  },
+  {
+    "field": "reactions.no_null_compression.level",
+    "reference": null,
+    "candidate": 2
+  },
+  {
+    "field": "reactions.no_null_compression.version",
+    "reference": "tls1.2",
+    "candidate": null
+  },
+  {
+    "field": "strict.alert_versions.bad_key_share",
+    "reference": null,
+    "candidate": 771
+  },
+  {
+    "field": "strict.alert_versions.bogus_version",
+    "reference": 771,
+    "candidate": 769
+  },
+  {
+    "field": "strict.alert_versions.duplicate_extension",
+    "reference": 771,
+    "candidate": 769
+  },
+  {
+    "field": "strict.alert_versions.duplicate_unknown_extension",
+    "reference": 771,
+    "candidate": 769
+  },
+  {
+    "field": "strict.alert_versions.first_application_data",
+    "reference": 771,
+    "candidate": 770
+  },
+  {
+    "field": "strict.alert_versions.first_broken_handshake",
+    "reference": null,
+    "candidate": 769
+  },
+  {
+    "field": "strict.alert_versions.first_high_bytes",
+    "reference": 771,
+    "candidate": 769
+  },
+  {
+    "field": "strict.alert_versions.oversized_message",
+    "reference": 771,
+    "candidate": 769
+  },
+  {
+    "field": "strict.encrypted_extensions_first_group",
+    "reference": [
+      {
+        "data": "0014001d001700180019001e01000101010201030104",
+        "type": 10
+      }
+    ],
+    "candidate": [
+      {
+        "data": "00060018001d0017",
+        "type": 10
+      }
+    ]
+  },
+  {
+    "field": "strict.encrypted_extensions_fragment",
+    "reference": [
+      {
+        "data": "01",
+        "type": 1
+      },
+      {
+        "data": "0002001d",
+        "type": 10
+      }
+    ],
+    "candidate": [
+      {
+        "data": "01",
+        "type": 1
+      },
+      {
+        "data": "00060018001d0017",
+        "type": 10
+      }
+    ]
+  },
+  {
+    "field": "strict.encrypted_extensions_other_group",
+    "reference": [
+      {
+        "data": "00020017",
+        "type": 10
+      }
+    ],
+    "candidate": [
+      {
+        "data": "00060018001d0017",
+        "type": 10
+      }
+    ]
+  },
+  {
+    "field": "strict.fragment_tls13",
+    "reference": 495,
+    "candidate": 512
+  },
+  {
+    "field": "strict.replies.bad_key_share.description",
+    "reference": null,
+    "candidate": 47
+  },
+  {
+    "field": "strict.replies.bad_key_share.kind",
+    "reference": "hello",
+    "candidate": "alert"
+  },
+  {
+    "field": "strict.replies.bad_key_share.level",
+    "reference": null,
+    "candidate": 2
+  },
+  {
+    "field": "strict.replies.bad_key_share.version",
+    "reference": "tls1.3",
+    "candidate": null
+  },
+  {
+    "field": "strict.replies.first_application_data.description",
+    "reference": 80,
+    "candidate": 10
+  },
+  {
+    "field": "strict.replies.first_broken_handshake.description",
+    "reference": null,
+    "candidate": 80
+  },
+  {
+    "field": "strict.replies.first_broken_handshake.kind",
+    "reference": "silent",
+    "candidate": "alert"
+  },
+  {
+    "field": "strict.replies.first_broken_handshake.level",
+    "reference": null,
+    "candidate": 2
+  },
+  {
+    "field": "strict.replies.first_ccs.description",
+    "reference": 80,
+    "candidate": 10
+  },
+  {
+    "field": "strict.replies.first_heartbeat.description",
+    "reference": 80,
+    "candidate": 10
+  },
+  {
+    "field": "strict.replies.server_name_twice.kind",
+    "reference": "closed",
+    "candidate": "hello"
+  },
+  {
+    "field": "strict.replies.server_name_twice.version",
+    "reference": null,
+    "candidate": "tls1.2"
+  }
+]

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>About |  Portal</title>
+<link rel="stylesheet" href="/portal/css/site.css">
+<link rel="icon" href="/portal/favicon.ico">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/portal/"> Portal</a>
+  <nav><a href="/portal/">Home</a> <a href="/portal/products.jsp">Products</a> <a href="/portal/contact.html">Contact</a></nav>
+</header>
+<main>
+<h1>About </h1>
+<p> is based in . .</p>
+<p>This portal is for account holders. To open an account, write to <a href="mailto:"></a>.</p>
+</main>
+<footer>&copy;  &middot; </footer>
+</body>
+</html>

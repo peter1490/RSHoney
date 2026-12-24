@@ -1,0 +1,2 @@
+<%@ page session="false" pageEncoding="UTF-8" contentType="application/json;charset=UTF-8" trimDirectiveWhitespaces="true" %>
+[{"code":"CF-101","name":"Arabica Supremo","pack":"1 kg","price":18.40},{"code":"CF-102","name":"Robusta Intenso","pack":"1 kg","price":12.90},{"code":"TE-201","name":"Assam Breakfast","pack":"500 g","price":9.75},{"code":"TE-214","name":"Sencha Kyoto","pack":"250 g","price":12.10},{"code":"DG-305","name":"Dried Mango","pack":"2 kg","price":21.30},{"code":"DG-311","name":"Roasted Cashews","pack":"5 kg","price":46.80}]

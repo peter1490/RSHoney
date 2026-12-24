@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="https://jakarta.ee/xml/ns/jakartaee"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="https://jakarta.ee/xml/ns/jakartaee https://jakarta.ee/xml/ns/jakartaee/web-app_6_1.xsd"
+         version="6.1">
+  <display-name>@@SHORT_NAME@@ Portal</display-name>
+  <welcome-file-list>
+    <welcome-file>index.jsp</welcome-file>
+  </welcome-file-list>
+
+  <servlet>
+    <servlet-name>api-status</servlet-name>
+    <jsp-file>/WEB-INF/jsp/status.jsp</jsp-file>
+  </servlet>
+  <servlet-mapping>
+    <servlet-name>api-status</servlet-name>
+    <url-pattern>/api/status</url-pattern>
+  </servlet-mapping>
+  <servlet>
+    <servlet-name>api-products</servlet-name>
+    <jsp-file>/WEB-INF/jsp/products-json.jsp</jsp-file>
+  </servlet>
+  <servlet-mapping>
+    <servlet-name>api-products</servlet-name>
+    <url-pattern>/api/products</url-pattern>
+  </servlet-mapping>
+
+  <security-constraint>
+    <web-resource-collection>
+      <web-resource-name>Account pages</web-resource-name>
+      <url-pattern>/account/*</url-pattern>
+    </web-resource-collection>
+    <auth-constraint>
+      <role-name>staff</role-name>
+    </auth-constraint>
+  </security-constraint>
+  <login-config>
+    <auth-method>FORM</auth-method>
+    <realm-name>@@SHORT_NAME@@ Portal</realm-name>
+    <form-login-config>
+      <form-login-page>/login.jsp</form-login-page>
+      <form-error-page>/login-error.jsp</form-error-page>
+    </form-login-config>
+  </login-config>
+  <security-role>
+    <role-name>staff</role-name>
+  </security-role>
+  <session-config>
+    <session-timeout>30</session-timeout>
+  </session-config>
+</web-app>

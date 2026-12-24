@@ -1,0 +1,14 @@
+# ILLUSTRATIVE — the persona values of reference tomcat-11.0.30, extracted from its target
+# definition. For lab replays only: a deployed decoy must use its own persona.
+admin_email: webmaster@northwind-trading.example
+canonical_host: www.northwind-trading.example
+city: London
+content_mtime:
+  epoch_ms: '1773480413000'
+  http_date: Sat, 14 Mar 2026 09:26:53 GMT
+domain: northwind-trading.example
+organisation: Northwind Trading Ltd
+phone: +44 20 7946 0321
+server_name: www.northwind-trading.example
+site_title: Northwind Trading
+tagline: Wholesale coffee, tea and dry goods since 1998

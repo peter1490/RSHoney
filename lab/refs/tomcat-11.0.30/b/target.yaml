@@ -1,0 +1,54 @@
+# Lab target (tomcat-11.0.30, variant B) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh tomcat-11.0.30; see lab/refs/tomcat-11.0.30/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: tomcat-11.0.30
+variant: B
+description: "Apache Tomcat 11.0.30 (official image), default web applications and a portal, persona kestrel"
+product:
+  name: tomcat
+  version: "11.0.30"
+  version_env: TOMCAT_VERSION
+  stack: "Apache Tomcat 11.0.30, Eclipse Temurin 21.0.13.1+2-LTS, Ubuntu 24.04; HTTPS through the JSSE connector"
+  image: "tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6"
+  deployment:
+    compose: lab/refs/tomcat-11.0.30/compose.yaml
+    service: tc-b
+    restart: [docker, restart, rshlab-tomcat-11-0-30-tc-b-1]
+    restart_settle_ms: 30000
+    network: rshlab-tomcat-11-0-30_lab
+    internal_http: tc-b:8080
+    internal_https: tc-b:8443
+    certificate_file: lab/out/certs/kestrel/www/cert.pem
+    persona_file: lab/refs/tomcat-11.0.30/personas/kestrel.env
+    published_via: "socat gateway; the server sees every client as the gateway address"
+host: portal.kestrel.test
+services:
+  http: { host: "127.0.0.1", port: 18302 }
+  https: { host: "127.0.0.1", port: 18303, sni: portal.kestrel.test }
+facts:
+  hostname: kes-apps-03
+  fqdn: kes-apps-03.kestrel.test
+  domain: kestrel.test
+  server_name: portal.kestrel.test
+  site_title: "Kestrel Analytics"
+  tagline: "Customer portal for logistics telemetry and reporting"
+  organisation: "Kestrel Analytics SAS"
+  admin_email: it-ops@kestrel.test
+  admin_login: kestrel-admin
+  city: Lyon
+  phone: "+33 4 72 00 18 64"
+  addresses: { server: "10.231.30.11", client_seen_by_server: "10.231.30.2" }
+  tls:
+    cn: portal.kestrel.test
+    san: [portal.kestrel.test, www.kestrel.test]
+    o: "Kestrel Analytics SAS"
+    l: Lyon
+    c: FR
+  users:
+    logins: [amartin, tnguyen, jdubois, lpetit]
+  content_mtime:
+    iso: "2025-11-02T17:05:41Z"
+    http_date: "Sun, 02 Nov 2025 17:05:41 GMT"
+    epoch: "1762103141"
+    epoch_ms: "1762103141000"
