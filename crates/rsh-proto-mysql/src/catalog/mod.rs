@@ -1,12 +1,12 @@
 //! Writes and administration over the recorded tables, as one session sees them
 //! (`rsh-mysql-exchanges/1`: `catalog`).
 //!
-//! Nothing is executed. A statement of the small grammar here is checked the way the reference
-//! checked it (names, columns, types, keys, foreign keys, privileges), answered with the
-//! descriptor's texts, and its effect is kept in the session ([`Catalog`]), so that the next
-//! statement sees it. A statement outside the grammar is not handled: it goes to the recorded
-//! exchanges and, failing those, to the persona's miss answer. No answer is ever a success
-//! that was not worked out.
+//! Nothing is executed. A statement of the small grammar here is checked against the rules
+//! recorded of the reference (names, columns, types, keys, foreign keys, privileges), answered
+//! with the descriptor's texts, and its effect is kept in the session ([`Catalog`]), so that
+//! the next statement sees it. A statement outside the grammar is not handled: it goes to the
+//! recorded exchanges and, failing those, to the persona's miss answer. The reference has more
+//! rules than were recorded: the crate's README lists the known differences.
 
 mod accounts;
 mod ddl;
@@ -31,7 +31,7 @@ pub use state::{
 
 pub(crate) use show::listing_rows;
 pub(crate) use state::{MAX_BYTES, MAX_NOTES, MAX_VALUE};
-pub(crate) use value::{Literal, column_spec, now_at, parse_datetime};
+pub(crate) use value::{Literal, column_spec, now_at, parse_datetime, user_variable};
 
 use crate::responder::{Cell, Effect, QueryPath, QueryRequest, StatementResult, ValueSpec};
 use crate::sqltok::{Token, TokenKind};

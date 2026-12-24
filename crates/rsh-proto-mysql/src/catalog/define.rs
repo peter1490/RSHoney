@@ -1,6 +1,7 @@
 //! The definitions `CREATE TABLE`, `ALTER TABLE … ADD` and `CREATE DATABASE` are given: names,
-//! types, defaults, keys and options, refused with the reference's errors. What is not checked
-//! here is not handled: a definition is accepted only when all of it was.
+//! types, defaults, keys and options. A closed set of forms is read; the refusals captured from
+//! the reference are answered with its errors, and another form is a miss. The checks are the
+//! ones written here, not all of the reference's: the crate's README lists known differences.
 //!
 //! The reference looks at a definition twice. While it reads the statement it refuses what no
 //! table could have (a type's width, an unknown character set or engine, `AUTO_INCREMENT` on a
@@ -9,18 +10,15 @@
 use super::state::{MAX_COLUMNS, Note, NoteLevel, SessionColumn};
 use super::value::{self, Conversion, Literal};
 use super::{Cursor, Cx, Handled, list};
-use crate::responder::Cell;
+use crate::responder::{Cell, Effect};
 use crate::sqltok::{Token, TokenKind};
 use crate::tables::rows_of;
 
-/// Keys a table may have.
+/// Keys a definition is read with; one with more is a miss.
 const MAX_KEYS: usize = 64;
-/// Characters of an identifier.
-const MAX_NAME: usize = 64;
-/// Bytes a key may have.
-const MAX_KEY_BYTES: u64 = 3072;
-/// Bytes a row may have, `BLOB` and `TEXT` apart.
-const MAX_ROW_BYTES: u64 = 65_535;
+/// Column types this module reads in a definition but cannot store a value in: a table that
+/// has one is not made (a miss).
+const NOT_STORED: &[&str] = &["enum", "time", "year", "json", "bit"];
 
 pub(crate) type Stop = Box<Handled>;
 
@@ -189,12 +187,19 @@ struct Column {
     values: Vec<String>,
     unsigned: bool,
     nullable: Option<bool>,
+    /// `NULL` was written, whatever else was.
+    said_null: bool,
+    /// Written `BOOL` or `BOOLEAN`.
+    boolean: bool,
     primary: bool,
     unique: bool,
     auto: bool,
     default: Option<Literal>,
     text: Text,
-    comment: bool,
+    /// Characters of its comment.
+    comment: Option<usize>,
+    /// Which item of the column list it is.
+    item: usize,
 }
 
 /// A key of the definition.
@@ -203,6 +208,8 @@ struct Key {
     unique: bool,
     name: Option<String>,
     parts: Vec<String>,
+    /// Which item of the column list it is.
+    item: usize,
 }
 
 /// What the column list of a definition says, after the first look at it.
@@ -226,6 +233,8 @@ pub(crate) struct Options {
     /// Nothing but the server's own defaults was said.
     pub(crate) plain: bool,
     pub(crate) notes: Vec<Note>,
+    /// Characters of the table's comment.
+    pub(crate) comment: usize,
     text: Text,
 }
 
@@ -235,6 +244,7 @@ impl Default for Options {
             next_auto: 1,
             plain: true,
             notes: Vec::new(),
+            comment: 0,
             text: Text::default(),
         }
     }
@@ -293,7 +303,7 @@ pub(crate) fn check_name(cx: &Cx<'_>, name: &str, kind: Named) -> Result<(), Sto
     if name.is_empty() || name.ends_with(' ') || name.contains('\0') {
         return Err(refuse(cx, key, &[("name", name)]));
     }
-    if name.chars().count() > MAX_NAME {
+    if name.chars().count() > cx.spec.limits.name_characters {
         return Err(refuse(cx, "name_too_long", &[("name", name)]));
     }
     Ok(())
@@ -312,19 +322,22 @@ pub(crate) fn body(cx: &Cx<'_>, inner: &[Token]) -> Result<Body, Stop> {
         keys: Vec::new(),
         notes: Vec::new(),
     };
-    for item in list(inner) {
+    for (n, item) in list(inner).into_iter().enumerate() {
         let mut cur = cx.cursor().over(item);
         let index = cur
             .peek()
             .is_some_and(|t| t.kind == TokenKind::Word && INDEX_WORDS.contains(&t.value.as_str()));
         if index {
-            out.keys.push(key(cx, &mut cur)?);
+            let mut k = key(cx, &mut cur)?;
+            k.item = n;
+            out.keys.push(k);
             if out.keys.len() > MAX_KEYS {
                 return Err(miss());
             }
             continue;
         }
-        let c = column(cx, item, &mut out.notes)?;
+        let mut c = column(cx, item, &mut out.notes)?;
+        c.item = n;
         out.columns.push(c);
         if out.columns.len() > MAX_COLUMNS {
             return Err(miss());
@@ -371,6 +384,7 @@ fn key(cx: &Cx<'_>, cur: &mut Cursor<'_>) -> Result<Key, Stop> {
         unique,
         name,
         parts,
+        item: 0,
     })
 }
 
@@ -401,18 +415,22 @@ fn column(cx: &Cx<'_>, item: &[Token], notes: &mut Vec<Note>) -> Result<Column, 
         values: Vec::new(),
         unsigned: false,
         nullable: None,
+        said_null: false,
+        boolean: false,
         primary: false,
         unique: false,
         auto: false,
         default: None,
         text: Text::default(),
-        comment: false,
+        comment: None,
+        item: 0,
     };
     let base = match type_token.value.as_str() {
         "integer" => "int",
         "numeric" | "fixed" | "dec" => "decimal",
         "real" => "double",
         "bool" | "boolean" => {
+            c.boolean = true;
             c.args.push(1);
             "tinyint"
         }
@@ -472,11 +490,14 @@ fn column(cx: &Cx<'_>, item: &[Token], notes: &mut Vec<Note>) -> Result<Column, 
             c.nullable = Some(false);
         } else if cur.word("null") {
             c.nullable = Some(true);
+            c.said_null = true;
         } else if cur.word("auto_increment") {
             if !integer {
                 return Err(refuse(cx, "column_specifier", &[("column", &c.name)]));
             }
             c.auto = true;
+            // It says `NOT NULL` where it stands; a later `NULL` takes that back.
+            c.nullable = Some(false);
         } else if cur.words(&["primary", "key"]) || cur.word("key") {
             c.primary = true;
         } else if cur.word("unique") {
@@ -487,7 +508,7 @@ fn column(cx: &Cx<'_>, item: &[Token], notes: &mut Vec<Note>) -> Result<Column, 
             if text.kind != TokenKind::String {
                 return Err(syntax(cx, Some(text)));
             }
-            c.comment = true;
+            c.comment = Some(text.value.chars().count());
         } else if cur.word("collate") {
             let v = name_value(&mut cur)?;
             c.text.set_collation(cx, &v, notes)?;
@@ -525,9 +546,27 @@ fn column(cx: &Cx<'_>, item: &[Token], notes: &mut Vec<Note>) -> Result<Column, 
 /// The checks a type's arguments get while the statement is read.
 fn type_checks(cx: &Cx<'_>, c: &mut Column, notes: &mut Vec<Note>) -> Result<(), Stop> {
     let name = c.name.clone();
-    let out_of_range =
-        |max: &str| refuse(cx, "width_out_of_range", &[("column", &name), ("max", max)]);
-    let too_long = |max: &str| refuse(cx, "column_too_long", &[("column", &name), ("max", max)]);
+    let limits = &cx.spec.limits;
+    let out_of_range = |max: u64| {
+        let max = max.to_string();
+        refuse(
+            cx,
+            "width_out_of_range",
+            &[("column", &name), ("max", &max)],
+        )
+    };
+    let too_long = |max: u64| {
+        let max = max.to_string();
+        refuse(cx, "column_too_long", &[("column", &name), ("max", &max)])
+    };
+    let too_big = |key: &str, value: u64, max: u64| {
+        let (value, max) = (value.to_string(), max.to_string());
+        refuse(
+            cx,
+            key,
+            &[("value", &value), ("column", &name), ("max", &max)],
+        )
+    };
     let first = c.args.first().copied();
     if c.args.len() > 2 {
         return Err(miss());
@@ -538,12 +577,16 @@ fn type_checks(cx: &Cx<'_>, c: &mut Column, notes: &mut Vec<Note>) -> Result<(),
                 return Err(miss());
             }
             if let Some(w) = first {
-                if w > 255 {
-                    return Err(out_of_range("255"));
+                if w > limits.display_width {
+                    return Err(out_of_range(limits.display_width));
                 }
-                // `tinyint(1)` is kept as written, any other width dropped.
-                if !(c.base == "tinyint" && w == 1 && !c.unsigned) {
+                // `tinyint(1)` is kept as written, any other width dropped; the server warns
+                // of every width that was written, `BOOL` having none.
+                let kept = c.base == "tinyint" && w == 1 && !c.unsigned;
+                if !c.boolean {
                     warn(cx, notes, "display_width", &[]);
+                }
+                if !kept {
                     c.args.clear();
                 }
             }
@@ -551,27 +594,15 @@ fn type_checks(cx: &Cx<'_>, c: &mut Column, notes: &mut Vec<Note>) -> Result<(),
         "decimal" => {
             let precision = first.unwrap_or(10);
             let scale = c.args.get(1).copied().unwrap_or(0);
-            if precision > 65 {
-                return Err(refuse(
-                    cx,
+            if precision > limits.decimal_precision {
+                return Err(too_big(
                     "precision_too_big",
-                    &[
-                        ("value", &precision.to_string()),
-                        ("column", &name),
-                        ("max", "65"),
-                    ],
+                    precision,
+                    limits.decimal_precision,
                 ));
             }
-            if scale > 30 {
-                return Err(refuse(
-                    cx,
-                    "scale_too_big",
-                    &[
-                        ("value", &scale.to_string()),
-                        ("column", &name),
-                        ("max", "30"),
-                    ],
-                ));
+            if scale > limits.decimal_scale {
+                return Err(too_big("scale_too_big", scale, limits.decimal_scale));
             }
             let precision = if precision == 0 { 10 } else { precision };
             if scale > precision {
@@ -601,8 +632,8 @@ fn type_checks(cx: &Cx<'_>, c: &mut Column, notes: &mut Vec<Note>) -> Result<(),
             if c.args.len() > 1 {
                 return Err(miss());
             }
-            if first.is_some_and(|w| w > 255) {
-                return Err(too_long("255"));
+            if first.is_some_and(|w| w > limits.char_length) {
+                return Err(too_long(limits.char_length));
             }
             if c.args.is_empty() {
                 c.args.push(1);
@@ -617,20 +648,16 @@ fn type_checks(cx: &Cx<'_>, c: &mut Column, notes: &mut Vec<Note>) -> Result<(),
             if c.args.len() > 1 || first == Some(0) {
                 return Err(miss());
             }
-            if first.is_some_and(|w| w > 64) {
-                return Err(out_of_range("64"));
+            if first.is_some_and(|w| w > limits.bit_width) {
+                return Err(out_of_range(limits.bit_width));
             }
             if c.args.is_empty() {
                 c.args.push(1);
             }
         }
         "datetime" | "timestamp" | "time" => match first {
-            Some(f) if f > 6 => {
-                return Err(refuse(
-                    cx,
-                    "precision_too_big",
-                    &[("value", &f.to_string()), ("column", &name), ("max", "6")],
-                ));
+            Some(f) if f > limits.fraction_digits => {
+                return Err(too_big("precision_too_big", f, limits.fraction_digits));
             }
             // Fractions of a second are not kept.
             Some(0) if c.args.len() == 1 => c.args.clear(),
@@ -689,6 +716,58 @@ fn row_bytes(c: &Column, width: u64) -> u64 {
     }
 }
 
+/// A default the type cannot hold: the refusal, after the conditions met before it. `cause`
+/// is what the type itself said of the value (error key, type word and the value).
+fn invalid_default(
+    cx: &Cx<'_>,
+    c: &Column,
+    notes: &[Note],
+    cause: Option<(&str, &str, &str)>,
+) -> Stop {
+    let mut result = cx.error("invalid_default", &[("column", &c.name)]);
+    let mut conditions = notes.to_vec();
+    if let Some((key, kind, value)) = cause {
+        conditions.extend(cx.note(
+            NoteLevel::Error,
+            key,
+            &[
+                ("column", &c.name),
+                ("row", "1"),
+                ("type", kind),
+                ("value", value),
+            ],
+        ));
+    }
+    if !conditions.is_empty() {
+        result.warnings = u16::try_from(conditions.len().saturating_add(1)).unwrap_or(u16::MAX);
+        result.effects.push(Effect::Notes(conditions));
+    }
+    Box::new(Handled::one(result))
+}
+
+/// `[-]H:MM[:SS]` as the server keeps it. `Some(None)`: a time it refuses; `None`: a form
+/// this module does not read.
+fn time_text(text: &str) -> Option<Option<String>> {
+    // Nothing of a time in it.
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return Some(None);
+    }
+    let (sign, rest) = text.strip_prefix('-').map_or(("", text), |r| ("-", r));
+    let parts: Vec<&str> = rest.split(':').collect();
+    let digits = |p: &&str, max: usize| {
+        (!p.is_empty() && p.len() <= max && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse::<u32>().ok())
+            .flatten()
+    };
+    let (h, m, s) = match parts.as_slice() {
+        [h, m] => (digits(h, 3)?, digits(m, 2)?, 0),
+        [h, m, s] => (digits(h, 3)?, digits(m, 2)?, digits(s, 2)?),
+        _ => return None,
+    };
+    let held = m <= 59 && s <= 59 && (h < 838 || h == 838 && (m, s) <= (59, 59));
+    Some(held.then(|| format!("{sign}{h:02}:{m:02}:{s:02}")))
+}
+
 /// What `DEFAULT` gives a column of this type, as `SHOW COLUMNS` writes it; an error when the
 /// type cannot hold it.
 fn default_text(
@@ -697,20 +776,23 @@ fn default_text(
     v: &Literal,
     notes: &mut Vec<Note>,
 ) -> Result<Option<String>, Stop> {
-    let invalid = || refuse(cx, "invalid_default", &[("column", &c.name)]);
     let not_null = c.nullable == Some(false) || c.primary;
     if c.auto {
-        return Err(invalid());
+        return Err(invalid_default(cx, c, notes, None));
     }
     if matches!(v, Literal::Null) {
-        return if not_null { Err(invalid()) } else { Ok(None) };
+        return if not_null {
+            Err(invalid_default(cx, c, notes, None))
+        } else {
+            Ok(None)
+        };
     }
     let temporal = matches!(c.base.as_str(), "datetime" | "timestamp");
     if matches!(v, Literal::Now) {
         return if temporal {
             Ok(Some("CURRENT_TIMESTAMP".into()))
         } else {
-            Err(invalid())
+            Err(invalid_default(cx, c, notes, None))
         };
     }
     let (text, number) = match v {
@@ -718,6 +800,7 @@ fn default_text(
         Literal::Number(n) => (n.clone(), true),
         _ => return Err(miss()),
     };
+    let refused = |key: &str, kind: &str| invalid_default(cx, c, notes, Some((key, kind, &text)));
     match c.base.as_str() {
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "decimal" => {
             let trimmed = text.trim();
@@ -745,23 +828,25 @@ fn default_text(
             };
             match value::convert(cx, &column, &literal) {
                 Conversion::Value(v) => Ok(Some(String::from_utf8_lossy(&v).into_owned())),
-                Conversion::Refused(..) => Err(invalid()),
+                Conversion::Refused(key, kind, _) => Err(refused(key, kind)),
                 _ => Err(miss()),
             }
         }
         "float" | "double" => {
-            let f: f64 = text.trim().parse().map_err(|_| invalid())?;
+            let Ok(f) = text.trim().parse::<f64>() else {
+                return Err(refused("data_truncated", "double"));
+            };
             if !f.is_finite() || f.abs() >= 1e6 || (f != 0.0 && f.abs() < 1e-3) {
                 return Err(miss());
             }
             if c.unsigned && f < 0.0 {
-                return Err(invalid());
+                return Err(refused("out_of_range", "double"));
             }
-            Ok(Some(f.to_string()))
+            Ok(Some(value::float_text(&c.base, f)))
         }
         "char" | "varchar" => {
             let max = c.args.first().copied().unwrap_or(1) as usize;
-            let mut out = text;
+            let mut out = text.clone();
             if c.base == "char" {
                 out.truncate(out.trim_end_matches(' ').len());
             }
@@ -769,7 +854,7 @@ fn default_text(
                 return Ok(Some(out));
             }
             if !out.chars().skip(max).all(|ch| ch == ' ') {
-                return Err(invalid());
+                return Err(refused("data_too_long", "string"));
             }
             warn(cx, notes, "truncated", &[("column", &c.name), ("row", "1")]);
             Ok(Some(out.chars().take(max).collect()))
@@ -782,34 +867,47 @@ fn default_text(
                 .iter()
                 .find(|x| x.eq_ignore_ascii_case(text.trim_end()))
                 .map(|x| Some(x.clone()))
-                .ok_or_else(invalid)
+                .ok_or_else(|| invalid_default(cx, c, notes, None))
         }
         "datetime" | "timestamp" | "date" => {
             if number || text.contains('.') {
                 return Err(miss());
             }
-            let Some([y, mo, d, h, mi, s]) = value::parse_datetime(&text) else {
-                return Err(invalid());
+            let word = if c.base == "date" { "date" } else { "datetime" };
+            let Some(t) = value::parse_datetime(&text) else {
+                return Err(refused("incorrect_datetime", word));
             };
-            Ok(Some(if c.base == "date" {
-                format!("{y:04}-{mo:02}-{d:02}")
-            } else {
-                format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
-            }))
-        }
-        "time" => {
-            let parts: Vec<&str> = text.split(':').collect();
-            let two = |p: &&str| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit());
-            match parts.as_slice() {
-                [h, m] if two(h) && two(m) => Ok(Some(format!("{h}:{m}:00"))),
-                [h, m, s] if two(h) && two(m) && two(s) => Ok(Some(text.clone())),
-                _ => Err(miss()),
+            if c.base == "timestamp" && !value::timestamp_holds(cx, t) {
+                return Err(refused("incorrect_datetime", word));
             }
+            let [y, mo, d, h, mi, s] = t;
+            if c.base != "date" {
+                return Ok(Some(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")));
+            }
+            if [h, mi, s] != [0; 3] && notes.len() < super::state::MAX_NOTES {
+                notes.extend(cx.note(
+                    NoteLevel::Note,
+                    "incorrect_datetime",
+                    &[
+                        ("column", &c.name),
+                        ("row", "1"),
+                        ("type", word),
+                        ("value", &text),
+                    ],
+                ));
+            }
+            Ok(Some(format!("{y:04}-{mo:02}-{d:02}")))
         }
-        "year" => match text.parse::<u32>() {
-            Ok(y) if (1901..=2155).contains(&y) => Ok(Some(y.to_string())),
-            Ok(0) | Err(_) => Err(miss()),
-            Ok(_) => Err(invalid()),
+        "time" => match time_text(&text).filter(|_| !number) {
+            Some(Some(kept)) => Ok(Some(kept)),
+            Some(None) => Err(refused("incorrect_datetime", "time")),
+            None => Err(miss()),
+        },
+        // The value a year is kept as is not worked out: such a table is not made.
+        "year" => match text.parse::<i64>() {
+            Ok(y) if (0..=99).contains(&y) || (1901..=2155).contains(&y) => Ok(None),
+            Ok(_) => Err(refused("out_of_range", "integer")),
+            Err(_) => Err(miss()),
         },
         _ => Err(miss()),
     }
@@ -830,6 +928,15 @@ pub(crate) fn check(cx: &Cx<'_>, body: Body, options: &Options) -> Result<Checke
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     for (i, c) in columns.iter().enumerate() {
         check_name(cx, &c.name, Named::Column)?;
+        let comment_limit = cx.spec.limits.column_comment;
+        if c.comment.is_some_and(|n| n > comment_limit) {
+            let max = comment_limit.to_string();
+            return Err(refuse(
+                cx,
+                "column_comment_too_long",
+                &[("column", &c.name), ("max", &max)],
+            ));
+        }
         if columns.iter().take(i).any(|o| same(&o.name, &c.name)) {
             return Err(refuse(cx, "duplicate_column", &[("column", &c.name)]));
         }
@@ -850,11 +957,12 @@ pub(crate) fn check(cx: &Cx<'_>, body: Body, options: &Options) -> Result<Checke
             options.text.width()
         }
     };
+    let row_limit = cx.spec.limits.row_bytes;
     for c in &columns {
         let (width, first) = (widest(c), c.args.first().copied().unwrap_or(1));
         let max = match c.base.as_str() {
-            "varchar" => MAX_ROW_BYTES / width,
-            "varbinary" => MAX_ROW_BYTES,
+            "varchar" => row_limit / width.max(1),
+            "varbinary" => row_limit,
             _ => continue,
         };
         if first > max {
@@ -872,6 +980,11 @@ pub(crate) fn check(cx: &Cx<'_>, body: Body, options: &Options) -> Result<Checke
             None => Ok(None),
         })
         .collect::<Result<_, _>>()?;
+
+    // Said of a column with its own `PRIMARY KEY`, after its default has been looked at.
+    if columns.iter().any(|c| c.primary && c.said_null) {
+        return Err(refuse(cx, "primary_null", &[]));
+    }
 
     // Keys: the columns' own, then the table's.
     let mut primaries = columns.iter().filter(|c| c.primary).count();
@@ -905,12 +1018,12 @@ pub(crate) fn check(cx: &Cx<'_>, body: Body, options: &Options) -> Result<Checke
             };
             let c = columns.get(i).ok_or_else(miss)?;
             bytes = bytes.saturating_add(key_part(cx, c, widest(c))?);
-            if k.primary && c.nullable == Some(true) {
+            if k.primary && c.said_null {
                 return Err(refuse(cx, "primary_null", &[]));
             }
             at.push(i);
         }
-        if bytes > MAX_KEY_BYTES {
+        if bytes > cx.spec.limits.key_bytes {
             return Err(refuse(cx, "key_too_long", &[]));
         }
         if let Some(name) = &k.name {
@@ -968,6 +1081,27 @@ pub(crate) fn check(cx: &Cx<'_>, body: Body, options: &Options) -> Result<Checke
     if columns.iter().any(|c| c.auto && !c.primary && !c.unique) {
         renderable = false;
     }
+    // The unique keys as written, those of columns that take no `NULL` before the others:
+    // the order the server keeps them in. This module lists them in column order, so another
+    // order is a miss.
+    let mut unique: Vec<(bool, usize, usize)> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.unique)
+        .map(|(i, c)| {
+            let written = keys
+                .iter()
+                .find(|k| {
+                    k.unique && !k.primary && k.parts.first().is_some_and(|p| same(p, &c.name))
+                })
+                .map_or(c.item, |k| k.item);
+            (c.nullable != Some(false) && !c.primary, written, i)
+        })
+        .collect();
+    unique.sort_unstable();
+    if !unique.is_sorted_by_key(|&(_, _, i)| i) {
+        return Err(miss());
+    }
     let nullable = columns
         .iter()
         .filter(|c| c.nullable != Some(false) && !c.primary)
@@ -975,17 +1109,14 @@ pub(crate) fn check(cx: &Cx<'_>, body: Body, options: &Options) -> Result<Checke
     let size = columns.iter().fold(nullable.div_ceil(8), |sum, c| {
         sum.saturating_add(row_bytes(c, widest(c)))
     });
-    if size > MAX_ROW_BYTES {
+    if size > row_limit {
         return Err(refuse(cx, "row_too_big", &[]));
     }
-    // `SERIAL` alone is the primary key, as the reference shows it.
-    if !columns.iter().any(|c| c.primary)
-        && let Some(c) = columns
-            .iter_mut()
-            .find(|c| c.unique && c.auto && c.nullable == Some(false))
+    if columns
+        .iter()
+        .any(|c| NOT_STORED.contains(&c.base.as_str()))
     {
-        c.primary = true;
-        c.unique = false;
+        return Err(miss());
     }
     // The order of a key over several columns is not kept.
     renderable &= columns.iter().filter(|c| c.primary).count() <= 1;
@@ -994,7 +1125,7 @@ pub(crate) fn check(cx: &Cx<'_>, body: Body, options: &Options) -> Result<Checke
         .zip(defaults)
         .enumerate()
         .map(|(i, (c, default))| {
-            renderable &= !c.comment && c.text.is_default();
+            renderable &= c.comment.is_none() && c.text.is_default();
             SessionColumn {
                 ty: type_text(&c),
                 nullable: c.nullable != Some(false) && !c.primary,
@@ -1022,7 +1153,7 @@ fn key_part(cx: &Cx<'_>, c: &Column, width: u64) -> Result<u64, Stop> {
         "json" => Err(refuse(cx, "json_key", &[("column", &c.name)])),
         "varchar" | "char" => {
             let bytes = c.args.first().copied().unwrap_or(1).saturating_mul(width);
-            if bytes > MAX_KEY_BYTES {
+            if bytes > cx.spec.limits.key_bytes {
                 return Err(refuse(cx, "key_too_long", &[]));
             }
             Ok(bytes)
@@ -1049,10 +1180,6 @@ pub(crate) fn options(cx: &Cx<'_>, cur: &mut Cursor<'_>) -> Result<Options, Stop
         }
         if cur.peek().is_some_and(|t| t.value == "=") {
             cur.advance();
-        } else if cur.peek().is_some_and(|t| t.value == "=-") {
-            // `AUTO_INCREMENT=-1` is lexed with its sign.
-            let at = cur.peek();
-            return Err(syntax(cx, at));
         }
         if charset {
             let v = name_value(cur)?;
@@ -1074,6 +1201,7 @@ pub(crate) fn options(cx: &Cx<'_>, cur: &mut Cursor<'_>) -> Result<Options, Stop
             if value.kind != TokenKind::String {
                 return Err(syntax(cx, Some(value)));
             }
+            out.comment = value.value.chars().count();
             out.plain = false;
         } else if row_format {
             let formats = [
@@ -1089,15 +1217,18 @@ pub(crate) fn options(cx: &Cx<'_>, cur: &mut Cursor<'_>) -> Result<Options, Stop
             }
             out.plain = false;
         } else {
+            // An engine is named by a word or a string; a reserved word or anything else is a
+            // syntax error.
             let name = match value.kind {
-                TokenKind::Word => cx
+                TokenKind::Word if !cx.is_reserved(&value.value) => cx
                     .req
                     .statement
                     .raw
                     .get(value.span.clone())
                     .unwrap_or(&value.value)
                     .to_owned(),
-                _ => value.value.clone(),
+                TokenKind::String | TokenKind::QuotedIdent => value.value.clone(),
+                _ => return Err(syntax(cx, Some(value))),
             };
             let usable = listing(cx, "engines")?.into_iter().find(|r| {
                 let listed = r.first().map(String::as_str).unwrap_or_default();

@@ -173,6 +173,7 @@ pub(crate) struct Filtered {
 /// The rows of `rows` that the condition `toks` (without `WHERE`) accepts.
 pub(crate) fn filter(
     req: &QueryRequest<'_>,
+    variables: Option<&SelectVariables>,
     table: &TableSpec,
     database: &str,
     name: &str,
@@ -184,7 +185,7 @@ pub(crate) fn filter(
         written: name.to_owned(),
         schema: database.to_owned(),
     };
-    let condition = parse_where(req, &scope, toks)?;
+    let condition = parse_where(req, variables, &scope, toks)?;
     let mut coercions = Coercions::default();
     let keep = rows
         .iter()
@@ -1264,7 +1265,7 @@ impl<'a> Recorded<'a> {
         if outputs.is_empty() || outputs.len() > MAX_ITEMS {
             return Ok(None);
         }
-        let condition = match parse_where(req, &scope, where_toks) {
+        let condition = match parse_where(req, self.variables, &scope, where_toks) {
             Ok(c) => c,
             Err(Refused::Unhandled) => return Ok(None),
             Err(Refused::Column(c)) => return Ok(unknown_column(req, ex, t, &c, "where clause")),
@@ -1395,6 +1396,9 @@ impl<'a> Recorded<'a> {
                         let mut out = Vec::new();
                         let mut any = false;
                         for r in &rows {
+                            if !crate::work::spend(concat_len(args, r)) {
+                                return Ok(None);
+                            }
                             let Some(v) = concat_args(args, r) else {
                                 continue;
                             };
@@ -1420,22 +1424,32 @@ impl<'a> Recorded<'a> {
             found = 1;
             limit.apply(vec![row])
         } else {
-            let mut projected: Vec<Vec<Cell>> = rows
-                .iter()
-                .map(|r| {
-                    outputs
-                        .iter()
-                        .map(|o| match &o.kind {
-                            OutputKind::Column(i) => r.get(*i).cloned().unwrap_or(Cell::Null),
-                            OutputKind::Concat(args) => {
-                                concat_args(args, r).map_or(Cell::Null, Cell::Value)
-                            }
-                            OutputKind::Literal(_, cell) => cell.clone(),
-                            _ => Cell::Null,
-                        })
-                        .collect()
-                })
-                .collect();
+            let mut projected: Vec<Vec<Cell>> = Vec::new();
+            for r in &rows {
+                let mut row = Vec::with_capacity(outputs.len());
+                for o in &outputs {
+                    // A client chooses both how many values a result has and how long a
+                    // literal of its statement is: each is counted before it is copied.
+                    let size = match &o.kind {
+                        OutputKind::Column(i) => cell_len(r.get(*i)),
+                        OutputKind::Concat(args) => concat_len(args, r),
+                        OutputKind::Literal(_, cell) => cell_len(Some(cell)),
+                        _ => 0,
+                    };
+                    if !crate::work::spend(size.saturating_add(1)) {
+                        return Ok(None);
+                    }
+                    row.push(match &o.kind {
+                        OutputKind::Column(i) => r.get(*i).cloned().unwrap_or(Cell::Null),
+                        OutputKind::Concat(args) => {
+                            concat_args(args, r).map_or(Cell::Null, Cell::Value)
+                        }
+                        OutputKind::Literal(_, cell) => cell.clone(),
+                        _ => Cell::Null,
+                    });
+                }
+                projected.push(row);
+            }
             if distinct {
                 let mut seen = BTreeSet::new();
                 projected.retain(|r| {
@@ -2033,6 +2047,23 @@ fn argument(
     }
 }
 
+fn cell_len(cell: Option<&Cell>) -> usize {
+    match cell {
+        Some(Cell::Value(v)) => v.len(),
+        _ => 0,
+    }
+}
+
+/// What [`concat_args`] would read of this row.
+fn concat_len(args: &[Arg], row: &[Cell]) -> usize {
+    args.iter().fold(0usize, |n, a| {
+        n.saturating_add(match a {
+            Arg::Literal(v) => v.len(),
+            Arg::Column(i) => cell_len(row.get(*i)),
+        })
+    })
+}
+
 fn concat_args(args: &[Arg], row: &[Cell]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for a in args {
@@ -2245,15 +2276,26 @@ pub(crate) fn rows_of(t: &TableSpec, req: &QueryRequest<'_>, max_rows: usize) ->
             .collect();
     }
     let s = subst(req, t.rows.len());
-    t.rows
-        .iter()
-        .take(max_rows)
-        .map(|row| {
-            row.iter()
-                .map(|v| v.as_ref().map_or(Cell::Null, |v| value_cell(v, &s)))
-                .collect()
-        })
-        .collect()
+    let mut rows = Vec::new();
+    for row in t.rows.iter().take(max_rows) {
+        let cells: Vec<Cell> = row
+            .iter()
+            .map(|v| v.as_ref().map_or(Cell::Null, |v| value_cell(v, &s)))
+            .collect();
+        // Each row built costs its cells and their bytes.
+        let bytes: usize = cells
+            .iter()
+            .map(|c| match c {
+                Cell::Null => 0,
+                Cell::Value(v) => v.len(),
+            })
+            .sum();
+        if !crate::work::spend(cells.len().saturating_add(bytes)) {
+            break;
+        }
+        rows.push(cells);
+    }
+    rows
 }
 
 fn value_cell(v: &ValueSpec, s: &Subst<'_>) -> Cell {
@@ -2344,6 +2386,38 @@ enum Condition {
 struct Operand {
     text: String,
     number: bool,
+    /// The value is `NULL` (a variable never set): no comparison with it holds.
+    null: bool,
+}
+
+impl Operand {
+    fn of(text: String, number: bool) -> Self {
+        Operand {
+            text,
+            number,
+            null: false,
+        }
+    }
+
+    fn null() -> Self {
+        Operand {
+            text: String::new(),
+            number: false,
+            null: true,
+        }
+    }
+
+    /// The value behind a minus sign; only a number takes one here.
+    fn negated(self) -> Option<Self> {
+        if !self.number || self.null {
+            return None;
+        }
+        let text = match self.text.strip_prefix('-') {
+            Some(rest) => rest.to_owned(),
+            None => format!("-{}", self.text),
+        };
+        Some(Operand::of(text, true))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2440,6 +2514,10 @@ impl Coercions {
 /// anything else was left over.
 fn to_number(s: &str) -> (f64, bool) {
     let s = s.trim_start();
+    // The empty string is read as zero without a warning.
+    if s.is_empty() {
+        return (0.0, false);
+    }
     let b = s.as_bytes();
     let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
     let mut end = usize::from(matches!(b.first(), Some(b'+' | b'-')));
@@ -2561,6 +2639,18 @@ impl Condition {
     }
 
     fn holds(&self, t: &TableSpec, row: &[Cell], notes: &mut Coercions) -> bool {
+        // A test reads the row's value and what it is compared with: conditions times rows
+        // times length, all counted.
+        let read = match self {
+            Condition::Compare { column, value, .. } => {
+                cell_len(row.get(*column)).saturating_add(value.text.len())
+            }
+            Condition::In { column, .. } => cell_len(row.get(*column)),
+            _ => 0,
+        };
+        if !crate::work::spend(read.saturating_add(1)) {
+            return false;
+        }
         match self {
             Condition::Or(v) => v.iter().any(|c| c.holds(t, row, notes)),
             Condition::And(v) => v.iter().all(|c| c.holds(t, row, notes)),
@@ -2595,10 +2685,14 @@ impl Condition {
                     return false;
                 };
                 let v = String::from_utf8_lossy(v);
-                values
-                    .iter()
-                    .any(|x| compare_operand(t, *column, &v, x, notes) == Some(Ordering::Equal))
-                    != *negated
+                // `x NOT IN (…, NULL)` is never true.
+                if *negated && values.iter().any(|x| x.null) {
+                    return false;
+                }
+                values.iter().any(|x| {
+                    crate::work::spend(v.len().saturating_add(x.text.len()))
+                        && compare_operand(t, *column, &v, x, notes) == Some(Ordering::Equal)
+                }) != *negated
             }
         }
     }
@@ -2661,6 +2755,9 @@ fn compare_operand(
     literal: &Operand,
     notes: &mut Coercions,
 ) -> Option<Ordering> {
+    if literal.null {
+        return None;
+    }
     let order = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(Ordering::Equal);
     if numeric(t, column) {
         let (x, _) = to_number(value);
@@ -2717,20 +2814,25 @@ fn ignores_case(t: &TableSpec, column: usize) -> bool {
 }
 
 fn numeric(t: &TableSpec, column: usize) -> bool {
-    t.columns.get(column).is_some_and(|c| {
-        matches!(
-            c.type_name.as_str(),
-            "tiny"
-                | "short"
-                | "long"
-                | "longlong"
-                | "int24"
-                | "float"
-                | "double"
-                | "newdecimal"
-                | "decimal"
-        )
-    })
+    t.columns
+        .get(column)
+        .is_some_and(|c| numeric_type(&c.type_name))
+}
+
+/// Whether a protocol type name is one of the numbers.
+fn numeric_type(name: &str) -> bool {
+    matches!(
+        name,
+        "tiny"
+            | "short"
+            | "long"
+            | "longlong"
+            | "int24"
+            | "float"
+            | "double"
+            | "newdecimal"
+            | "decimal"
+    )
 }
 
 /// The order of two values of one column, as `ORDER BY` sorts them.
@@ -2761,9 +2863,11 @@ fn compare_cells(t: &TableSpec, column: usize, a: Option<&Cell>, b: Option<&Cell
     }
 }
 
-/// Parses a `WHERE` clause (`AND`/`OR`, parentheses, comparisons with literals).
+/// Parses a `WHERE` clause (`AND`/`OR`, parentheses, comparisons with literals and
+/// variables).
 fn parse_where(
     req: &QueryRequest<'_>,
+    variables: Option<&SelectVariables>,
     scope: &Scope<'_>,
     toks: &[Token],
 ) -> Result<Option<Condition>, Refused> {
@@ -2772,6 +2876,7 @@ fn parse_where(
     }
     let mut p = Parser {
         req,
+        variables,
         scope,
         toks,
         at: 0,
@@ -2786,6 +2891,7 @@ fn parse_where(
 
 struct Parser<'a> {
     req: &'a QueryRequest<'a>,
+    variables: Option<&'a SelectVariables>,
     scope: &'a Scope<'a>,
     toks: &'a [Token],
     at: usize,
@@ -2850,30 +2956,35 @@ impl Parser<'_> {
                 || t.is_word("true")
                 || t.is_word("false")
         };
-        if !self.peek().is_some_and(is_constant) {
+        let signed = |at: usize| {
+            self.toks
+                .get(at)
+                .is_some_and(|t| t.is_punct("-") || t.is_punct("+"))
+                && self
+                    .toks
+                    .get(at + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Number)
+        };
+        if !self.peek().is_some_and(is_constant) && !signed(self.at) {
             return Ok(None);
         }
         let operand = |p: &mut Self| -> Result<Operand, Refused> {
+            let negative = p.sign();
             let t = p
                 .peek()
                 .filter(|t| is_constant(t))
                 .ok_or(Refused::Unhandled)?;
             let out = match t.kind {
-                TokenKind::Number => Operand {
-                    text: t.value.clone(),
-                    number: true,
-                },
-                TokenKind::String => Operand {
-                    text: t.value.clone(),
-                    number: false,
-                },
-                _ => Operand {
-                    text: if t.value == "true" { "1" } else { "0" }.into(),
-                    number: true,
-                },
+                TokenKind::Number => Operand::of(t.value.clone(), true),
+                TokenKind::String => Operand::of(t.value.clone(), false),
+                _ => Operand::of(if t.value == "true" { "1" } else { "0" }.into(), true),
             };
             p.at += 1;
-            Ok(out)
+            match negative {
+                Some(true) => out.negated().ok_or(Refused::Unhandled),
+                Some(false) if !out.number => Err(Refused::Unhandled),
+                _ => Ok(out),
+            }
         };
         let left = operand(self)?;
         let number = |o: &Operand| {
@@ -2935,7 +3046,15 @@ impl Parser<'_> {
         let column = column_ref(self.req, self.scope, toks)?;
         let negated = self.eat(|t| t.is_word("not"));
         if self.eat(|t| t.is_word("like")) {
-            let pattern = self.literal()?.text;
+            let value = self.literal()?;
+            if value.null {
+                return Ok(Condition::Compare {
+                    column,
+                    op: Op::Eq,
+                    value,
+                });
+            }
+            let pattern = value.text;
             if pattern.chars().count() > MAX_LIKE {
                 return Err(Refused::Unhandled);
             }
@@ -2983,17 +3102,70 @@ impl Parser<'_> {
         Ok(Condition::Compare { column, op, value })
     }
 
-    /// A string or number, or `database()`, `schema()`.
+    /// Takes a `-` or `+`: whether it was a minus.
+    fn sign(&mut self) -> Option<bool> {
+        let negative = match self.peek() {
+            Some(t) if t.is_punct("-") => true,
+            Some(t) if t.is_punct("+") => false,
+            _ => return None,
+        };
+        self.at += 1;
+        Some(negative)
+    }
+
+    /// The value a column is compared with: a string or a number, a number with a sign, a
+    /// user or system variable, `database()` or `schema()`.
     fn literal(&mut self) -> Result<Operand, Refused> {
+        let sign = self.sign();
+        let value = self.unsigned()?;
+        match sign {
+            Some(true) => value.negated().ok_or(Refused::Unhandled),
+            Some(false) if !value.number => Err(Refused::Unhandled),
+            _ => Ok(value),
+        }
+    }
+
+    fn unsigned(&mut self) -> Result<Operand, Refused> {
         let t = self.peek().ok_or(Refused::Unhandled)?;
         match t.kind {
             TokenKind::String | TokenKind::Number => {
-                let v = Operand {
-                    text: t.value.clone(),
-                    number: t.kind == TokenKind::Number,
-                };
+                let v = Operand::of(t.value.clone(), t.kind == TokenKind::Number);
                 self.at += 1;
                 Ok(v)
+            }
+            TokenKind::Variable if t.value.starts_with("@@") => {
+                let layout = self
+                    .variables
+                    .and_then(|spec| variable_layout(spec, self.req, &t.value))
+                    .and_then(Result::ok)
+                    .ok_or(Refused::Unhandled)?;
+                self.at += 1;
+                Ok(match layout.cell {
+                    Cell::Null => Operand::null(),
+                    Cell::Value(v) => Operand::of(
+                        String::from_utf8(v).map_err(|_| Refused::Unhandled)?,
+                        numeric_type(&layout.column.type_name),
+                    ),
+                })
+            }
+            TokenKind::Variable => {
+                let name = t.value.strip_prefix('@').ok_or(Refused::Unhandled)?;
+                let value = catalog::user_variable(self.req, name);
+                self.at += 1;
+                Ok(match value {
+                    catalog::Literal::Null => Operand::null(),
+                    catalog::Literal::Number(n) => Operand::of(n, true),
+                    catalog::Literal::Text(t) => Operand::of(t, false),
+                    catalog::Literal::Binary(b) => {
+                        Operand::of(String::from_utf8(b).map_err(|_| Refused::Unhandled)?, false)
+                    }
+                    _ => return Err(Refused::Unhandled),
+                })
+            }
+            // No comparison with `NULL` holds, `NOT IN (…, NULL)` included.
+            TokenKind::Word if t.is_word("null") => {
+                self.at += 1;
+                Ok(Operand::null())
             }
             TokenKind::Word if t.value == "database" || t.value == "schema" => {
                 let call = self.toks.get(self.at + 1).is_some_and(|t| t.is_punct("("))
@@ -3002,10 +3174,10 @@ impl Parser<'_> {
                     return Err(Refused::Unhandled);
                 }
                 self.at += 3;
-                Ok(Operand {
-                    text: self.req.session.database.clone().unwrap_or_default(),
-                    number: false,
-                })
+                Ok(Operand::of(
+                    self.req.session.database.clone().unwrap_or_default(),
+                    false,
+                ))
             }
             _ => Err(Refused::Unhandled),
         }
@@ -3046,12 +3218,20 @@ pub(crate) fn like_match(pattern: &str, text: &str, ignore_case: bool) -> bool {
             s.chars().collect()
         }
     };
+    // Folding reads both.
+    if !crate::work::spend(pattern.len().saturating_add(text.len())) {
+        return false;
+    }
     let p = fold(pattern);
     let t = fold(text);
-    // Iterative matcher with backtracking on the last `%`.
+    // Iterative matcher with backtracking on the last `%`. Its steps grow with the product of
+    // the two lengths: each is counted.
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
+        if !crate::work::spend(1) {
+            return false;
+        }
         match p.get(pi) {
             Some('%') => {
                 star = Some((pi, ti));

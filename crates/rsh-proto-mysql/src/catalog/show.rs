@@ -10,14 +10,34 @@ use crate::responder::{Cell, ColumnSpec, QueryRequest, StatementResult};
 use crate::sqltok::TokenKind;
 use crate::tables::{Recorded, TableSpec, like_match};
 
-/// What `SHOW COLUMNS` says of a column's keys.
-fn column_key(c: &SessionColumn) -> &'static str {
-    if c.primary {
+/// What `SHOW COLUMNS` says of a column's keys. In a table without a primary key, the first
+/// unique column that takes no `NULL` is shown as one.
+fn column_key(c: &SessionColumn, all: &[SessionColumn]) -> &'static str {
+    let stands_in = || {
+        !all.iter().any(|o| o.primary)
+            && all
+                .iter()
+                .find(|o| o.unique && !o.nullable)
+                .is_some_and(|o| o.name == c.name)
+    };
+    if c.primary || c.unique && stands_in() {
         "PRI"
     } else if c.unique {
         "UNI"
     } else if c.multiple {
         "MUL"
+    } else {
+        ""
+    }
+}
+
+/// What `SHOW COLUMNS` says under `Extra`.
+fn extra(c: &SessionColumn) -> &'static str {
+    let temporal = matches!(parse_type(&c.ty).0, "datetime" | "timestamp");
+    if c.auto_increment {
+        "auto_increment"
+    } else if temporal && c.default.as_deref() == Some("CURRENT_TIMESTAMP") {
+        "DEFAULT_GENERATED"
     } else {
         ""
     }
@@ -293,7 +313,7 @@ fn column_line(c: &SessionColumn) -> String {
             let d = d.replace('\\', "\\\\").replace('\'', "''");
             line.push_str(&format!(" DEFAULT '{d}'"));
         }
-        None if c.nullable && !unbounded => line.push_str(" DEFAULT NULL"),
+        None if c.nullable && !unbounded && !c.auto_increment => line.push_str(" DEFAULT NULL"),
         None => {}
     }
     if c.auto_increment {
@@ -311,14 +331,19 @@ fn databases(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
     };
     let session = cx.req.session;
     let changed = !session.created_databases.is_empty() || !session.dropped_databases.is_empty();
-    // With `character_set_results` NULL the columns keep their own character set, which the
-    // recorded exchange knows.
+    // With `character_set_results` NULL the columns keep their own character set.
     let plain = session
         .variable("character_set_results")
         .is_none_or(|v| !v.is_empty());
-    if !plain {
-        return if changed { Handled::Miss } else { Handled::No };
-    }
+    let laid_out = if plain {
+        &spec.column
+    } else {
+        match &spec.column_unconverted {
+            Some(c) => c,
+            None if changed => return Handled::Miss,
+            None => return Handled::No,
+        }
+    };
     let listing = cx
         .recorded
         .tables
@@ -351,7 +376,7 @@ fn databases(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Handled {
     );
     names.sort();
     names.dedup();
-    let mut heading = column(cx, &spec.column, None);
+    let mut heading = column(cx, laid_out, None);
     if let Some(p) = &pattern {
         names.retain(|n| like_match(p, n, false));
         heading.name = format!("{} ({p})", heading.name);
@@ -440,18 +465,14 @@ fn describe_rows(cx: &Cx<'_>, data: &[SessionColumn]) -> Handled {
     let rows = data
         .iter()
         .map(|c| {
-            let key = column_key(c);
+            let key = column_key(c, data);
             vec![
                 value(&c.name),
                 value(&c.ty),
                 value(if c.nullable { "YES" } else { "NO" }),
                 value(key),
                 c.default.as_deref().map_or(Cell::Null, value),
-                value(if c.auto_increment {
-                    "auto_increment"
-                } else {
-                    ""
-                }),
+                value(extra(c)),
             ]
         })
         .collect();
@@ -844,12 +865,8 @@ pub(crate) fn listing_rows(
                         "IS_NULLABLE" => Some(value(if c.nullable { "YES" } else { "NO" })),
                         "DATA_TYPE" => Some(value(parse_type(&c.ty).0)),
                         "COLUMN_TYPE" => Some(value(&c.ty)),
-                        "COLUMN_KEY" => Some(value(column_key(c))),
-                        "EXTRA" => Some(value(if c.auto_increment {
-                            "auto_increment"
-                        } else {
-                            ""
-                        })),
+                        "COLUMN_KEY" => Some(value(column_key(c, &data.columns))),
+                        "EXTRA" => Some(value(extra(c))),
                         _ => None,
                     };
                     let row = row_of(&mut values, &mut out.unknown);

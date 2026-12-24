@@ -262,6 +262,11 @@ fn run_create_table(cx: &Cx<'_>, mut cur: Cursor<'_>) -> Result<Handled, define:
         notes.extend(options.notes.iter().cloned());
         let seen = body.notes.len();
         let checked = define::check(cx, body, &options)?;
+        let comment_limit = cx.spec.limits.table_comment;
+        if options.comment > comment_limit {
+            let max = comment_limit.to_string();
+            return Ok(cx.fail("table_comment_too_long", &[("table", &name), ("max", &max)]));
+        }
         notes.extend(checked.notes.into_iter().skip(seen));
         (
             TableData {

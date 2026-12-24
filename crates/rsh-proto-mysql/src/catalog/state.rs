@@ -232,6 +232,45 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// What was changed without its contents: tables without their rows, files without their
+    /// bytes and no savepoints. A miss event carries this, so that a client repeating misses
+    /// does not have the session's data copied for each.
+    pub(crate) fn outline(&self) -> Catalog {
+        let state = |s: &TableState| match s {
+            TableState::Data(d) => TableState::Data(TableData {
+                columns: d.columns.clone(),
+                rows: Vec::new(),
+                next_auto: d.next_auto,
+                renderable: d.renderable,
+            }),
+            TableState::Dropped => TableState::Dropped,
+            TableState::Opaque => TableState::Opaque,
+        };
+        Catalog {
+            tables: self
+                .tables
+                .iter()
+                .map(|t| SessionTable {
+                    database: t.database.clone(),
+                    name: t.name.clone(),
+                    created: t.created,
+                    state: state(&t.state),
+                })
+                .collect(),
+            users: self.users.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|f| SessionFile {
+                    path: f.path.clone(),
+                    content: Vec::new(),
+                })
+                .collect(),
+            savepoints: Vec::new(),
+            counters: self.counters.clone(),
+        }
+    }
+
     /// Nothing was changed.
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty()

@@ -1046,6 +1046,62 @@ pub struct SessionConfig {
     /// negotiated rather than listed in `greeting.advertised_only`.
     #[serde(default)]
     pub optional_metadata: Option<OptionalMetadata>,
+    /// Statements that commit the open transaction, and so end its savepoints.
+    #[serde(default)]
+    pub implicit_commit: Option<ImplicitCommit>,
+    /// What a read-only transaction refuses.
+    #[serde(default)]
+    pub read_only: Option<ReadOnly>,
+}
+
+/// The statements that commit implicitly. A statement the engine does not answer (a miss)
+/// commits nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplicitCommit {
+    /// Leading words (lower case).
+    pub statements: Vec<Vec<String>>,
+    /// Leading words that commit nothing, although `statements` names their start.
+    #[serde(default)]
+    pub except: Vec<Vec<String>>,
+    /// Refusals made while the statement is read: a statement answered with one of these
+    /// commits nothing. Any other refusal comes after the commit.
+    #[serde(default)]
+    pub unless_errors: Vec<u16>,
+}
+
+/// What a read-only transaction, or a session set to read only, refuses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnly {
+    /// The session variable that says the session is read only.
+    pub variable: String,
+    /// Persona error a refused statement gets.
+    pub error: String,
+    /// Persona error when the characteristics of the next transaction are set while one is
+    /// open.
+    pub in_progress_error: String,
+    /// The refused statements.
+    pub refuses: Vec<ReadOnlyRule>,
+    /// Leading words of statements, beside those that name tables and those that end a
+    /// transaction, that use up the access mode given to the next transaction alone.
+    #[serde(default)]
+    pub used_by: Vec<Vec<String>>,
+}
+
+/// Statements a read-only transaction refuses in place of the answer they would have got.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyRule {
+    /// Leading words (lower case).
+    pub statements: Vec<Vec<String>>,
+    /// The statement must also hold one of these word sequences; empty: any statement.
+    #[serde(default)]
+    pub containing: Vec<Vec<String>>,
+    /// Refusals the server makes before it looks at the access mode: these are sent as
+    /// they are.
+    #[serde(default)]
+    pub earlier_errors: Vec<u16>,
 }
 
 /// Optional result-set metadata (`optional_resultset_metadata`): the column count carries a
@@ -1615,6 +1671,10 @@ impl MyPersona {
         }
         if let Some(k) = &self.auth.no_plugin_auth_error {
             need("auth.no_plugin_auth_error", k)?;
+        }
+        if let Some(r) = &self.session.read_only {
+            need("session.read_only.error", &r.error)?;
+            need("session.read_only.in_progress_error", &r.in_progress_error)?;
         }
         if !self.session.database_access.is_empty() {
             need("session.database_access", "database_access_denied")?;

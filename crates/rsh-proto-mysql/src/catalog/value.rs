@@ -172,6 +172,8 @@ pub(crate) enum Conversion {
     Value(Vec<u8>),
     /// Stored rounded or cut, with a note.
     Truncated(Vec<u8>),
+    /// Stored, with a note of its own: error key, type word and the value as written.
+    Noted(Vec<u8>, &'static str, &'static str, String),
     /// Error key, type word and the value as written.
     Refused(&'static str, &'static str, String),
     /// Not something this module can tell.
@@ -352,6 +354,48 @@ pub(crate) fn parse_datetime(s: &str) -> Option<[u32; 6]> {
     Some(out)
 }
 
+/// A number as a column shows it: a `FLOAT` keeps six significant digits.
+pub(crate) fn float_text(base: &str, f: f64) -> String {
+    let kept = if base == "float" {
+        format!("{:.5e}", f as f32).parse().unwrap_or(f)
+    } else {
+        f
+    };
+    kept.to_string()
+}
+
+/// Whether a `TIMESTAMP` holds this time of the session's clock.
+pub(crate) fn timestamp_holds(cx: &Cx<'_>, time: [u32; 6]) -> bool {
+    let limits = &cx.spec.limits;
+    let (Some(first), Some(last)) = (
+        parse_datetime(&limits.timestamp_first),
+        parse_datetime(&limits.timestamp_last),
+    ) else {
+        return false;
+    };
+    let offset = i64::from(cx.req.utc_offset_minutes).saturating_mul(60);
+    let utc = seconds_of(time).saturating_sub(offset);
+    (seconds_of(first)..=seconds_of(last)).contains(&utc)
+}
+
+/// Seconds from 1970-01-01 00:00:00 of a proleptic Gregorian time.
+fn seconds_of([year, month, day, hour, minute, second]: [u32; 6]) -> i64 {
+    let year = i64::from(year).saturating_sub(i64::from(month <= 2));
+    let (era, of_era) = (year.div_euclid(400), year.rem_euclid(400));
+    // Months counted from March.
+    let from_march = (i64::from(month).saturating_add(9)) % 12;
+    let of_year = (from_march.saturating_mul(153).saturating_add(2) / 5)
+        .saturating_add(i64::from(day).saturating_sub(1));
+    let day_of_era = (of_era.saturating_mul(365))
+        .saturating_add(of_era / 4 - of_era / 100)
+        .saturating_add(of_year);
+    era.saturating_mul(146_097)
+        .saturating_add(day_of_era)
+        .saturating_sub(719_468)
+        .saturating_mul(86_400)
+        .saturating_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+}
+
 fn text_of_literal(cx: &Cx<'_>, v: &Literal) -> Option<String> {
     match v {
         Literal::Text(t) => Some(t.clone()),
@@ -425,10 +469,10 @@ pub(crate) fn convert(cx: &Cx<'_>, column: &SessionColumn, v: &Literal) -> Conve
         }
         "float" | "double" => match text.trim().parse::<f64>() {
             Ok(f) if f.is_finite() && f.abs() < 1e14 && (f == 0.0 || f.abs() > 1e-4) => {
-                Conversion::Value(f.to_string().into_bytes())
+                Conversion::Value(float_text(base, f).into_bytes())
             }
             Ok(_) => Conversion::Unknown,
-            Err(_) => Conversion::Refused("incorrect_value", "double", text),
+            Err(_) => Conversion::Refused("data_truncated", "double", text),
         },
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => {
             let max = match base {
@@ -457,13 +501,20 @@ pub(crate) fn convert(cx: &Cx<'_>, column: &SessionColumn, v: &Literal) -> Conve
                 return Conversion::Unknown;
             }
             match parse_datetime(&text) {
-                Some([y, mo, d, h, mi, s]) => Conversion::Value(
-                    if base == "date" {
-                        format!("{y:04}-{mo:02}-{d:02}")
+                Some(t) if base == "timestamp" && !timestamp_holds(cx, t) => {
+                    Conversion::Refused("incorrect_datetime", word, text)
+                }
+                Some([y, mo, d, h, mi, s]) if base == "date" => {
+                    let kept = format!("{y:04}-{mo:02}-{d:02}").into_bytes();
+                    if [h, mi, s] == [0; 3] {
+                        Conversion::Value(kept)
                     } else {
-                        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+                        // The time of day is dropped, and said to be.
+                        Conversion::Noted(kept, "incorrect_datetime", word, text)
                     }
-                    .into_bytes(),
+                }
+                Some([y, mo, d, h, mi, s]) => Conversion::Value(
+                    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}").into_bytes(),
                 ),
                 None if text.contains('.') => Conversion::Unknown,
                 None => Conversion::Refused("incorrect_datetime", word, text),

@@ -9,7 +9,7 @@ use crate::responder::{ColumnSpec, ErrorRef};
 use crate::template::Template;
 
 /// Error keys the mechanism raises; a descriptor with a `catalog` section names each.
-pub(crate) const REQUIRED_ERRORS: [&str; 85] = [
+pub(crate) const REQUIRED_ERRORS: [&str; 89] = [
     "unknown_database",
     "no_such_table",
     "unknown_table",
@@ -23,6 +23,10 @@ pub(crate) const REQUIRED_ERRORS: [&str; 85] = [
     "out_of_range",
     "data_too_long",
     "truncated",
+    "data_truncated",
+    "column_comment_too_long",
+    "table_comment_too_long",
+    "field_specified_twice",
     "truncated_double",
     "fk_child",
     "fk_parent",
@@ -163,6 +167,10 @@ pub struct Info {
 pub struct ShowDatabases {
     /// The result column (a `LIKE` pattern is appended to its name).
     pub column: ColumnSpec,
+    /// The column while `character_set_results` is NULL (as Connector/J sets it): the server
+    /// then describes it in its own character set. Absent: not handled.
+    #[serde(default)]
+    pub column_unconverted: Option<ColumnSpec>,
     /// Table id listing the databases a session sees, by `when`.
     pub table: String,
     /// Its column of names.
@@ -306,6 +314,8 @@ pub struct CatalogSpec {
     /// Layouts of declared types.
     #[serde(default)]
     pub column_types: BTreeMap<String, ColumnType>,
+    /// What a definition or an account name may say.
+    pub limits: DefinitionLimits,
     /// Errors and notes by key (see the crate's list of keys).
     pub errors: BTreeMap<String, ErrorRef>,
     /// `info` strings.
@@ -331,6 +341,43 @@ pub struct CatalogSpec {
     /// Table maintenance.
     #[serde(default)]
     pub maintenance: Option<Maintenance>,
+}
+
+/// The limits of the reference on what definitions, account names and values may say: an
+/// attacker reads them from the refusals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefinitionLimits {
+    /// Characters of a database, table, column or key name.
+    pub name_characters: usize,
+    /// Bytes a key may have.
+    pub key_bytes: u64,
+    /// Bytes a row may have, `BLOB` and `TEXT` apart.
+    pub row_bytes: u64,
+    /// Display width of an integer type.
+    pub display_width: u64,
+    /// Characters of `CHAR` and `BINARY`.
+    pub char_length: u64,
+    /// Bits of `BIT`.
+    pub bit_width: u64,
+    /// Precision of `DECIMAL`.
+    pub decimal_precision: u64,
+    /// Scale of `DECIMAL`.
+    pub decimal_scale: u64,
+    /// Digits of a fraction of a second.
+    pub fraction_digits: u64,
+    /// Characters of a column's comment.
+    pub column_comment: usize,
+    /// Characters of a table's comment.
+    pub table_comment: usize,
+    /// Characters of a user name.
+    pub user_name: usize,
+    /// Characters of a host name.
+    pub host_name: usize,
+    /// The first time a `TIMESTAMP` holds, in UTC (`YYYY-MM-DD HH:MM:SS`).
+    pub timestamp_first: String,
+    /// The last time a `TIMESTAMP` holds, in UTC.
+    pub timestamp_last: String,
 }
 
 impl CatalogSpec {

@@ -227,6 +227,24 @@ impl Lexer<'_, '_> {
         String::from_utf8_lossy(self.input.get(r).unwrap_or_default()).into_owned()
     }
 
+    /// Whether the byte at `pos`, inside an operator that began at `start`, belongs to what
+    /// follows the operator. A dialect with `@` variables writes `=@a` without a space, and a
+    /// sign after a comparison (`=-1`, `<>-1`, `:=-1`) belongs to the value; `->` and `->>`
+    /// start with the sign and stay whole.
+    fn operand_starts_at(&self, start: usize, pos: usize) -> bool {
+        if !self.dialect.at_variables {
+            return false;
+        }
+        match self.at(pos) {
+            Some(b'@') => true,
+            Some(b'+' | b'-') => self
+                .at(pos.saturating_sub(1))
+                .filter(|_| pos > start)
+                .is_some_and(|c| matches!(c, b'=' | b'<' | b'>')),
+            _ => false,
+        }
+    }
+
     /// Tokenises up to `end` (exclusive).
     fn run(&mut self, end: usize) {
         while self.pos < end {
@@ -303,6 +321,7 @@ impl Lexer<'_, '_> {
                             .is_some_and(|c| OPERATOR_CHARS.contains(&c))
                         && !(self.pos > start && self.comment_starts_at(self.pos))
                         && !(self.dialect.question_params && self.at(self.pos) == Some(b'?'))
+                        && !(self.pos > start && self.operand_starts_at(start, self.pos))
                     {
                         self.pos += 1;
                     }

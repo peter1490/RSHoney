@@ -47,6 +47,12 @@ pub struct SessionState {
     pub autocommit: bool,
     /// A transaction is open.
     pub in_transaction: bool,
+    /// The access mode the open transaction was begun with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_read_only: Option<bool>,
+    /// The access mode given to the next transaction alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_read_only: Option<bool>,
     /// Several statements per query allowed.
     pub multi_statements: bool,
     /// Prepared statements by id.
@@ -224,6 +230,11 @@ pub enum Effect {
     },
     /// Open a transaction.
     Begin,
+    /// The access mode `START TRANSACTION` wrote (follows `Begin`).
+    TransactionReadOnly(bool),
+    /// The following `SetVariable` of this name holds for the next transaction only and
+    /// leaves the variable as it is.
+    NextTransaction(String),
     /// Commit.
     Commit,
     /// Roll back.
@@ -420,6 +431,10 @@ pub struct Exchanges {
     /// Rows allowed per result.
     #[serde(default = "default_max_rows")]
     pub max_rows: usize,
+    /// Work one statement may cost, in bytes compared or built (rows, patterns and
+    /// subqueries together); one that would cost more is a miss.
+    #[serde(default = "default_max_work")]
+    pub max_work: u64,
     /// Generic session statements (default: `SET` and `USE` handled, no transaction verbs,
     /// variable queries left to the exchanges).
     #[serde(default)]
@@ -439,6 +454,13 @@ pub struct Exchanges {
     /// Writes and administration worked out over the recorded tables, kept per session.
     #[serde(default)]
     pub catalog: Option<CatalogSpec>,
+}
+
+/// What a result column is charged besides its value.
+const COLUMN_COST: usize = 256;
+
+fn default_max_work() -> u64 {
+    32_000_000
 }
 
 fn default_max_rows() -> usize {
@@ -467,6 +489,30 @@ pub struct SessionRules {
     /// `SELECT @a, @b` answered from the session's user variables.
     #[serde(default)]
     pub select_user_variables: Option<SelectUserVariables>,
+    /// `START TRANSACTION` with characteristics and `SET [scope] TRANSACTION`, read as a
+    /// closed grammar.
+    #[serde(default)]
+    pub characteristics: Option<Characteristics>,
+}
+
+/// What a transaction's characteristics are called.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Characteristics {
+    /// The session variable of the isolation level.
+    pub isolation_variable: String,
+    /// The session variable of the access mode.
+    pub read_only_variable: String,
+    /// What may follow `ISOLATION LEVEL` (lower case), and the variable's value for it.
+    pub isolation_levels: BTreeMap<String, String>,
+}
+
+/// One characteristic of a transaction, as written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Characteristic<'a> {
+    Isolation(&'a str),
+    ReadOnly(bool),
+    Snapshot,
 }
 
 /// Column layout for `SELECT @x`: one template per value kind (the name is the expression
@@ -526,6 +572,7 @@ impl Default for SessionRules {
             select_variables: None,
             show_variables: None,
             select_user_variables: None,
+            characteristics: None,
         }
     }
 }
@@ -1782,6 +1829,11 @@ impl RecordedResponder {
             _ => &st.tokens,
         };
         let rules = &self.descriptor.session;
+        if let Some(c) = &rules.characteristics
+            && let Some(r) = self.characteristics(req, c, toks)
+        {
+            return Some(r);
+        }
         for tr in &rules.transactions {
             let n = tr.words.len();
             let matches = toks.len() >= n && tr.words.iter().zip(toks).all(|(w, t)| t.ident_eq(w));
@@ -1826,6 +1878,159 @@ impl RecordedResponder {
             return self.show_variables(req, sv, toks);
         }
         None
+    }
+
+    /// `START TRANSACTION` followed by characteristics, and `SET [scope] TRANSACTION`: the
+    /// listed characteristics, or the reference's syntax error where the text leaves them.
+    fn characteristics(
+        &self,
+        req: &QueryRequest<'_>,
+        spec: &Characteristics,
+        toks: &[Token],
+    ) -> Option<StatementResult> {
+        let first = toks.first()?;
+        let start = first.ident_eq("start")
+            && toks.get(1).is_some_and(|t| t.ident_eq("transaction"))
+            && toks.len() > 2;
+        let mut at = 2;
+        let mut scope = None;
+        if !start {
+            if !first.ident_eq("set") {
+                return None;
+            }
+            let second = toks.get(1)?;
+            scope = ["global", "session", "local", "persist"]
+                .into_iter()
+                .find(|s| second.ident_eq(s));
+            at = 1usize.saturating_add(usize::from(scope.is_some()));
+            if !toks.get(at).is_some_and(|t| t.ident_eq("transaction")) {
+                return None;
+            }
+            at = at.saturating_add(1);
+        }
+        // Every phrase the grammar has here.
+        let mut phrases: Vec<(Vec<&str>, Characteristic)> = vec![
+            (vec!["read", "only"], Characteristic::ReadOnly(true)),
+            (vec!["read", "write"], Characteristic::ReadOnly(false)),
+        ];
+        if start {
+            let words = vec!["with", "consistent", "snapshot"];
+            phrases.push((words, Characteristic::Snapshot));
+        } else {
+            for (level, value) in &spec.isolation_levels {
+                let words = ["isolation", "level"].into_iter().chain(level.split(' '));
+                phrases.push((words.collect(), Characteristic::Isolation(value)));
+            }
+        }
+        let refused = |at: Option<usize>| self.syntax_refusal(req, at.and_then(|i| toks.get(i)));
+        let mut found: Vec<Characteristic> = Vec::new();
+        loop {
+            // The phrase written here, or how far the longest one gets.
+            let mut reached = 0;
+            let mut read = None;
+            for (words, what) in &phrases {
+                let n = words
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, w)| {
+                        toks.get(at.saturating_add(*i))
+                            .is_some_and(|t| t.kind == TokenKind::Word && t.ident_eq(w))
+                    })
+                    .count();
+                if n == words.len() {
+                    read = Some((*what, n));
+                    break;
+                }
+                reached = reached.max(n);
+            }
+            let Some((what, n)) = read else {
+                return refused(Some(at.saturating_add(reached)));
+            };
+            // `SET TRANSACTION` takes each characteristic once.
+            let twice = !start
+                && found
+                    .iter()
+                    .any(|f| std::mem::discriminant(f) == std::mem::discriminant(&what));
+            if twice {
+                return refused(Some(at));
+            }
+            found.push(what);
+            at = at.saturating_add(n);
+            match toks.get(at) {
+                None => break,
+                Some(t) if t.is_punct(",") => at = at.saturating_add(1),
+                Some(_) => return refused(Some(at)),
+            }
+            if found.len() > 8 {
+                return None;
+            }
+        }
+        let read_only = |x: bool| Characteristic::ReadOnly(x);
+        if found.contains(&read_only(true)) && found.contains(&read_only(false)) {
+            return refused(None);
+        }
+        let mut r = StatementResult::named("session:transaction");
+        if start {
+            // Under another isolation level than this one the server takes no snapshot and
+            // warns, which is not answered.
+            let repeatable = req
+                .session
+                .variables
+                .get(&spec.isolation_variable)
+                .is_none_or(|(_, level)| level.eq_ignore_ascii_case("repeatable-read"));
+            if found.contains(&Characteristic::Snapshot) && !repeatable {
+                return None;
+            }
+            r.effects.push(Effect::Begin);
+            for f in found {
+                if let Characteristic::ReadOnly(x) = f {
+                    r.effects.push(Effect::TransactionReadOnly(x));
+                    break;
+                }
+            }
+            return Some(r);
+        }
+        let global = matches!(scope, Some("global" | "persist"));
+        r.source = if global {
+            "write:set_global"
+        } else {
+            "session:set"
+        }
+        .to_owned();
+        for f in found {
+            let (name, value) = match f {
+                Characteristic::Isolation(level) => (&spec.isolation_variable, level.to_owned()),
+                Characteristic::ReadOnly(x) => (
+                    &spec.read_only_variable,
+                    if x { "ON" } else { "OFF" }.to_owned(),
+                ),
+                Characteristic::Snapshot => return None,
+            };
+            if scope.is_none() {
+                r.effects.push(Effect::NextTransaction(name.clone()));
+            }
+            r.effects.push(Effect::SetVariable {
+                name: name.clone(),
+                value: Some(value),
+                global,
+            });
+        }
+        Some(r)
+    }
+
+    /// The syntax error at a token, or at the end of the statement.
+    fn syntax_refusal(
+        &self,
+        req: &QueryRequest<'_>,
+        at: Option<&Token>,
+    ) -> Option<StatementResult> {
+        let end = req.statement.raw.len();
+        let at = at.cloned().unwrap_or_else(|| Token {
+            kind: TokenKind::Punct,
+            value: String::new(),
+            span: end..end,
+        });
+        self.recorded().syntax_error(req, Some(&at))
     }
 
     /// What `SET` gives for a right-hand side that is not written out as one literal: the
@@ -1931,7 +2136,6 @@ impl RecordedResponder {
                 global = !(t.value == "session" || t.value == "local");
                 i = 1;
             }
-            // `=` may be lexed together with a following sign (`=-1`).
             let eq = part.iter().position(|t| {
                 t.kind == TokenKind::Operator
                     && (t.value.starts_with('=') || t.value.starts_with(":="))
@@ -1953,30 +2157,16 @@ impl RecordedResponder {
                 return None;
             }
             let default = rhs.len() == 1 && rhs.first().is_some_and(|t| t.ident_eq("default"));
-            let (value, kind, quoted, computed) = if op.value.len() == oplen {
-                if rhs.is_empty() {
-                    return None;
-                }
-                if default || written_out(rhs, user) {
-                    let string = matches!(rhs, [t] if t.kind == TokenKind::String);
-                    (set_value(st, rhs), value_kind(rhs), string, false)
-                } else {
-                    let (value, kind, string) = self.computed_value(req, rhs)?;
-                    (value, kind, string, true)
-                }
+            // Anything lexed with the `=` (`=!1`) is not an assignment this reads.
+            if op.value.len() != oplen || rhs.is_empty() {
+                return None;
+            }
+            let (value, kind, quoted, computed) = if default || written_out(rhs, user) {
+                let string = matches!(rhs, [t] if t.kind == TokenKind::String);
+                (set_value(st, rhs), value_kind(rhs), string, false)
             } else {
-                // A sign lexed with the `=`: only a number may follow.
-                if !matches!(rhs, [t] if t.kind == TokenKind::Number) {
-                    return None;
-                }
-                let end = rhs.last().map_or(op.span.end, |t| t.span.end);
-                let start = op.span.start.checked_add(oplen)?;
-                (
-                    st.raw.get(start..end)?.trim().to_owned(),
-                    value_kind(rhs),
-                    false,
-                    false,
-                )
+                let (value, kind, string) = self.computed_value(req, rhs)?;
+                (value, kind, string, true)
             };
             match lhs {
                 [v] if v.kind == TokenKind::Variable && !v.value.starts_with("@@") => {
@@ -2003,6 +2193,19 @@ impl RecordedResponder {
                     let value = system_value(value, kind, computed)?;
                     if quoted || (computed && kind == UserValueKind::Binary) {
                         r.effects.push(Effect::Quoted(name.to_owned()));
+                    }
+                    // `@@name` without a scope, for a characteristic of a transaction, is
+                    // for the next transaction alone.
+                    let characteristics = self.descriptor.session.characteristics.as_ref();
+                    if !global
+                        && !raw.contains('.')
+                        && characteristics.is_some_and(|c| {
+                            [&c.isolation_variable, &c.read_only_variable]
+                                .iter()
+                                .any(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    {
+                        r.effects.push(Effect::NextTransaction(name.to_owned()));
                     }
                     r.effects.push(Effect::SetVariable {
                         name: name.to_owned(),
@@ -2142,6 +2345,12 @@ impl RecordedResponder {
         for (written, lower) in names {
             let key = lower.trim_start_matches('@').to_ascii_lowercase();
             let value = req.session.user_variables.get(&key);
+            // A column costs its definition and its value, which a client can name as often
+            // as a statement holds: charged before either is made.
+            let size = value.map_or(0, String::len).saturating_add(COLUMN_COST);
+            if !crate::work::spend(size) {
+                return None;
+            }
             let kind = match value {
                 None => UserValueKind::Null,
                 Some(_) => req
@@ -2240,7 +2449,18 @@ impl QueryResponder for RecordedResponder {
 }
 
 impl RecordedResponder {
+    /// The answer to a statement, within the work a statement may cost.
     fn answer(&self, req: &QueryRequest<'_>) -> Answer {
+        crate::work::start(self.descriptor.max_work);
+        let answer = self.answer_within(req);
+        if crate::work::exhausted() {
+            // What was worked out is not whole.
+            return Answer::Miss;
+        }
+        answer
+    }
+
+    fn answer_within(&self, req: &QueryRequest<'_>) -> Answer {
         let st = req.statement;
         let toks = tables::statement_tokens(&st.tokens);
         // Writes and administration are worked out before anything recorded is looked at;

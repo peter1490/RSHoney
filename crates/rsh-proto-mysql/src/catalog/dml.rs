@@ -406,6 +406,7 @@ fn is_created(cx: &Cx<'_>, t: &Target) -> bool {
 /// Column names listed by `(a, b, …)`.
 fn column_list(cx: &Cx<'_>, data: &TableData, inner: &[Token]) -> Result<Vec<usize>, Stop> {
     let mut out = Vec::new();
+    let mut written: Vec<String> = Vec::new();
     for item in list(inner) {
         let mut cur = cx.cursor().over(item);
         let name = cur.ident().ok_or_else(unhandled)?;
@@ -418,10 +419,14 @@ fn column_list(cx: &Cx<'_>, data: &TableData, inner: &[Token]) -> Result<Vec<usi
                 &[("column", &name), ("clause", "field list")],
             )));
         };
-        if out.contains(&i) {
-            return Err(stop(cx.fail("duplicate_column", &[("column", &name)])));
+        if let Some(first) = out.iter().zip(&written).find(|(o, _)| **o == i) {
+            // The server names it as it was written the first time.
+            return Err(stop(
+                cx.fail("field_specified_twice", &[("column", first.1)]),
+            ));
         }
         out.push(i);
+        written.push(name);
     }
     Ok(out)
 }
@@ -605,7 +610,20 @@ fn written_value(cx: &Cx<'_>, cur: &Cursor<'_>, item: &[Token]) -> Result<Litera
         return if c.done() { Ok(v) } else { Err(unhandled()) };
     }
     let env = cx.env();
-    super::expr::evaluate(&env, item).ok_or_else(miss)
+    let v = super::expr::evaluate(&env, item).ok_or_else(miss)?;
+    // A client can name a large variable as often as a statement holds.
+    if !crate::work::spend(literal_len(&v)) {
+        return Err(miss());
+    }
+    Ok(v)
+}
+
+fn literal_len(v: &Literal) -> usize {
+    match v {
+        Literal::Text(t) | Literal::Number(t) => t.len(),
+        Literal::Binary(b) => b.len(),
+        Literal::Null | Literal::Default | Literal::Now => 0,
+    }
 }
 
 /// A stored value read back: text, or bytes.
@@ -616,7 +634,7 @@ fn stored_literal(v: &[u8]) -> Literal {
     }
 }
 
-/// `column =`, and whether a minus sign was lexed with the `=`.
+/// `column =`, and whether a minus sign stands before the value.
 fn assignment_start(
     cx: &Cx<'_>,
     cur: &mut Cursor<'_>,
@@ -625,11 +643,10 @@ fn assignment_start(
     let (qualifier, name) = cur.qualified().ok_or_else(unhandled)?;
     let _ = qualifier;
     let op = cur.advance().ok_or_else(unhandled)?;
-    let negate = match op.value.as_str() {
-        "=" | ":=" => false,
-        "=-" => true,
-        _ => return Err(unhandled()),
-    };
+    if !matches!(op.value.as_str(), "=" | ":=") {
+        return Err(unhandled());
+    }
+    let negate = cur.punct("-");
     let Some(i) = data.column(&name) else {
         return Err(stop(cx.fail(
             "unknown_column",
@@ -744,6 +761,19 @@ fn convert(
                 NoteLevel::Note,
                 "truncated",
                 &[("column", &column.name), ("row", row)],
+            ));
+            Ok(v)
+        }
+        Conversion::Noted(v, key, kind, written) => {
+            notes.extend(cx.note(
+                NoteLevel::Note,
+                key,
+                &[
+                    ("column", &column.name),
+                    ("row", row),
+                    ("type", kind),
+                    ("value", &written),
+                ],
             ));
             Ok(v)
         }
@@ -1065,7 +1095,7 @@ fn evaluate(
         Some(v) => stored_literal(v),
         None => Literal::Null,
     };
-    Ok(match e {
+    let out = match e {
         Expr::Literal(Literal::Default) => return Err(unhandled()),
         Expr::Literal(v) => v.clone(),
         Expr::Column(i) => column(row, *i),
@@ -1097,7 +1127,12 @@ fn evaluate(
             }
             super::expr::apply(&cx.env(), name, &values).ok_or_else(miss)?
         }
-    })
+    };
+    // Evaluated once for every row it changes, so what it makes is counted for each.
+    if !crate::work::spend(literal_len(&out)) {
+        return Err(miss());
+    }
+    Ok(out)
 }
 
 /// `WHERE`, `ORDER BY` and `LIMIT` of an `UPDATE` or `DELETE`, and the rows they pick.
@@ -1162,7 +1197,15 @@ fn selection(
         return Err(unhandled());
     }
     let rows = cells(&data.rows);
-    let filtered = match filter(cx.req, &spec, &t.database, &t.name, condition, &rows) {
+    let filtered = match filter(
+        cx.req,
+        cx.recorded.variables,
+        &spec,
+        &t.database,
+        &t.name,
+        condition,
+        &rows,
+    ) {
         Ok(f) => f,
         Err(Refused::Unhandled) => return Err(miss()),
         Err(Refused::Column(c)) => {

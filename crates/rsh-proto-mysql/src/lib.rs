@@ -47,6 +47,7 @@ pub mod sqltok;
 pub mod tables;
 pub mod template;
 mod upload;
+mod work;
 
 use std::sync::Arc;
 
@@ -69,17 +70,18 @@ pub use persona::{
     AccountMatch, AdmissionPoint, AuthConfig, AuthFactor, AuthRule, BulkConfig, BulkInfo,
     BulkInsertId, CacheMetadata, ChangeUserAuth, CharsetEntry, Charsets, Clock, CollationEntry,
     ColumnTemplate, CommandReply, Compression, ConnType, Cursors, DatabaseAccess, Diagnostics,
-    EarlyData, ErrorSpec, FactorAnswer, FastAuth, Field, Greeting, IdRange, Item, KeyPair,
-    LimitAction, Limits, LinkedVariables, MalformedScramble, MariaDb, MyPersona, OptionalMetadata,
-    OutOfOrderSeq, Pacing, ParsecConfig, PersonaError, Plugin, PrepareMiss, Protocol,
-    REQUIRED_ERRORS, ReplicationReplies, ScrambleRule, SessionConfig, SetOptionReply,
-    SwitchScramble, Timeout, Timeouts, TlsConfig, TlsResponseCaps, TrackConfig, UnitColumn,
-    UnitValue, ValueCheck, Variable,
+    EarlyData, ErrorSpec, FactorAnswer, FastAuth, Field, Greeting, IdRange, ImplicitCommit, Item,
+    KeyPair, LimitAction, Limits, LinkedVariables, MalformedScramble, MariaDb, MyPersona,
+    OptionalMetadata, OutOfOrderSeq, Pacing, ParsecConfig, PersonaError, Plugin, PrepareMiss,
+    Protocol, REQUIRED_ERRORS, ReadOnly, ReadOnlyRule, ReplicationReplies, ScrambleRule,
+    SessionConfig, SetOptionReply, SwitchScramble, Timeout, Timeouts, TlsConfig, TlsResponseCaps,
+    TrackConfig, UnitColumn, UnitValue, ValueCheck, Variable,
 };
 pub use responder::{
-    Answer, Cell, DescriptorError, Effect, ErrorOut, Exchanges, FallbackResponder, MissResponder,
-    OkInfo, PreparedInfo, QueryPath, QueryRequest, QueryResponder, RecordedResponder,
-    SelectUserVariables, SessionState, Statement, StatementResult, UserValueKind,
+    Answer, Cell, Characteristics, DescriptorError, Effect, ErrorOut, Exchanges, FallbackResponder,
+    MissResponder, OkInfo, PreparedInfo, QueryPath, QueryRequest, QueryResponder,
+    RecordedResponder, SelectUserVariables, SessionState, Statement, StatementResult,
+    UserValueKind,
 };
 pub use upload::{
     MemoryUploadSink, NullUploadSink, SinkError, StoredUpload, UploadMeta, UploadOrigin,

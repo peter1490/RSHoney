@@ -755,10 +755,6 @@ def admin_plan():
     add("purge-logs-unknown", r"^purge binary logs to '", R, "purge binary logs to 'rsh-nosuch'")
 
     for user in [R, E]:
-        add(f"start-transaction-modifiers-{user}", r"^start transaction ", user,
-            "start transaction with consistent snapshot", effects=["begin"])
-        add(f"set-transaction-{user}", r"^set (?:session |local )?transaction ", user,
-            "set session transaction isolation level repeatable read")
         add(f"lock-tables-{user}", r"^lock tables? ", user, "lock tables customers read")
         add(f"unlock-tables-{user}", r"^unlock tables?$", user, "unlock tables")
         add(f"savepoint-{user}", r"^savepoint \S+$", user, "savepoint sp")
@@ -1194,6 +1190,15 @@ def capture_errors(ref):
     e("file_not_found", root(f"load data infile '{missing}' into table par_t"), 13,
       (missing, "{path}"))
     e("duplicate_column", root("alter table par_t add col_p int"), 1060, ("'col_p'", "'{column}'"))
+    root("create table ft_t (f float)")
+    e("data_truncated", root("insert into ft_t values ('x')"), 1265, ("'f'", "'{column}'"),
+      ("row 1", "row {row}"))
+    e("column_comment_too_long", root("create table cc_t (a int comment '%s')" % ("x" * 1025)), 1629,
+      ("'a'", "'{column}'"), ("1024", "{max}"))
+    e("table_comment_too_long", root("create table tc_t (a int) comment '%s'" % ("x" * 2049)), 1628,
+      ("'tc_t'", "'{table}'"), ("2048", "{max}"))
+    e("field_specified_twice", root("insert into par_t (col_p, col_p) values (1, 2)"), 1110,
+      ("'col_p'", "'{column}'"))
     capture_definition_errors(ref, e, n, root, warning)
     e("savepoint_missing", root("rollback to savepoint rsh_nosp"), 1305, ("rsh_nosp", "{name}"))
     ref.run(ROOT, db, ["create user rsh_tmp_g identified by 'x-Tmp-9999'"])
@@ -1434,11 +1439,20 @@ def catalog_block(ref, reads):
     put("foreign_key_variable", "foreign_key_checks")
     lines.append("  column_types:")
     lines.extend(f"    {flow(k)}: {flow(v)}" for k, v in column_types.items())
+    # The limits the refusals above name, and the range a `TIMESTAMP` holds in UTC.
+    put("limits", {"name_characters": 64, "key_bytes": 3072, "row_bytes": 65535,
+                   "display_width": 255, "char_length": 255, "bit_width": 64,
+                   "decimal_precision": 65, "decimal_scale": 30, "fraction_digits": 6,
+                   "column_comment": 1024, "table_comment": 2048, "user_name": 32,
+                   "host_name": 255, "timestamp_first": "1970-01-01 00:00:01",
+                   "timestamp_last": "2038-01-19 03:14:07"})
     lines.append("  errors:")
     lines.extend(f"    {k}: {flow(v)}" for k, v in errors.items())
     put("info", info)
     column = col_spec(show_databases["columns"][0])
-    put("show_databases", {"column": column, "table": "showdatabases",
+    unconverted = ref.run(ROOT, None, ["set character_set_results = null", "show databases"])[1]
+    put("show_databases", {"column": column, "column_unconverted": col_spec(unconverted["columns"][0]),
+                           "table": "showdatabases",
                            "name_column": "Database",
                            "status_add": show_databases["status_add"]})
     put("show_tables", reads["show_tables"])

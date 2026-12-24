@@ -9,20 +9,17 @@ use crate::sqltok::{Token, TokenKind};
 
 /// Accounts one statement may name.
 const MAX_NAMED: usize = 16;
-/// Characters of a user name.
-const MAX_USER: usize = 32;
-/// Characters of a host name.
-const MAX_HOST: usize = 255;
 /// Bytes of a name the refusal of a long one shows.
 const SHOWN: usize = 70;
 
 /// The refusal of the first account whose user or host is longer than the server keeps.
 fn too_long(cx: &Cx<'_>, accounts: &[Account]) -> Option<Handled> {
+    let limits = &cx.spec.limits;
     let (value, kind, max) = accounts.iter().find_map(|a| {
-        if a.user.chars().count() > MAX_USER {
-            Some((&a.user, "user name", MAX_USER))
-        } else if a.host.chars().count() > MAX_HOST {
-            Some((&a.host, "host name", MAX_HOST))
+        if a.user.chars().count() > limits.user_name {
+            Some((&a.user, "user name", limits.user_name))
+        } else if a.host.chars().count() > limits.host_name {
+            Some((&a.host, "host name", limits.host_name))
         } else {
             None
         }
@@ -887,7 +884,9 @@ pub(crate) fn grant(cx: &Cx<'_>) -> Handled {
     if let Some(refusal) = database_level(cx, &p, &level) {
         return refusal;
     }
+    // A grant that lets the account make the table is given before the table exists.
     if let Level::Table(database, table) = &level
+        && !(p.all || p.listed.iter().any(|n| n == "CREATE"))
         && matches!(cx.view(database, table), View::Missing | View::NoDatabase)
     {
         return cx.fail("no_such_table", &[("db", database), ("table", table)]);

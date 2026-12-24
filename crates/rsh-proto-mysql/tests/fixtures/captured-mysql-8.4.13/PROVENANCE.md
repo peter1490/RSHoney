@@ -226,6 +226,27 @@ python3 variable_checks.py --scenarios-bin <lab_scenarios> --target 127.0.0.1:18
   recorded a second time: on the server just started one `LIKE` query carried
   `SERVER_QUERY_NO_INDEX_USED`, which it did not again.
 
+## Sixth capture (2026-12-24): signs, implicit commit, read-only transactions, definitions
+
+Same image and digest, x86_64 host, a fresh reference.
+
+- Seven scenarios (`atk-write-signs-and-variables`, `atk-udf-write-spacing`,
+  `atk-write-implicit-commit`, `atk-write-read-only`, `atk-write-definitions-shown`,
+  `atk-refused-values`, `atk-databases-unconverted`), one repetition each after a login of root
+  had filled the authentication cache, appended to `expected.yaml`.
+- `persona.yaml` `session.implicit_commit`, `session.read_only` and the errors
+  `read_only_transaction` and `transaction_in_progress`; `exchanges.yaml`
+  `session.characteristics` (it replaces four exact `START TRANSACTION`/`SET TRANSACTION`
+  exchanges): the statements sent one by one to the reference, errors, status bits and the
+  session-state entry read back.
+- `exchanges.yaml` `catalog.limits` (name, key, row, comment, type and account name lengths):
+  each boundary accepted and the next value refused by the reference. Four errors added to
+  `catalog.errors`, captured by hand.
+- `exchanges.yaml` `catalog.show_databases.column_unconverted`: `SHOW DATABASES` after
+  `SET character_set_results = NULL`.
+- `gen_statements.py` captures the new errors, the limits and that column as well; it was not
+  run again, the lines above were added to `exchanges.yaml` by hand.
+
 ## Where each value was observed
 
 Scenario names refer to `scenarios.yaml`; "corpus" to the `lab/corpus/mysql` captures.

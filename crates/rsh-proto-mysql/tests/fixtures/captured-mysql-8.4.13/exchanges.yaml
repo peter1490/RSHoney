@@ -32,6 +32,10 @@ session:
     # END derived
   # SELECT @x [AS y]: the column follows the kind of the value last given (uservar-types,
   # uservar-numbers).
+  characteristics:
+    isolation_variable: transaction_isolation
+    read_only_variable: transaction_read_only
+    isolation_levels: {"repeatable read": "REPEATABLE-READ", "read committed": "READ-COMMITTED", "read uncommitted": "READ-UNCOMMITTED", "serializable": "SERIALIZABLE"}
   select_user_variables:
     string: { charset: 255, length: 268435440, type: long_blob, decimals: 31 }
     integer: { charset: 63, length: 21, type: longlong, flags: 128 }
@@ -95,13 +99,9 @@ exchanges:
   - {"id": "checksum-orders-erp_app", "match": {"pattern": "^checksum table (?:northwind_erp\\.)?orders$"}, "when": {"user": ["erp_app"], "database": ["northwind_erp"]}, "results": [{"columns": [{"name": "Table", "charset": 255, "length": 1536, "type": "var_string", "decimals": 31}, {"name": "Checksum", "charset": 63, "length": 22, "type": "longlong", "flags": 128}], "rows": [["northwind_erp.orders", "1504779256"]]}]}
   - {"id": "purge-logs", "match": {"pattern": "^purge binary logs (?:before |to 'binlog\\.00000[12]'$)"}, "when": {"user": ["root"]}, "results": [{"ok": {}, "warnings": 1}]}
   - {"id": "purge-logs-unknown", "match": {"pattern": "^purge binary logs to '"}, "when": {"user": ["root"]}, "results": [{"error": {"code": 1373, "state": "HY000", "message": "Target log not found in binlog index"}}]}
-  - {"id": "start-transaction-modifiers-root", "match": {"pattern": "^start transaction "}, "when": {"user": ["root"]}, "results": [{"ok": {}, "effects": ["begin"]}]}
-  - {"id": "set-transaction-root", "match": {"pattern": "^set (?:session |local )?transaction "}, "when": {"user": ["root"]}, "results": [{"ok": {}}]}
   - {"id": "lock-tables-root", "match": {"pattern": "^lock tables? "}, "when": {"user": ["root"]}, "results": [{"ok": {}}]}
   - {"id": "unlock-tables-root", "match": {"pattern": "^unlock tables?$"}, "when": {"user": ["root"]}, "results": [{"ok": {}}]}
   - {"id": "savepoint-root", "match": {"pattern": "^savepoint \\S+$"}, "when": {"user": ["root"]}, "results": [{"ok": {}}]}
-  - {"id": "start-transaction-modifiers-erp_app", "match": {"pattern": "^start transaction "}, "when": {"user": ["erp_app"]}, "results": [{"ok": {}, "effects": ["begin"]}]}
-  - {"id": "set-transaction-erp_app", "match": {"pattern": "^set (?:session |local )?transaction "}, "when": {"user": ["erp_app"]}, "results": [{"ok": {}}]}
   - {"id": "lock-tables-erp_app", "match": {"pattern": "^lock tables? "}, "when": {"user": ["erp_app"]}, "results": [{"ok": {}}]}
   - {"id": "unlock-tables-erp_app", "match": {"pattern": "^unlock tables?$"}, "when": {"user": ["erp_app"]}, "results": [{"ok": {}}]}
   - {"id": "savepoint-erp_app", "match": {"pattern": "^savepoint \\S+$"}, "when": {"user": ["erp_app"]}, "results": [{"ok": {}}]}
@@ -20038,6 +20038,7 @@ catalog:
     "json": {"charset": 63, "length": 4294967295, "type": "json", "flags": 144}
     "enum": {"charset": 255, "length": 4, "type": "string", "flags": 256}
     "bit": {"charset": 63, "length": 8, "type": "bit", "flags": 32}
+  limits: {"name_characters": 64, "key_bytes": 3072, "row_bytes": 65535, "display_width": 255, "char_length": 255, "bit_width": 64, "decimal_precision": 65, "decimal_scale": 30, "fraction_digits": 6, "column_comment": 1024, "table_comment": 2048, "user_name": 32, "host_name": 255, "timestamp_first": "1970-01-01 00:00:01", "timestamp_last": "2038-01-19 03:14:07"}
   errors:
     unknown_database: {"code": 1049, "state": "42000", "message": "Unknown database '{db}'"}
     no_such_table: {"code": 1146, "state": "42S02", "message": "Table '{db}.{table}' doesn't exist"}
@@ -20052,6 +20053,10 @@ catalog:
     out_of_range: {"code": 1264, "state": "22003", "message": "Out of range value for column '{column}' at row {row}"}
     data_too_long: {"code": 1406, "state": "22001", "message": "Data too long for column '{column}' at row {row}"}
     truncated: {"code": 1265, "state": "HY000", "message": "Data truncated for column '{column}' at row {row}"}
+    data_truncated: {"code": 1265, "state": "01000", "message": "Data truncated for column '{column}' at row {row}"}
+    column_comment_too_long: {"code": 1629, "state": "HY000", "message": "Comment for field '{column}' is too long (max = {max})"}
+    table_comment_too_long: {"code": 1628, "state": "HY000", "message": "Comment for table '{table}' is too long (max = {max})"}
+    field_specified_twice: {"code": 1110, "state": "42000", "message": "Column '{column}' specified twice"}
     truncated_double: {"code": 1292, "state": "22007", "message": "Truncated incorrect DOUBLE value: '{value}'"}
     wrong_datetime: {"code": 1525, "state": "HY000", "message": "Incorrect DATETIME value: '{value}'"}
     fk_child: {"code": 1452, "state": "23000", "message": "Cannot add or update a child row: a foreign key constraint fails (`{db}`.`{table}`, CONSTRAINT `{name}` FOREIGN KEY (`{column}`) REFERENCES `{referenced}` (`{referenced_column}`))"}
@@ -20137,6 +20142,7 @@ catalog:
       "length": 256
       "type": "var_string"
       "flags": 4225
+    "column_unconverted": {"table": "SCHEMATA", "org_table": "schemata", "name": "Database", "org_name": "Database", "charset": 83, "length": 192, "type": "var_string", "flags": 4225}
     "table": "showdatabases"
     "name_column": "Database"
     "status_add": 32

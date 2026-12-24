@@ -432,7 +432,9 @@ pub enum MyEventKind {
         normalized_literals: String,
         /// Parameters or query attributes.
         params: Vec<BinParam>,
-        /// Session state at the miss.
+        /// Session state at the miss, bounded: what the session wrote is outlined (tables
+        /// without rows, files without contents), and user variables and prepared
+        /// statements are cut off at 64 KiB each.
         session: Box<SessionState>,
     },
     /// A request involving a file of the client (recorded and refused; never acted upon).

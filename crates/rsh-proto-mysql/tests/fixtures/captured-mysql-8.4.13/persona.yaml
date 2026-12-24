@@ -158,6 +158,32 @@ session:
   # status at 0x0000 (session-state-erp). Which other statements open a transaction is
   # assumed: those that name a table.
   implicit_transaction_words: [from, into, update, table, join]
+  # What commits the open transaction: a savepoint set before one of these is gone after it
+  # (ERROR 1305 on rollback), also when the statement fails with any refusal but one made
+  # while it is read (captured: scenarios implicit-commit-*).
+  implicit_commit:
+    statements: [[create], [drop], [alter], [rename], [truncate], [grant], [revoke], [set, password], [flush], [lock], [analyze], [check], [optimize], [repair], [install], [uninstall], [reset, replica], [reset, binary], [stop, replica], [start, replica], [change], [cache], [load, index]]
+    except: [[create, temporary], [drop, temporary], [drop, prepare]]
+    unless_errors: [1046, 1059, 1063, 1064, 1101, 1103, 1115, 1273, 1286, 1425, 1426, 1427, 1439, 1470]
+  # What a read-only transaction refuses with ERROR 1792 (scenarios read-only-*). A missing
+  # table or a wrong value is not looked at first; for data statements a missing database or
+  # privilege is.
+  read_only:
+    variable: transaction_read_only
+    error: read_only_transaction
+    in_progress_error: transaction_in_progress
+    used_by: [[show, tables], [show, databases], [show, columns], [describe], [desc]]
+    refuses:
+      - statements: [[insert], [update], [delete], [replace], [load, data]]
+        earlier_errors: [1044, 1045, 1046, 1064, 1142]
+      - statements: [[create], [drop], [alter], [rename], [truncate], [grant], [revoke], [set, password], [optimize], [repair], [install], [uninstall]]
+        earlier_errors: [1046, 1059, 1063, 1064, 1101, 1103, 1115, 1273, 1286, 1425, 1426, 1427, 1439, 1470]
+      - statements: [[select]]
+        containing: [[for, update]]
+        earlier_errors: [1044, 1046, 1064, 1142]
+      - statements: [[lock]]
+        containing: [[write]]
+        earlier_errors: [1044, 1046, 1064, 1142]
   # BEGIN derived (derive.py persona): SHOW VARIABLES, SET SESSION … = DEFAULT, SELECT @@…
   variables:
     - { name: activate_all_roles_on_login, value: "OFF", set_error: global_variable, global_only: true, values: &boolean { "1": "ON", "0": "OFF", "on": "ON", "off": "OFF", "true": "ON", "false": "OFF" }, invalid_error: wrong_value }
@@ -1333,6 +1359,14 @@ errors:
     code: 1390
     state: "HY000"
     message: "Prepared statement contains too many placeholders"
+  read_only_transaction:
+    code: 1792
+    state: "25006"
+    message: "Cannot execute statement in a READ ONLY transaction."
+  transaction_in_progress:
+    code: 1568
+    state: "25001"
+    message: "Transaction characteristics can't be changed while a transaction is in progress"
   unknown_variable:
     code: 1193
     state: "HY000"

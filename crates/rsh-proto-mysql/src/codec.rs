@@ -159,6 +159,8 @@ pub mod status {
     pub const CURSOR_EXISTS: u16 = 1 << 6;
     /// The fetch reached the end of the cursor.
     pub const LAST_ROW_SENT: u16 = 1 << 7;
+    /// The open transaction is read only.
+    pub const IN_TRANS_READONLY: u16 = 1 << 13;
     /// Session state changed (session tracking data follows in OK).
     pub const SESSION_STATE_CHANGED: u16 = 1 << 14;
 }

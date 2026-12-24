@@ -62,6 +62,8 @@ const TRACK_SYSTEM_VARIABLES: u8 = 0;
 const TRACK_SCHEMA: u8 = 1;
 const TRACK_STATE_CHANGE: u8 = 2;
 const TRACK_TRANSACTION_STATE: u8 = 5;
+/// Bytes of user variables, and of prepared statement texts, a miss event carries.
+const SNAPSHOT_BYTES: usize = 64 * 1024;
 /// The state of a transaction begun by a statement and nothing done in it, and of none.
 const IN_TRANSACTION: &str = "T_______";
 const NO_TRANSACTION: &str = "________";
@@ -205,6 +207,10 @@ pub(crate) struct Session {
     /// The statement being answered names tables (with autocommit off it opens a
     /// transaction).
     touches_tables: bool,
+    /// The statement being answered commits implicitly.
+    commits_now: bool,
+    /// The statement being answered uses up the access mode given to the next transaction.
+    used_by_now: bool,
     /// MariaDB extended capabilities in effect (client ∧ acted upon).
     ext_caps: u32,
     /// Last statement prepared, unless a prepare failed since (MariaDB statement id -1).
@@ -260,6 +266,30 @@ fn zstd_inflate(body: &[u8], ulen: usize) -> Option<Vec<u8>> {
 fn u24(b: &[u8]) -> usize {
     let g = |i: usize| usize::from(b.get(i).copied().unwrap_or(0));
     g(0) | (g(1) << 8) | (g(2) << 16)
+}
+
+/// Whether the statement begins with one of these word sequences.
+fn leading(st: &Statement, sequences: &[Vec<String>]) -> bool {
+    sequences.iter().any(|words| {
+        st.tokens.len() >= words.len()
+            && words
+                .iter()
+                .zip(&st.tokens)
+                .all(|(w, t)| t.kind == TokenKind::Word && t.ident_eq(w))
+    })
+}
+
+/// Whether one of these word sequences stands somewhere in the statement.
+fn holds(st: &Statement, sequences: &[Vec<String>]) -> bool {
+    sequences.iter().any(|words| {
+        !words.is_empty()
+            && st.tokens.windows(words.len()).any(|at| {
+                words
+                    .iter()
+                    .zip(at)
+                    .all(|(w, t)| t.kind == TokenKind::Word && t.ident_eq(w))
+            })
+    })
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -440,6 +470,8 @@ impl Session {
             gone: None,
             responded: false,
             touches_tables: true,
+            commits_now: false,
+            used_by_now: false,
             ext_caps: 0,
             last_prepared: None,
             current_stmt: None,
@@ -1017,6 +1049,9 @@ impl Session {
 
     fn status(&self) -> u16 {
         let mut s = 0;
+        if self.state.in_transaction && self.state.transaction_read_only == Some(true) {
+            s |= status::IN_TRANS_READONLY;
+        }
         if self.state.autocommit {
             s |= status::AUTOCOMMIT;
         }
@@ -3190,14 +3225,55 @@ impl Session {
         let raw = self.truncate(shown.raw.as_bytes());
         let normalized = self.truncate_text(&shown.normalized);
         let normalized_literals = self.truncate_text(&shown.normalized_literals);
+        let session = Box::new(self.snapshot());
         self.emit(MyEventKind::Miss {
             path,
             raw,
             normalized,
             normalized_literals,
             params: shown.params,
-            session: Box::new(self.state.clone()),
+            session,
         });
+    }
+
+    /// The session state as a miss event carries it. A client chooses how many misses it
+    /// causes and can grow parts of the state, so what is copied for each is bounded: the
+    /// catalog is outlined, and user variables and prepared statements are kept up to
+    /// [`SNAPSHOT_BYTES`] each.
+    fn snapshot(&mut self) -> SessionState {
+        // What grows is taken out while the rest is copied.
+        let catalog = std::mem::take(&mut self.state.catalog);
+        let user_variables = std::mem::take(&mut self.state.user_variables);
+        let kinds = std::mem::take(&mut self.state.user_variable_kinds);
+        let prepared = std::mem::take(&mut self.state.prepared);
+        let mut s = self.state.clone();
+        s.catalog = catalog.outline();
+        let mut room = SNAPSHOT_BYTES;
+        for (name, value) in &user_variables {
+            let size = name.len().saturating_add(value.len()).saturating_add(32);
+            let Some(left) = room.checked_sub(size) else {
+                break;
+            };
+            room = left;
+            s.user_variables.insert(name.clone(), value.clone());
+            if let Some(kind) = kinds.get(name) {
+                s.user_variable_kinds.insert(name.clone(), *kind);
+            }
+        }
+        let mut room = SNAPSHOT_BYTES;
+        for (id, info) in &prepared {
+            let size = info.query.len().saturating_add(32);
+            let Some(left) = room.checked_sub(size) else {
+                break;
+            };
+            room = left;
+            s.prepared.insert(*id, info.clone());
+        }
+        self.state.catalog = catalog;
+        self.state.user_variables = user_variables;
+        self.state.user_variable_kinds = kinds;
+        self.state.prepared = prepared;
+        s
     }
 
     fn miss_error(&mut self, st: &Statement) -> bool {
@@ -3227,6 +3303,12 @@ impl Session {
                 .tokens
                 .iter()
                 .any(|t| t.kind == TokenKind::Word && words.iter().any(|w| t.ident_eq(w)));
+        self.commits_now = self.commits(st);
+        // Of the `SHOW` statements only the listed ones use the next access mode up.
+        let shows = st.tokens.first().is_some_and(|t| t.ident_eq("show"));
+        let read_only = self.persona.session.read_only.as_ref();
+        self.used_by_now =
+            read_only.is_some_and(|r| self.touches_tables && !shows || leading(st, &r.used_by));
         let h = self.handler.clone();
         let persona = self.persona.clone();
         let facts = self.facts.clone();
@@ -3242,7 +3324,18 @@ impl Session {
             utc_offset_minutes: persona.clock.utc_offset_minutes,
             conn_id: self.conn_id,
         };
-        h.responder().respond(&req).await
+        let mut answer = h.responder().respond(&req).await;
+        // A statement the responder answers, and the access mode forbids, is refused in
+        // place of its answer: nothing it would have changed is changed.
+        if let Answer::Results(rs) = &mut answer
+            && let Some(first) = rs.first()
+            && let Some(e) = self.read_only_refusal(st, first.error.as_ref())
+        {
+            let mut refused = StatementResult::named(&first.source);
+            refused.error = Some(e);
+            *rs = vec![refused];
+        }
+        answer
     }
 
     async fn pace(&mut self) {
@@ -3490,17 +3583,20 @@ impl Session {
     ) -> bool {
         if let Some(e) = &r.error {
             self.apply_kept(&r.effects);
+            self.implicit_commit(Some(e));
             self.put_error_out(e);
             // For an error, `warnings` is the number of conditions it leaves (default one).
             self.diag = self.diag.saturating_add(r.warnings.saturating_sub(1));
             return true;
         }
         if let Some(e) = self.check_effects(&mut r) {
+            self.implicit_commit(Some(&e));
             self.put_error_out(&e);
             return true;
         }
         let session_rule = r.source.starts_with("session:")
             || r.source == "write:set_global"
+            || self.commits_now
             // Data definition ends a transaction and opens none.
             || r.effects.contains(&Effect::Commit);
         for e in &r.effects {
@@ -3514,11 +3610,22 @@ impl Session {
                 r.warnings = r.warnings.saturating_add(v.set_warnings);
             }
         }
+        let verb_ended = r.source == "session:transaction"
+            && r.effects
+                .iter()
+                .any(|e| matches!(e, Effect::Commit | Effect::Rollback));
         self.apply_effects(&r.effects);
-        if !session_rule && !self.state.autocommit && self.touches_tables {
-            // Assumption: with autocommit off, a statement naming tables opens a transaction.
-            self.state.in_transaction = true;
+        self.implicit_commit(None);
+        if !session_rule
+            && !self.state.autocommit
+            && !self.state.in_transaction
+            && self.touches_tables
+        {
+            // Assumption: with autocommit off, a statement naming tables opens a
+            // transaction.
+            self.open_transaction();
         }
+        self.use_next_transaction(!session_rule && self.used_by_now, verb_ended);
         // `ROW_COUNT()`: rows changed, or -1 after a result set.
         self.state.row_count = match &r.columns {
             Some(_) => -1,
@@ -3628,6 +3735,17 @@ impl Session {
         let mut results = None;
         for e in &mut r.effects {
             match e {
+                Effect::NextTransaction(_) if self.state.in_transaction => {
+                    return self
+                        .persona
+                        .session
+                        .read_only
+                        .as_ref()
+                        .map(|r| ErrorOut::Persona {
+                            key: r.in_progress_error.clone(),
+                            vars: Vec::new(),
+                        });
+                }
                 Effect::Use(db) => {
                     if let Some(key) = self.database_refusal(db) {
                         return Some(ErrorOut::Persona {
@@ -4129,17 +4247,111 @@ impl Session {
         self.tables_before = None;
         self.state.catalog.savepoints.clear();
         self.state.in_transaction = false;
+        self.state.transaction_read_only = None;
         if std::mem::take(&mut self.begun) {
             self.track.transaction = Some(Some(NO_TRANSACTION));
         }
     }
 
-    /// What the server keeps of a statement that failed: a change of the session's tables.
+    /// What the server keeps of a statement that failed: a change of the session's tables and
+    /// the conditions met before the error.
     fn apply_kept(&mut self, effects: &[Effect]) {
         for effect in effects {
-            if matches!(effect, Effect::Catalog(_)) {
+            if matches!(effect, Effect::Catalog(_) | Effect::Notes(_)) {
                 self.apply_effects(std::slice::from_ref(effect));
             }
+        }
+    }
+
+    /// The session's own access mode, as its variable says.
+    fn session_read_only(&self) -> bool {
+        self.persona.session.read_only.as_ref().is_some_and(|r| {
+            self.state
+                .variables
+                .get(&r.variable.to_ascii_lowercase())
+                .and_then(|(_, v)| parse_bool(v))
+                == Some(true)
+        })
+    }
+
+    /// A transaction opens: its access mode is the one given to it alone, else the session's.
+    fn open_transaction(&mut self) {
+        let read_only = self
+            .state
+            .next_read_only
+            .take()
+            .unwrap_or_else(|| self.session_read_only());
+        self.state.transaction_read_only = read_only.then_some(true);
+        self.state.in_transaction = true;
+    }
+
+    /// Whether the statement is refused for the access mode it would run in.
+    fn read_only_refusal(&self, st: &Statement, error: Option<&ErrorOut>) -> Option<ErrorOut> {
+        let spec = self.persona.session.read_only.as_ref()?;
+        let code = error.and_then(|e| self.error_code(e));
+        let rule = spec.refuses.iter().find(|rule| {
+            leading(st, &rule.statements)
+                && (rule.containing.is_empty() || holds(st, &rule.containing))
+        })?;
+        if code.is_some_and(|c| rule.earlier_errors.contains(&c)) {
+            return None;
+        }
+        let read_only = if self.commits(st) {
+            // The statement ends the transaction and runs under the session's mode.
+            self.session_read_only()
+        } else if self.state.in_transaction {
+            self.state.transaction_read_only == Some(true)
+        } else {
+            self.state
+                .next_read_only
+                .unwrap_or_else(|| self.session_read_only())
+        };
+        read_only.then(|| ErrorOut::Persona {
+            key: spec.error.clone(),
+            vars: Vec::new(),
+        })
+    }
+
+    fn error_code(&self, e: &ErrorOut) -> Option<u16> {
+        match e {
+            ErrorOut::Fields { code, .. } => Some(*code),
+            ErrorOut::Persona { key, .. } => self.persona.errors.get(key).map(|e| e.code),
+        }
+    }
+
+    /// Whether the statement is one that commits implicitly.
+    fn commits(&self, st: &Statement) -> bool {
+        self.persona
+            .session
+            .implicit_commit
+            .as_ref()
+            .is_some_and(|c| leading(st, &c.statements) && !leading(st, &c.except))
+    }
+
+    /// After an answered statement that named tables, ended a transaction or is listed: the
+    /// access mode given to one transaction alone is used up.
+    fn use_next_transaction(&mut self, used: bool, verb_ended: bool) {
+        if (used || verb_ended) && !self.state.in_transaction {
+            self.state.next_read_only = None;
+        }
+    }
+
+    /// Ends the transaction an answered statement commits; a refusal made while the statement
+    /// was read ends none.
+    fn implicit_commit(&mut self, error: Option<&ErrorOut>) {
+        if !self.commits_now {
+            return;
+        }
+        let code = error.and_then(|e| self.error_code(e));
+        let read = self
+            .persona
+            .session
+            .implicit_commit
+            .as_ref()
+            .is_some_and(|c| code.is_some_and(|x| c.unless_errors.contains(&x)));
+        if !read {
+            self.end_transaction();
+            self.state.next_read_only = None;
         }
     }
 
@@ -4149,6 +4361,8 @@ impl Session {
         let mut changed = false;
         // Data definition commits what was open and is not undone by a later rollback.
         let definition = effects.contains(&Effect::Commit);
+        // Variables whose next value holds for the next transaction only.
+        let mut next: Vec<&str> = Vec::new();
         for e in effects {
             match e {
                 Effect::Use(db) => {
@@ -4188,6 +4402,13 @@ impl Session {
                         .cloned()
                         .unwrap_or(val);
                     let val = self.truncate_text(&val);
+                    if next.iter().any(|n| n.eq_ignore_ascii_case(&key)) {
+                        let read_only = persona.session.read_only.as_ref();
+                        if read_only.is_some_and(|r| r.variable.eq_ignore_ascii_case(&key)) {
+                            self.state.next_read_only = parse_bool(&val);
+                        }
+                        continue;
+                    }
                     // A `GLOBAL` value of a variable that also has a session value leaves
                     // this session as it is.
                     if *global && v.global_error.is_none() {
@@ -4277,11 +4498,21 @@ impl Session {
                     // Starting a transaction commits the one that was open.
                     self.tables_before = None;
                     self.state.catalog.savepoints.clear();
-                    self.state.in_transaction = true;
+                    self.open_transaction();
                     if track.transaction {
-                        self.track.transaction = Some((!self.begun).then_some(IN_TRANSACTION));
+                        let told = match self.track.transaction {
+                            // The end of the last one was never sent (the statement that
+                            // committed it failed): the state is what the client has.
+                            Some(Some(NO_TRANSACTION)) => None,
+                            _ => (!self.begun).then_some(IN_TRANSACTION),
+                        };
+                        self.track.transaction = Some(told);
                         self.begun = true;
                     }
+                }
+                Effect::NextTransaction(name) => next.push(name),
+                Effect::TransactionReadOnly(x) => {
+                    self.state.transaction_read_only = x.then_some(true);
                 }
                 Effect::Commit => self.end_transaction(),
                 Effect::Rollback => {
@@ -4354,6 +4585,10 @@ impl Session {
         }
         if changed && track.state_change {
             self.track.state = true;
+        }
+        // What a definition stores was taken before its commit: the savepoints end with it.
+        if definition {
+            self.state.catalog.savepoints.clear();
         }
     }
 
@@ -4998,6 +5233,7 @@ impl Session {
             };
             if let Some(e) = refusal {
                 self.apply_kept(&r.effects);
+                self.implicit_commit(Some(&e));
                 self.put_error_out(&e);
                 self.record_statement(
                     path,
@@ -5013,6 +5249,7 @@ impl Session {
                 continue;
             }
             self.apply_effects(&r.effects);
+            self.implicit_commit(None);
             affected = affected.saturating_add(r.ok.affected_rows);
             warnings = warnings.saturating_add(r.warnings);
             if r.ok.last_insert_id != 0 && (insert_id == 0 || cfg.insert_id == BulkInsertId::Last) {
