@@ -304,8 +304,9 @@ fn open_own(options: &OpenOptions, path: &Path) -> Result<File> {
 #[cfg(unix)]
 fn check_directory(journal: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let Some(directory) = journal.parent() else {
-        return Ok(());
+    let directory = match journal.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
     };
     let meta = fs::metadata(directory).map_err(|e| io_err(directory, "reading metadata of", e))?;
     let mode = meta.mode() & 0o7777;
@@ -330,6 +331,28 @@ fn check_directory(journal: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn check_directory(_journal: &Path) -> Result<()> {
     Ok(())
+}
+
+/// Checks the directory that a journal at `path` would be created in, before anything is
+/// created: an open that is refused leaves nothing behind. A journal that exists is checked
+/// where it is, after it was resolved.
+fn check_before_creating(path: &Path) -> Result<()> {
+    let mut target = path.to_path_buf();
+    // A link to a file that is not there yet creates that file where the link points. The
+    // system follows at most 40.
+    for _ in 0..40 {
+        let Ok(link) = fs::read_link(&target) else {
+            break;
+        };
+        let base = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        target = base.join(link);
+    }
+    let directory = target.parent().filter(|d| !d.as_os_str().is_empty());
+    // A missing directory is what the open itself reports.
+    if target.exists() || directory.is_some_and(|d| !d.is_dir()) {
+        return Ok(());
+    }
+    check_directory(&target)
 }
 
 /// What is wrong with a directory of `owner` and `mode` for a process of `user`.
@@ -438,6 +461,7 @@ impl FileRegistry {
     /// Opens (creating if missing) the journal at `path`.
     pub fn open_with(path: impl Into<PathBuf>, limits: FileRegistryLimits) -> Result<Self> {
         let path = path.into();
+        check_before_creating(&path)?;
         open_append(&path)?;
         let journal = fs::canonicalize(&path).map_err(|e| io_err(&path, "resolving", e))?;
         check_directory(&journal)?;

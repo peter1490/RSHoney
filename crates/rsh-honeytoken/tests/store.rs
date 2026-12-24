@@ -724,3 +724,24 @@ fn a_directory_anybody_can_write_to_is_refused() {
     assert!(FileRegistry::open(&link).is_err());
     set_mode(&inner, 0o700);
 }
+
+/// A refused open leaves no journal behind in a directory that anybody can write to, also
+/// when a link names the file.
+#[cfg(unix)]
+#[test]
+fn a_refused_directory_gets_no_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = dir.path().join("state");
+    std::fs::create_dir(&inner).unwrap();
+    set_mode(&inner, 0o777);
+    let path = inner.join("registry.jsonl");
+    assert!(FileRegistry::open(&path).is_err());
+    assert!(!path.exists(), "created before the directory was checked");
+    let link = dir.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(FileRegistry::open(&link).is_err());
+    assert!(!path.exists(), "created through a link");
+    set_mode(&inner, 0o700);
+    assert!(FileRegistry::open(&link).is_ok());
+    assert!(path.exists());
+}

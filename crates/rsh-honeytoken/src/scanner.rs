@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::envelope::{reconstruct_week, week_of};
 use crate::format::{ByteSet, SecretFormat};
+use crate::kind::Allowance;
 use crate::minter::{Engine, Opened, disc_code, disc_hash};
 use crate::registry::{ActiveSet, RegistryRecord};
 use crate::transform::{base64_decode, hex_decode, json_unescape, percent_decode};
@@ -67,6 +68,15 @@ pub struct ScanLimits {
     /// Streaming overlap: the longest token (or encoded region holding one) guaranteed to be
     /// found across window boundaries.
     pub overlap: usize,
+    /// Keys derived from a passphrase (bcrypt, to open an encrypted OpenSSH key) per
+    /// window, all layers and kinds together. See also
+    /// [`Scanner::with_sealed_key_budget`].
+    #[serde(default = "default_key_derivations")]
+    pub max_key_derivations: u32,
+}
+
+fn default_key_derivations() -> u32 {
+    4
 }
 
 impl Default for ScanLimits {
@@ -83,6 +93,7 @@ impl Default for ScanLimits {
             context_bytes: 24,
             window_size: 1 << 20,
             overlap: 64 << 10,
+            max_key_derivations: default_key_derivations(),
         }
     }
 }
@@ -102,6 +113,13 @@ pub struct ScanStats {
     pub verifications: u64,
     /// A budget ran out somewhere: tokens may have been missed.
     pub truncated: bool,
+    /// Keys derived from a passphrase to open an encrypted OpenSSH key.
+    #[serde(default)]
+    pub key_derivations: u64,
+    /// Times an encrypted key was left unopened because a derivation budget was spent (a
+    /// key met twice counts twice).
+    #[serde(default)]
+    pub keys_not_tried: u64,
 }
 
 impl ScanStats {
@@ -112,6 +130,8 @@ impl ScanStats {
         self.candidates += o.candidates;
         self.verifications += o.verifications;
         self.truncated |= o.truncated;
+        self.key_derivations += o.key_derivations;
+        self.keys_not_tried += o.keys_not_tried;
     }
 }
 
@@ -227,6 +247,9 @@ pub struct Scanner {
     challenge_budget: usize,
     derivation_budget: u64,
     shared_rounds: Arc<SharedRounds>,
+    /// bcrypt rounds for encrypted keys: a budget of its own, so that a flood of sealed keys
+    /// leaves the challenge–response checks their rounds.
+    sealed_rounds: Arc<SharedRounds>,
     kerberos_iterations: Vec<u32>,
 }
 
@@ -250,6 +273,10 @@ const DERIVATION_BUDGET: u64 = 2_000_000;
 /// default budget at once, and one more for every second that passes.
 const SHARED_BURST: u64 = 20_000_000;
 const SHARED_PER_SECOND: u64 = 2_000_000;
+/// bcrypt rounds that all scans of a scanner may spend on encrypted keys at once (64 keys as
+/// `ssh-keygen` 9.6 writes them), and how many more for every second that passes.
+const SEALED_BURST: u64 = 1536;
+const SEALED_PER_SECOND: u64 = 48;
 
 type TripKey = (String, String, PlacementId, Option<DiscriminatorCode>);
 
@@ -305,8 +332,14 @@ impl Scanner {
             SHARED_PER_SECOND,
             env.monotonic(),
         ));
+        let sealed_rounds = Arc::new(SharedRounds::new(
+            SEALED_BURST,
+            SEALED_PER_SECOND,
+            env.monotonic(),
+        ));
         Self {
             shared_rounds,
+            sealed_rounds,
             engine,
             active,
             env,
@@ -452,7 +485,9 @@ impl Scanner {
         let mut out: Vec<TokenTrip> = Vec::new();
         for (name, bytes) in fields {
             let report = self.scan(&bytes);
-            if report.stats.truncated {
+            if report.stats.keys_not_tried > 0 {
+                not_tried.insert(NotTried::Budget);
+            } else if report.stats.truncated {
                 not_tried.insert(NotTried::ScanTruncated);
             }
             for mut t in report.trips {
@@ -509,6 +544,15 @@ impl Scanner {
     /// cost a single round do not draw on them, so a flood of costly ones leaves them checked.
     pub fn with_shared_derivation_budget(mut self, burst: u64, per_second: u64) -> Self {
         self.shared_rounds = Arc::new(SharedRounds::new(burst, per_second, self.env.monotonic()));
+        self
+    }
+
+    /// Bounds the bcrypt rounds spent on encrypted OpenSSH keys found in what is scanned:
+    /// `burst` at once, refilled at `per_second` (default 1536 and 48). This scanner and the
+    /// clones made from it afterwards draw on the same rounds, from any thread. A key left
+    /// unopened sets [`ScanStats::truncated`].
+    pub fn with_sealed_key_budget(mut self, burst: u64, per_second: u64) -> Self {
+        self.sealed_rounds = Arc::new(SharedRounds::new(burst, per_second, self.env.monotonic()));
         self
     }
 
@@ -695,6 +739,7 @@ impl Scanner {
             now_week: week_of(now),
             candidates_left: self.limits.max_candidates,
             decoded_left: self.limits.max_decoded_bytes,
+            keys_left: self.limits.max_key_derivations,
             found: Vec::new(),
             stats: ScanStats {
                 bytes: root.len() as u64,
@@ -833,12 +878,19 @@ impl Scanner {
     }
 
     fn scan_extractors(&self, cx: &mut Cx, engine: &Engine, layer: &Layer<'_>, bytes: &[u8]) {
+        let shared = |rounds| self.sealed_rounds.take(self.env.monotonic(), rounds);
         for (ki, kind) in engine.kinds.iter().enumerate() {
             if !kind.has_extractor() || !self.class_allowed(kind.class()) {
                 continue;
             }
             let mut ex = Vec::new();
-            kind.extract(bytes, &mut ex);
+            let mut allowance = Allowance::new(cx.keys_left, &shared);
+            kind.extract_within(bytes, &mut ex, &mut allowance);
+            let (left, made, refused) = allowance.spent();
+            cx.keys_left = left;
+            cx.stats.key_derivations += made;
+            cx.stats.keys_not_tried += refused;
+            cx.stats.truncated |= refused > 0;
             for x in ex.into_iter().take(self.limits.max_trips) {
                 let Some(&ci) = engine.by_kind.get(ki).and_then(|v| v.get(x.carrier)) else {
                     continue;
@@ -1120,6 +1172,7 @@ struct Cx {
     now_week: u32,
     candidates_left: usize,
     decoded_left: usize,
+    keys_left: u32,
     found: Vec<Found>,
     stats: ScanStats,
 }

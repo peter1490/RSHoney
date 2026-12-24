@@ -12,9 +12,13 @@
 //!
 //! **Encrypted OpenSSH keys.** With a `passphrase`, an OpenSSH key is written as `ssh-keygen`
 //! writes one (`aes256-ctr`, `bcrypt`, 24 rounds unless `kdf_rounds` says otherwise). The
-//! extractor opens such a key with that passphrase. Re-encrypted under another passphrase,
-//! an RSA key is still recognised by its modulus, which stays in clear; the public half of
-//! the other kinds carries nothing and needs the active set.
+//! extractor opens such a key with that passphrase, if it is sealed with those rounds or with
+//! the 16 or 24 that `ssh-keygen` writes by itself. Each derivation costs tens of
+//! milliseconds and the input chooses how many keys it holds, so the scanner counts them per
+//! window and over time ([`crate::scanner::Scanner::with_sealed_key_budget`]).
+//! Re-encrypted under another passphrase, an RSA key is still recognised by its modulus,
+//! which stays in clear; the public half of the other kinds carries nothing and needs the
+//! active set.
 //!
 //! Recognition: the kind's extractor looks for fixed DER / SSH-wire prefixes in any byte
 //! layer (raw binary, or the scanner's base64-decoded layers), parses PEM armour spanning
@@ -32,7 +36,8 @@ use zeroize::Zeroizing;
 
 use crate::error::{HoneytokenError, Result};
 use crate::kind::{
-    AssembleContext, Assembled, Carrier, CarrierDomain, Extracted, TokenKind, check_ident,
+    Allowance, AssembleContext, Assembled, Carrier, CarrierDomain, Extracted, TokenKind,
+    check_ident,
 };
 use crate::kinds::der::{self, PemBlock};
 use crate::kinds::rsa::{self, RsaKey};
@@ -61,8 +66,11 @@ const OPENSSH_CIPHER: &[u8] = b"aes256-ctr";
 const OPENSSH_KDF: &[u8] = b"bcrypt";
 /// Most bcrypt rounds accepted, in a descriptor and in a key being opened.
 const MAX_ROUNDS: u32 = 64;
-/// Key derivations one search of a layer may make; derived keys are remembered.
-const MAX_DERIVATIONS: u32 = 4;
+/// What `ssh-keygen` writes by itself: 16 rounds up to OpenSSH 9.2 (Debian 12), 24 in 9.6
+/// and 10.0. A stolen key sealed again with the same passphrase carries one of these.
+const KEYGEN_ROUNDS: [u32; 2] = [16, 24];
+/// Key derivations of one call of [`TokenKind::extract`], which has no allowance of its own.
+const UNTOLD_DERIVATIONS: u32 = 4;
 /// Derived keys remembered.
 const KDF_CACHE: usize = 8;
 /// Largest public key and encrypted section examined.
@@ -768,20 +776,28 @@ impl PrivateKeyKind {
         }
     }
 
+    /// Whether a key sealed with `rounds` can be one of this kind's: the rounds its
+    /// descriptor writes, or those `ssh-keygen` writes by itself.
+    fn sealed_with(&self, rounds: u32) -> bool {
+        rounds == self.spec.kdf_rounds.unwrap_or(OPENSSH_ROUNDS) || KEYGEN_ROUNDS.contains(&rounds)
+    }
+
     /// The derived key for `salt`, from the cache or computed if `allowance` lasts.
     fn derived(
         &self,
         passphrase: &str,
         salt: &[u8],
         rounds: u32,
-        allowance: &mut u32,
+        allowance: &mut Allowance<'_>,
     ) -> Option<Zeroizing<[u8; 48]>> {
         if let Ok(cache) = self.kdf_cache.lock()
             && let Some((_, _, key)) = cache.iter().find(|(s, r, _)| s == salt && *r == rounds)
         {
             return Some(key.clone());
         }
-        *allowance = allowance.checked_sub(1)?;
+        if !allowance.derivation(u64::from(rounds)) {
+            return None;
+        }
         let key = bcrypt_key(passphrase, salt, rounds)?;
         if let Ok(mut cache) = self.kdf_cache.lock() {
             if cache.len() >= KDF_CACHE {
@@ -800,7 +816,7 @@ impl PrivateKeyKind {
         out: &mut Vec<Extracted>,
         span: Option<(usize, usize)>,
         outer: Transformation,
-        allowance: &mut u32,
+        allowance: &mut Allowance<'_>,
     ) {
         let Some(passphrase) = &self.spec.passphrase else {
             return;
@@ -808,8 +824,11 @@ impl PrivateKeyKind {
         let mut wanted = Vec::new();
         der::ssh_string(&mut wanted, self.key_type().as_bytes());
         for start in der::find_all(bytes, OPENSSH_MAGIC, MAX_MATCHES) {
-            // Another kind of key is not worth a derivation.
-            let Some(blob) = sealed(bytes, start).filter(|b| b.public.starts_with(&wanted)) else {
+            // Another kind of key, or one that was not sealed as these are, is not worth a
+            // derivation.
+            let Some(blob) = sealed(bytes, start)
+                .filter(|b| b.public.starts_with(&wanted) && self.sealed_with(b.rounds))
+            else {
                 continue;
             };
             let Some(key) = self.derived(passphrase, blob.salt, blob.rounds, allowance) else {
@@ -926,9 +945,18 @@ impl TokenKind for PrivateKeyKind {
     }
 
     fn extract(&self, layer: &[u8], out: &mut Vec<Extracted>) {
-        let mut allowance = MAX_DERIVATIONS;
+        let mut allowance = Allowance::new(UNTOLD_DERIVATIONS, &|_| true);
+        self.extract_within(layer, out, &mut allowance);
+    }
+
+    fn extract_within(
+        &self,
+        layer: &[u8],
+        out: &mut Vec<Extracted>,
+        allowance: &mut Allowance<'_>,
+    ) {
         self.find_raw(layer, out, None, None);
-        self.find_sealed(layer, out, None, Transformation::SshWire, &mut allowance);
+        self.find_sealed(layer, out, None, Transformation::SshWire, allowance);
         for label in self.armour_labels() {
             let blocks: Vec<PemBlock> = der::pem_blocks(layer, label, MAX_MATCHES, MAX_ARMOR);
             for b in blocks {
@@ -943,7 +971,7 @@ impl TokenKind for PrivateKeyKind {
                     out,
                     Some((b.start, b.end)),
                     Transformation::PemArmor,
-                    &mut allowance,
+                    allowance,
                 );
             }
         }

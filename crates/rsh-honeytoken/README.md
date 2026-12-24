@@ -100,6 +100,7 @@ let reg = FileRegistry::open(path)?;                    // or open_with(path, Fi
 reg.put(rec)?; reg.get(&token_id)?; reg.remove(&token_id)?; reg.records()?; reg.active_set(now)?;
 reg.prune_expired(now)?; reg.by_placement(kind, placement)?; reg.compact()?;  // trait RegistryStore (compact: FileRegistry)
 scanner.with_challenge_budget(4096)                     // candidates tried per challenge-response credential
+    .with_sealed_key_budget(1536, 48)                   // bcrypt rounds for encrypted keys: burst, per second
     .with_kerberos_iterations(vec![10_000])             // counts the decoy KDCs announce, besides the defaults
     .with_derivation_budget(2_000_000)                  // key-derivation rounds one exchange may cost
     .with_shared_derivation_budget(20_000_000, 2_000_000); // rounds of all exchanges: burst, per second
@@ -123,7 +124,8 @@ no longer the file that was locked; open the registry again. The empty lock file
 effective user, and the lock file must not be a symbolic link (the journal may be: it is
 resolved first). The directory that holds the journal (after links are resolved) must belong
 to the process's effective user or to root, and must not be writable by everybody unless it
-has the sticky bit; a directory its group can write to is logged and used. Access that group
+has the sticky bit; a directory its group can write to is logged and used. A journal that does
+not exist yet is not created in a directory that is refused. Access that group
 or others have to a file is removed at once, and a leftover
 `<journal>.compact.tmp` is deleted. Files are opened without blocking, so a FIFO or a device
 planted there fails the open instead of hanging it. If an append fails and removing the
@@ -220,9 +222,10 @@ Kinds (`type` tag):
   (`0b11 ‖ carrier`, primes drawn so that n starts with them), so the **public key alone**
   identifies the token. Each key also yields an exact `public_key` value (base64 of the SSH
   public blob) for `authorized_keys`. The PEM parses but the key belongs to nobody.
-  The scanner opens an encrypted key with the descriptor's passphrase (at most four bcrypt
-  derivations per searched layer, remembered by salt); one re-encrypted under another
-  passphrase is recognised only through its public half (RSA by its modulus, the others
+  The scanner opens an encrypted key with the descriptor's passphrase when its rounds are the
+  descriptor's or what `ssh-keygen` writes by itself (16 up to OpenSSH 9.2, 24 in 9.6 and
+  10.0); derivations are bounded (see Scanner). One re-encrypted under another passphrase,
+  or with other rounds (`ssh-keygen -a`), is recognised only through its public half (RSA by its modulus, the others
   through the active set).
 * `password_hash`: `hash: { scheme: sha512_crypt{rounds?, salt_len} | sha256_crypt{rounds?,
   salt_len} | md5_crypt | bcrypt{cost, variant: 2a|2b|2y} | pbkdf2_sha256{iterations,
@@ -261,8 +264,18 @@ active-set trip.
 **Bounded by `ScanLimits`** (defaults): `max_depth 3`, `min_wrapped_len 16`,
 `max_decoded_bytes 4 MiB`, `max_candidates 2M`, `max_windows_per_run 256`,
 `max_boundaries_per_run 4096`, `max_slide 0`, `max_trips 10 000`, `context_bytes 24`,
-`window_size 1 MiB`, `overlap 64 KiB`. When a budget runs out, the scan sets
-`stats.truncated` and logs at `debug`. `ScanStream` buffers at most `window_size + overlap`.
+`window_size 1 MiB`, `overlap 64 KiB`, `max_key_derivations 4`. When a budget runs out, the
+scan sets `stats.truncated` and logs at `debug`. `ScanStream` buffers at most
+`window_size + overlap`.
+
+**Encrypted keys** cost a bcrypt derivation each (tens of milliseconds), and the input
+chooses how many there are. A window makes at most `max_key_derivations`, all layers and
+kinds together, and all scans of a scanner and its clones draw on a bucket of bcrypt rounds
+(1,536 at once and 48 a second, `with_sealed_key_budget`). `ScanStats.key_derivations` counts
+those made, `keys_not_tried` the keys left closed, with `truncated` set; a credential check
+then says `NotTried::Budget`. Someone who floods the scanner with sealed blobs can therefore
+delay the recognition of a sealed key: the public half and the active set do not depend on
+the budget.
 
 ## SIEM export
 
@@ -353,7 +366,8 @@ From `tests/false_positive.rs`, measured on one run:
   encrypted challenge is not supported, and HTTP Digest `qop=auth-int` cannot be checked. LM
   is not computed for non-ASCII passwords.
 * Encrypted keys are OpenSSH `aes256-ctr`/`bcrypt` only; encrypted PKCS#8 and legacy
-  `DEK-Info` PEM are neither written nor opened.
+  `DEK-Info` PEM are neither written nor opened. A key sealed again with rounds other than
+  the descriptor's, 16 or 24 is not opened.
 * The registry lock is advisory: it stops another `FileRegistry`, not other programs, and
   is only as good as the file system's locking. Outside Unix there are no owner, mode or
   file-type checks and the journal itself is not locked. The check that a file was not

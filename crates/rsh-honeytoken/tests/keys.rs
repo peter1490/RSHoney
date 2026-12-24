@@ -15,7 +15,8 @@ use rsh_base::{CapturedCredential, CapturedSecret};
 use rsh_honeytoken::kinds::jwt::{ClaimSource, JsonField, JwtAlgorithm, JwtSpec};
 use rsh_honeytoken::kinds::pem::{PrivateKeyAlgorithm, PrivateKeySpec};
 use rsh_honeytoken::{
-    ActiveSet, Discriminator, FormatSpec, KeyId, KindSpec, Minter, MinterConfig, PlacementId, Token,
+    ActiveSet, Discriminator, FormatSpec, KeyId, KindSpec, Minter, MinterConfig, NotTried,
+    PlacementId, ScanLimits, Token,
 };
 
 /// Runs a tool; `None` when it is not installed. A failing tool fails the test.
@@ -477,4 +478,123 @@ fn passphrases_and_rounds_are_checked_when_the_descriptor_is_loaded() {
     assert!(spec(Ed25519Openssh, Some("x"), Some(65)).is_err());
     assert!(spec(Ed25519Openssh, None, Some(16)).is_err());
     assert!(spec(EcdsaP256Pkcs8, Some("x"), None).is_err());
+}
+
+/// An encrypted `openssh-key-v1` blob of an Ed25519 key that nobody minted: what anyone can
+/// write, with a salt and rounds of their choice.
+fn sealed_decoy(salt: u32, rounds: u32) -> Vec<u8> {
+    fn string(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend(bytes);
+    }
+    let mut blob = b"openssh-key-v1\0".to_vec();
+    string(&mut blob, b"aes256-ctr");
+    string(&mut blob, b"bcrypt");
+    let mut options = Vec::new();
+    let mut octets = [7u8; 16];
+    octets[..4].copy_from_slice(&salt.to_be_bytes());
+    string(&mut options, &octets);
+    options.extend(rounds.to_be_bytes());
+    string(&mut blob, &options);
+    blob.extend(1u32.to_be_bytes());
+    let mut public = Vec::new();
+    string(&mut public, b"ssh-ed25519");
+    string(&mut public, &[9u8; 32]);
+    string(&mut blob, &public);
+    string(&mut blob, &[1u8; 32]);
+    blob
+}
+
+/// The bytes choose how many encrypted keys there are to open and each costs a derivation,
+/// so derivations are counted per window, whatever the number of layers, and over time
+/// across scans. The descriptor writes one round to keep the test quick.
+#[test]
+fn encrypted_keys_cost_no_more_than_the_budget() {
+    let mut spec = PrivateKeySpec::new("sealed", PrivateKeyAlgorithm::Ed25519Openssh);
+    spec.passphrase = Some("illustrative".into());
+    spec.kdf_rounds = Some(1);
+    let (m, env, tokens) = mint(&[KindSpec::PrivateKey(spec)], 76);
+    let many = |count: u32, rounds: u32| -> String {
+        (0..count)
+            .map(|i| STANDARD.encode(sealed_decoy(i, rounds)) + " ")
+            .collect()
+    };
+
+    // One derivation for each of the first four keys of a window, and the rest are said.
+    let report = m.scanner(env.clone()).scan(many(64, 1).as_bytes());
+    assert_eq!(report.stats.key_derivations, 4, "{:?}", report.stats);
+    assert!(report.stats.keys_not_tried >= 60, "{:?}", report.stats);
+    assert!(report.stats.truncated);
+    assert!(report.trips.is_empty());
+
+    // Keys sealed with rounds that neither `ssh-keygen` nor the descriptor writes are not
+    // derived at all.
+    for rounds in [2, 17, 64] {
+        let report = m.scanner(env.clone()).scan(many(8, rounds).as_bytes());
+        assert_eq!(report.stats.key_derivations, 0, "{rounds}");
+        assert!(!report.stats.truncated, "{rounds}");
+    }
+
+    // The budget of all scans: three rounds are three keys, whatever number of scans asks.
+    let scanner = m.scanner(env.clone()).with_sealed_key_budget(3, 0);
+    let mut made = 0;
+    for i in 0..10 {
+        let one = STANDARD.encode(sealed_decoy(100 + i, 1));
+        made += scanner.scan(one.as_bytes()).stats.key_derivations;
+    }
+    assert_eq!(made, 3);
+
+    // The real key after eight decoys in the same armour: found when the window allows nine
+    // derivations, and reported as not tried when it allows four.
+    let decoys: String = (0..8)
+        .map(|i| {
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+                STANDARD.encode(sealed_decoy(200 + i, 1))
+            )
+        })
+        .collect();
+    let text = format!("{decoys}{}", tokens[0].value);
+    let small = m.scanner(env.clone()).scan(text.as_bytes());
+    assert!(small.trips.is_empty(), "{:?}", small.trips);
+    assert!(small.stats.truncated);
+    let limits = ScanLimits {
+        max_key_derivations: 16,
+        ..ScanLimits::default()
+    };
+    let large = m
+        .scanner(env.clone())
+        .with_limits(limits)
+        .scan(text.as_bytes());
+    assert!(
+        large.trips.iter().any(|t| t.kind == "sealed"),
+        "{:?}",
+        large.stats
+    );
+
+    // A credential check says why it did not try everything.
+    let credential = CapturedCredential {
+        mechanism: "password".into(),
+        username: None,
+        domain: None,
+        workstation: None,
+        secret: CapturedSecret::Plaintext {
+            password: many(8, 1),
+        },
+    };
+    let report = m
+        .scanner(env)
+        .with_sealed_key_budget(0, 0)
+        .check_credential_report(&credential);
+    assert!(report.not_all_tried);
+    assert_eq!(report.not_tried, [NotTried::Budget]);
+
+    // Limits stored before the field existed still load.
+    let mut stored = serde_json::to_value(ScanLimits::default()).unwrap();
+    stored
+        .as_object_mut()
+        .unwrap()
+        .remove("max_key_derivations");
+    let loaded: ScanLimits = serde_json::from_value(stored).unwrap();
+    assert_eq!(loaded, ScanLimits::default());
 }
