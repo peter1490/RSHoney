@@ -10,6 +10,7 @@
 
 pub mod client;
 pub mod compare;
+pub mod gate;
 pub mod refs;
 pub mod replay;
 pub mod wire;

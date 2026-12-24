@@ -21,8 +21,11 @@ use crate::compiler::generate::{
     CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, form_values,
     generate, is_form,
 };
+use crate::compiler::hosts::Hosts;
+use crate::compiler::instances::Instances;
 use crate::compiler::ir::{MsgIr, instantiate};
 use crate::compiler::policy::AT_ONCE_US;
+use crate::compiler::repeats::Echoed;
 use crate::compiler::request::{ExchangeView, Tail, header_rule, split_exchanges, split_run};
 use crate::corpus::TransportKind;
 use crate::util::form_fields;
@@ -1666,6 +1669,9 @@ pub struct Cand {
     pub exprs: HashMap<String, FieldExpr>,
     /// The reference answered on the head, before the body arrived (`before_body`).
     pub before_body: Option<BodyFate>,
+    /// The message the response was emitted from: the captured one, with the places its values
+    /// were found in made fields. A class rule is built from it.
+    pub message: Option<MsgIr>,
 }
 
 fn place_of(segment: &str) -> Place {
@@ -1722,11 +1728,15 @@ pub struct Globals {
 }
 
 /// Generates and emits the candidates of one probe.
-pub async fn cands_of(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cands_of(
     pi: usize,
     p: &ProbeIr<'_>,
     an: &Analysis,
     echo_src: &HashSet<String>,
+    echoed: &[Echoed],
+    instances: &Instances,
+    hosts: &Hosts,
     inline_max: usize,
     g: &mut Globals,
 ) -> Result<Vec<Cand>, Vec<ProbeError>> {
@@ -1788,6 +1798,9 @@ pub async fn cands_of(
         let mut profile_vars = Vec::new();
         let mut facts = key.facts();
         let mut ok = true;
+        // Fields that are a piece of a value the client sent: what surrounds them is part of
+        // the echo.
+        let mut widened: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
         if let Some(m) = msg {
             for part in m.parts() {
                 let Some(id) = &part.field else { continue };
@@ -1852,6 +1865,21 @@ pub async fn cands_of(
                         shared.insert(group.clone(), e.clone());
                         exprs.insert(id.clone(), e);
                     }
+                    Ok(Generated::Within {
+                        part,
+                        before,
+                        after,
+                        note,
+                    }) => {
+                        g.exprs.insert((p.src, id.clone()), part.clone());
+                        widened.push((id.clone(), before, after));
+                        let e = FieldExpr {
+                            expr: Some(part),
+                            class: note,
+                        };
+                        shared.insert(group.clone(), e.clone());
+                        exprs.insert(id.clone(), e);
+                    }
                     Ok(Generated::ChunkLength) => {
                         exprs.insert(
                             id.clone(),
@@ -1910,8 +1938,108 @@ pub async fn cands_of(
             continue;
         }
         let fate = p.fates.get(k).cloned().unwrap_or_default();
-        match emit(msg, &r0.rx, &exprs, inline_max, fate) {
+        let widened_msg = match msg.filter(|_| !widened.is_empty()) {
+            Some(m) => match crate::compiler::ir::widen(m, &r0.rx, &widened) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    errs.push(err(None, e));
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let msg = widened_msg.as_ref().or(msg);
+        // Places another probe shows to be a form field written back.
+        let echoed_msg = match msg {
+            Some(m) => {
+                let body = match (m.body.first(), m.body.last()) {
+                    (Some(a), Some(b)) => a.range.start..b.range.end,
+                    _ => 0..0,
+                };
+                let mut places = Vec::new();
+                for e in echoed.iter().filter(|e| e.probe == pi && e.exchange == k) {
+                    for (i, at) in e.at.iter().enumerate() {
+                        let id = format!("echo:{}#{}.{k}", e.name, i);
+                        let escaped = if body.contains(&at.start) {
+                            " | html"
+                        } else {
+                            ""
+                        };
+                        exprs.insert(
+                            id.clone(),
+                            FieldExpr {
+                                expr: Some(format!("req.form.{}{escaped}", e.name)),
+                                class: format!(
+                                    "the form field {} written back, as {} shows it",
+                                    e.name, e.shown_by
+                                ),
+                            },
+                        );
+                        places.push((at.clone(), id));
+                    }
+                }
+                for (i, v) in instances.of(pi, k).enumerate() {
+                    let id = format!("instance:{}#{i}.{k}", v.var);
+                    exprs.insert(
+                        id.clone(),
+                        FieldExpr {
+                            expr: Some(v.var.clone()),
+                            class: "a value fixed once per server instance".into(),
+                        },
+                    );
+                    if let Some(spec) = instances.vars.get(&v.var)
+                        && !profile_vars.iter().any(|(n, _)| *n == v.var)
+                    {
+                        profile_vars.push((v.var.clone(), spec.clone()));
+                    }
+                    places.push((v.at.clone(), id));
+                }
+                if places.is_empty() {
+                    None
+                } else {
+                    match crate::compiler::ir::split_fields(m, &places) {
+                        Ok(w) => Some(w),
+                        Err(e) => {
+                            errs.push(err(None, e));
+                            continue;
+                        }
+                    }
+                }
+            }
+            None => None,
+        };
+        let mut msg = echoed_msg.as_ref().or(msg).cloned();
+        // An answer may name the host it was asked for.
+        for (i, place) in hosts.of(pi, k).enumerate() {
+            let id = format!("host:named#{i}.{k}");
+            let Some(covered) = msg
+                .as_ref()
+                .and_then(|m| crate::compiler::ir::cover(m, &r0.rx, &place.at, &id))
+            else {
+                errs.push(err(
+                    Some(id),
+                    "a Host that the answer names is not inside one line of it".to_owned(),
+                ));
+                continue;
+            };
+            msg = Some(covered);
+            let escaped = if place.in_body { " | html" } else { "" };
+            let source = if place.name_only {
+                "req.host_name"
+            } else {
+                "req.host"
+            };
+            exprs.insert(
+                id,
+                FieldExpr {
+                    expr: Some(format!("{source}{escaped}")),
+                    class: "the Host the client sent, named back by the answer".into(),
+                },
+            );
+        }
+        match emit(msg.as_ref(), &r0.rx, &exprs, inline_max, fate) {
             Ok(emitted) => out.push(Cand {
+                message: msg.clone(),
                 probe: pi,
                 exchange: k,
                 key,

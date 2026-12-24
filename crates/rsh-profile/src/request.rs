@@ -6,7 +6,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::spec::NormaliseSpec;
+use crate::spec::{CanonicalSpec, CanonicalStep, NormaliseSpec};
 
 /// A parsed HTTP request, raw bytes preserved. Built by the HTTP engine (or the farm).
 ///
@@ -328,6 +328,130 @@ pub(crate) fn normalise(steps: &[NormaliseSpec], input: &[u8]) -> Vec<u8> {
     cur
 }
 
+/// The path of `path` after every step of `steps`, or `None` when the steps refuse it: a
+/// malformed percent escape, a decoded control character, `?`, `#` or `%`, or dot segments
+/// that climb above the root. A refused spelling is never treated as another one.
+fn canonical_path(steps: &[CanonicalStep], path: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = path.to_vec();
+    for s in steps {
+        cur = match s {
+            CanonicalStep::PercentDecodeUnreserved => {
+                well_formed_escapes(&cur)?;
+                percent_decode(&cur, true, false)
+            }
+            CanonicalStep::PercentDecode => {
+                well_formed_escapes(&cur)?;
+                let out = percent_decode(&cur, false, false);
+                // A decoded `%` would read as an escape where the target is looked up.
+                if out
+                    .iter()
+                    .any(|&b| b < 0x20 || b == 0x7f || b == b'?' || b == b'#' || b == b'%')
+                {
+                    return None;
+                }
+                out
+            }
+            CanonicalStep::MergeSlashes => merge_slashes(&cur),
+            CanonicalStep::DotSegments => {
+                if climbs_above_root(&cur) {
+                    return None;
+                }
+                remove_dot_segments(&cur)
+            }
+            CanonicalStep::BackslashToSlash => cur
+                .iter()
+                .map(|&b| if b == b'\\' { b'/' } else { b })
+                .collect(),
+            CanonicalStep::Lowercase => cur.to_ascii_lowercase(),
+            CanonicalStep::TrailingSlash => {
+                let mut out = cur;
+                if out.len() > 1 && out.last() == Some(&b'/') {
+                    out.pop();
+                }
+                out
+            }
+        };
+    }
+    cur.starts_with(b"/").then_some(cur)
+}
+
+fn well_formed_escapes(path: &[u8]) -> Option<()> {
+    let mut rest = path;
+    while let Some(at) = rest.iter().position(|&b| b == b'%') {
+        let digits = rest.get(at.saturating_add(1)..at.saturating_add(3))?;
+        if !digits.iter().all(|&d| hex_val(d).is_some()) {
+            return None;
+        }
+        rest = rest.get(at.saturating_add(3)..).unwrap_or(&[]);
+    }
+    Some(())
+}
+
+/// Whether a `..` segment of an absolute path has no segment to remove.
+fn climbs_above_root(path: &[u8]) -> bool {
+    let mut depth = 0usize;
+    for seg in path.split(|&b| b == b'/') {
+        match seg {
+            // The empty segment before the leading slash, and repeated slashes.
+            b"" | b"." => {}
+            b".." => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return true,
+            },
+            _ => depth = depth.saturating_add(1),
+        }
+    }
+    false
+}
+
+/// A `Host` value without its port: `a.example:8080` is `a.example`, `[::1]:80` is `[::1]`. A
+/// value with no port is returned as it is. This is what `req.host_name` renders.
+pub fn host_name(value: &[u8]) -> &[u8] {
+    let after = value
+        .iter()
+        .rposition(|&b| b == b':')
+        .unwrap_or(value.len());
+    let port = value.get(after.saturating_add(1)..).unwrap_or_default();
+    let bracketed_after = value.iter().rposition(|&b| b == b']');
+    // A colon inside `[..]` is part of the address.
+    if bracketed_after.is_some_and(|b| b > after) || !port.iter().all(u8::is_ascii_digit) {
+        return value;
+    }
+    value.get(..after).unwrap_or(value)
+}
+
+/// The target that `spec` treats `target` as, when that is another one: what the profile looks
+/// up when no route answers the request as it was spelled. `None` when nothing changes or the
+/// steps refuse the spelling. The query is kept as it was sent.
+pub fn canonical_target(spec: &CanonicalSpec, target: &[u8]) -> Option<Vec<u8>> {
+    if spec.is_empty() {
+        return None;
+    }
+    let absolute = [&b"http://"[..], b"https://"].iter().any(|s| {
+        target
+            .get(..s.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(s))
+    });
+    if absolute && !spec.absolute_form {
+        return None;
+    }
+    let (path, query) = split_target(target);
+    let path: &[u8] = if absolute && path.is_empty() {
+        b"/"
+    } else {
+        path
+    };
+    if !path.starts_with(b"/") {
+        return None;
+    }
+    let mut out = canonical_path(&spec.path, path)?;
+    if let Some(q) = query {
+        out.push(b'?');
+        out.extend_from_slice(q);
+    }
+    (out != target).then_some(out)
+}
+
 /// Parses `a=b&c=d` (form or query), decoding `%XX` and `+`. At most `max` pairs.
 pub(crate) fn parse_urlencoded(input: &[u8], max: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     input
@@ -345,6 +469,26 @@ pub(crate) fn parse_urlencoded(input: &[u8], max: usize) -> Vec<(Vec<u8>, Vec<u8
             )
         })
         .collect()
+}
+
+/// The first position of `needle` in `hay`.
+fn position(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Text of the first leaf element called `name` in `body`.
+pub(crate) fn element_text<'b>(body: &'b [u8], name: &[u8]) -> Option<&'b [u8]> {
+    let open = [b"<", name, b">"].concat();
+    let start = position(body, &open)?.checked_add(open.len())?;
+    let rest = body.get(start..)?;
+    let end = rest.iter().position(|&c| c == b'<')?;
+    let close = [b"</", name, b">"].concat();
+    rest.get(end..)?
+        .starts_with(&close)
+        .then(|| rest.get(..end))?
 }
 
 /// Parses `Cookie` header values (`a=b; c=d`). Values are kept raw. At most `max` pairs.
@@ -472,6 +616,12 @@ impl<'a> RequestParts<'a> {
             .get_or_init(|| parse_cookies(self.header_values(b"cookie"), self.max_fields))
     }
 
+    /// Text of the first `<name>…</name>` element of the body that holds no element, as it
+    /// was sent (entity references are not resolved). `None` without one.
+    pub(crate) fn xml_text(&self, name: &[u8]) -> Option<&'a [u8]> {
+        element_text(self.body, name)
+    }
+
     /// Top-level string (or scalar) member of a JSON object body.
     pub(crate) fn json_member(&self, name: &str) -> Option<Vec<u8>> {
         let obj = self
@@ -496,6 +646,23 @@ impl<'a> RequestParts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_without_its_port() {
+        for (host, name) in [
+            ("a.example", "a.example"),
+            ("a.example:8080", "a.example"),
+            ("a.example:", "a.example"),
+            ("192.0.2.1:80", "192.0.2.1"),
+            ("[::1]", "[::1]"),
+            ("[::1]:80", "[::1]"),
+            ("a.example:abc", "a.example:abc"),
+            (":80", ""),
+            ("", ""),
+        ] {
+            assert_eq!(host_name(host.as_bytes()), name.as_bytes(), "{host}");
+        }
+    }
 
     #[test]
     fn target_split() {

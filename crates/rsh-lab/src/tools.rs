@@ -6,13 +6,16 @@
 //! through a shell; target values are validated before substitution.
 
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 
 use crate::error::LabError;
@@ -263,7 +266,8 @@ pub trait ToolRunner: Sync {
     ) -> impl Future<Output = Result<ToolOutput, LabError>> + Send;
 }
 
-/// Runs tools with `docker run --rm`. Container names start with `rsh-lab-tool-`.
+/// Runs tools with `docker run --rm`. Container names start with `rsh-lab-tool-`. A target on
+/// the loopback of a Linux host is reached through a [`LoopbackBridge`] while the tool runs.
 #[derive(Clone, Debug)]
 pub struct DockerToolRunner {
     /// Docker CLI (default `docker`).
@@ -284,6 +288,142 @@ impl Default for DockerToolRunner {
             loopback_alias: "host.docker.internal".into(),
             max_output: DEFAULT_MAX_OUTPUT,
         }
+    }
+}
+
+/// Most connections one [`Relay`] copies at once; more wait in the listen queue.
+const MAX_RELAYED: usize = 1024;
+
+/// A TCP relay of this process: every connection to `listen` is copied to `to`, with
+/// half-closes and resets passed on. The lab puts one where a path needs one more local hop.
+#[derive(Debug)]
+pub struct Relay {
+    listen: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Relay {
+    /// Binds `listen` (port 0 for any) and relays to `to` until dropped.
+    pub async fn start(listen: SocketAddr, to: SocketAddr) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(listen).await?;
+        let listen = listener.local_addr()?;
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_RELAYED));
+        let task = tokio::spawn(async move {
+            // The connections die with the relay: dropping the set aborts them.
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                while connections.try_join_next().is_some() {}
+                let Ok(permit) = permits.clone().acquire_owned().await else {
+                    break;
+                };
+                match listener.accept().await {
+                    Ok((client, _)) => {
+                        connections.spawn(async move {
+                            relay(client, to).await;
+                            drop(permit);
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("relay: accept: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+        Ok(Self { listen, task })
+    }
+
+    /// The address connections go to.
+    pub fn addr(&self) -> SocketAddr {
+        self.listen
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn relay(mut client: TcpStream, to: SocketAddr) {
+    // Without a server there is nothing to say: the client sees a reset, as for a closed port.
+    let Ok(mut server) = TcpStream::connect(to).await else {
+        let _ = client.set_zero_linger();
+        return;
+    };
+    let _ = client.set_nodelay(true);
+    let _ = server.set_nodelay(true);
+    if let Err(e) = tokio::io::copy_bidirectional(&mut client, &mut server).await
+        && e.kind() == std::io::ErrorKind::ConnectionReset
+    {
+        let _ = client.set_zero_linger();
+        let _ = server.set_zero_linger();
+    }
+}
+
+/// Lets containers reach services bound to the host's loopback.
+///
+/// On a Linux engine `host.docker.internal` (`--add-host …:host-gateway`) is the gateway
+/// address of the `bridge` network, an interface of the host: a service listening on 127.0.0.1
+/// does not answer there. A bridge listens on that address, on the same ports, and relays to
+/// 127.0.0.1. Docker Desktop reaches the host's loopback itself and has no such interface, so
+/// there is nothing to open there.
+#[derive(Debug)]
+pub struct LoopbackBridge {
+    relays: Vec<Relay>,
+}
+
+impl LoopbackBridge {
+    /// The gateway address of the engine's `bridge` network, if it says one.
+    pub async fn gateway(docker: &str) -> Option<IpAddr> {
+        let ask = Command::new(docker)
+            .args([
+                "network",
+                "inspect",
+                "bridge",
+                "-f",
+                "{{range .IPAM.Config}}{{.Gateway}} {{end}}",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        // An engine that does not answer must not hold up what only may need it.
+        let out = tokio::time::timeout(Duration::from_secs(10), ask)
+            .await
+            .ok()?
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .find_map(|a| a.parse::<IpAddr>().ok())
+    }
+
+    /// Opens the bridge for `ports` of 127.0.0.1 as the engine `docker` needs it. `None` when
+    /// none is needed (Docker Desktop, no engine) or the port already answers on the gateway.
+    pub async fn open(docker: &str, ports: &[u16]) -> Option<Self> {
+        let gateway = Self::gateway(docker).await?;
+        Self::on(gateway, ports).await
+    }
+
+    /// Listens on `address` for each of `ports` and relays to 127.0.0.1. Ports that cannot
+    /// be bound there are left out; `None` when none could.
+    pub async fn on(address: IpAddr, ports: &[u16]) -> Option<Self> {
+        let mut relays = Vec::new();
+        for &port in ports {
+            let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            match Relay::start(SocketAddr::new(address, port), to).await {
+                Ok(r) => relays.push(r),
+                // AddrNotAvailable: no such interface here. AddrInUse: a service already
+                // listens there.
+                Err(e) => tracing::debug!("no bridge on {address}:{port}: {e}"),
+            }
+        }
+        (!relays.is_empty()).then_some(Self { relays })
+    }
+
+    /// The ports relayed.
+    pub fn ports(&self) -> Vec<u16> {
+        self.relays.iter().map(|r| r.addr().port()).collect()
     }
 }
 
@@ -356,6 +496,12 @@ impl ToolRunner for DockerToolRunner {
     async fn run(&self, spec: &ToolSpec, target: &ToolTarget) -> Result<ToolOutput, LabError> {
         spec.validate()?;
         target.validate()?;
+        // Held until the tool is done.
+        let _bridge = if self.network.is_none() && is_loopback(&target.host) {
+            LoopbackBridge::open(&self.docker, &[target.port]).await
+        } else {
+            None
+        };
         let (argv, name) = self.command_line(spec, target);
         tracing::info!(tool = %spec.name, target = %target.label, "running {} {}", self.docker, argv.join(" "));
         let start = Instant::now();

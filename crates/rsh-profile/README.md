@@ -34,6 +34,13 @@ let deps = RuntimeDeps::new(env, store)            // Arc<dyn Env>, Arc<dyn Stat
     .with_honeytokens(tokens)                      // Arc<dyn HoneytokenSource>
     .with_handlers(host)                           // Arc<dyn HandlerHost>
     .with_token_exchange(factory);                 // Arc<dyn rsh_base::TokenExchangeFactory> (NTLM, Negotiate)
+// For comparing a replica with its captures only: render a variable's `reference` (the captured
+// instance's multipart boundary, header order) instead of drawing it.
+let deps = deps.with_reference_values();
+// What a profile treats `target` as, when that is another spelling (FORMAT.md §7.2.1).
+canonical_target(&profile.canonical, target)       // Option<Vec<u8>>
+// A `Host` value without its port, as `req.host_name` renders it.
+host_name(host)                                     // &[u8]
 let rt = Runtime::new(bundle, DecoyConfig { decoy_id, facts, enabled_packs, state_ttls }, deps)?;
 
 // Answer.
@@ -91,6 +98,13 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
 - **Bundle**: see `FORMAT.md` (layout, YAML conventions, profile, routes, conditions,
   responses, variables and generators, templates and encoders, layers, misses, credentials,
   latency, flows, vuln packs, honeytokens, texts, handlers, manifest and signature).
+- **Spellings**: `profile.yaml` `canonical` (FORMAT.md §7.2.1) says which spellings of a target
+  are one, and whether an address `Host` is served as a name; an empty map is the default. The
+  optional persona fact `canonical_host` is the name an address `Host` is matched as
+  (`localhost` without it); nothing is rendered from it.
+- **Request values in templates** (FORMAT.md §6.2): `req.host` is the `Host` as sent,
+  `req.host_name` the same without its port; `req.xml.<name>` is the text of the first element
+  of that name in the body.
 - **Persona facts** (`DecoyConfig::facts`): a free JSON tree. The profile names the facts it
   reads (`fact: host.name`, `${fact.product.version_label}`, time sources `{ fact: … }`, a
   `field` condition's `fact: [users.logins]`, matched against the value or list of values);
@@ -110,6 +124,10 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
 - Formats checked against references: IMF-fixdate against the RFC 9110 example; RFC 850,
   asctime, RFC 3339, Unix/hex, FILETIME epoch, SHA-1/SHA-256/base64 values against
   independent Python computations (`tests/runtime.rs::remaining_formats_and_filters`).
+- Spellings, the fact-composed header condition, the XML element source, `req.host_name` and
+  reference values are tested on hand-written fixtures; spellings and the XML element also by
+  property tests for hostile input. Which steps and
+  values a product needs is learned by the compiler from captures (`crates/rsh-lab/FORMATS.md`).
 - The gate (`tests/gate.rs`, unit tests in `src/gate.rs`) is tested on the fixture: it checks
   what a bundle says about itself. Whether the recorded numbers are true is the word of the
   tool that wrote them, protected by the bundle signature.

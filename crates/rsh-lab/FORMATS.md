@@ -302,6 +302,7 @@ generalise:
   holdout: 0.34          # share of a family held out for validation, 0 < h < 1
   min_members: 3         # smallest family for a proposal (≥ 2)
 partial: false           # drop probes that cannot be compiled instead of failing
+echo_written_values: false # compile a written form value shown as an echo by a drawing probe
 inline_body_max: 256     # constant bodies above this many bytes become blobs
 forms:
   enabled: true          # a route answers only the request forms it was compiled from
@@ -497,6 +498,97 @@ has it gives a rule that leaves them alone. Larger families are proposed first, 
 with the same conditions (and overlapping request forms) as an accepted rule that answers
 differently is rejected: two rules cannot both be right about a request.
 
+### Derived routes (forms nobody captured)
+
+A resource (a request target) answered in several forms shows what a change of form does:
+another method, another HTTP version, another `Connection`, `Expect` or `Host`. The change is
+learned as a delta over compiled answers, per class of resource (`file`, `directory`, `page`,
+`redirect`, `error`, with the status code): the header names and order of the answer, and for
+each header, the status line, the body, framing, connection outcome, line ending and the moment
+of the answer, whether it is kept from the source or is the same in every pair. A source that
+carries a header none of the pairs' sources had is not changed (a directory listing says
+nothing about an index page). A delta is
+accepted only when at least `derive.min_pairs` different resources show it (copies of one
+resource count once), every captured pair of the class obeys it, and it gives back each of
+them. When two captured forms of a resource predict different answers, none is used. It then
+answers the resources captured in one form only, and the class rules of missing paths.
+
+Two more rules of the same kind: a directory asked without its final slash is redirected as
+the captured directories are (at least `min_pairs` of them, contradicted by none; where the
+body writes the path too, that place is filled with the path asked for), and a
+conditional request that quotes the validator a file was sent with (`ETag`, `Last-Modified`)
+gets the answer the captured conditional requests got. Separately, every captured `304` route
+whose members sent exactly what their answer states asks for that value, not for the header's
+mere presence (`header_facts`, rsh-profile FORMAT.md §4.2).
+
+A derived route has `tier: derived` in the compile report and `derived: {rule, pairs}` in its
+provenance, naming the captured pairs that show the change. Its spans may come from several
+runs: `["j", run, rx]` makes the following spans bytes of `runs[run]` from `rx`.
+
+```yaml
+derive:
+  enabled: true        # needs forms.enabled
+  min_pairs: 2         # different resources that must show a change
+  directories: true    # redirect a directory asked without its slash
+  conditional: true    # answer a request that quotes the validator
+  canonical: true      # learn the spellings the reference treats as one
+```
+
+`compile.json` carries `derivation`: `routes`, `derived` (by axis), `refused` (by reason),
+`notes`, and `held_out`: leave-one-out over the compiled sets, holding out each captured
+(resource, form) answer in turn and deriving it from the rest, counted as `correct`, `wrong`
+or `refused` per axis. It measures the rules against the corpus they were learned from, not
+against requests of another shape.
+
+### Spellings (`canonical` of the profile)
+
+A step (`percent_decode`, `merge_slashes`, `dot_segments`, `backslash_to_slash`, `lowercase`,
+`trailing_slash`, absolute form, address `Host`) is adopted only when a captured spelling it
+changes was answered exactly as its captured canonical request was, with an answer that is not
+an error, and no captured pair says otherwise. A step that one capture contradicts is left
+out. The address-`Host` step compares the shape of the answers (status, header names, body and
+connection), since a server writes the `Host` it was asked with into some of them. See
+rsh-profile FORMAT.md §7.2.1.
+
+### Answers that name the `Host`
+
+A `Location` of exactly `scheme://<Host><path>/` (with the query) may name the `Host` sent.
+Redirects with the same status and header names are one code path (a server's own directory
+redirect and an application's redirect to its configured address answer with different
+headers). The place, and the same text in the body, are compiled as `req.host` when at least
+two different `Host` values are named back in one code path and none of its redirects names
+anything else. A `Host` with a port is written as sent; no captured redirect had one. In a
+manual comparison with the references (not part of any test), Apache 2.4.72 kept the port in
+the `Location` and nginx 1.30.9 dropped it.
+
+A body may also write the host without its port (an error page's footer). A place is the up to
+10 bytes before and 6 after it on the same line. It is compiled as `req.host_name` when at
+least two different hosts of at least 4 bytes were each written there in answer to their own
+requests, and no answer to a `Host` that is a name or an address writes another one there. A
+request whose `Host` is absent, empty or neither keeps the bytes captured for that form. A port
+written next to the host stays the captured one.
+
+### Values of one server instance
+
+A capture given to `compile` that no analysis was made from (extra `--captures` of the same
+corpus set, taken from another instance of the reference) is evidence only, compiled into
+nothing. Two shapes are read from it: a comma-separated header value in another order, and a
+lower-case hexadecimal token of at least 12 characters written twice or more in one answer (a
+multipart boundary), of the same length and another value. Each becomes a variable with the
+decoy's lifetime (`one_of` the observed orders, or `hex` of the observed length) with the
+exemplar as `reference`, which lab replays render; every probe showing the place must agree.
+Without a second instance the value stays a literal.
+
+### Values a probe writes as it is
+
+A probe that writes a form field as it is (`log=admin`) cannot show that the answer echoes it,
+and by default it is not compiled. With `echo_written_values: true` in the configuration, when
+another probe of the same method and path draws that field (a random string or a persona
+fact) and its answer holds the value at the same places, the written word is compiled as
+`req.form.<name>` (escaped with `html` in a body). A word is taken for an echo only when the
+answer holds it on its own and no answer of the path without it does. A value written inside an
+XML element of a request body is located by the element (`req.xml.<name>`).
+
 ### Provenance — `rsh-lab/provenance@2`
 
 Written on one line.
@@ -515,7 +607,8 @@ Written on one line.
 A run is named once, in `runs`; `exemplar` and the third number of a blob span are positions
 in it. `names` holds what spans share.
 
-`wire` covers the exemplar response in order and without a gap. `["l", len, at]` are `len`
+`wire` covers the exemplar response in order and without a gap (a derived route's spans may
+name other runs, see above). `["l", len, at]` are `len`
 bytes copied from the capture into the bundle (`names[at]`: where), `["c", len, what]` bytes
 the runtime computes (`names[what]`), `[len, field, class, expr]` a generated field
 (`names[class]`, `names[expr]`). A span's offset in the response is the sum of the lengths

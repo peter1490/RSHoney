@@ -204,6 +204,11 @@ fn declared(headers: &[(Bytes, Bytes)]) -> Declared {
 }
 
 impl RequestShape {
+    /// What the `Host` header is.
+    pub fn host(&self) -> HostForm {
+        self.host
+    }
+
     /// Reads the shape from a request's header lines.
     pub fn of(headers: &[(Bytes, Bytes)]) -> Self {
         let mut hosts = values(headers, "host");

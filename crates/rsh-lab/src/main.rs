@@ -78,6 +78,9 @@ enum Cmd {
     ServeBundle(ServeBundleArgs),
     /// What the measurement recorded in a bundle amounts to, as a farm would judge it.
     Verdict(VerdictArgs),
+    /// Measure what `build` does not against a running lab reference — tool verdicts,
+    /// honeypot detectors, response times — and record it in the bundle.
+    Measure(MeasureArgs),
     /// Where a byte of a compiled response comes from.
     Explain(ExplainArgs),
     /// Recompile a bundle with new captures; report routes added, changed, generalised.
@@ -382,6 +385,66 @@ struct VerdictArgs {
     /// Checks required (default: every check, the release gate of docs/03 §10).
     #[arg(long = "require", value_delimiter = ',')]
     require: Vec<rsh_profile::GateCheck>,
+    /// Markdown report with every check and its evidence.
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct MeasureArgs {
+    /// Compiled bundle directory.
+    #[arg(long)]
+    bundle: PathBuf,
+    /// The running lab reference (`lab/up.sh <id>`), as `<id>[/<variant>]`.
+    #[arg(long)]
+    reference: String,
+    /// The variant used as the second installation, to tell what must differ between two
+    /// decoys.
+    #[arg(long = "second-variant", default_value = "b")]
+    second_variant: String,
+    /// TLS persona of the bundle's TLS surfaces.
+    #[arg(long = "tls-persona")]
+    tls_persona: Option<PathBuf>,
+    /// Persona facts (YAML/JSON); default: the bundle's illustrative persona.
+    #[arg(long)]
+    persona: Option<PathBuf>,
+    /// Components to measure.
+    #[arg(long, value_delimiter = ',', default_value = "tools,detectors,timing")]
+    only: Vec<String>,
+    /// The lab directory.
+    #[arg(long, default_value = "lab")]
+    lab: PathBuf,
+    /// The probe sets.
+    #[arg(long, default_value = "lab/corpus")]
+    corpora: PathBuf,
+    /// Measure only: change nothing in the bundle.
+    #[arg(long = "no-record")]
+    no_record: bool,
+    /// Where tool runs and logs are kept (default: under `<lab>/out/measure`).
+    #[arg(long)]
+    work: Option<PathBuf>,
+    /// Timing: samples per route class and arm.
+    #[arg(long, default_value_t = 40)]
+    samples: usize,
+    /// Timing: the shift the test must be able to see, in µs.
+    #[arg(long = "shift-us", default_value_t = 1000)]
+    shift_us: u64,
+    /// Detectors: leave out the checks that wait for server timeouts (they are then not run,
+    /// and the record incomplete).
+    #[arg(long)]
+    quick: bool,
+    /// Detectors: longest wait of a server-timeout check, in seconds.
+    #[arg(long = "timeout-wait-s", default_value_t = 90)]
+    timeout_wait_s: u64,
+    /// A protected path of the product, for the authentication check (repeatable).
+    #[arg(long = "auth-path")]
+    auth_paths: Vec<String>,
+    /// Exit 3 unless these gate checks passed in the bundle (needs recording).
+    #[arg(long = "require", value_delimiter = ',')]
+    require: Vec<rsh_profile::GateCheck>,
+    /// Markdown report of the bundle's gate with the evidence.
+    #[arg(long)]
+    report: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -832,7 +895,12 @@ fn read_json<T: serde::de::DeserializeOwned>(p: &Path, schema: &str) -> Result<T
 
 /// Evaluates the recorded measurement of a bundle for the required checks (all when none are
 /// named): 0 when they passed, 3 otherwise.
-fn bundle_verdict(bundle: &Path, require: &[rsh_profile::GateCheck], print: bool) -> Result<u8> {
+fn bundle_verdict(
+    bundle: &Path,
+    require: &[rsh_profile::GateCheck],
+    print: bool,
+    markdown: Option<&Path>,
+) -> Result<u8> {
     let loaded = rsh_profile::Bundle::load_dir(bundle, &rsh_profile::LoadOptions::default())
         .with_context(|| format!("loading {}", bundle.display()))?;
     let policy = if require.is_empty() {
@@ -841,6 +909,8 @@ fn bundle_verdict(bundle: &Path, require: &[rsh_profile::GateCheck], print: bool
         rsh_profile::GatePolicy::requiring(require.iter().copied())
     };
     let report = loaded.gate_verdict(&policy);
+    let evidence = rsh_lab::runner::gate::load_evidence(bundle, loaded.content_sha256())
+        .map(|e| e.behind(loaded.spec().fidelity_gate.measured.as_ref()));
     if print {
         for c in &report.checks {
             println!(
@@ -854,6 +924,11 @@ fn bundle_verdict(bundle: &Path, require: &[rsh_profile::GateCheck], print: bool
                     format!(" — {}", c.reason)
                 }
             );
+            if let Some(e) = &evidence {
+                for line in report::evidence_lines(c.check, e) {
+                    println!("      {line}");
+                }
+            }
         }
     }
     let status = match &report.status {
@@ -863,7 +938,94 @@ fn bundle_verdict(bundle: &Path, require: &[rsh_profile::GateCheck], print: bool
         rsh_profile::GateStatus::Failed(f) => format!("failed: {}", f.join("; ")),
     };
     eprintln!("verdict: {status}");
+    write_report(
+        report::verdict_markdown(loaded.id(), &report, &status, evidence.as_ref()),
+        markdown,
+    )?;
     Ok(if report.passed() { 0 } else { FAILED })
+}
+
+/// Runs `measure` and says what each component came out as.
+async fn measure(a: MeasureArgs) -> Result<u8> {
+    use rsh_lab::runner::gate;
+    let (reference, variant) = a
+        .reference
+        .split_once('/')
+        .map_or((a.reference.as_str(), "a"), |(r, v)| (r, v));
+    let components = a
+        .only
+        .iter()
+        .map(|c| {
+            gate::Component::ALL
+                .into_iter()
+                .find(|k| k.check().name() == c)
+                .with_context(|| format!("unknown component {c:?} (tools, detectors, timing)"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let work = a.work.clone().unwrap_or_else(|| {
+        a.lab.join("out").join("measure").join(format!(
+            "{reference}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        ))
+    });
+    let options = gate::Options {
+        bundle: a.bundle.clone(),
+        lab: std::fs::canonicalize(&a.lab)
+            .with_context(|| format!("lab directory {}", a.lab.display()))?,
+        corpora: a.corpora.clone(),
+        reference: reference.to_owned(),
+        variant: variant.to_owned(),
+        second_variant: Some(a.second_variant.clone()),
+        tls_persona: a.tls_persona.clone(),
+        persona: a.persona.clone(),
+        components,
+        record: !a.no_record,
+        work,
+        timing: gate::timing::TimingOptions {
+            samples: a.samples,
+            shift_us: a.shift_us,
+            ..Default::default()
+        },
+        quick: a.quick,
+        timeout_wait: std::time::Duration::from_secs(a.timeout_wait_s),
+        auth_paths: a.auth_paths.clone(),
+        docker: "docker".into(),
+    };
+    let out = gate::measure(&options, Arc::new(SystemEnv::new())).await?;
+    for (check, record) in &out.records {
+        println!(
+            "{:<10} {} — {}",
+            check.to_string(),
+            record.state,
+            record.detail
+        );
+        for line in report::evidence_lines(*check, &out.evidence) {
+            println!("      {line}");
+        }
+    }
+    eprintln!("measure: tool runs and logs in {}", options.work.display());
+    if let Some(r) = &out.recorded {
+        eprintln!(
+            "measure: recorded in the bundle (manifest {:.12})",
+            r.digest
+        );
+        if r.signature_removed {
+            eprintln!("measure: the previous signature no longer applies and was removed");
+        }
+        if a.report.is_some() || !a.require.is_empty() {
+            let code = bundle_verdict(&a.bundle, &a.require, false, a.report.as_deref())?;
+            if !a.require.is_empty() {
+                return Ok(code);
+            }
+        }
+    }
+    let passed = out
+        .records
+        .iter()
+        .all(|(_, r)| r.state == rsh_profile::CheckState::Passed);
+    Ok(if passed { 0 } else { FAILED })
 }
 
 fn condition(kind: &str, label: Option<String>, note: Option<String>) -> Result<Condition> {
@@ -1324,6 +1486,11 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                 env,
             )
             .await?;
+            // A lab gateway reaches this replica at host.docker.internal; on a Linux engine
+            // that takes a bridge to the loopback, held as long as the replica.
+            let mut ports = vec![replica.addr().port()];
+            ports.extend(replica.tls_addr().map(|a| a.port()));
+            let _bridge = rsh_lab::tools::LoopbackBridge::open("docker", &ports).await;
             // One line, then nothing: scripts read the ports from it.
             let tls = replica
                 .tls_addr()
@@ -1401,9 +1568,10 @@ async fn main_inner(cli: Cli) -> Result<u8> {
             if a.require.is_empty() {
                 return Ok(if out.report.passed() { 0 } else { FAILED });
             }
-            bundle_verdict(&a.bundle, &a.require, false)
+            bundle_verdict(&a.bundle, &a.require, false, None)
         }
-        Cmd::Verdict(a) => bundle_verdict(&a.bundle, &a.require, true),
+        Cmd::Verdict(a) => bundle_verdict(&a.bundle, &a.require, true, a.report.as_deref()),
+        Cmd::Measure(a) => measure(a).await,
         Cmd::Tls(a) => tls_profile(a).await,
         Cmd::ImportMisses(a) => import_misses(a).await,
         Cmd::Serve(a) => serve(a).await,

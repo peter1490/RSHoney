@@ -14,6 +14,7 @@ use rsh_profile::spec::{
 use rsh_profile::{ByteLit, TemplateSource};
 
 use crate::compiler::plan::{self, ProbeIr};
+use crate::compiler::policy::body_with_head;
 
 fn lit(bytes: &[u8]) -> ByteLit {
     ByteLit(bytes.to_vec())
@@ -28,6 +29,27 @@ fn status_line(message: &[u8]) -> Option<String> {
     String::from_utf8(line.to_vec()).ok()
 }
 
+/// Whether body bytes of request `k` came with its head in the exemplar run.
+fn came_with_head(p: &ProbeIr<'_>, k: usize) -> bool {
+    let e = p.exchanges.first().and_then(|ex| ex.get(k));
+    p.runs
+        .first()
+        .zip(e)
+        .is_some_and(|(r, e)| body_with_head(r, e) > 0)
+}
+
+/// Whether the reference sent an interim response to any request whose body had already
+/// begun to arrive. When it never did, such a request without one says nothing about its
+/// route: `connection_policy.continue_when_body_arrived` leaves it out.
+fn continues_a_body_that_came(probes: &[ProbeIr<'_>]) -> bool {
+    probes.iter().any(|p| {
+        p.interim
+            .iter()
+            .enumerate()
+            .any(|(k, m)| !m.is_empty() && came_with_head(p, k))
+    })
+}
+
 /// What precedes the answers of route `id`, whose members are `(probe, exchange)` pairs.
 /// `Ok(None)`: nothing. An error says why one route cannot describe its members.
 pub(crate) fn route_interim(
@@ -38,6 +60,7 @@ pub(crate) fn route_interim(
     let mut got: Option<&[Vec<u8>]> = None;
     let mut without = false;
     let mut versions = BTreeSet::new();
+    let never_with_body = !continues_a_body_that_came(probes);
     for &(pi, k) in members {
         let Some(p) = probes.get(pi) else {
             continue;
@@ -54,7 +77,7 @@ pub(crate) fn route_interim(
         }
         let messages = p.interim.get(k).map_or(&[][..], Vec::as_slice);
         if messages.is_empty() {
-            without = true;
+            without |= !(never_with_body && came_with_head(p, k));
             continue;
         }
         if got.is_some_and(|g| g != messages) {

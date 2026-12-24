@@ -53,6 +53,21 @@ pub struct WireSpan {
     pub rx: [usize; 2],
     #[serde(flatten)]
     pub kind: SpanKind,
+    /// The run `rx` refers to when it is not the route's exemplar. Only a derived route has
+    /// spans of several runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RunRef>,
+}
+
+/// Why a route answers a request form nobody captured (`tier: derived`): the change between
+/// two forms that held for every captured pair, and the pairs that show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Derivation {
+    /// What changes, in words: the class of resource and the two forms.
+    pub rule: String,
+    /// The captured pairs that show it: (request in the source form, request in the derived
+    /// form), each `<set>/<probe>#<exchange>`.
+    pub pairs: Vec<[String; 2]>,
 }
 
 /// Provenance of one route.
@@ -70,6 +85,9 @@ pub struct RouteProvenance {
     /// Generators of the route: variable → field and class.
     #[serde(default)]
     pub generators: BTreeMap<String, String>,
+    /// Set for a route the compiler derived rather than copied from a captured answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<Derivation>,
 }
 
 /// A span of a blob.
@@ -127,6 +145,8 @@ struct WrittenRoute {
     wire: Vec<WrittenSpan>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     generators: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derived: Option<Derivation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,7 +154,8 @@ struct WrittenRoute {
 enum WrittenSpan {
     /// `[len, field, class, expr]`: a generated field.
     Field(usize, String, usize, usize),
-    /// `["l", len, at]`: literal bytes; `["c", len, what]`: computed by the runtime.
+    /// `["l", len, at]`: literal bytes; `["c", len, what]`: computed by the runtime;
+    /// `["j", run, rx]`: the next spans are bytes of `runs[run]` from `rx` (derived routes).
     Bytes(char, usize, usize),
 }
 
@@ -173,19 +194,32 @@ impl Document {
         let mut name_at = BTreeMap::new();
         let mut routes = Vec::new();
         for r in &p.routes {
-            let start = r.wire.first().map_or(0, |s| s.rx[0]);
+            let start = r
+                .wire
+                .first()
+                .filter(|s| s.from.is_none())
+                .map_or(0, |s| s.rx[0]);
             let mut off = 0usize;
             let mut wire: Vec<WrittenSpan> = Vec::new();
+            // The run and byte the next span starts at.
+            let mut at = (r.exemplar.clone(), start);
             for s in &r.wire {
+                let here = (s.from.as_ref().unwrap_or(&r.exemplar).clone(), s.rx[0]);
                 if s.off != off
-                    || s.rx[0] != start.saturating_add(off)
                     || s.rx[1] != s.rx[0].saturating_add(s.len)
+                    || (r.derived.is_none() && here != at)
                 {
                     return Err(format!(
                         "route {}: the span at {} does not follow the one before",
                         r.route, s.off
                     ));
                 }
+                if here != at {
+                    let from = run(&here.0);
+                    wire.push(WrittenSpan::Bytes('j', from, here.1));
+                    at = here;
+                }
+                at.1 = s.rx[1];
                 off = off.saturating_add(s.len);
                 let (tag, name) = match &s.kind {
                     SpanKind::Literal { at } => ('l', at),
@@ -213,6 +247,7 @@ impl Document {
                 rx: start,
                 wire,
                 generators: r.generators.clone(),
+                derived: r.derived.clone(),
             });
         }
         let mut blobs = Vec::new();
@@ -282,8 +317,14 @@ impl Document {
         for r in self.routes {
             let mut off = 0usize;
             let mut wire = Vec::new();
+            let exemplar = run(r.exemplar)?;
+            let mut at = (exemplar.clone(), r.rx);
             for w in r.wire {
                 let (len, kind) = match w {
+                    WrittenSpan::Bytes('j', from, rx) => {
+                        at = (run(from)?, rx);
+                        continue;
+                    }
                     WrittenSpan::Field(len, field, class, expr) => (
                         len,
                         SpanKind::Field {
@@ -298,22 +339,25 @@ impl Document {
                     }
                     WrittenSpan::Bytes(tag, ..) => return Err(format!("unknown span {tag:?}")),
                 };
-                let from = end(r.rx, off)?;
+                let next = end(at.1, len)?;
                 wire.push(WireSpan {
                     off,
                     len,
-                    rx: [from, end(from, len)?],
+                    rx: [at.1, next],
                     kind,
+                    from: (at.0 != exemplar).then(|| at.0.clone()),
                 });
+                at.1 = next;
                 off = end(off, len)?;
             }
             routes.push(RouteProvenance {
                 route: r.route,
                 tier: r.tier,
                 members: r.members,
-                exemplar: run(r.exemplar)?,
+                exemplar,
                 wire,
                 generators: r.generators,
+                derived: r.derived,
             });
         }
         let mut blobs = Vec::new();
@@ -523,12 +567,16 @@ pub fn verify(
         let mut prev_rx: Option<usize> = None;
         let mut lit = Vec::new();
         let mut fields = 0usize;
+        // A derived route copies pieces of several captured answers: each span names its run.
+        let mut others: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
         for s in &p.wire {
             if s.off != off {
                 errs.push(format!("route {}: gap or overlap at offset {off}", r.id));
             }
             let rxr: Range<usize> = s.rx[0]..s.rx[1];
-            if rxr.len() != s.len || prev_rx.is_some_and(|e| e != rxr.start) {
+            let discontinuous = p.derived.is_none()
+                && (s.from.is_some() || prev_rx.is_some_and(|e| e != rxr.start));
+            if rxr.len() != s.len || discontinuous {
                 errs.push(format!(
                     "route {}: span at {} is not contiguous in the capture",
                     r.id, s.off
@@ -536,8 +584,15 @@ pub fn verify(
             }
             prev_rx = Some(rxr.end);
             off = off.saturating_add(s.len);
+            let source = match &s.from {
+                None => Some(&data),
+                Some(other) => others
+                    .entry(other.run.clone())
+                    .or_insert_with(|| rx(other))
+                    .as_ref(),
+            };
             match &s.kind {
-                SpanKind::Literal { .. } => match data.get(rxr) {
+                SpanKind::Literal { .. } => match source.and_then(|d| d.get(rxr)) {
                     Some(b) => lit.extend_from_slice(b),
                     None => errs.push(format!(
                         "route {}: span at {} outside the capture",
@@ -628,13 +683,16 @@ pub fn explain(
         .ok_or_else(|| format!("offset {offset} is outside the response ({total} bytes)"))?;
     let k = offset - s.off;
     let at_rx = s.rx[0] + k;
-    let byte = rx.and_then(|d| d.get(at_rx).copied());
+    let byte = rx
+        .filter(|_| s.from.is_none())
+        .and_then(|d| d.get(at_rx).copied());
     let shown = byte.map_or_else(String::new, |b| {
         format!(" = 0x{b:02x} {:?}", escape_bytes(&[b], 8))
     });
+    let run = s.from.as_ref().unwrap_or(&p.exemplar);
     let origin = format!(
         "capture {} run {} rx byte {at_rx} (span rx {}..{}, +{k})",
-        p.exemplar.capture, p.exemplar.run, s.rx[0], s.rx[1]
+        run.capture, run.run, s.rx[0], s.rx[1]
     );
     Ok(match &s.kind {
         SpanKind::Literal { at } => {
@@ -667,6 +725,7 @@ mod tests {
             len,
             rx: [10 + off, 10 + off + len],
             kind,
+            from: None,
         }
     }
 
@@ -707,6 +766,7 @@ mod tests {
                     ),
                 ],
                 generators: BTreeMap::new(),
+                derived: None,
             }],
             blobs: vec![BlobProvenance {
                 sha256: "s".into(),
@@ -734,6 +794,27 @@ mod tests {
         assert_eq!(back, expected);
         // Writing it again changes nothing.
         assert_eq!(serde_json::to_string(&back).unwrap(), written);
+    }
+
+    #[test]
+    fn a_derived_route_keeps_the_run_of_every_span() {
+        let mut p = made_up();
+        let route = &mut p.routes[0];
+        route.derived = Some(Derivation {
+            rule: "made up".into(),
+            pairs: vec![["a#0".into(), "b#0".into()]],
+        });
+        // The second span of another run, the third back in the exemplar, out of order.
+        route.wire[1].from = Some(run(2));
+        route.wire[1].rx = [3, 6];
+        route.wire[2].rx = [10, 12];
+        let written = serde_json::to_string(&p).unwrap();
+        let back: Provenance = serde_json::from_str(&written).unwrap();
+        assert_eq!(back.routes, p.routes);
+        assert_eq!(serde_json::to_string(&back).unwrap(), written);
+        // The same spans in a route that is not derived are refused.
+        p.routes[0].derived = None;
+        assert!(serde_json::to_string(&p).is_err());
     }
 
     #[test]

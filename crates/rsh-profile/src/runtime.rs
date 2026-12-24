@@ -17,7 +17,7 @@ use crate::bundle::Bundle;
 use crate::cond::{AuthPhase, AuthRecord, EvalInput, RequestCounts};
 use crate::error::{InstantiateError, RenderError, StateError};
 use crate::extras::{AuthVerdict, RequestExtras};
-use crate::form::RequestShape;
+use crate::form::{HostForm, RequestShape};
 use crate::generators::{Gen, TimeSource, fact_time_nanos, sha256_hex};
 use crate::hooks::{
     HandlerAnswer, HandlerCall, HandlerHost, HandlerMutation, HandlerScope, HandlerState,
@@ -37,7 +37,7 @@ use crate::plan::{
 use crate::render::{
     AuthSummary, RenderCarry, RenderCtx, RenderEnv, ScopeIds, StateTtls, fact_is_scalar,
 };
-use crate::request::{HttpRequestView, RequestParts, parse_basic};
+use crate::request::{HttpRequestView, RequestParts, canonical_target, parse_basic};
 use crate::spec::{
     AuthFailureSpec, CountScopeSpec, DigestQopSpec, FieldSourceSpec, FlowScopeSpec,
     InterimPhaseSpec, SplitDomainSpec, StageSpec, TokenMechanismSpec, ValueScope,
@@ -60,6 +60,9 @@ pub struct RuntimeDeps {
     pub handlers: Option<Arc<dyn HandlerHost>>,
     /// Multi-leg authentication (NTLM, Negotiate) for `token_exchange` extractors.
     pub token_exchange: Option<Arc<dyn TokenExchangeFactory>>,
+    /// Render the value the captured instance had for every variable that records one
+    /// (`with_reference_values`).
+    pub reference_values: bool,
 }
 
 impl RuntimeDeps {
@@ -73,7 +76,16 @@ impl RuntimeDeps {
             honeytokens: None,
             handlers: None,
             token_exchange: None,
+            reference_values: false,
         }
+    }
+
+    /// Makes the runtime stand in for the captured instance of the reference: every variable
+    /// with a `reference` value renders it. For comparing a replica with captures; a decoy that
+    /// serves attackers draws its own values.
+    pub fn with_reference_values(mut self) -> Self {
+        self.reference_values = true;
+        self
     }
 
     /// Sets the auth policy.
@@ -567,6 +579,7 @@ impl Runtime {
             honeytokens: &c.honeytokens,
             honeytoken_source: None,
             limits: &c.limits,
+            pin_reference: deps.reference_values,
         };
         let mut unrendered = Vec::new();
         for i in order {
@@ -724,6 +737,7 @@ impl Runtime {
             honeytokens: &c.honeytokens,
             honeytoken_source: self.deps.honeytokens.as_deref(),
             limits: &c.limits,
+            pin_reference: self.deps.reference_values,
         }
     }
 
@@ -1376,6 +1390,69 @@ impl Runtime {
     /// Route selection; for a profile with `head_as_get`, a `HEAD` request that no route
     /// answers is selected again as the `GET` of the same target.
     fn select(&self, input: &EvalInput<'_>) -> Selection {
+        let raw = self.select_as_spelled(input);
+        if matches!(
+            raw,
+            Selection::Found {
+                tier: MatchTier::Exact | MatchTier::Parametric,
+                ..
+            }
+        ) {
+            return raw;
+        }
+        // A spelling the reference treats as another one: the canonical request's route answers
+        // it, before a class rule or the fallback over the spelled one. The answer is still
+        // rendered for the request as it was sent.
+        let target = canonical_target(&self.compiled().canonical, &input.req.view.target);
+        let headers = self.canonical_headers(input.req.view);
+        if target.is_none() && headers.is_none() {
+            return raw;
+        }
+        let view = HttpRequestView {
+            target: target.map_or_else(|| input.req.view.target.clone(), Bytes::from),
+            headers: headers.unwrap_or_else(|| input.req.view.headers.clone()),
+            ..input.req.view.clone()
+        };
+        let parts = self.parts(&view);
+        match self.select_as_spelled(&EvalInput {
+            req: &parts,
+            ..*input
+        }) {
+            found @ Selection::Found {
+                tier: MatchTier::Exact | MatchTier::Parametric | MatchTier::Class,
+                ..
+            } => found,
+            _ => raw,
+        }
+    }
+
+    /// The headers with a `Host` that is an IP address replaced by a name, when the profile
+    /// says the reference serves it as one. `None` when there is nothing to replace.
+    fn canonical_headers(&self, view: &HttpRequestView) -> Option<Vec<(Bytes, Bytes)>> {
+        if !self.compiled().canonical.address_host
+            || RequestShape::of(&view.headers).host() != HostForm::Address
+        {
+            return None;
+        }
+        // The name only has to look like one: nothing is rendered from it.
+        let name = self
+            .facts
+            .get("canonical_host")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || Bytes::from_static(b"localhost"),
+                |n| Bytes::copy_from_slice(n.as_bytes()),
+            );
+        let mut headers = view.headers.clone();
+        for (n, v) in &mut headers {
+            if n.eq_ignore_ascii_case(b"host") {
+                *v = name.clone();
+            }
+        }
+        Some(headers)
+    }
+
+    fn select_as_spelled(&self, input: &EvalInput<'_>) -> Selection {
         let first = self.select_method(input);
         let as_get = self.compiled().head_as_get
             && matches!(first, Selection::NotFound { .. })

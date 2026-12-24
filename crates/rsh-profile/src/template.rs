@@ -88,6 +88,8 @@ pub(crate) enum ReqPart {
     Version,
     Body,
     Host,
+    /// The `Host` header without its port.
+    HostName,
     PeerIp,
     PeerPort,
     LocalIp,
@@ -99,6 +101,8 @@ pub(crate) enum ReqPart {
     QueryParam(Vec<u8>),
     Form(Vec<u8>),
     Cookie(Vec<u8>),
+    /// Text of the first XML element of this name in the body.
+    Xml(Vec<u8>),
 }
 
 /// Authentication outcome field.
@@ -382,6 +386,7 @@ fn parse_req_part(rest: &str) -> Result<ReqPart, String> {
         "version" => Some(ReqPart::Version),
         "body" => Some(ReqPart::Body),
         "host" => Some(ReqPart::Host),
+        "host_name" => Some(ReqPart::HostName),
         "peer_ip" => Some(ReqPart::PeerIp),
         "peer_port" => Some(ReqPart::PeerPort),
         "local_ip" => Some(ReqPart::LocalIp),
@@ -405,6 +410,7 @@ fn parse_req_part(rest: &str) -> Result<ReqPart, String> {
         "query" => Ok(ReqPart::QueryParam(name)),
         "form" => Ok(ReqPart::Form(name)),
         "cookie" => Ok(ReqPart::Cookie(name)),
+        "xml" => Ok(ReqPart::Xml(name)),
         _ => Err(format!("unknown request part `req.{rest}`")),
     }
 }

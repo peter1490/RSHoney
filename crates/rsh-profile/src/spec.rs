@@ -107,6 +107,56 @@ pub struct ProfileSpec {
     /// carries a body. Off by default: set it only when captures show it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub head_as_get: bool,
+    /// Spellings of a request target the reference treats as one. A request that no route
+    /// answers as it was spelled is looked up again under its canonical target. Off by
+    /// default: each step belongs in a profile only when captures show it.
+    #[serde(default, skip_serializing_if = "CanonicalSpec::is_empty")]
+    pub canonical: CanonicalSpec,
+}
+
+/// How the reference spells one request target in several ways (FORMAT.md §7.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalSpec {
+    /// Steps applied to the path, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<CanonicalStep>,
+    /// A target in absolute form (`http://host/path`) is read as its path.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub absolute_form: bool,
+    /// A `Host` that is an IP address is served as a host name is: the reference has a default
+    /// server that answers any name. Routes captured for a name then answer such a request,
+    /// rendered with the `Host` as sent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub address_host: bool,
+}
+
+impl CanonicalSpec {
+    /// Whether no spelling is treated as another.
+    pub fn is_empty(&self) -> bool {
+        self.path.is_empty() && !self.absolute_form && !self.address_host
+    }
+}
+
+/// One step of [`CanonicalSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalStep {
+    /// `%41` is `A`: escapes of unreserved characters are decoded.
+    PercentDecodeUnreserved,
+    /// Every well-formed escape is decoded (a decoded control character, `?`, `#` or `%`
+    /// refuses the spelling).
+    PercentDecode,
+    /// `//` is `/`.
+    MergeSlashes,
+    /// `.` and `..` segments are resolved; climbing above the root refuses the spelling.
+    DotSegments,
+    /// `\` is `/`.
+    BackslashToSlash,
+    /// ASCII case does not matter.
+    Lowercase,
+    /// A final `/` does not matter.
+    TrailingSlash,
 }
 
 /// What product and build the profile describes.
@@ -824,6 +874,11 @@ pub struct VariableSpec {
     /// Lifetime of the value (not allowed on `counter`, which has its own).
     #[serde(default)]
     pub scope: ValueScope,
+    /// The value the captured instance of the reference had. It is what the variable renders
+    /// when the runtime stands in for that instance (`RuntimeDeps::with_reference_values`,
+    /// used to compare a replica with the captures); otherwise the generator draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ByteLit>,
 }
 
 /// How a time is written.
@@ -1414,6 +1469,9 @@ pub enum ConditionSpec {
     QueryPresent(bool),
     Version(BytesMatchSpec),
     Header(HeaderCondSpec),
+    /// The first header of a name equals a value made of literals and persona facts: what a
+    /// client sends back of what the decoy told it (an `ETag` in `If-None-Match`).
+    HeaderFacts(HeaderFactsSpec),
     HeaderOrder(HeaderOrderSpec),
     /// Number of header lines.
     HeaderCount(RangeSpec),
@@ -1430,6 +1488,28 @@ pub enum ConditionSpec {
     Auth(AuthCondSpec),
     /// Number of requests so far in a scope, this one included (1 for the first).
     RequestCount(RequestCountSpec),
+}
+
+/// A header compared with a value of the decoy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderFactsSpec {
+    /// Header name, compared without case.
+    pub name: ByteLit,
+    /// The value, piece after piece; at most 16 pieces.
+    pub equals: Vec<ValuePieceSpec>,
+    /// The header is a comma-separated list, one of whose items is the value.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub list: bool,
+}
+
+/// One piece of a value: a literal or a persona fact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValuePieceSpec {
+    Literal(ByteLit),
+    /// Dotted path of a scalar fact.
+    Fact(String),
 }
 
 /// Scope of a request count.

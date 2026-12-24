@@ -62,12 +62,18 @@ lab/tools/run-probes.sh lab/refs/httpd-2.4.72/a/target.yaml lab/corpus/http-core
 ```sh
 lab/tools/fetch-tools.sh                  # once: fetch + verify tools.lock, build rshlab/webtools, pull nmap and wpscan
 lab/tools/fetch-tools.sh --wpscan-db      # also snapshot the wpscan database (contacts wpscan.org only)
+lab/tools/fetch-tools.sh --no-wpscan      # without the wpscan image (no WordPress reference)
 lab/up.sh wordpress-7.2.0
 lab/tools/nmap.sh    wordpress-7.2.0 b    # -sT -sV -sC --version-intensity 7 on the internal ports
 lab/tools/whatweb.sh wordpress-7.2.0 b    # -a 3, http:// and https://<persona host>/
 lab/tools/nuclei.sh  wordpress-7.2.0 b    # default profile; --full for every http/ssl/network/javascript template
 lab/tools/wpscan.sh  wordpress-7.2.0 a    # WordPress references only
+lab/tools/honeypot.sh nginx-1.30.9 a      # honeypot-detection templates only
 ```
+
+`rsh-lab tools` compares one tool; `rsh-lab measure` runs all of these against a reference and
+a decoy and records the gate (crates/rsh-lab/README.md). `RSHLAB_TOOL_OUT` moves the output of
+the wrappers from `lab/out/tools/`.
 
 | tool | pin | how it runs |
 |---|---|---|
@@ -76,6 +82,12 @@ lab/tools/wpscan.sh  wordpress-7.2.0 a    # WordPress references only
 | nuclei 3.11.1 | release zips for arm64 and amd64, matching the project's published checksums | same `rshlab/webtools` image, with `-duc -ni` (no update check, no interactsh) and rate 50 req/s |
 | nuclei-templates v10.5.4 | tag archive, SHA-256 in `tools.lock` | extracted to `lab/out/cache/tools/nuclei-templates-10.5.4/`, mounted read-only |
 | WPScan 4.2.1 | `wpscanteam/wpscan:v4.2.1@sha256:428abd3f…720d` | `--no-update`; the database snapshot is mounted read-only and its `SHA256SUMS` is copied into each run directory |
+| UnaPibaGeek/honeypots-detection `b2a194f8` (MIT) | commit archive, SHA-256 in `tools.lock` | nuclei templates used by `honeypot.sh` beside the official `honeypot` ones |
+
+**Honeypot detectors.** Looked for on 2026-12-23: public detectors with a permissive licence that
+can be pinned and run offline are nuclei's own honeypot templates and the template set above.
+Not used: honeydet and checkpot (GPL). `honeypot.sh` writes `nuclei.jsonl` (no file means no
+match).
 
 nuclei runs from the release binary because the official `projectdiscovery/nuclei:v3.11.1` image is
 1.22 GB. The webtools image has no browser, so **headless templates never run**. The default nuclei
@@ -89,7 +101,8 @@ Non-web references get `network/detection`, `network/honeypot`, `ssl` and `javas
 instead.
 
 **Pins.** The GitHub codeload archives (WhatWeb and the templates) have no published checksum. They
-were hashed on first download (2026-12-15) and are verified on every later fetch. The wpscan database
+were hashed on first download (2026-12-15; the honeypot templates 2026-12-23) and are verified on
+every later fetch. The wpscan database
 is a dated snapshot (`.last_update` and `SHA256SUMS` in `lab/out/cache/tools/wpscan-db/`). It is not
 in git, so a fresh checkout fetches a newer one. Keep the run directory's `wpscan-db.SHA256SUMS` with
 any result you compare.
@@ -112,6 +125,12 @@ pulls, and the wpscan database with `--wpscan-db`). It never contacts a lab targ
 
 Output: `lab/out/tools/<tool>/<ref>-<variant>/<UTC stamp>/`. The tool's own files sit next to
 `console.log` (the console output) and `run.txt` (the command line, image, target and exit code).
+The run directory is world-writable, because the tool container runs under another user id.
+
+**Comparing two runs.** `compare.py <tool> <reference-run> <candidate-run>` keeps only what a
+tool concluded: addresses, clocks, durations and counters are left out. Of a certificate's
+dates, which belong to the installation, only the validity period is compared, and `Date`
+headers quoted by nmap are masked. Exit 0 same, 3 different.
 
 ## nmap-derived probes and licensing
 

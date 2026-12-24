@@ -107,6 +107,7 @@ layers: [ LayerSpec ]                        # §7.1
 credentials: [ CredentialSpec ]              # §7.5
 honeytokens: [ { id, kind, description? } ]  # §8.3
 miss: { fallback: <route-id> }               # §7.4
+canonical: CanonicalSpec                     # optional: spellings of one target, §7.2.1
 head_as_get: false                           # true: a HEAD no route answers is answered by the
                                              # route a GET selects, and no HEAD answer has a body
 limits: { max_inspect_body, max_render_bytes, max_reflect_bytes, max_fields, max_headers, max_eval_depth,
@@ -217,6 +218,7 @@ A condition is one single-key map (or a string for none). All byte comparisons a
 | `method`, `target`, `path`, `query`, `version` | BytesMatch | on the raw method / target / path / query (empty when absent) / version token |
 | `query_present` | `bool` | the target contains `?` |
 | `header` | `{ name: ByteLit, name_case_sensitive?, present?: bool, value?: BytesMatch, occurrence?: any\|first\|last\|all, count?: Range }` | header lines with that name (ASCII case-insensitive unless `name_case_sensitive`); `value` applies to the chosen occurrences (`all` requires at least one) |
+| `header_facts` | `{ name: ByteLit, equals: [ {literal: ByteLit} \| {fact: path} ], list?: bool }` | the first header of that name (without case) is exactly these pieces, one after the other; with `list`, it is a comma-separated list and one item (ASCII whitespace trimmed) is. Between 1 and 16 pieces. A fact the decoy does not have, or that is not a scalar, makes it false. Used to compare a validator the client sends back with what the decoy sends (`If-None-Match` with the `ETag`) |
 | `header_order` | `{ names: [ByteLit], mode?: exact\|prefix\|subsequence, case_sensitive?: bool }` | header names in arrival order are exactly / start with / contain in order the listed names |
 | `header_count` | Range | number of header lines |
 | `body` | `{ length?: Range, content?: BytesMatch }` | `length` uses the length the engine declared or observed; `content` the inspected prefix (≤ `max_inspect_body`) |
@@ -321,6 +323,12 @@ per route. A route without `forms` answers any form.
 Declared in `profile.yaml` (`variables`), `pack.yaml` (`variables`), routes (`vars`) and text
 documents. Exactly one generator per variable, plus `scope`:
 
+A variable may also carry `reference: ByteLit`, the value the captured instance had. It is
+rendered instead of a generated value only when the runtime is built with
+`RuntimeDeps::with_reference_values`, which the lab does to compare a replica byte for byte with
+the captures (a multipart boundary or the order of an `Allow` list is drawn once per server
+instance: a decoy draws its own, the lab sees the captured one).
+
 | generator | form | value |
 |---|---|---|
 | `literal` | ByteLit | constant |
@@ -379,8 +387,10 @@ query) render as empty; a missing persona fact or an unresolvable honeytoken is 
 | `<variable>` | a visible variable |
 | `fact.<dotted.path>` | persona fact (scalar) |
 | `req.method`, `req.target`, `req.path`, `req.query`, `req.version`, `req.body`, `req.host` | raw request parts (`req.body`: inspected prefix) |
+| `req.host_name` | the `Host` value without its port (`a.example:8080` gives `a.example`) |
 | `req.header.<Name>` | first header value, name case-insensitive |
 | `req.query.<n>`, `req.form.<n>`, `req.cookie.<n>` | first field value (decoded); the name may contain dots |
+| `req.xml.<name>` | the text of the first element `<name>…</name>` of the inspected body that has no child element (`<name>` written without attributes); entity references are not decoded; absent when there is none. An XML-RPC method name is `req.xml.methodName` |
 | `req.peer_ip`, `req.peer_port`, `req.local_ip`, `req.local_port`, `req.local_host`, `req.sni` | connection (`req.local_host`: the local IP, bracketed for IPv6, as in a URI) |
 | `param.<name>` | parametric route parameter |
 | `flow.<flow>.state`, `flow.<flow>.vars.<var>` | flow instance (after this request's transitions) |
@@ -468,6 +478,28 @@ does not hold.
 "In order" is: enabled vuln-pack routes first, then higher `priority`, then declaration order
 (files in path order, routes in file order). Exact and parametric routes whose key matched but
 whose `when` failed are reported as near misses.
+
+### 7.2.1 Other spellings of a target
+
+```yaml
+canonical:
+  path: [percent_decode, merge_slashes, dot_segments]   # applied in this order
+  absolute_form: true      # `http://host/a` is read as `/a`
+  address_host: true       # a `Host` that is an IP address is served as a host name
+```
+
+A server treats some spellings of a target as one. A profile says which only when the
+reference did; nothing is rewritten by default. Steps: `percent_decode_unreserved`
+(`%41` is `A`), `percent_decode` (every well-formed escape; a decoded control character, `?`,
+`#` or `%` refuses the spelling), `merge_slashes`, `dot_segments` (climbing above the root
+refuses the spelling), `backslash_to_slash`, `lowercase`, `trailing_slash` (a final `/` does
+not matter). A malformed escape refuses the spelling.
+
+The request is matched as it was sent first. An exact or parametric match answers it. Otherwise
+the canonical request (target rewritten, an address `Host` replaced by the persona fact
+`canonical_host`, or `localhost`) is matched; an exact, parametric or class match of it answers,
+else the result of the first match stands. The answer is rendered for the request as sent:
+`${req.host}` and the other request sources see what the client wrote.
 
 ### 7.3 Answer
 

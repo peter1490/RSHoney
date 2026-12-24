@@ -497,6 +497,7 @@ impl<'a> Ctx<'a> {
                             scope,
                             deps,
                             location: vloc,
+                            reference: spec.reference.as_ref().map(|b| b.0.clone()),
                         });
                     }
                 }
@@ -2810,6 +2811,7 @@ pub(crate) fn compile(
             texts,
             miss_fallback,
             head_as_get: p.head_as_get,
+            canonical: p.canonical.clone(),
             fact_refs,
             limits,
             count_scopes,

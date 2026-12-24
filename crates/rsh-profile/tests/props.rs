@@ -198,3 +198,77 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #[test]
+    fn canonical_targets_never_panic_and_stay_absolute(
+        target in proptest::collection::vec(any::<u8>(), 0..200),
+        steps in proptest::collection::vec(0usize..7, 0..7),
+        absolute_form in any::<bool>(),
+    ) {
+        use rsh_profile::spec::{CanonicalSpec, CanonicalStep as S};
+        let all = [
+            S::PercentDecodeUnreserved, S::PercentDecode, S::MergeSlashes, S::DotSegments,
+            S::BackslashToSlash, S::Lowercase, S::TrailingSlash,
+        ];
+        let spec = CanonicalSpec {
+            path: steps.iter().map(|&i| all[i]).collect(),
+            absolute_form,
+            address_host: false,
+        };
+        if let Some(out) = rsh_profile::canonical_target(&spec, &target) {
+            prop_assert!(out.starts_with(b"/"));
+            prop_assert!(out.len() <= target.len() + 1);
+            prop_assert!(out != target);
+        }
+    }
+}
+
+static XML_ECHO: LazyLock<Harness> = LazyLock::new(|| {
+    let route = "routes:
+  - id: api-xml-echo
+    layer: framework
+    match: { exact: { method: POST, target: /api/xml } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"${body.length}\"]]
+      body: { text: \"${req.xml.methodName}\" }
+";
+    let bundle = load_edited(&[("routes/xml.yaml", Some(route))]);
+    Harness::build(bundle, &[], 7)
+});
+
+proptest! {
+    #[test]
+    fn any_body_is_read_for_an_xml_element_without_panicking(
+        head in prop::sample::select(vec!["", "<", "<methodName>", "<methodName></", "<a><methodName>"]),
+        tail in prop::collection::vec(any::<u8>(), 0..200),
+    ) {
+        let mut body = head.as_bytes().to_vec();
+        body.extend(tail);
+        let request = HttpRequestView::new("POST", Bytes::from_static(b"/api/xml"))
+            .with_header("Host", "gw.example.test")
+            .with_body(body.clone());
+        let out = RT.block_on(XML_ECHO.send(&request));
+        // What is echoed is a piece of what was sent.
+        if let Outcome::Answer(plan) = out
+            && let Some(PlannedMessage::Http(http)) = &plan.message
+        {
+            let echoed = &http.body;
+            prop_assert!(echoed.is_empty() || body.windows(echoed.len()).any(|w| w == &echoed[..]));
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn a_host_name_is_a_prefix_of_the_host(host in prop::collection::vec(any::<u8>(), 0..64)) {
+        let name = rsh_profile::host_name(&host);
+        prop_assert!(host.starts_with(name));
+        // What was cut off is a port: a colon and digits.
+        if let Some(cut) = host.get(name.len()..).filter(|c| !c.is_empty()) {
+            prop_assert_eq!(cut.first(), Some(&b':'));
+            prop_assert!(cut.iter().skip(1).all(u8::is_ascii_digit));
+        }
+    }
+}

@@ -89,6 +89,8 @@ pub(crate) struct RenderEnv<'a> {
     pub honeytokens: &'a [HoneytokenDecl],
     pub honeytoken_source: Option<&'a dyn HoneytokenSource>,
     pub limits: &'a Limits,
+    /// Variables with a reference value render it.
+    pub pin_reference: bool,
 }
 
 /// Rendering state carried from one attempt of an answer to the next (and from a request's
@@ -263,10 +265,12 @@ impl<'a> RenderCtx<'a> {
             ReqPart::Version => Some(&req.view.version),
             ReqPart::Body => Some(req.body),
             ReqPart::Host => req.header(b"host"),
+            ReqPart::HostName => req.header(b"host").map(crate::request::host_name),
             ReqPart::Header(n) => req.header(n),
             ReqPart::QueryParam(n) => RequestParts::field(req.query_params(), n),
             ReqPart::Form(n) => RequestParts::field(req.form(), n),
             ReqPart::Cookie(n) => RequestParts::field(req.cookies(), n),
+            ReqPart::Xml(n) => req.xml_text(n),
             _ => None,
         };
         Ok(v.map(|v| self.reflect(v)))
@@ -380,6 +384,11 @@ impl<'a> RenderCtx<'a> {
     }
 
     fn run_gen(&mut self, var: &CompiledVar) -> Result<Vec<u8>, RenderError> {
+        if self.re.pin_reference
+            && let Some(v) = &var.reference
+        {
+            return Ok(v.clone());
+        }
         let env = self.re.env;
         match &var.generator {
             Gen::Literal(b) => Ok(b.clone()),

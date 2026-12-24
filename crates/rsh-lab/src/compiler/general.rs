@@ -229,7 +229,11 @@ fn form_of(
     segment: Option<(&[u8], &str)>,
 ) -> Result<(String, Emitted), String> {
     let r0 = p.runs.first().ok_or("no run")?;
-    let msg = p.msgs.get(c.exchange).ok_or("silent response")?;
+    let msg = c
+        .message
+        .as_ref()
+        .or_else(|| p.msgs.get(c.exchange))
+        .ok_or("silent response")?;
     let e0 = p
         .exchanges
         .first()

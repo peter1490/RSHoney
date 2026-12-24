@@ -14,9 +14,9 @@ use crate::generators::Gen;
 use crate::plan::TimingPlan;
 use crate::plan::{ConnectionDisposition, LineEnding};
 use crate::spec::{
-    CountScopeSpec, DigestAuthAlgorithmSpec, DigestNonceSpec, DigestQopSpec, FieldSourceSpec,
-    FlowScopeSpec, InterimPhaseSpec, NonceCountSpec, PackSpec, SplitDomainSpec, StageSpec,
-    TokenMechanismSpec, ValueScope,
+    CanonicalSpec, CountScopeSpec, DigestAuthAlgorithmSpec, DigestNonceSpec, DigestQopSpec,
+    FieldSourceSpec, FlowScopeSpec, InterimPhaseSpec, NonceCountSpec, PackSpec, SplitDomainSpec,
+    StageSpec, TokenMechanismSpec, ValueScope,
 };
 use crate::state::FlowValue;
 use crate::template::{Encoder, FactPath, Source, Template, VarId};
@@ -86,6 +86,8 @@ pub(crate) struct CompiledVar {
     pub scope: ValueScope,
     pub deps: Vec<VarId>,
     pub location: Location,
+    /// What the captured instance had (`VariableSpec::reference`).
+    pub reference: Option<Vec<u8>>,
 }
 
 impl CompiledVar {
@@ -511,6 +513,7 @@ pub(crate) struct CompiledProfile {
     pub texts: IndexMap<String, (Template, Vec<VarId>)>,
     pub miss_fallback: Option<usize>,
     pub head_as_get: bool,
+    pub canonical: CanonicalSpec,
     pub fact_refs: Vec<FactRef>,
     pub limits: Limits,
     /// Scopes some `request_count` condition reads.

@@ -63,6 +63,170 @@ impl MsgIr {
     }
 }
 
+/// Extends fields over the fixed bytes around them: for each `(field, before, after)` the
+/// literal before the field gives up `before` and the one after it `after`, so that the field
+/// covers the whole of the client's value that the response holds. An error when the bytes are
+/// not there as said, or not in one literal.
+pub(crate) fn widen(
+    msg: &MsgIr,
+    rx: &[u8],
+    fields: &[(String, Vec<u8>, Vec<u8>)],
+) -> Result<MsgIr, String> {
+    let mut out = msg.clone();
+    for (id, before, after) in fields {
+        let mut found = false;
+        let lists = out
+            .status
+            .iter_mut()
+            .chain(&mut out.headers)
+            .chain(&mut out.eoh)
+            .map(|s| &mut s.parts)
+            .chain(std::iter::once(&mut out.body));
+        for parts in lists {
+            let mut i = 0usize;
+            while i < parts.len() {
+                if parts.get(i).is_some_and(|p| p.field.as_ref() == Some(id)) {
+                    stretch(parts, i, rx, before, after)
+                        .ok_or_else(|| format!("field {id}: the response does not hold the rest of the client's value around it"))?;
+                    found = true;
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        if !found {
+            return Err(format!("field {id} is not in the response"));
+        }
+    }
+    Ok(out)
+}
+
+/// Makes a field of each place in `at` (ranges of `rx`, each inside one literal).
+/// Replaces what covers `range` of `rx` by one field `id`: constant pieces are cut at its
+/// edges, and a field wholly inside it gives way to the new one. A field that starts before the
+/// range is cut only when what it loses is a URL scheme (`http://`), which is constant text.
+/// `None` when the range is not covered by one line or the body, or cuts a field otherwise.
+pub(crate) fn cover(msg: &MsgIr, rx: &[u8], range: &Range<usize>, id: &str) -> Option<MsgIr> {
+    let mut out = msg.clone();
+    let lists = out
+        .status
+        .iter_mut()
+        .chain(&mut out.headers)
+        .chain(&mut out.eoh)
+        .map(|s| &mut s.parts)
+        .chain(std::iter::once(&mut out.body));
+    for parts in lists {
+        let overlapping: Vec<usize> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.range.start < range.end && range.start < p.range.end)
+            .map(|(i, _)| i)
+            .collect();
+        let (Some(&first), Some(&last)) = (overlapping.first(), overlapping.last()) else {
+            continue;
+        };
+        let (start, end) = (parts.get(first)?.range.start, parts.get(last)?.range.end);
+        if start > range.start || end < range.end {
+            return None;
+        }
+        let scheme =
+            |from: usize| matches!(rx.get(from..range.start), Some(b"http://" | b"https://"));
+        let cuts_a_field = parts.get(first..=last)?.iter().any(|p| {
+            p.field.is_some()
+                && (p.range.end > range.end
+                    || (p.range.start < range.start && !scheme(p.range.start)))
+        });
+        if cuts_a_field {
+            return None;
+        }
+        let pieces = [
+            (start..range.start, None),
+            (range.clone(), Some(id.to_owned())),
+            (range.end..end, None),
+        ];
+        parts.splice(
+            first..=last,
+            pieces
+                .into_iter()
+                .filter(|(r, _)| !r.is_empty())
+                .map(|(range, field)| PartIr { range, field }),
+        );
+        return Some(out);
+    }
+    None
+}
+
+pub(crate) fn split_fields(msg: &MsgIr, at: &[(Range<usize>, String)]) -> Result<MsgIr, String> {
+    let mut out = msg.clone();
+    for (range, id) in at {
+        let mut done = false;
+        let lists = out
+            .status
+            .iter_mut()
+            .chain(&mut out.headers)
+            .chain(&mut out.eoh)
+            .map(|s| &mut s.parts)
+            .chain(std::iter::once(&mut out.body));
+        for parts in lists {
+            let found = parts.iter().position(|p| {
+                p.field.is_none() && p.range.start <= range.start && range.end <= p.range.end
+            });
+            let Some(i) = found else {
+                continue;
+            };
+            let Some(whole) = parts.get(i).map(|p| p.range.clone()) else {
+                continue;
+            };
+            let pieces = [
+                (whole.start..range.start, None),
+                (range.clone(), Some(id.clone())),
+                (range.end..whole.end, None),
+            ];
+            parts.splice(
+                i..=i,
+                pieces
+                    .into_iter()
+                    .filter(|(r, _)| !r.is_empty())
+                    .map(|(range, field)| PartIr { range, field }),
+            );
+            done = true;
+            break;
+        }
+        if !done {
+            return Err(format!(
+                "{id}: the place of the echo is not inside one piece of the response"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Gives the field at `parts[i]` the `before` bytes of the literal before it and the `after`
+/// bytes of the literal after it.
+fn stretch(parts: &mut [PartIr], i: usize, rx: &[u8], before: &[u8], after: &[u8]) -> Option<()> {
+    let field = parts.get(i)?.range.clone();
+    let start = field.start.checked_sub(before.len())?;
+    let end = field.end.checked_add(after.len())?;
+    if rx.get(start..field.start)? != before || rx.get(field.end..end)? != after {
+        return None;
+    }
+    if !before.is_empty() {
+        let prev = parts.get_mut(i.checked_sub(1)?)?;
+        if prev.field.is_some() || prev.range.end != field.start || prev.range.start > start {
+            return None;
+        }
+        prev.range.end = start;
+    }
+    if !after.is_empty() {
+        let next = parts.get_mut(i.checked_add(1)?)?;
+        if next.field.is_some() || next.range.start != field.end || next.range.end < end {
+            return None;
+        }
+        next.range.start = end;
+    }
+    parts.get_mut(i)?.range = start..end;
+    Some(())
+}
+
 fn match_template(
     an: &Analysis,
     template: &[TPart],
@@ -292,4 +456,101 @@ pub fn instantiate(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message whose body is one field between two literals, over `rx`.
+    fn msg(rx: &[u8], field: Range<usize>) -> MsgIr {
+        let lit = |range| PartIr { range, field: None };
+        MsgIr {
+            step: 0,
+            msg: 0,
+            protocol: Protocol::Http,
+            framing: Framing::CloseDelimited,
+            status: None,
+            headers: Vec::new(),
+            eoh: None,
+            body: vec![
+                lit(0..field.start),
+                PartIr {
+                    range: field.clone(),
+                    field: Some("f".into()),
+                },
+                lit(field.end..rx.len()),
+            ],
+            range: 0..rx.len(),
+        }
+    }
+
+    fn ranges(m: &MsgIr) -> Vec<(Range<usize>, Option<&str>)> {
+        m.body
+            .iter()
+            .filter(|p| !p.range.is_empty())
+            .map(|p| (p.range.clone(), p.field.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn a_place_takes_over_what_covers_it_unless_it_cuts_a_field() {
+        let rx = b"http://name.example/docs/";
+        let m = msg(rx, 7..19);
+        // The whole field gives way.
+        let covered = cover(&m, rx, &(7..19), "g").expect("covered");
+        assert_eq!(
+            ranges(&covered),
+            vec![(0..7, None), (7..19, Some("g")), (19..rx.len(), None)]
+        );
+        // A range that contains the field and some literal around it, too.
+        let wider = cover(&m, rx, &(4..21), "g").expect("covered");
+        assert_eq!(
+            ranges(&wider),
+            vec![(0..4, None), (4..21, Some("g")), (21..rx.len(), None)]
+        );
+        // Part of a field, or bytes past the end, do not.
+        assert!(cover(&m, rx, &(9..19), "g").is_none());
+        assert!(cover(&m, rx, &(20..rx.len() + 1), "g").is_none());
+        // A field that loses only its scheme is cut there.
+        let url = msg(rx, 0..19);
+        let cut = cover(&url, rx, &(7..19), "g").expect("covered");
+        assert_eq!(
+            ranges(&cut),
+            vec![(0..7, None), (7..19, Some("g")), (19..rx.len(), None)]
+        );
+    }
+
+    #[test]
+    fn a_field_takes_the_rest_of_the_value_around_it() {
+        let rx = b"no method rshlab.abc123 here";
+        let m = msg(rx, 17..23);
+        let wide = widen(&m, rx, &[("f".into(), b"rshlab.".to_vec(), Vec::new())]).unwrap();
+        assert_eq!(
+            ranges(&wide),
+            vec![(0..10, None), (10..23, Some("f")), (23..28, None)]
+        );
+        // Bytes that are not there refuse.
+        assert!(widen(&m, rx, &[("f".into(), b"other.".to_vec(), Vec::new())]).is_err());
+        assert!(widen(&m, rx, &[("g".into(), Vec::new(), Vec::new())]).is_err());
+    }
+
+    #[test]
+    fn a_literal_is_split_where_a_field_is_said_to_be() {
+        let rx = b"user admin is unknown.";
+        let m = msg(rx, 14..21);
+        let split = split_fields(&m, &[(5..10, "echo".into())]).unwrap();
+        assert_eq!(
+            ranges(&split),
+            vec![
+                (0..5, None),
+                (5..10, Some("echo")),
+                (10..14, None),
+                (14..21, Some("f")),
+                (21..22, None),
+            ]
+        );
+        // Not inside one literal.
+        assert!(split_fields(&m, &[(12..16, "echo".into())]).is_err());
+    }
 }

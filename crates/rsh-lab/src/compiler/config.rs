@@ -68,6 +68,38 @@ impl Default for FormsConfig {
     }
 }
 
+/// Answers the compiler derives from how the reference changes its answers between request
+/// forms (FORMATS.md §6, "derived routes").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeriveConfig {
+    /// Answer forms nobody captured where the captured pairs of a class of resource agree on
+    /// the change, and the directory redirect and conditional answers captures show. Needs
+    /// `forms.enabled`.
+    pub enabled: bool,
+    /// Different resources that must show a change before it is applied (at least 2).
+    pub min_pairs: usize,
+    /// Redirect a directory asked without its final slash.
+    pub directories: bool,
+    /// Answer a conditional request that quotes the validator a file was sent with.
+    pub conditional: bool,
+    /// Learn which spellings of a target the reference treats as one (`canonical` of the
+    /// profile).
+    pub canonical: bool,
+}
+
+impl Default for DeriveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_pairs: 2,
+            directories: true,
+            conditional: true,
+            canonical: true,
+        }
+    }
+}
+
 /// What the product answers to a miss: the persona's rule, chosen by whoever configures it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -120,10 +152,15 @@ pub struct CompilerConfig {
     pub generalise: GeneraliseConfig,
     /// Drop probes that cannot be compiled (reported) instead of failing.
     pub partial: bool,
+    /// Compile a form value a probe writes as it is as an echo, where another probe that draws
+    /// the field shows that the answer writes it back (FORMATS.md). Off: such a probe is not
+    /// compiled.
+    pub echo_written_values: bool,
     /// Constant bodies up to this size are written inline; larger ones become blobs.
     pub inline_body_max: usize,
     pub gate: GateThresholds,
     pub forms: FormsConfig,
+    pub derive: DeriveConfig,
     pub miss: MissConfig,
     /// Minimum length of a persona fact value searched by the leftover-literal check.
     pub leftover_min_len: usize,
@@ -140,9 +177,11 @@ impl Default for CompilerConfig {
             allow_literals: Vec::new(),
             generalise: GeneraliseConfig::default(),
             partial: false,
+            echo_written_values: false,
             inline_body_max: 256,
             gate: GateThresholds::default(),
             forms: FormsConfig::default(),
+            derive: DeriveConfig::default(),
             miss: MissConfig::default(),
             leftover_min_len: 4,
             idle_close_ms: 1000,
@@ -174,6 +213,11 @@ impl CompilerConfig {
         if self.forms.body_classes.len() > 64 {
             return Err(LabError::Invalid(
                 "forms.body_classes lists at most 64 bounds".into(),
+            ));
+        }
+        if self.derive.min_pairs < 2 {
+            return Err(LabError::Invalid(
+                "derive.min_pairs must be at least 2: one capture shows no rule".into(),
             ));
         }
         if self

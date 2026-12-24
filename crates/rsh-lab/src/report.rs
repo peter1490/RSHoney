@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use crate::analysis::model::{Analysis, Field, TPart};
 use crate::differ::{DiffReport, render_template};
+use crate::runner::gate::Evidence;
 use crate::score::{ComponentState, GateVerdict, ScoreReport};
 use crate::tools::ToolParityReport;
 use crate::util::escape_bytes;
@@ -365,6 +366,127 @@ pub fn score_markdown(s: &ScoreReport) -> String {
                 .map_or_else(|| "–".into(), |x| format!("{:.1} %", x * 100.0)),
             md(&c.detail)
         );
+    }
+    o
+}
+
+/// Most lines of one tool's difference shown in a verdict.
+const MAX_SHOWN: usize = 12;
+
+/// The evidence behind one gate check, line by line; empty for checks `rsh-lab measure` does
+/// not measure.
+pub fn evidence_lines(check: rsh_profile::GateCheck, e: &Evidence) -> Vec<String> {
+    use rsh_profile::GateCheck;
+    let mut out = Vec::new();
+    match check {
+        GateCheck::Tools => {
+            let Some(t) = &e.tools else { return out };
+            out.push(format!("measured {} against {}", t.at, t.reference));
+            for tool in &t.report.tools {
+                out.push(format!("{}: {}", tool.tool, tool.state.name()));
+                for line in tool.evidence.iter().take(MAX_SHOWN) {
+                    out.push(format!("  {line}"));
+                }
+                if tool.evidence.len() > MAX_SHOWN {
+                    out.push(format!(
+                        "  … {} more line(s) in .lab/measure.json",
+                        tool.evidence.len() - MAX_SHOWN
+                    ));
+                }
+            }
+        }
+        GateCheck::Detectors => {
+            let Some(d) = &e.detectors else { return out };
+            out.push(format!("measured {} against {}", d.at, d.reference));
+            for c in &d.report.checks {
+                out.push(format!(
+                    "{}: {} — {}",
+                    c.check,
+                    c.status().name(),
+                    c.compared
+                ));
+                for h in &c.hits {
+                    out.push(format!("  hit: {h}"));
+                }
+                for h in &c.on_reference {
+                    out.push(format!("  on the reference too (not counted): {h}"));
+                }
+                for h in &c.not_run {
+                    out.push(format!("  not run: {h}"));
+                }
+                if let Some(why) = &c.not_applicable {
+                    out.push(format!("  not applicable: {why}"));
+                }
+            }
+            out.push("not automated (docs/03 §12):".into());
+            for n in crate::detectors::NOT_AUTOMATED {
+                out.push(format!("  {n}"));
+            }
+        }
+        GateCheck::Timing => {
+            let Some(t) = &e.timing else { return out };
+            out.push(format!("measured {} against {}", t.at, t.reference));
+            out.push(t.report.reason.clone());
+            out.push(format!("test: {}", t.report.procedure));
+            for c in &t.report.classes {
+                out.push(format!(
+                    "class {}: n={}, median µs reference {} (IQR {}), control {}, decoy {}{}; {}",
+                    c.class,
+                    c.samples,
+                    c.reference_median_us,
+                    c.reference_iqr_us,
+                    c.control_median_us,
+                    c.decoy_median_us,
+                    c.profile_median_us
+                        .map_or_else(String::new, |m| format!(" (profile's class {m})")),
+                    match (c.passed, c.p_adjusted) {
+                        (Some(p), Some(a)) =>
+                            format!("p {a:.4} ({})", if p { "no difference" } else { "differs" }),
+                        _ => "not tested".into(),
+                    }
+                ));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The verdict of a bundle as Markdown: every check, its reason and its evidence.
+pub fn verdict_markdown(
+    bundle: &str,
+    report: &rsh_profile::GateReport,
+    status: &str,
+    evidence: Option<&Evidence>,
+) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "# Fidelity gate of {bundle}: **{status}**\n");
+    if let (Some(at), Some(by)) = (&report.measured_at, &report.measured_by) {
+        let _ = writeln!(o, "Measured {at} by {by}.\n");
+    }
+    let _ = writeln!(o, "| Check | Required | State | Reason |");
+    let _ = writeln!(o, "|---|---|---|---|");
+    for c in &report.checks {
+        let _ = writeln!(
+            o,
+            "| {} | {} | {} | {} |",
+            c.check,
+            if c.required { "yes" } else { "no" },
+            c.state,
+            md(&c.reason)
+        );
+    }
+    if let Some(e) = evidence {
+        for c in &report.checks {
+            let lines = evidence_lines(c.check, e);
+            if !lines.is_empty() {
+                let _ = writeln!(o, "\n## {}\n\n```text", c.check);
+                for l in lines {
+                    let _ = writeln!(o, "{}", l.replace("```", "~~~"));
+                }
+                let _ = writeln!(o, "```");
+            }
+        }
     }
     o
 }

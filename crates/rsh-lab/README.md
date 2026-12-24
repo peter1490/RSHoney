@@ -15,6 +15,7 @@ corpus (lab/corpus/<set>/*.yaml) ──capture──▶ lab/captures/<id>/   (re
                                               │
 candidate decoy ──capture──▶ captures ──diff──▶ diff.json / diff.md
 reference + candidate ──tools (Docker)──────▶ tools.json
+bundle + running reference ──measure────────▶ fidelity_gate.measured + bundle/.lab/measure.json
 diff.json + tools.json ──score──────────────▶ score.json (gate verdict)
 analysis.json + captures ──compile──────────▶ bundle/ (rsh-profile) + bundle/.lab/ (provenance, reports)
 bundle ──build (runtime + rsh-http on 127.0.0.1:0, replay, diff, gate)──▶ build.json
@@ -53,6 +54,12 @@ rsh-lab build --bundle bundles/apache --corpus lab/corpus/http-core --reps 5 --j
         # --require bytes: exit 0 when these checks passed; --no-record: leave the bundle as it is
 rsh-lab verdict --bundle bundles/apache            # what the recorded measurement amounts to
         # --require bytes,consistency: judge these checks only (default: every check the profile asks for)
+        # --report gate.md: every check, its reason and the evidence `measure` kept
+# Tool verdicts, honeypot detectors and response times, against the running reference.
+cargo run --release -- measure --bundle bundles/apache --reference apache-httpd-2.4.72/a \
+        --tls-persona profiles/tls/apache-httpd/2.4.72/persona.yaml   # paths from the repository root
+        # --only tools,detectors,timing; --second-variant b; --persona facts.yaml; --no-record
+        # --quick: no server timeouts; --auth-path /wp-login.php; --samples 40 --shift-us 1000
 rsh-lab serve-bundle --bundle bundles/apache --tls-persona profiles/tls/apache-httpd/2.4.72/persona.yaml
         # the replica of build, kept up for external tools; prints http=<port> https=<port>
 rsh-lab explain --bundle bundles/apache --route http-core.get-root.0 --offset 0 --offset 120
@@ -105,6 +112,13 @@ segment::segment(&[u8], &SegmentOptions) -> Segmented
 align::align(&[Vec<&[u8]>]) -> Vec<Row>
 template::{induce, widen, match_parts}
 recognise::{find_dates, Alphabet, Structure, Transform, shannon}
+// the parts of the release gate `build` does not measure
+runner::gate::measure(&gate::Options, Arc<dyn Env>) -> Result<gate::Outcome, LabError>
+runner::gate::{load_evidence(bundle_dir, content_sha256) -> Option<Evidence>, merge(..)}
+runner::gate::timing::{classes_of, measure, judge}        // -> TimingReport, .record()
+detectors_checks::run(&Subject) -> detectors::DetectorReport   // docs/03 §12; also one fn per check
+tools::{Relay::start(listen, to), LoopbackBridge::{open(docker, ports), on(address, ports)}}
+report::{verdict_markdown, evidence_lines}
 // comparison
 differ::diff(&Analysis, &Captures, &DiffOptions) -> DiffReport                  // rsh-lab/diff@1
 stats::ks_two_sample(&[f64], &[f64]) -> Option<KsResult>
@@ -373,10 +387,10 @@ in the capture manifest (`running`).
 - Anything about requests the corpus does not contain, beyond what generalisation validated on
   held-out members and what the held-out sets replayed. Class and parametric rules are evidence
   for their family, not a proof.
-- External tool verdicts, detectors and cross-protocol consistency: reported `not measured`
-  and waived for this gate. TLS fingerprints are measured only when TLS probes were replayed
-  (`--tls-persona`); a measured difference fails that check. TCP/IP fingerprints are never
-  compared here.
+- External tool verdicts and detectors: `build` reports them `not measured` and waives them
+  for this gate (`measure` measures them). TLS fingerprints are measured only when TLS probes
+  were replayed (`--tls-persona`); a measured difference fails that check. TCP/IP
+  fingerprints are never compared here.
 - The TLS handshake beyond what those fingerprints and JARM's ten hellos show. `rsh-lab tls`
   compares more (see below); what rsh-tls cannot express is listed in
   [`profiles/tls`](../../profiles/tls). The certificate is not the reference's: its issuer,
@@ -420,6 +434,82 @@ drawn at random, header casing and order that no server reads, and the `Connecti
 set aside (`corpus::essence`; `tests/corpus.rs` checks every held-out set of the lab). A
 held-out capture of another product or version than the bundle's is refused. Its failures are
 listed in the report and are not fixed by compiling the held-out requests.
+
+## Measuring the release gate (`measure`)
+
+`build` measures bytes, fingerprints, consistency and generalisation. `measure` adds the other
+three components of docs/03 §10 to the record of the same content: it serves the bundle as
+`serve-bundle` does, points everything at it and at the running reference, writes
+`fidelity_gate.measured` (rsh-profile `record_gate`, which removes a signature) and keeps why in
+`bundle/.lab/measure.json`, which `verdict` and `--report` print. Records of components not
+measured are kept. Exit 3 unless every component measured passed (with `--require`: the
+bundle's verdict on those checks).
+
+Needs: the reference up (`lab/up.sh <id>`), the pinned tool images
+(`lab/tools/fetch-tools.sh`; `--no-wpscan` without a WordPress reference), Docker, and a
+release build of `rsh-lab` (a build without optimisation refuses to time the decoy).
+
+| Component | What runs | Failed | Not a verdict |
+|---|---|---|---|
+| `tools` | the wrappers nmap, whatweb, nuclei (and wpscan for `wordpress-*`), reference and decoy each behind a lab gateway, normalised by `lab/tools/compare.py` | a tool concluded differently, and the same about the reference on a second run | a tool did not run, or differs from itself on the reference: incomplete |
+| `detectors` | `lab/tools/honeypot.sh` on both sides, then the checks below | any hit | a check, or a part of one, did not run: incomplete |
+| `timing` | three arms in interleaved rounds | a route class, or the omnibus test, tells the decoy from the reference | refused (see below): not measured |
+
+The check `value` is the share of tools with the same verdict, and the number of detector hits.
+
+On a Linux engine without Docker Desktop, `host.docker.internal` is the address of the default
+bridge, where nothing listening on 127.0.0.1 answers. `measure` and the in-process tool runner
+(`tools::DockerToolRunner`) bridge it: `LoopbackBridge` listens on that address and passes each
+connection on to the same port of the loopback, for as long as the run lasts.
+
+### Detectors
+
+A finding the real reference shows too says nothing about the decoy: it is listed under
+`on_reference` and not counted. A difference from the reference is confirmed by asking the
+reference again before it counts, where that is possible.
+
+| Check | docs/03 §12 item | What is compared |
+|---|---|---|
+| `public-detectors` | public detectors | nuclei's `honeypot` templates and UnaPibaGeek/honeypots-detection (both MIT, pinned in `lab/tools/tools.lock`) |
+| `ports` | no open port the product does not offer | the ports of the bundle's surfaces against the reference's internal ports |
+| `protocols` | no protocol the product does not offer | greetings of other protocols (SSH, SMTP, FTP, Redis, RTSP, the HTTP/2 preface, TLS, RDP, noise, silence) on every port, plain HTTP on the TLS port, and HTTP/2 after ALPN agreed on it |
+| `versions` | versions and dates consistent | `Server` headers and error pages against the bundle's version; `Date`, `Last-Modified`, `ETag`; the certificate's validity and names |
+| `per-install` | values a product generates per install | certificate and serial against the reference's; private keys or the reference's certificate in the bundle's files; cookies that do not change |
+| `shared` | nothing shared between two replicas that must differ | two decoys (the second with the facts of variant B) against two installations of the reference: certificate, statuses, headers, bodies |
+| `authentication` | authentication fails like the product's | 12 wrong HTTP Basic passwords on each `--auth-path`: answers and delays |
+| `limits` | resource limits | long targets and header values, many headers, a huge `Content-Length`, 1100 pipelined requests, 200 idle connections, and (without `--quick`) how long unfinished requests and idle connections are kept |
+
+Three items of §12 are not automated and every report lists them: hosting and reverse DNS, how
+public search engines tag a deployed decoy, and the patch-level item.
+
+`protocols`, `versions`, `per-install`, `shared`, `authentication` and `limits` cover HTTP and
+TLS only. A bundle of another protocol gets `ports` and the public templates; the rest is not
+run, so its record is never a pass.
+
+### Timing
+
+One sample is the time from the end of a request to the first byte of its answer, on a fresh
+connection. In each round the reference, the reference again (the control) and the decoy are
+asked in random order. Both sides are reached over the same number of local hops (a relay of
+this process, the published port, a gateway container), and the replica subtracts the floor of
+its path, measured with calibration answers, from the latency it adds. Routes are grouped by the
+`class:` tag of the probes of the bundle's probe sets (at most 10 classes, single-request probes
+only).
+
+The test per class is the exact two-sample Kolmogorov–Smirnov test with Holm–Bonferroni over the
+classes and the van Elteren omnibus test, at a family-wise level of 5 %. The run is **refused**,
+never passed or failed, when a class has fewer than 20 answered samples in an arm, when
+the control already differs from the reference (the machine is too noisy, or drifting), or when
+the same test would not see a shift of `--shift-us` (1000 µs) added to the control. A pass is
+also refused when the reference's own two medians are more than that shift apart in a class (a
+loaded machine gives several modes, between which a median jumps); a difference found is still a
+failure. A pass therefore means: no difference found by a test that found none between the
+reference and itself, does find a 1 ms shift, on a run where the reference's medians held within
+1 ms. It does not mean the times are equal: a difference in the tail alone can go unseen.
+
+The report also shows, per class, the median of the latency class the bundle pads to
+(`profile's class`). A decoy that is slower than today's reference by about what that median
+exceeds it was compiled from captures taken under slower conditions: capture and build again.
 
 ## TLS behaviour of a server
 
@@ -589,6 +679,27 @@ If it is lost, or the machine is not trusted any more:
   replayed classes on the right side of the midpoint between a 2 ms and a 30 ms answer
   (`answers_given_at_different_speeds_keep_their_latency`). The timing gate's pass on real
   references is verified through the CLI on a quiet host (below), not in `cargo test`.
+- `measure`, verified on 2026-12-23 (Linux x86_64, Docker Engine without Docker Desktop, 4
+  cores shared with other work) on a copy of the `profiles/nginx/1.30.9` bundle against the lab
+  reference, with the TLS persona it was built with. `profiles/` was not changed.
+  - tools: whatweb and nuclei same verdict; nmap different (its `http-robots.txt` script finds
+    the file on the reference and not on the decoy, which answers 404 to `/robots.txt` when
+    `Host` is an address).
+  - detectors: 21 hits, among them HTTP 404 where nginx answers 400 to other protocols, `h2`
+    agreed by ALPN and not spoken, one of 1100 pipelined requests answered, a request body
+    awaited 60 s where nginx gives up after 5 s, surfaces that declare the lab's published
+    ports (18000, 18001), and binary assets that two decoys share. One public template
+    (`dionaea-mongodb-honeypot-detection`) matches the real reference and is not counted.
+  - timing depends on the load of the machine. With a load of about 3 to 6 it failed in all
+    10 classes (reference medians 0.6 to 0.85 ms; decoy 1.1 to 2.2 ms, at the medians of the
+    bundle's latency classes, which were captured under other conditions). With a load of
+    about 10 (reference medians 2.5 to 3.9 ms) it was refused. No passing run is claimed.
+  - `rsh-lab tools` against a loopback target, and `serve-bundle` behind `lab/candidate.sh`,
+    answered through the loopback bridge.
+  - Not run: wpscan (no WordPress bundle measured), `--auth-path` against a real product, a
+    bundle of a protocol other than HTTP.
+  The detector checks are otherwise tested against small fake servers that differ in one way
+  (`tests/detectors.rs`), which are not evidence about any product.
 - Lab references, verified through the CLI (2026-12-22 and 23; variant A, no `--timing`, 2
   replica repetitions; bundles, reports and commands in `profiles/`). nginx 1.30.9 compiles
   strict from `http-core`, `http-class`, `http-forms`, `http-forms-tls`, `http-state`,
@@ -612,6 +723,16 @@ If it is lost, or the machine is not trusted any more:
 
 ## Known gaps
 
+- `build --timing` still compares the replica with captures taken earlier; only `measure`
+  interleaves the two. `build` replaces the whole record of a measurement, so run `measure`
+  after the last `build`.
+- `measure` times single requests on fresh connections over HTTP and TLS: not keep-alive,
+  pipelining, load or long uptime. On a loaded machine it refuses often.
+- The detector checks speak HTTP and TLS. Other protocols get `ports` and the public templates,
+  and an incomplete record. `authentication` tries HTTP Basic only, not login forms. Nothing
+  checks behaviour after long uptime or state shared between sessions of one decoy.
+- `shared` gives the second decoy the facts of variant B; persona facts the two targets do not
+  both declare stay shared, and the check names them.
 - Replays (`import-misses` and `serve`) are `http` and `https` only, one request per connection:
   a request that depended on an earlier one on the same connection or session is replayed
   without it. `import-misses` does not compile anything: its captures go to `analyze` and

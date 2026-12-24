@@ -76,7 +76,7 @@ pub use plan::{
     StateChange, TimingPlan, VulnAnnotation,
 };
 pub use render::StateTtls;
-pub use request::HttpRequestView;
+pub use request::{HttpRequestView, canonical_target, host_name};
 pub use runtime::{
     DecoyConfig, HeadCheck, HeadOutcome, RequestContext, Runtime, RuntimeDeps, SeededFile,
     TextRequest,

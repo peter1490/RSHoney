@@ -388,9 +388,28 @@ pub fn median_u64(v: &[u64]) -> u64 {
     }
 }
 
+/// The `q` quantile (0..=1) of a sample, by nearest rank (0 when empty).
+pub fn quantile_u64(v: &[u64], q: f64) -> u64 {
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    let last = s.len().saturating_sub(1);
+    let at = (q.clamp(0.0, 1.0) * last as f64).round() as usize;
+    s.get(at.min(last)).copied().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantiles_take_the_nearest_rank() {
+        let v = [5, 1, 4, 2, 3];
+        assert_eq!(quantile_u64(&v, 0.0), 1);
+        assert_eq!(quantile_u64(&v, 0.25), 2);
+        assert_eq!(quantile_u64(&v, 0.75), 4);
+        assert_eq!(quantile_u64(&v, 2.0), 5);
+        assert_eq!(quantile_u64(&[], 0.5), 0);
+    }
 
     #[test]
     fn identical_samples_pass() {
