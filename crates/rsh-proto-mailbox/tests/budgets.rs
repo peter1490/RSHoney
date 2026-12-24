@@ -991,3 +991,29 @@ fn a_search_nobody_waits_for_ends() {
     let took = dropped.elapsed();
     assert!(took < Duration::from_secs(20), "it went on for {took:?}");
 }
+
+/// An address field of megabytes is read once for the whole ENVELOPE, away from the other
+/// sessions, on its own and inside the BODYSTRUCTURE of an encapsulated message.
+#[tokio::test]
+async fn envelope_of_a_long_address_field_keeps_no_other_session_waiting() {
+    const LEN: usize = 30 << 20;
+    for (kind, from) in [
+        ("words", "a ".repeat(LEN / 2)),
+        ("word", "a".repeat(LEN)),
+        ("quoted", format!("\"{}\"", " ".repeat(LEN))),
+        ("comment", format!("({}) a@example.test", "a".repeat(LEN))),
+    ] {
+        let message = format!("From: {from}\r\n\r\nbody\r\n");
+        let outer = format!("MIME-Version: 1.0\r\nContent-Type: message/rfc822\r\n\r\n{message}");
+        for (folder, message, item) in [
+            ("Envelope", message, "ENVELOPE"),
+            ("Within", outer, "BODYSTRUCTURE"),
+        ] {
+            println!("{kind} {item}");
+            let server = Server::new();
+            server.folder(folder, message.as_bytes(), &[], 2).await;
+            let line = bounded(&server, folder, &format!("FETCH 1:* ({item})")).await;
+            assert!(line.starts_with("h OK"), "{line}");
+        }
+    }
+}

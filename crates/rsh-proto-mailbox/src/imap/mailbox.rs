@@ -3461,6 +3461,8 @@ impl Session {
         let mut trees: ByOctets<(), Arc<Part>> = ByOctets::new(MESSAGES_REMEMBERED);
         let mut previews: ByOctets<(), Arc<str>> = ByOctets::new(MESSAGES_REMEMBERED);
         let mut sizes: ByOctets<Vec<u32>, Option<usize>> = ByOctets::new(SIZES_REMEMBERED);
+        // ENVELOPE (`None`) and BODY or BODYSTRUCTURE as written for large messages.
+        let mut described: ByOctets<Option<bool>, Bytes> = ByOctets::new(DESCRIPTIONS_REMEMBERED);
         let scan_max = p.limits.preview_scan_bytes_max;
         // The work budget ran out before every message was answered for.
         let mut cut = false;
@@ -3600,9 +3602,16 @@ impl Session {
             for (i, item) in items.iter().enumerate() {
                 // What the item reads is paid for before it is read.
                 let reads = match (item, top.as_deref()) {
-                    (FetchItem::Envelope, Some(t)) => t.header.len() as u64,
+                    (FetchItem::Envelope, Some(t)) => match described.get(&raw, &None) {
+                        Some(_) => 0,
+                        None => fetch::envelope_cost(&raw, t),
+                    },
                     (FetchItem::Body | FetchItem::BodyStructure, Some(t)) => {
-                        fetch::structure_cost(t)
+                        let ext = matches!(item, FetchItem::BodyStructure);
+                        match described.get(&raw, &Some(ext)) {
+                            Some(_) => 0,
+                            None => fetch::structure_cost(&raw, t),
+                        }
                     }
                     (FetchItem::Binary { part, .. }, Some(t)) => match part.is_empty() {
                         // The whole message is gone through.
@@ -3698,14 +3707,31 @@ impl Session {
                     FetchItem::Envelope => {
                         out.extend_from_slice(b"ENVELOPE ");
                         if let Some(t) = &top {
-                            fetch::envelope(&mut out, &raw, t, &style);
+                            if let Some(done) = described.get(&raw, &None) {
+                                out.extend_from_slice(&done);
+                            } else if t.header.len() > PARSE_APART {
+                                let done = describe_apart(&raw, t, None, &style).await;
+                                out.extend_from_slice(&done);
+                                described.put(&raw, None, done);
+                            } else {
+                                fetch::envelope(&mut out, &raw, t, &style);
+                            }
                         }
                     }
                     FetchItem::Body | FetchItem::BodyStructure => {
                         let ext = matches!(item, FetchItem::BodyStructure);
                         out.extend_from_slice(if ext { b"BODYSTRUCTURE " } else { b"BODY " });
                         if let Some(t) = &top {
-                            fetch::body_structure(&mut out, &raw, t, ext, &style);
+                            // `reads` is what writing it reads, as just paid for.
+                            if let Some(done) = described.get(&raw, &Some(ext)) {
+                                out.extend_from_slice(&done);
+                            } else if reads > PARSE_APART as u64 {
+                                let done = describe_apart(&raw, t, Some(ext), &style).await;
+                                out.extend_from_slice(&done);
+                                described.put(&raw, Some(ext), done);
+                            } else {
+                                fetch::body_structure(&mut out, &raw, t, ext, &style);
+                            }
                         }
                     }
                     FetchItem::Rfc822 => {
@@ -5299,12 +5325,15 @@ fn criteria_text(key: &SearchKey) -> String {
     out.0
 }
 
-/// Messages above this size are parsed away from the tasks which serve sessions.
+/// Messages above this size are parsed away from the tasks which serve sessions, and what
+/// reads more than this of one to describe it is written there.
 const PARSE_APART: usize = 256 * 1024;
 /// Messages whose tree and preview one FETCH keeps.
 const MESSAGES_REMEMBERED: usize = 16;
 /// Decoded sizes one FETCH keeps.
 const SIZES_REMEMBERED: usize = 128;
+/// Descriptions of large messages one FETCH keeps.
+const DESCRIPTIONS_REMEMBERED: usize = 2;
 
 async fn parse_apart(raw: &Bytes, limits: MimeLimits) -> Arc<Part> {
     if raw.len() > PARSE_APART {
@@ -5315,6 +5344,27 @@ async fn parse_apart(raw: &Bytes, limits: MimeLimits) -> Arc<Part> {
         }
     }
     Arc::new(mime::parse(raw, limits))
+}
+
+/// ENVELOPE (`structure` is `None`), BODY or BODYSTRUCTURE of a large message, written
+/// away from the tasks which serve sessions.
+async fn describe_apart(
+    raw: &Bytes,
+    top: &Arc<Part>,
+    structure: Option<bool>,
+    style: &FetchStyle,
+) -> Bytes {
+    fn write(raw: &[u8], top: &Part, structure: Option<bool>, style: &FetchStyle) -> Bytes {
+        let mut out = Vec::new();
+        match structure {
+            None => fetch::envelope(&mut out, raw, top, style),
+            Some(ext) => fetch::body_structure(&mut out, raw, top, ext, style),
+        }
+        out.into()
+    }
+    let (owned, tree, st) = (raw.clone(), Arc::clone(top), style.clone());
+    let done = tokio::task::spawn_blocking(move || write(&owned, &tree, structure, &st)).await;
+    done.unwrap_or_else(|_| write(raw, top, structure, style))
 }
 
 fn preview_of(

@@ -268,7 +268,7 @@ The decoy's own limits, not the reference's: what one session or principal may c
 
 | Limit | Default | What it bounds | Beyond it |
 |---|---|---|---|
-| `limits.command_work_max` | 2^30 units (about one octet looked at) | one command: FETCH (messages, items, octets read and sent, flags), SEARCH, SORT and THREAD keys, the octets a SEARCH scans, header octets read again for each copy of a message (names compared, transfer encodings), LIST pattern matching | the command ends `NO` with `errors.server_failure`, what was answered stays, anomaly `WorkBudgetSpent` |
+| `limits.command_work_max` | 2^30 units (about one octet looked at) | one command: FETCH (messages, items, octets read and sent, flags), SEARCH, SORT and THREAD keys, the octets a SEARCH scans, header octets read again for each copy of a message (names compared, transfer encodings), the headers and address fields read for ENVELOPE and BODYSTRUCTURE, LIST pattern matching | the command ends `NO` with `errors.server_failure`, what was answered stays, anomaly `WorkBudgetSpent` |
 | `StoreLimits.overlay_bytes_per_principal` | 32 MiB | what APPEND, COPY, MOVE and STORE make the store hold: 256 a message, 48 and its length a flag, new keywords | `append.over_quota` (`NO [OVERQUOTA]`), APPEND, COPY, MOVE and STORE alike |
 | `limits.search_scan_bytes_max` | persona | octets of messages one SEARCH scans | the rest does not match; the event says it was cut |
 | session keys resolved to ranges | 2^20 ranges | keys such as `OLDER` turned into UID ranges | refused as past `command_work_max` |
@@ -279,13 +279,18 @@ The loops over messages, items, keys, mailboxes and flags yield to the other ses
 [Known gaps](#known-gaps)), whether or not the loop is one the budget can refuse (STORE, COPY, MOVE,
 EXPUNGE, STATUS and the like are bounded by the store's limits and are never refused). Parsing
 a message above 256 KiB, sorting and threading, and the store's own search and copy run on
-tokio's blocking pool. A section of FETCH copies what its partial asks for and no more of the
+tokio's blocking pool, as does writing the ENVELOPE of a header above 256 KiB and a BODY or
+BODYSTRUCTURE which reads more than that; a FETCH keeps the last two so written for the copies
+of a message. An address field is parsed once for From, Sender and Reply-To, and a phrase in it
+is read once (the first word of an address without `<…>`, and a phrase not well formed, may be
+read twice). A section of FETCH copies what its partial asks for and no more of the
 message, a SEARCH string is made ready once however often it is looked for, and a SEARCH whose
 future is dropped ends after the message it is at.
 
 `tests/budgets.rs` holds the list of looping commands, each asked for as much as the persona
 and the store let through: SEARCH (flag, age, set, text and header keys), SORT, THREAD (three
-algorithms), FETCH (metadata, ENVELOPE, header fields, PREVIEW, BODY, BINARY, BODY[], long
+algorithms), FETCH (metadata, ENVELOPE, also with an address field of 30 MiB, alone and inside
+BODYSTRUCTURE, header fields, PREVIEW, BODY, BINARY, BODY[], long
 sets), STATUS, LIST, SELECT with QRESYNC, pipelined NOOP and CHECK, NOTIFY, MULTIAPPEND,
 STORE, COPY, MOVE, EXPUNGE, CLOSE, RENAME and DELETE; also header fields over a 16 MiB line or
 name, non-ASCII SEARCH strings of 60 KB over 1000 fields or parts, a megabyte-long charset name
@@ -420,6 +425,12 @@ What the suites cover:
 - **Cost of one command:** the keys relative to the session (`$`, RECENT, OLD, NEW) are
   charged in one sum and then worked out without a turn, up to 1024 keys times 10000 messages
   (about 0.5 s in an optimised build, about 4 s in a debug build).
+- **Memory of an ENVELOPE:** a long From is given three times (From, Sender, Reply-To) and the
+  line is written whole, so a session holds several times a large message while it answers, the
+  kept copies included. It is bounded by the size of the messages the store holds.
+- **PREVIEW of a long header:** a Content-Transfer-Encoding value of any length is read in one
+  step, once for the copies of a message in a command, and charged as no more than
+  `preview_scan_bytes_max`.
 - **A client that leaves during a command** is noticed when the command has ended; until then
   it runs on, up to `command_work_max`.
 - **User names:** the reference lower-cases them (`LOGIN JSMITH` opens the mailbox of

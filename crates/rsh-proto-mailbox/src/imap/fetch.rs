@@ -89,19 +89,23 @@ fn text(out: &mut Vec<u8>, v: &[u8], st: &FetchStyle) {
     }
 }
 
-fn address_list(out: &mut Vec<u8>, values: &[&[u8]], st: &FetchStyle) {
-    let list: Vec<Address> = values
+/// The addresses of the values of the fields of one name, up to as many as a list shows.
+fn addresses(values: &[&[u8]]) -> Vec<Address> {
+    values
         .iter()
         .flat_map(|v| mime::parse_addresses(v))
         .take(mime::MAX_ADDRESSES)
-        .collect();
+        .collect()
+}
+
+fn address_list(out: &mut Vec<u8>, list: &[Address], st: &FetchStyle) {
     if list.is_empty() {
         out.extend_from_slice(b"NIL");
         return;
     }
     let marks = &st.envelope;
     out.push(b'(');
-    for a in &list {
+    for a in list {
         out.push(b'(');
         match a {
             Address::Mailbox {
@@ -180,25 +184,23 @@ pub(crate) fn envelope(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchSty
         }
         v => wire::nstring(out, v.map(mime::unfold).as_deref(), st.strings),
     }
-    let from = fields("From");
-    let or_from = |name: &str| {
-        let v = fields(name);
-        if v.iter().all(|v| mime::parse_addresses(v).is_empty()) {
-            from.clone()
-        } else {
-            v
-        }
-    };
-    for a in [
-        &from,
-        &or_from("Sender"),
-        &or_from("Reply-To"),
-        &fields("To"),
-        &fields("Cc"),
-        &fields("Bcc"),
-    ] {
+    // From is read once: its list also stands for a Sender or a Reply-To naming nobody.
+    let mut from = Vec::new();
+    address_list(&mut from, &addresses(&fields("From")), st);
+    out.push(b' ');
+    out.extend_from_slice(&from);
+    for name in ["Sender", "Reply-To"] {
         out.push(b' ');
-        address_list(out, a, st);
+        let own = addresses(&fields(name));
+        if own.is_empty() {
+            out.extend_from_slice(&from);
+        } else {
+            address_list(out, &own, st);
+        }
+    }
+    for name in ["To", "Cc", "Bcc"] {
+        out.push(b' ');
+        address_list(out, &addresses(&fields(name)), st);
     }
     out.push(b' ');
     string(out, "In-Reply-To");
@@ -426,18 +428,39 @@ fn resolve<'p>(top: &'p Part, path: &[u32], leaf_one: bool) -> Option<&'p Part> 
     cur
 }
 
-/// What BODY and BODYSTRUCTURE read of a message: every header, and the bodies whose
-/// lines are counted.
-pub(crate) fn structure_cost(p: &Part) -> u64 {
+/// The octets of the address fields of `p`, which are read again as addresses once their
+/// names have been found.
+fn address_octets(raw: &[u8], p: &Part) -> u64 {
+    const NAMES: [&[u8]; 6] = [b"From", b"Sender", b"Reply-To", b"To", b"Cc", b"Bcc"];
+    p.fields
+        .iter()
+        .filter(|f| {
+            raw.get(f.name.clone())
+                .is_some_and(|n| NAMES.iter().any(|a| n.eq_ignore_ascii_case(a)))
+        })
+        .map(|f| f.value.len() as u64)
+        .fold(0, u64::saturating_add)
+}
+
+/// What ENVELOPE reads of a message: its header, and the address fields in it.
+pub(crate) fn envelope_cost(raw: &[u8], p: &Part) -> u64 {
+    (p.header.len() as u64).saturating_add(address_octets(raw, p))
+}
+
+/// What BODY and BODYSTRUCTURE read of a message: every header, the bodies whose lines are
+/// counted and the addresses of the envelopes of encapsulated messages.
+pub(crate) fn structure_cost(raw: &[u8], p: &Part) -> u64 {
     let counted = if p.message.is_some() || p.ctype.mtype.eq_ignore_ascii_case(b"text") {
         p.body.len()
     } else {
         0
     };
     let own = work::ITEM + (p.header.len() + counted) as u64;
-    let inner = p.message.as_deref().map_or(0, structure_cost);
+    let inner = p.message.as_deref().map_or(0, |m| {
+        structure_cost(raw, m).saturating_add(address_octets(raw, m))
+    });
     p.children.iter().fold(own.saturating_add(inner), |n, c| {
-        n.saturating_add(structure_cost(c))
+        n.saturating_add(structure_cost(raw, c))
     })
 }
 
@@ -792,6 +815,26 @@ mod tests {
             structure: StructureStyle::default(),
             header_blanks_kept: false,
         }
+    }
+
+    #[test]
+    fn address_fields_are_counted_as_read_again() {
+        let inner = b"From: aaaa\r\nTo: bb\r\nX: y\r\n\r\nbody\r\n";
+        let m = mime::parse(inner, LIM);
+        let values: usize = [&m.fields[0], &m.fields[1]]
+            .iter()
+            .map(|f| f.value.len())
+            .sum();
+        assert_eq!(envelope_cost(inner, &m), (m.header.len() + values) as u64);
+        let mut outer = b"Content-Type: message/rfc822\r\n\r\n".to_vec();
+        outer.extend_from_slice(inner);
+        let top = mime::parse(&outer, LIM);
+        let nested = top.message.as_deref().expect("a message inside");
+        let without = structure_cost(b"", &top);
+        assert_eq!(
+            structure_cost(&outer, &top) - without,
+            envelope_cost(&outer, nested) - nested.header.len() as u64
+        );
     }
 
     fn bs(raw: &[u8], ext: bool, case: BodyCase) -> String {

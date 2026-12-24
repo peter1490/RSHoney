@@ -919,6 +919,18 @@ struct Mailbox {
 /// `Some(false)` at the end, `None` when it does not fit.
 type Step = Option<bool>;
 
+/// A phrase read where an element of the list begins. A group name, a display name and the
+/// words of an address without `<…>` all start so: the phrase is read once for whichever
+/// of them it turns out to be.
+struct Phrase {
+    step: Step,
+    text: Vec<u8>,
+    /// Where the reading stopped.
+    end: usize,
+    /// Where the second word begins, in the value and in `text`.
+    second: Option<(usize, usize)>,
+}
+
 /// A tolerant reading of an RFC 5322 address list. What cannot be read ends the list, with
 /// whatever was made of it.
 struct Addresses<'a> {
@@ -944,8 +956,9 @@ impl Addresses<'_> {
         });
     }
 
-    /// `word *(word / "." / CFWS)`, the words joined by single spaces.
-    fn phrase(&mut self, out: &mut Vec<u8>) -> Step {
+    /// `word *(word / "." / CFWS)`, the words joined by single spaces. `second` is told
+    /// where the word after the first one begins, in the value and in `out`.
+    fn phrase(&mut self, out: &mut Vec<u8>, second: &mut Option<(usize, usize)>) -> Step {
         match self.c.peek() {
             None => return Some(false),
             Some(b'.') => return None,
@@ -969,6 +982,34 @@ impl Addresses<'_> {
                 return self.c.skip();
             }
             out.push(b' ');
+            second.get_or_insert((self.c.i, out.len()));
+        }
+    }
+
+    fn read_phrase(&mut self) -> Phrase {
+        let mut text = Vec::new();
+        let mut second = None;
+        let step = self.phrase(&mut text, &mut second);
+        Phrase {
+            step,
+            text,
+            end: self.c.i,
+            second,
+        }
+    }
+
+    /// Appends what `phrase` would read from here. Where `head` began its second word
+    /// here, those words are taken from it instead of being read again.
+    fn rest_of_phrase(&mut self, head: &Phrase, out: &mut Vec<u8>) {
+        match head.second {
+            // A phrase does not begin with a dot, though one goes on with it.
+            Some((at, from)) if at == self.c.i && !self.c.at(b'.') => {
+                out.extend_from_slice(head.text.get(from..).unwrap_or(&[]));
+                self.c.i = head.end;
+            }
+            _ => {
+                let _ = self.phrase(out, &mut None);
+            }
         }
     }
 
@@ -1124,21 +1165,8 @@ impl Addresses<'_> {
         self.c.skip()
     }
 
-    /// `[phrase] <…>`; `None` when this is not one.
-    fn name_addr(&mut self, m: &mut Mailbox) -> Step {
-        let mut name = Vec::new();
-        if self.phrase(&mut name) != Some(true) || !self.c.at(b'<') {
-            return None;
-        }
-        m.name = Some(name).filter(|n| !n.is_empty());
-        if self.angle(m).is_none() {
-            m.unreadable = true;
-        }
-        Some(self.c.peek().is_some())
-    }
-
     /// `local@domain`, with the name of an old-style comment.
-    fn addr_spec(&mut self, m: &mut Mailbox) -> Step {
+    fn addr_spec(&mut self, m: &mut Mailbox, head: &Phrase) -> Step {
         self.c.comment.clear();
         let quoted = self.c.at(b'"');
         let mut local = Vec::new();
@@ -1164,7 +1192,7 @@ impl Addresses<'_> {
             // A word alone is a mailbox; followed by anything else it is a name.
             local.push(b' ');
             let before = local.len();
-            let _ = self.phrase(&mut local);
+            self.rest_of_phrase(head, &mut local);
             if local.len() != before {
                 m.local = None;
                 m.name = Some(local);
@@ -1179,26 +1207,31 @@ impl Addresses<'_> {
     }
 
     fn mailbox(&mut self) -> Step {
-        let mut m = Mailbox::default();
         let start = self.c.i;
-        let ret = match self.name_addr(&mut m) {
-            Some(more) => Some(more),
-            None => {
-                self.c.i = start;
-                m = Mailbox::default();
-                self.addr_spec(&mut m)
+        let head = self.read_phrase();
+        self.mailbox_after(start, head)
+    }
+
+    /// The mailbox which begins at `start`, where `head` was read: `[phrase] <…>` or else
+    /// an address on its own.
+    fn mailbox_after(&mut self, start: usize, head: Phrase) -> Step {
+        let mut m = Mailbox::default();
+        let ret = if head.step == Some(true) && self.c.at(b'<') {
+            m.name = Some(head.text).filter(|n| !n.is_empty());
+            if self.angle(&mut m).is_none() {
+                m.unreadable = true;
             }
+            Some(self.c.peek().is_some())
+        } else {
+            self.c.i = start;
+            self.addr_spec(&mut m, &head)
         };
         self.add(m);
         ret
     }
 
-    /// `phrase ":" [mailboxes] ";"`; `Err` when this is not a group.
-    fn group(&mut self) -> Result<Step, ()> {
-        let mut name = Vec::new();
-        if self.phrase(&mut name) != Some(true) || !self.c.at(b':') {
-            return Err(());
-        }
+    /// `phrase ":" [mailboxes] ";"`, the name read and the `:` being here.
+    fn group(&mut self, name: Vec<u8>) -> Step {
         self.c.bump();
         let mut ret = self.c.skip();
         self.push(Address::GroupStart(name));
@@ -1227,18 +1260,17 @@ impl Addresses<'_> {
         if self.out.len() <= MAX_ADDRESSES {
             self.out.push(Address::GroupEnd);
         }
-        Ok(ret)
+        ret
     }
 
     fn list(&mut self) {
         while self.out.len() < MAX_ADDRESSES {
             let start = self.c.i;
-            let ret = match self.group() {
-                Ok(ret) => ret,
-                Err(()) => {
-                    self.c.i = start;
-                    self.mailbox()
-                }
+            let head = self.read_phrase();
+            let ret = if head.step == Some(true) && self.c.at(b':') {
+                self.group(head.text)
+            } else {
+                self.mailbox_after(start, head)
             };
             if ret == Some(false) || !self.c.at(b',') {
                 break;
@@ -1728,6 +1760,29 @@ mod tests {
             Address::GroupStart(b"undisclosed-recipients".to_vec())
         );
         assert_eq!(a[3], Address::GroupEnd);
+    }
+
+    /// The words after the first one are taken from the reading of the whole phrase.
+    #[test]
+    fn a_phrase_read_once_gives_the_words_of_each_production() {
+        let name = |v: &str| match parse_addresses(v.as_bytes()).first() {
+            Some(Address::Mailbox { name, local, .. }) => (name.clone(), local.clone()),
+            Some(Address::GroupStart(n)) => (Some(n.clone()), None),
+            other => panic!("{v}: {other:?}"),
+        };
+        for (value, expected) in [
+            ("a b c", "a b c"),
+            ("a b c <x@example.test>", "a b c"),
+            ("a b c: x@example.test;", "a b c"),
+            ("\"a\" b.c d", "a b.c d"),
+            ("a.b c, d", "a.b c"),
+            // A dot apart from its word is one more word to the phrase read from there.
+            ("a . b", "a.  b"),
+        ] {
+            let (n, local) = name(value);
+            assert_eq!(n.as_deref(), Some(expected.as_bytes()), "{value}");
+            assert!(local.is_none() || value.contains('<'), "{value}");
+        }
     }
 
     /// Values made to be read many times over: each takes one pass.
