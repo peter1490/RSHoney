@@ -9,6 +9,7 @@ use std::time::Duration;
 use common::fixture;
 use proptest::prelude::*;
 use rsh_base::{ConnInfo, TestEnv};
+use rsh_clishell::meter::Exhausted;
 use rsh_clishell::shell::{CompiledShell, FsSpec, MemFs, ShellDialect, ShellPersona};
 use rsh_clishell::{Hooks, Limits, SessionOptions, SessionParams, ShellSession};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -106,12 +107,16 @@ fn limits() -> Limits {
 }
 
 fn session(c: &Captured) -> ShellSession {
+    session_with(c, limits())
+}
+
+fn session_with(c: &Captured, limits: Limits) -> ShellSession {
     let fs = MemFs::from_spec(&c.fs, 64 << 20, 100_000).expect("fs.json");
     let params = SessionParams {
         conn: ConnInfo::for_test(),
         env: Arc::new(TestEnv::new(1_798_000_000, 7)),
         hooks: Hooks::default(),
-        limits: limits(),
+        limits,
     };
     let options = SessionOptions {
         pty: None,
@@ -393,6 +398,61 @@ async fn hostile_operands_stay_bounded() {
             );
         }
     }
+}
+
+/// Factoring a large semiprime costs far more than the few bytes that ask for it, so it is
+/// charged by what it does. The counts are read, not the clock.
+#[tokio::test]
+async fn factoring_is_paid_for_by_the_work_it_causes() {
+    for (dir, shell) in [
+        ("captured-debian-13", "bash"),
+        ("captured-debian-13", "dash"),
+    ] {
+        let c = load(dir, shell);
+        let mut s = session_with(&c, Limits::default());
+
+        // 3_648_605_227 * 4_163_086_133: tens of thousands of rounds of the search.
+        let r = s.exec(b"factor 15189457825315017191").await;
+        assert_eq!(
+            r.stdout, b"15189457825315017191: 3648605227 4163086133\n",
+            "{shell}"
+        );
+        let cost = s.ctx().meter.line_cost();
+        assert!(cost.work > 500_000, "{shell}: {cost:?}");
+
+        let r = s
+            .exec(b"yes 15189457825315017191 | head -n 20000 | factor | wc -l")
+            .await;
+        let cost = s.ctx().meter.line_cost();
+        assert_eq!(cost.exhausted, Some(Exhausted::Work), "{shell}: {cost:?}");
+        assert_ne!(r.exit_status, 0, "{shell}");
+    }
+}
+
+/// `compgen -W` splits a list of the client's on an `IFS` of the client's.
+#[tokio::test]
+async fn completion_is_paid_for_by_the_work_it_causes() {
+    let c = load("captured-debian-13", "bash");
+    let mut s = session_with(&c, Limits::default());
+    s.exec(b"w=$(head -c 200000 /dev/zero | tr '\\0' a)").await;
+    s.exec(b"IFS=$(head -c 200000 /dev/zero | tr '\\0' b)")
+        .await;
+    s.exec(b"compgen -W \"$w\" x").await;
+    let cost = s.ctx().meter.line_cost();
+    assert!(cost.work >= 400_000, "{cost:?}");
+    let r = s
+        .exec(b"for i in 1 2 3 4 5; do while :; do compgen -W \"$w\" x; done; done")
+        .await;
+    let cost = s.ctx().meter.line_cost();
+    assert_eq!(cost.exhausted, Some(Exhausted::Work), "{cost:?}");
+    assert_ne!(r.exit_status, 0);
+
+    // Naming an action again adds nothing, so a line cannot multiply the list.
+    let mut s = session_with(&c, Limits::default());
+    let once = s.exec(b"compgen -b").await.stdout;
+    let often = s.exec(b"compgen -b -b -A builtin -b").await.stdout;
+    assert!(!once.is_empty());
+    assert_eq!(once, often);
 }
 
 /// What is not emulated of a program never passes for a success that said nothing.

@@ -833,8 +833,14 @@ impl ShellEngine {
             if !self.ctx.meter.work(20_000) || o.stdout.len() > self.output_bound() {
                 break;
             }
+            // The search is paid for as it goes: a large semiprime takes far longer than
+            // its few digits suggest.
+            let meter = &self.ctx.meter;
+            let Some(primes) = prime_factors(n, &mut |w| meter.work(w)) else {
+                break;
+            };
             let mut row = format!("{n}:");
-            for p in prime_factors(n) {
+            for p in primes {
                 row.push_str(&format!(" {p}"));
             }
             row.push('\n');
@@ -1150,8 +1156,9 @@ struct Change {
     b: (usize, usize),
 }
 
-/// The prime factors of `n` in ascending order.
-fn prime_factors(mut n: u64) -> Vec<u64> {
+/// The prime factors of `n` in ascending order. `pay` is charged work units for the search
+/// and says whether it may go on; `None` when it may not, or when nothing was found.
+fn prime_factors(mut n: u64, pay: &mut impl FnMut(u64) -> bool) -> Option<Vec<u64>> {
     let mut out = Vec::new();
     for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
         while n > 1 && n.is_multiple_of(p) {
@@ -1168,12 +1175,12 @@ fn prime_factors(mut n: u64) -> Vec<u64> {
             out.push(m);
             continue;
         }
-        let d = divisor(m);
+        let d = divisor(m, pay)?;
         rest.push(d);
         rest.push(m / d);
     }
     out.sort_unstable();
-    out
+    Some(out)
 }
 
 fn times(a: u64, b: u64, n: u64) -> u64 {
@@ -1221,8 +1228,14 @@ fn is_prime(n: u64) -> bool {
         })
 }
 
-/// A divisor of the composite, odd `n` other than 1 and itself (Pollard's rho).
-fn divisor(n: u64) -> u64 {
+/// Rounds of the search for a divisor that are paid for at once, and the work units of one
+/// round (three multiplications modulo `n` and a greatest common divisor).
+const RHO_BATCH: u32 = 128;
+const RHO_ROUND_WORK: u64 = 64;
+
+/// A divisor of the composite, odd `n` other than 1 and itself (Pollard's rho), paid for
+/// batch by batch through `pay`.
+fn divisor(n: u64, pay: &mut impl FnMut(u64) -> bool) -> Option<u64> {
     let gcd = |mut a: u64, mut b: u64| {
         while b != 0 {
             (a, b) = (b, a % b);
@@ -1235,7 +1248,10 @@ fn divisor(n: u64) -> u64 {
             ((u128::from(sq) + u128::from(c)) % u128::from(n.max(1))) as u64
         };
         let (mut x, mut y) = (2u64, 2u64);
-        for _ in 0..200_000u32 {
+        for round in 0..200_000u32 {
+            if round.is_multiple_of(RHO_BATCH) && !pay(u64::from(RHO_BATCH) * RHO_ROUND_WORK) {
+                return None;
+            }
             x = step(x);
             y = step(step(y));
             let d = gcd(x.abs_diff(y), n);
@@ -1243,41 +1259,50 @@ fn divisor(n: u64) -> u64 {
                 break;
             }
             if d > 1 {
-                return d;
+                return Some(d);
             }
         }
     }
-    n
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn factors_of(n: u64) -> Vec<u64> {
+        prime_factors(n, &mut |_| true).expect("the search is unlimited")
+    }
+
     #[test]
     fn factors() {
-        assert_eq!(prime_factors(0), Vec::<u64>::new());
-        assert_eq!(prime_factors(1), Vec::<u64>::new());
-        assert_eq!(prime_factors(12), vec![2, 2, 3]);
+        assert_eq!(factors_of(0), Vec::<u64>::new());
+        assert_eq!(factors_of(1), Vec::<u64>::new());
+        assert_eq!(factors_of(12), vec![2, 2, 3]);
         assert_eq!(
-            prime_factors(u64::MAX),
+            factors_of(u64::MAX),
             vec![3, 5, 17, 257, 641, 65_537, 6_700_417]
         );
         // The square of the largest prime below 2^32, and the largest 64-bit prime.
         assert_eq!(
-            prime_factors(4_294_967_291 * 4_294_967_291),
+            factors_of(4_294_967_291 * 4_294_967_291),
             vec![4_294_967_291; 2]
         );
         assert_eq!(
-            prime_factors(18_446_744_073_709_551_557),
+            factors_of(18_446_744_073_709_551_557),
             vec![18_446_744_073_709_551_557]
+        );
+        // A search that may not be paid for ends, rather than go on.
+        assert_eq!(
+            prime_factors(4_294_967_291 * 4_294_967_279, &mut |_| false),
+            None
         );
     }
 
     proptest::proptest! {
         #[test]
         fn any_number_is_the_product_of_its_prime_factors(n in proptest::prelude::any::<u64>()) {
-            let factors = prime_factors(n);
+            let factors = factors_of(n);
             if n > 1 {
                 proptest::prop_assert_eq!(factors.iter().product::<u64>(), n);
                 proptest::prop_assert!(factors.iter().all(|p| is_prime(*p)));

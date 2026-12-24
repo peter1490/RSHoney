@@ -3,7 +3,7 @@
 //! history expansion of an interactive shell (`!!`, `!42`, `!ls`).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use minijinja::Value;
 
@@ -676,6 +676,13 @@ impl ShellEngine {
                 s => s.clone_into(&mut prefix),
             }
         }
+        // An action named again adds nothing: each is one switch.
+        let mut named = Vec::new();
+        kinds.retain(|k| {
+            let new = !named.contains(k);
+            named.push(*k);
+            new
+        });
         let mut found: Vec<String> = Vec::new();
         for kind in kinds {
             match kind {
@@ -706,10 +713,20 @@ impl ShellEngine {
             }
         }
         if let Some(words) = list {
-            let ifs = self.vars.get("IFS").unwrap_or(" \t\n").to_owned();
+            let ifs = self.vars.get("IFS").unwrap_or(" \t\n");
+            // Both may be as long as any variable: paid for first, and the separators
+            // looked up in a set, not by reading all of them for every character.
+            if !self
+                .ctx
+                .meter
+                .work((words.len() as u64).saturating_add(ifs.len() as u64))
+            {
+                return Outcome::status(1);
+            }
+            let ifs: HashSet<char> = ifs.chars().collect();
             found.extend(
                 words
-                    .split(|c| ifs.contains(c))
+                    .split(|c| ifs.contains(&c))
                     .filter(|w| !w.is_empty())
                     .take(MAX_COMPLETIONS)
                     .map(str::to_owned),
