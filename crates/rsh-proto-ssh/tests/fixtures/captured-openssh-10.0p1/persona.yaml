@@ -112,6 +112,26 @@ auth:
   # 61 and 63 lose their handlers at every request: with no exchange open they end it.
   close_on_stray_messages: [61, 63]
   publickey:
+    # `sshd -T`: pubkeyacceptedalgorithms (no `ssh-rsa`, which signs with SHA-1) and
+    # requiredrsasize.
+    accepted_algorithms:
+      - ssh-ed25519-cert-v01@openssh.com
+      - ecdsa-sha2-nistp256-cert-v01@openssh.com
+      - ecdsa-sha2-nistp384-cert-v01@openssh.com
+      - ecdsa-sha2-nistp521-cert-v01@openssh.com
+      - sk-ssh-ed25519-cert-v01@openssh.com
+      - sk-ecdsa-sha2-nistp256-cert-v01@openssh.com
+      - rsa-sha2-512-cert-v01@openssh.com
+      - rsa-sha2-256-cert-v01@openssh.com
+      - ssh-ed25519
+      - ecdsa-sha2-nistp256
+      - ecdsa-sha2-nistp384
+      - ecdsa-sha2-nistp521
+      - sk-ssh-ed25519@openssh.com
+      - sk-ecdsa-sha2-nistp256@openssh.com
+      - rsa-sha2-512
+      - rsa-sha2-256
+    minimum_rsa_bits: 1024
     accepted_key_debug: "/home/{user}/.ssh/authorized_keys:1: key options: agent-forwarding port-forwarding pty user-rc x11-forwarding"
     certificates:
       ca_signature_algorithms:
@@ -140,6 +160,7 @@ connection:
   window_overrun: { grace_percent: 10, buffer_bytes: 134217728 }
   direct_streamlocal: { code: 2, description: "open failed" }
   relay_close_waits_for_client: true
+  ignore_client_extended_data: true
   max_channels: 10
   # The limit is on sessions: a forward is neither counted nor refused for them.
   max_channels_scope: sessions
@@ -163,32 +184,26 @@ connection:
     close_orders:
       # A subsystem ended by its client's EOF: EOF first, 40 of 40.
       - { pty: false, subsystem: true, sequence: [eof, exit_status, eow, close] }
+      # The orders of a program whose output was still on its way when it exited (`echo x`)
+      # and of one that had written nothing by then, or all of it earlier (`exit 3`).
       # A client EOF sent with the request (stdin /dev/null).
-      - pty: false
-        subsystem: false
-        client_eof_within_ms: 100
-        weight: 15
-        sequence: [eof, exit_status, eow, close]
-      - pty: false
-        subsystem: false
-        client_eof_within_ms: 100
-        weight: 15
-        sequence: [exit_status, eow, eof, close]
+      - { pty: false, subsystem: false, output_at_end: true, client_eof_within_ms: 100, weight: 15, sequence: [eof, exit_status, eow, close] }
+      - { pty: false, subsystem: false, output_at_end: true, client_eof_within_ms: 100, weight: 15, sequence: [exit_status, eow, eof, close] }
+      - { pty: false, subsystem: false, output_at_end: false, client_eof_within_ms: 100, weight: 23, sequence: [eof, exit_status, eow, close] }
+      - { pty: false, subsystem: false, output_at_end: false, client_eof_within_ms: 100, weight: 7, sequence: [exit_status, eow, eof, close] }
       # The program ended before any client EOF.
-      - pty: false
-        subsystem: false
-        client_eof: false
-        weight: 18
-        sequence: [eof, exit_status, eow, close]
-      - pty: false
-        subsystem: false
-        client_eof: false
-        weight: 27
-        sequence: [exit_status, eow, eof, close]
-      - { pty: true, weight: 15, sequence: [eof, exit_status, eow, close] }
-      - { pty: true, weight: 60, sequence: [exit_status, eow, eof, close] }
+      - { pty: false, subsystem: false, output_at_end: true, client_eof: false, weight: 18, sequence: [eof, exit_status, eow, close] }
+      - { pty: false, subsystem: false, output_at_end: true, client_eof: false, weight: 27, sequence: [exit_status, eow, eof, close] }
+      - { pty: false, subsystem: false, output_at_end: false, client_eof: false, weight: 29, sequence: [eof, exit_status, eow, close] }
+      - { pty: false, subsystem: false, output_at_end: false, client_eof: false, weight: 1, sequence: [exit_status, eow, eof, close] }
+      - { pty: true, output_at_end: true, weight: 15, sequence: [eof, exit_status, eow, close] }
+      - { pty: true, output_at_end: true, weight: 60, sequence: [exit_status, eow, eof, close] }
+      - { pty: true, output_at_end: false, weight: 55, sequence: [eof, exit_status, eow, close] }
+      - { pty: true, output_at_end: false, weight: 5, sequence: [exit_status, eow, eof, close] }
     eow_client_software: ["OpenSSH*"]
-    refuse_after_start: [pty-req, env, x11-req, "auth-agent-req@openssh.com"]
+    refuse_after_start: [pty-req, env, x11-req, "auth-agent-req@openssh.com", shell, exec, subsystem]
+    read_and_refused: ["eow@openssh.com"]
+    eow_stops_output: true
     second_pty: { action: disconnect, code: 2, description: "Protocol error: you already have a pty." }
     agent_once: true
     signal_names: [HUP, INT, KILL, QUIT, TERM, USR1, USR2]
@@ -317,6 +332,13 @@ violations:
     action: disconnect
     code: 2
     description: "channel {channel_id}: peer ignored channel window"
+  malformed_by_message:
+    93: { action: disconnect, code: 2, description: "Invalid window adjust message" }
+    95: { action: disconnect, code: 2, description: "Invalid extended_data message" }
+  unexpected_by_message:
+    91: { action: disconnect, code: 2, description: "Received open confirmation for non-opening channel {channel_id}." }
+    92: { action: disconnect, code: 2, description: "Received open failure for non-opening channel {channel_id}." }
+  extended_data_after_eof: { action: disconnect, code: 2, description: "Received extended_data after EOF on channel {channel_id}." }
   unknown_channel: { action: ignore }
   unknown_channel_by_message:
     91: { action: disconnect, code: 2, description: "open confirmation packet referred to nonexistent channel {channel_id}" }

@@ -17,8 +17,8 @@ use tokio::time::Duration;
 
 use super::{Flow, Session, msg, pause};
 use crate::backend::{
-    ChannelReader, ChannelTag, ChannelWriter, Closing, Consumed, ExitStatus, Output, PtyRequest,
-    SessionIo, SessionKind, SessionRequest, SessionSignal,
+    ChannelReader, ChannelTag, ChannelWriter, Closing, Consumed, ExitStatus, FarEnd, Output,
+    PtyRequest, SessionIo, SessionKind, SessionRequest, SessionSignal,
 };
 use crate::events::{AnomalyKind, DataStream, SshEvent};
 use crate::files::{FileProtocol, FsError, SshFileSystem};
@@ -250,30 +250,40 @@ enum Internal {
     ),
 }
 
-/// Relays a channel to a caller-supplied stream until the stream ends.
-async fn relay(stream: BoxedIo, mut from_client: ChannelReader, mut to_client: ChannelWriter) {
+/// Relays a channel to a caller-supplied stream until both directions have ended: as with
+/// any stream, one may be closed and the other go on for as long as it likes. `refused`
+/// is another writer of the same channel, for the direction towards the stream.
+async fn relay(
+    stream: BoxedIo,
+    mut from_client: ChannelReader,
+    mut to_client: ChannelWriter,
+    mut refused: ChannelWriter,
+) {
     let closing = to_client.closing();
     let (mut rd, mut wr) = tokio::io::split(stream);
     let upstream = async move {
-        let _ = tokio::io::copy(&mut from_client, &mut wr).await;
+        if tokio::io::copy(&mut from_client, &mut wr).await.is_err() {
+            refused.mark(FarEnd::Refuses).await;
+        }
         let _ = wr.shutdown().await;
     };
     let downstream = async move {
         let _ = tokio::io::copy(&mut rd, &mut to_client).await;
+        to_client.mark(FarEnd::Ended).await;
         let _ = to_client.shutdown().await;
     };
     tokio::pin!(upstream);
     tokio::pin!(downstream);
-    let mut up_done = false;
+    let (mut up_done, mut down_done) = (false, false);
     std::future::poll_fn(|cx| {
         if !up_done && upstream.as_mut().poll(cx).is_ready() {
             up_done = true;
         }
-        if downstream.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(());
+        if !down_done && downstream.as_mut().poll(cx).is_ready() {
+            down_done = true;
         }
         // Once the client is gone, the far end gets what it sent and is not waited for.
-        if up_done && closing.is_set() {
+        if up_done && (down_done || closing.is_set()) {
             return Poll::Ready(());
         }
         Poll::Pending
@@ -356,6 +366,8 @@ pub(crate) struct Channel {
     pub delivered: u64,
     /// The client sent data on a relay whose far end was gone.
     pub unwanted: bool,
+    /// The far end of a relay has nothing more to send.
+    pub far_ended: bool,
     /// Bytes of input not kept because more waited, unread, than the channel may hold.
     /// Once there are any, nothing more is kept: what is read is a prefix of what was sent.
     pub dropped: u64,
@@ -367,6 +379,13 @@ pub(crate) struct Channel {
     /// Whether `subsystem` started it.
     pub subsystem: bool,
     pub program: Option<Program>,
+    /// The client sent `eow@openssh.com` (`session.eow_stops_output`): standard output goes
+    /// nowhere and no EOF follows.
+    pub stdout_refused: bool,
+    /// Whether the next write to it ends the program: a pipe, not a terminal.
+    pub stdout_breaks: bool,
+    /// Such a write has happened.
+    pub stdout_broken: bool,
     /// Output waiting for the client's window: `(standard error, bytes)`, small writes
     /// joined (see [`append_pending`]).
     pub pending: VecDeque<(bool, BytesMut)>,
@@ -387,6 +406,10 @@ pub(crate) struct Channel {
     pub client_eof_after: Option<Duration>,
     /// When the backend (or the engine's own service) was started.
     pub started_at: Option<tokio::time::Instant>,
+    /// When output was last taken from the program, and whether that was so shortly before
+    /// its end that the two raced (`CloseOrder::output_at_end`).
+    pub last_output: Option<tokio::time::Instant>,
+    pub output_at_end: bool,
     /// A `forwarded-tcpip` channel we opened, waiting for the client's confirmation.
     pub awaiting_confirmation: Option<PendingOpen>,
 }
@@ -449,6 +472,7 @@ impl Channel {
             delivered: 0,
             dropped: 0,
             unwanted: false,
+            far_ended: false,
             stdin: None,
             signals: None,
             pty: None,
@@ -468,6 +492,11 @@ impl Channel {
             client_eof: false,
             client_eof_after: None,
             started_at: None,
+            last_output: None,
+            output_at_end: false,
+            stdout_refused: false,
+            stdout_breaks: false,
+            stdout_broken: false,
             awaiting_confirmation: Some(pending),
         }
     }
@@ -556,10 +585,17 @@ impl Session {
                         self.unknown_channel(id, m).await
                     }
                     _ => {
-                        self.violation(
+                        let v = &self.persona.violations;
+                        let reaction = v
+                            .unexpected_by_message
+                            .get(&m)
+                            .unwrap_or(&v.unexpected_message)
+                            .clone();
+                        self.current_channel = id;
+                        self.react(
                             AnomalyKind::UnexpectedMessage,
-                            |v| &v.unexpected_message,
-                            "open confirmation for a channel we never opened",
+                            reaction,
+                            "open confirmation for a channel we never opened".into(),
                         )
                         .await
                     }
@@ -575,13 +611,14 @@ impl Session {
                     }
                     return self.unknown_channel(id, m).await;
                 }
-                // After its CLOSE the client has nothing more to send on a channel the
-                // server still holds for its program; its requests are answered all the
-                // same.
+                // With both CLOSEs gone by nothing more is read on a channel. After the
+                // client's alone, what it sends is read as ever while the server holds
+                // the channel for its program (data goes nowhere).
                 if m != msg::CHANNEL_CLOSE
-                    && self.channels.get(&id).is_some_and(|c| {
-                        c.close_received && (c.close_sent || m != msg::CHANNEL_REQUEST)
-                    })
+                    && self
+                        .channels
+                        .get(&id)
+                        .is_some_and(|c| c.close_received && c.close_sent)
                 {
                     if matches!(m, msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA) {
                         self.record_stray_data(id, m, r);
@@ -631,6 +668,18 @@ impl Session {
         }
         self.recorded_sockets = self.recorded_sockets.saturating_add(1);
         Some(recorded(path, self.persona.limits.max_recorded_name))
+    }
+
+    /// A message of this number that cannot be read.
+    async fn malformed_of(&mut self, m: u8, what: &str) -> Flow {
+        let v = &self.persona.violations;
+        let reaction = v
+            .malformed_by_message
+            .get(&m)
+            .unwrap_or(&v.malformed_message)
+            .clone();
+        self.react(AnomalyKind::MalformedMessage, reaction, what.to_owned())
+            .await
     }
 
     /// A message about a channel that does not exist.
@@ -1262,6 +1311,7 @@ impl Session {
                 delivered: 0,
                 dropped: 0,
                 unwanted: false,
+                far_ended: false,
                 stdin: None,
                 signals: None,
                 pty: None,
@@ -1281,6 +1331,11 @@ impl Session {
                 client_eof: false,
                 client_eof_after: None,
                 started_at: None,
+                last_output: None,
+                output_at_end: false,
+                stdout_refused: false,
+                stdout_breaks: false,
+                stdout_broken: false,
                 awaiting_confirmation: None,
             },
         );
@@ -1312,7 +1367,9 @@ impl Session {
 
     async fn on_window_adjust(&mut self, id: u32, mut r: Reader<'_>) -> Flow {
         let Ok(n) = r.u32() else {
-            return self.malformed("WINDOW_ADJUST").await;
+            return self
+                .malformed_of(msg::CHANNEL_WINDOW_ADJUST, "WINDOW_ADJUST")
+                .await;
         };
         self.no_trailing_bytes_after(msg::CHANNEL_WINDOW_ADJUST, r.remaining())
             .await?;
@@ -1334,17 +1391,55 @@ impl Session {
         self.try_finish(id)
     }
 
+    /// Whether a server with a grace takes this channel's data without reading it: a
+    /// session that has not started its program has nowhere to put it.
+    fn data_goes_unread(&self, id: u32) -> bool {
+        self.persona.connection.window_overrun.is_some()
+            && self
+                .channels
+                .get(&id)
+                .is_some_and(|c| c.kind == ChannelKind::Session && !c.started)
+    }
+
     async fn on_data(&mut self, id: u32, mut r: Reader<'_>, extended: bool) -> Flow {
-        if extended && r.u32().is_err() {
-            return self.malformed("EXTENDED_DATA").await;
-        }
-        let Ok(data) = r.string() else {
-            return self.malformed("CHANNEL_DATA").await;
-        };
         let message = if extended {
             msg::CHANNEL_EXTENDED_DATA
         } else {
             msg::CHANNEL_DATA
+        };
+        if self.data_goes_unread(id) {
+            self.record_stray_data(id, message, r);
+            return Ok(());
+        }
+        if extended
+            && self.channels.get(&id).is_some_and(|c| c.client_eof)
+            && let Some(reaction) = self.persona.violations.extended_data_after_eof.clone()
+        {
+            self.record_stray_data(id, message, r);
+            self.current_channel = Some(id);
+            return self
+                .react(
+                    AnomalyKind::UnexpectedMessage,
+                    reaction,
+                    format!("extended data after EOF on channel {id}"),
+                )
+                .await;
+        }
+        if extended && r.u32().is_err() {
+            return self.malformed_of(message, "EXTENDED_DATA").await;
+        }
+        if extended && self.persona.connection.ignore_client_extended_data {
+            // Read no further than the type: nothing takes it, and it costs no window.
+            if let Ok(data) = r.string() {
+                let kept = self.refused_data(data);
+                if let Some(event) = self.data_event(id, kept, true) {
+                    self.emit(event);
+                }
+            }
+            return Ok(());
+        }
+        let Ok(data) = r.string() else {
+            return self.malformed_of(message, "CHANNEL_DATA").await;
         };
         let left = r.remaining();
         // What was typed is recorded before bytes after it end the connection.
@@ -1363,13 +1458,10 @@ impl Session {
         let max_packet =
             usize::try_from(self.persona.connection.max_packet_size).unwrap_or(usize::MAX);
         let overrun = self.persona.connection.window_overrun;
-        // With a grace the server drops what it cannot take without a word.
-        let dropped = overrun.is_some()
-            && (len > max_packet
-                || self
-                    .channels
-                    .get(&id)
-                    .is_some_and(|c| c.kind == ChannelKind::Session && !c.started));
+        // With a grace the server drops what it cannot take without a word. After the
+        // client's own CLOSE there is nobody to give it to.
+        let dropped = (overrun.is_some() && len > max_packet)
+            || self.channels.get(&id).is_some_and(|c| c.close_received);
         if dropped {
             let kept = self.refused_data(data);
             if let Some(event) = self.data_event(id, kept, true) {
@@ -1622,6 +1714,31 @@ impl Session {
         for id in broken {
             self.hang_up(id, signal.clone()).await?;
         }
+        // Programs that wrote what the client no longer takes (`eow@openssh.com`).
+        let refused: Vec<u32> = self
+            .channels
+            .iter()
+            .filter(|(_, c)| {
+                c.stdout_broken && !c.close_received && c.exit.is_none() && c.program.is_some()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in refused {
+            let Some(ch) = self.channels.get_mut(&id) else {
+                continue;
+            };
+            let program = ch.end_input();
+            ch.exit = Some(ExitStatus::Signal {
+                name: signal.clone(),
+                core_dumped: false,
+                message: String::new(),
+            });
+            self.try_finish(id)?;
+            if let Some(program) = program {
+                self.flush().await?;
+                program.wind_down(self.close_grace()).await;
+            }
+        }
         Ok(())
     }
 
@@ -1728,7 +1845,11 @@ impl Session {
             w.u32(ch.peer).u32(extra);
             self.send(w.into_vec())?;
         }
-        if want_reply && let Some(ch) = self.channels.get(&id) {
+        // Nothing follows the server's own CLOSE, not even the answer to a request.
+        if want_reply
+            && let Some(ch) = self.channels.get(&id)
+            && !ch.close_sent
+        {
             let mut w = Writer::message(if success {
                 msg::CHANNEL_SUCCESS
             } else {
@@ -1737,7 +1858,28 @@ impl Session {
             w.u32(ch.peer);
             self.send(w.into_vec())?;
         }
+        // What `eow@openssh.com` leaves to be said comes after the answer to it.
+        if request == "eow@openssh.com" {
+            self.try_finish(id)?;
+        }
         Ok(())
+    }
+
+    /// The client takes no more standard output (`session.eow_stops_output`).
+    fn refuse_stdout(&mut self, id: u32) {
+        let Some(ch) = self.channels.get_mut(&id) else {
+            return;
+        };
+        if ch.stdout_refused {
+            return;
+        }
+        ch.stdout_refused = true;
+        ch.stdout_breaks = ch.program.is_some() && ch.exit.is_none() && ch.pty.is_none();
+        ch.pending.retain(|(stderr, _)| *stderr);
+        ch.pending_bytes = ch
+            .pending
+            .iter()
+            .fold(0, |n, (_, data)| n.saturating_add(data.len()));
     }
 
     /// Does what a channel request asks: whether it succeeded, or `None` for a message
@@ -1755,6 +1897,8 @@ impl Session {
         let is_session = channel.is_some_and(|c| c.kind == ChannelKind::Session);
         let running = channel.is_some_and(|c| c.started);
         let has_pty = channel.is_some_and(|c| c.pty.is_some());
+        // The program has ended, though its channel may still hold output for the client.
+        let ended = channel.is_some_and(|c| c.exit.is_some());
         // A request that only a channel without its program takes.
         let late = running
             && session_policy
@@ -1763,6 +1907,10 @@ impl Session {
                 .any(|r| r == request);
         let success = match request {
             _ if !is_session => false,
+            _ if late => {
+                self.report_unread_request(id, request, r);
+                false
+            }
             "pty-req" => {
                 let (Ok(term), Ok(cols), Ok(rows), Ok(wpx), Ok(hpx), Ok(modes)) =
                     (r.string(), r.u32(), r.u32(), r.u32(), r.u32(), r.string())
@@ -1795,10 +1943,7 @@ impl Session {
                     self.malformed("pty-req modes").await?;
                     return Ok(None);
                 }
-                if has_pty
-                    && !late
-                    && let Some(reaction) = session_policy.second_pty.clone()
-                {
+                if has_pty && let Some(reaction) = session_policy.second_pty.clone() {
                     self.react(
                         AnomalyKind::UnexpectedMessage,
                         reaction,
@@ -1806,8 +1951,7 @@ impl Session {
                     )
                     .await?;
                 }
-                let ok = !late
-                    && session_policy.pty_req == RequestReply::Success
+                let ok = session_policy.pty_req == RequestReply::Success
                     && self.auth.permits.is_none_or(|p| p.pty);
                 if ok && let Some(ch) = self.channels.get_mut(&id) {
                     ch.pty = Some(pty);
@@ -1830,8 +1974,7 @@ impl Session {
                     let held = c.env.iter().map(|(n, v)| n.len().saturating_add(v.len()));
                     c.env.len() < limit && held.fold(size, usize::saturating_add) <= budget
                 });
-                let accepted = !late
-                    && room
+                let accepted = room
                     && session_policy
                         .env_accept
                         .iter()
@@ -1861,12 +2004,7 @@ impl Session {
                 };
                 let command = self.c_string("the command", command, &mut bad_nul);
                 let text = String::from_utf8_lossy(command).into_owned();
-                let held = self.summary.commands.iter().map(String::len);
-                if self.summary.commands.len() < MAX_SUMMARY_COMMANDS
-                    && held.sum::<usize>() < MAX_SUMMARY_BYTES
-                {
-                    self.summary.commands.push(text.clone());
-                }
+                self.record_command(command);
                 self.emit(SshEvent::Exec {
                     channel: id,
                     command: command.to_vec(),
@@ -1930,16 +2068,20 @@ impl Session {
                 self.no_embedded_nul(bad_nul, "signal").await?;
                 let whole = self.request_end(request, r.remaining()).await?;
                 let names = &session_policy.signal_names;
-                let taken = whole && (names.is_empty() || (running && names.contains(&name)));
+                let taken =
+                    whole && !ended && (names.is_empty() || (running && names.contains(&name)));
                 if taken {
                     self.signal(id, SessionSignal::Signal { name });
                 }
-                taken && !late
+                taken
             }
             "break" => {
-                let millis = r.u32().unwrap_or(0);
+                let Ok(millis) = r.u32() else {
+                    self.malformed("break").await?;
+                    return Ok(None);
+                };
                 self.request_end(request, r.remaining()).await?;
-                let taken = !late && (!session_policy.break_needs_pty || (running && has_pty));
+                let taken = !ended && (!session_policy.break_needs_pty || (running && has_pty));
                 taken && self.signal(id, SessionSignal::Break { millis })
             }
             "x11-req" => {
@@ -1951,17 +2093,14 @@ impl Session {
                 };
                 self.request_end(request, r.remaining()).await?;
                 let permitted = self.auth.permits.is_none_or(|p| p.x11_forwarding);
-                let ok = !late && permitted && session_policy.x11_req == RequestReply::Success;
+                let ok = permitted && session_policy.x11_req == RequestReply::Success;
                 let policy = &self.persona.auth.publickey.certificates.permissions;
                 let text = if permitted {
                     session_policy.x11_refusal_debug.as_ref()
                 } else {
                     policy.as_ref().and_then(|p| p.x11_refusal_debug.as_ref())
                 };
-                if !ok
-                    && !late
-                    && let Some(text) = text
-                {
+                if !ok && let Some(text) = text {
                     let mut w = Writer::message(msg::DEBUG);
                     w.bool(false).str(text).str("");
                     self.send(w.into_vec())?;
@@ -1970,8 +2109,7 @@ impl Session {
             }
             "auth-agent-req@openssh.com" => {
                 self.request_end(request, r.remaining()).await?;
-                let ok = !late
-                    && !(session_policy.agent_once && self.auth.agent_granted)
+                let ok = !(session_policy.agent_once && self.auth.agent_granted)
                     && session_policy.agent_req == RequestReply::Success
                     && self.auth.permits.is_none_or(|p| p.agent_forwarding);
                 if ok && !self.auth.agent_granted {
@@ -1981,9 +2119,92 @@ impl Session {
                 self.auth.agent_granted |= ok;
                 ok
             }
+            "eow@openssh.com" if session_policy.eow_stops_output => {
+                if self.request_end(request, r.remaining()).await? {
+                    self.refuse_stdout(id);
+                }
+                false
+            }
+            _ if session_policy.read_and_refused.iter().any(|r| r == request) => {
+                self.request_end(request, r.remaining()).await?;
+                false
+            }
             _ => false,
         };
         Ok(Some(success))
+    }
+
+    /// Reports what can be read of a request the server does not look at: nothing in it can
+    /// end the connection.
+    fn report_unread_request(&mut self, id: u32, request: &str, mut r: Reader<'_>) {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        match request {
+            "pty-req" => {
+                if let (Ok(term), Ok(cols), Ok(rows), Ok(wpx), Ok(hpx), Ok(modes)) =
+                    (r.string(), r.u32(), r.u32(), r.u32(), r.u32(), r.string())
+                {
+                    self.emit(SshEvent::PtyRequest {
+                        channel: id,
+                        term: text(term),
+                        cols,
+                        rows,
+                        width_px: wpx,
+                        height_px: hpx,
+                        modes: modes.to_vec(),
+                    });
+                }
+            }
+            "env" => {
+                if let (Ok(name), Ok(value)) = (r.string(), r.string()) {
+                    self.emit(SshEvent::Env {
+                        channel: id,
+                        name: text(name),
+                        value: text(value),
+                        accepted: false,
+                    });
+                }
+            }
+            "shell" => self.emit(SshEvent::Shell { channel: id }),
+            "exec" => {
+                if let Ok(command) = r.string() {
+                    self.record_command(command);
+                    self.emit(SshEvent::Exec {
+                        channel: id,
+                        command: command.to_vec(),
+                        text: text(command),
+                    });
+                }
+            }
+            "subsystem" => {
+                if let Ok(name) = r.string() {
+                    self.emit(SshEvent::Subsystem {
+                        channel: id,
+                        name: text(name),
+                    });
+                }
+            }
+            "signal" => {
+                if let Ok(name) = r.string() {
+                    self.emit(SshEvent::Signal {
+                        channel: id,
+                        name: text(name),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keeps a command for the summary, within its limits.
+    fn record_command(&mut self, command: &[u8]) {
+        let held = self.summary.commands.iter().map(String::len);
+        if self.summary.commands.len() < MAX_SUMMARY_COMMANDS
+            && held.sum::<usize>() < MAX_SUMMARY_BYTES
+        {
+            self.summary
+                .commands
+                .push(String::from_utf8_lossy(command).into_owned());
+        }
     }
 
     /// Forwards a signal to the backend; whether it was delivered.
@@ -2158,8 +2379,9 @@ impl Session {
         };
         let closing = Closing::default();
         let to_client = ChannelWriter::new(self.out_tx.clone(), tag, false, closing.clone());
+        let refused = ChannelWriter::new(self.out_tx.clone(), tag, false, closing.clone());
         let relayed = Box::pin(async move {
-            relay(stream, from_client, to_client).await;
+            relay(stream, from_client, to_client, refused).await;
             ExitStatus::None
         });
         let (program, running) = Program::new(relayed, closing, false);
@@ -2260,9 +2482,26 @@ impl Session {
         let Some(ch) = self.channel_of(o.channel) else {
             return Ok(());
         };
+        if let Some(far_end) = o.far_end {
+            match far_end {
+                FarEnd::Ended => ch.far_ended = true,
+                // What the client still sends has nobody to take it.
+                FarEnd::Refuses => ch.unwanted = true,
+            }
+            return self.try_finish(id);
+        }
+        if ch.stdout_refused && !o.stderr {
+            if ch.stdout_breaks && !o.data.is_empty() && !ch.stdout_broken {
+                ch.stdout_broken = true;
+                // Ended in `end_broken_programs`.
+                self.notify.notify_one();
+            }
+            return Ok(());
+        }
         if ch.eof_sent || ch.close_sent || ch.close_received || o.data.is_empty() {
             return Ok(());
         }
+        ch.last_output = Some(tokio::time::Instant::now());
         ch.pending_bytes = ch.pending_bytes.saturating_add(o.data.len());
         append_pending(&mut ch.pending, o.stderr, &o.data);
         self.emit(SshEvent::ChannelData {
@@ -2421,24 +2660,39 @@ impl Session {
 
     /// A backend future resolved (or was aborted).
     pub(crate) fn backend_finished(&mut self, tag: ChannelTag, status: Option<ExitStatus>) -> Flow {
+        let raced = Duration::from_millis(self.persona.connection.session.output_at_end_ms);
         // Output written just before returning may still be queued.
         while let Ok(o) = self.out_rx_try_recv() {
             self.queue_output(o)?;
         }
-        let waits = self.persona.connection.session.close_while_running.clone();
+        let broken_pipe = self
+            .persona
+            .connection
+            .session
+            .close_while_running
+            .as_ref()
+            .and_then(|w| w.broken_pipe_signal.clone());
         let Some(ch) = self.channel_of(tag) else {
             return Ok(());
         };
         let mut status = status.unwrap_or(ExitStatus::None);
+        let broke = |name| ExitStatus::Signal {
+            name,
+            core_dumped: false,
+            message: String::new(),
+        };
+        if ch.stdout_broken
+            && !ch.close_received
+            && let Some(name) = broken_pipe.clone()
+        {
+            // It wrote what nobody takes before it returned.
+            status = broke(name);
+        }
         if ch.close_received && !ch.close_sent {
             // The client closed while the program ran.
             let broken = ch.program.as_ref().is_some_and(Program::broken);
-            if broken && let Some(name) = waits.and_then(|w| w.broken_pipe_signal) {
-                status = ExitStatus::Signal {
-                    name,
-                    core_dumped: false,
-                    message: String::new(),
-                };
+            if broken && let Some(name) = broken_pipe {
+                status = broke(name);
             }
             ch.close_sent = true;
             let peer = ch.peer;
@@ -2450,6 +2704,7 @@ impl Session {
             });
             return Ok(());
         }
+        ch.output_at_end = ch.last_output.is_some_and(|t| t.elapsed() <= raced);
         ch.exit = Some(status);
         self.try_finish(tag.number)
     }
@@ -2462,6 +2717,7 @@ impl Session {
         subsystem: bool,
         client_eof: bool,
         eof_after: Option<Duration>,
+        output_at_end: bool,
     ) -> Vec<CloseStep> {
         let s = &self.persona.connection.session;
         let candidates: Vec<&crate::persona::CloseOrder> = s
@@ -2472,6 +2728,7 @@ impl Session {
                     && o.pty.is_none_or(|p| p == pty)
                     && o.subsystem.is_none_or(|s| s == subsystem)
                     && o.client_eof.is_none_or(|e| e == client_eof)
+                    && o.output_at_end.is_none_or(|e| e == output_at_end)
                     && o.client_eof_within_ms.is_none_or(|ms| {
                         client_eof && eof_after.is_none_or(|d| d <= Duration::from_millis(ms))
                     })
@@ -2510,9 +2767,10 @@ impl Session {
         let client_eof = self.channels.get(&id).is_some_and(|c| c.client_eof);
         let subsystem = self.channels.get(&id).is_some_and(|c| c.subsystem);
         let eof_after = self.channels.get(&id).and_then(|c| c.client_eof_after);
+        let output_at_end = self.channels.get(&id).is_some_and(|c| c.output_at_end);
         let ahead = session.exit_status_before_held_output && !is_relay;
         // A window used up to the last byte holds EOF and CLOSE back as output does.
-        let closed_window = session.eof_waits_for_window && !is_relay;
+        let closed_window = session.eof_waits_for_window;
         // A relay is closed once the client has nothing more to say to it either.
         let half_closed = is_relay
             && self.persona.connection.relay_close_waits_for_client
@@ -2525,9 +2783,12 @@ impl Session {
         let ready = self
             .channels
             .get(&id)
-            .filter(|c| !c.finished && c.exit.is_some())
+            // A relay's far end says when it has nothing more to send; the relay itself
+            // returns once the client's direction has ended too.
+            .filter(|c| !c.finished && (c.exit.is_some() || (is_relay && c.far_ended)))
             .map(|c| {
-                let held = !c.pending.is_empty() || (closed_window && c.remote_window == 0);
+                let held = !c.pending.is_empty()
+                    || (closed_window && c.remote_window == 0 && !c.stdout_refused);
                 (held, c.reported, c.sequence.clone())
             });
         let Some((held, reported, drawn)) = ready else {
@@ -2539,15 +2800,20 @@ impl Session {
         let sequence = match drawn {
             Some(sequence) => sequence,
             None if is_relay => vec![CloseStep::Eof, CloseStep::Close],
-            None => self.close_sequence(has_pty, subsystem, client_eof, eof_after),
+            None => self.close_sequence(has_pty, subsystem, client_eof, eof_after, output_at_end),
         };
         let Some(ch) = self.channels.get_mut(&id) else {
             return Ok(());
         };
-        let Some(status) = ch.exit.clone() else {
-            return Ok(());
+        let status = match ch.exit.clone() {
+            Some(status) => status,
+            None if is_relay => ExitStatus::None,
+            None => return Ok(()),
         };
-        ch.stdin = None;
+        // A relay that has only said EOF still takes what the client sends.
+        if !half_closed {
+            ch.stdin = None;
+        }
         ch.signals = None;
         if held {
             ch.reported = true;
@@ -2565,7 +2831,7 @@ impl Session {
                 // EOF and CLOSE follow the output still held.
                 CloseStep::Eof | CloseStep::Close if held => {}
                 CloseStep::Close if half_closed => {}
-                CloseStep::Eof if !ch.eof_sent => {
+                CloseStep::Eof if !ch.eof_sent && !ch.stdout_refused => {
                     ch.eof_sent = true;
                     let mut w = Writer::message(msg::CHANNEL_EOF);
                     w.u32(peer);

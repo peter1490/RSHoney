@@ -1,9 +1,6 @@
 //! What waits for a program or relay that does not read is bounded, however the client
-//! treats its window.
-//!
-//! A server with a grace for overrunning clients starts its count of the excess again with
-//! each packet that fits, an empty one included. A client that sends up to the grace, then
-//! nothing at all, and again, gets past its window for ever.
+//! treats its window: also where the persona's grace for overrunning clients would let what
+//! it sends be taken.
 
 mod common;
 

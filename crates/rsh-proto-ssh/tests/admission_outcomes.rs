@@ -8,6 +8,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use common::{EchoBackend, host_keys};
 use rsh_base::{ConnInfo, Env, TestEnv};
 use rsh_proto_ssh::admission::Outcome;
@@ -15,6 +16,7 @@ use rsh_proto_ssh::probe::{AccountPolicy, Probe, ProbeConfig, build, msg, probe_
 use rsh_proto_ssh::{SshPersona, SshServices};
 
 const PERSONA: &str = include_str!("fixtures/captured-openssh-10.0p1/persona.yaml");
+const PUBLICKEY: &str = include_str!("fixtures/captured-openssh-10.0p1/publickey-penalties.json");
 
 fn persona() -> SshPersona {
     serde_yaml_ng::from_str(PERSONA).expect("captured persona")
@@ -125,6 +127,47 @@ async fn what_counts_against_a_source_is_what_counted_on_the_reference() {
     ] {
         assert_eq!(outcome(&requests).await, counts, "{what}");
     }
+}
+
+#[derive(serde::Deserialize)]
+struct PublickeyCaptures {
+    experiments: Vec<PublickeyExperiment>,
+}
+
+#[derive(serde::Deserialize)]
+struct PublickeyExperiment {
+    name: String,
+    algorithm: String,
+    blob: String,
+    refused_at_connection: u32,
+}
+
+/// A `publickey` request is a login attempt only for a key the server reads in full, under an
+/// algorithm it takes that fits the key: not for `ssh-rsa` (SHA-1), a key type or blob it
+/// cannot use, or an RSA modulus that is too short.
+#[tokio::test(start_paused = true)]
+async fn a_key_the_reference_does_not_use_is_no_login_attempt() {
+    let captures: PublickeyCaptures = serde_json::from_str(PUBLICKEY).expect("captures");
+    assert!(captures.experiments.len() >= 20);
+    let mut differences = Vec::new();
+    for e in captures.experiments {
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(&e.blob)
+            .expect("blob");
+        let query = build::auth_publickey_query("jsmith", &e.algorithm, &blob);
+        // Five connections at 5 s each cross the reference's 15 s; at 1 s each it takes
+        // about twenty.
+        let counts = if e.refused_at_connection <= 6 {
+            Outcome::AuthFailed
+        } else {
+            Outcome::NoAuth
+        };
+        let got = outcome(&[Request::Bytes(query)]).await;
+        if got != counts {
+            differences.push(format!("{}: {got:?}, reference {counts:?}", e.name));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
 }
 
 /// The reference answered an empty password within 20 ms, a wrong one after seconds.

@@ -189,6 +189,17 @@ pub(crate) struct Output {
     pub channel: ChannelTag,
     pub stderr: bool,
     pub data: Bytes,
+    /// Instead of data: what became of one direction of a relayed stream.
+    pub far_end: Option<FarEnd>,
+}
+
+/// What a relay tells the engine about the far end of its stream, in the order of the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FarEnd {
+    /// It will send nothing more.
+    Ended,
+    /// It takes nothing more: a write to it failed.
+    Refuses,
 }
 
 /// Shared consumption counter used for flow control.
@@ -356,6 +367,25 @@ impl ChannelWriter {
         self.closing.clone()
     }
 
+    /// Tells the engine about a relay's far end, after what has been written so far. Says
+    /// nothing once the client is done with the channel.
+    pub(crate) async fn mark(&mut self, far_end: FarEnd) {
+        if self.closing.is_set()
+            || std::future::poll_fn(|cx| self.tx.poll_reserve(cx))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        let item = Output {
+            channel: self.channel,
+            stderr: false,
+            data: Bytes::new(),
+            far_end: Some(far_end),
+        };
+        let _ = self.tx.send_item(item);
+    }
+
     /// Records, once the client is done with the channel, that there was something to
     /// write which was not written.
     pub(crate) fn note_discarded(&self) {
@@ -384,6 +414,7 @@ impl AsyncWrite for ChannelWriter {
                     channel: self.channel,
                     stderr: self.stderr,
                     data: Bytes::copy_from_slice(buf.get(..n).unwrap_or(&[])),
+                    far_end: None,
                 };
                 match self.tx.send_item(item) {
                     Ok(()) => Poll::Ready(Ok(n)),

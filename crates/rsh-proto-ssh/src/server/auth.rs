@@ -649,14 +649,15 @@ impl Session {
                 let key_type = userkey::blob_key_type(blob).unwrap_or_default();
                 let parsed_cert = userkey::certificate_base_type(&key_type)
                     .map(|_| userkey::parse_certificate(blob));
-                publickey_readable = !key_type.is_empty()
-                    && !matches!(parsed_cert, Some(None))
-                    && (userkey::VERIFIABLE.contains(&alg_s.as_str())
-                        || accepted_algs.contains(&alg_s));
+                // A key that is read in full, fits an algorithm the server takes and is not
+                // too short: only then does the reference check it, count the request as a
+                // login attempt and read the request to its end.
+                let usable = alg_ok
+                    && userkey::usable_key(blob, &alg_s, persona.auth.publickey.minimum_rsa_bits);
+                publickey_readable = usable;
                 let accounts = &persona.auth.accounts;
                 let account_exists = accounts.is_empty() || accounts.contains(&account);
-                self.auth.attempted |=
-                    offered("publickey") && alg_ok && publickey_readable && account_exists;
+                self.auth.attempted |= offered("publickey") && usable && account_exists;
                 if !has_sig {
                     let cert_ok = match &parsed_cert {
                         None => true,
@@ -667,7 +668,7 @@ impl Session {
                         method: method.clone(),
                         service,
                         credential,
-                        persona_ok: offered("publickey") && alg_ok && hostbound_ok && cert_ok,
+                        persona_ok: offered("publickey") && usable && hostbound_ok && cert_ok,
                         with_signature: Some(false),
                         signature: None,
                         new_password: None,
@@ -741,7 +742,7 @@ impl Session {
                         // With an empty style the reference gives up before it looks at
                         // the signature, so only what the key itself allows counts.
                         persona_ok: offered("publickey")
-                            && alg_ok
+                            && usable
                             && hostbound_ok
                             && (check == SignatureCheck::Valid || empty_style)
                             && sk_ok

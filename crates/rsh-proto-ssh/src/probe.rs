@@ -1433,6 +1433,22 @@ pub fn probe_user_key() -> HostKey {
     HostKey::ed25519_from_seed(&[0x5a; 32])
 }
 
+/// A 2048-bit RSA public key blob whose private half was thrown away: the second line of the
+/// reference's `authorized_keys` for the scenarios that only query with it.
+pub fn probe_rsa_public_blob() -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(PROBE_RSA_PUBLIC_BLOB)
+        .unwrap_or_default()
+}
+
+const PROBE_RSA_PUBLIC_BLOB: &str = "\
+    AAAAB3NzaC1yc2EAAAADAQABAAABAQCNn0I8DlrXXbL6yrIqAuiyB6hApTEZ/fo7wcD9/rrWWO9K\
+    bIVuzzyBGaihmqKEPkn3cvQ2wJD0FnwYka6mVslSTK9IZ0GTYzS7LDf8Mksi0MvsgTs7mLMs0zMJ\
+    YOXdREsNoz1bELinNethDSnv3Tp14RuRcrUCVfIm4xVHT0zFFAvtaTUTkj7g7mnmrIgvVVMqwLU9\
+    SLBI29vB2f21ewUvgEYCHOuBvB2FLS2XIDvM0DBQnD0GXVOq/1H0XXpmv4P8RciNSNpEtr8ZzDoo\
+    dUnYkSLjjEuc2wna57+XEb1l3l/WLur3kjk74b9lsuUs5MKkzB0wFfRWwpsOgblpdWzv";
+
 async fn authed(p: &mut Probe, a: &ScenarioParams) -> bool {
     if p.handshake().await.is_err() || !p.userauth_service().await {
         return false;

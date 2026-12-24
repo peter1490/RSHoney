@@ -40,7 +40,8 @@ use rsh_base::{
 };
 use rsh_proto_ssh::persona::CloseStep;
 use rsh_proto_ssh::probe::{
-    AccountPolicy, ScenarioParams, ScriptedBackend, probe_user_key, run_scenario, scenarios,
+    AccountPolicy, ScenarioParams, ScriptedBackend, probe_rsa_public_blob, probe_user_key,
+    run_scenario, scenarios,
 };
 use rsh_proto_ssh::{HostKey, HostKeySet, SshHandler, SshPersona, SshServices, serve_connection};
 use serde::Deserialize;
@@ -182,7 +183,7 @@ impl AuthPolicy for LabPolicy {
         let probe = self.keyed
             && c.username.as_deref() == Some("jsmith")
             && matches!(&c.secret, CapturedSecret::PublicKey { blob, .. }
-                if *blob == probe_user_key().public_blob());
+                if *blob == probe_user_key().public_blob() || *blob == probe_rsa_public_blob());
         if probe {
             return Box::pin(async {
                 AuthDecision::Accept {
@@ -446,7 +447,7 @@ fn first_difference(a: &[String], b: &[String]) -> String {
 /// run) set to zeros. The bytes are in hexadecimal.
 fn without_unique(e: &str) -> String {
     let mut out = e.to_owned();
-    for stem in ["own", "rel", "ref", "early", "gone"] {
+    for stem in ["own", "rel", "ref", "early", "gone", "half"] {
         let marker = hex(format!("rsh-{stem}-").as_bytes());
         if let Some(at) = out.find(&marker) {
             let start = at + marker.len();
@@ -472,7 +473,7 @@ fn close_order_weights_are_the_captured_counts() {
     let captured: serde_json::Value = serde_json::from_str(CLOSE_ORDERS).expect("close-orders");
     let persona = persona();
     let weights = captured["weights"].as_array().expect("weights");
-    assert_eq!(weights.len(), 3);
+    assert_eq!(weights.len(), 6);
     for entry in weights {
         let when = &entry["when"];
         for (first, count) in [
@@ -486,6 +487,7 @@ fn close_order_weights_are_the_captured_counts() {
                 .iter()
                 .find(|o| {
                     o.pty == when["pty"].as_bool()
+                        && o.output_at_end == when["output_at_end"].as_bool()
                         && o.client_eof == when["client_eof"].as_bool()
                         && o.client_eof_within_ms == when["client_eof_within_ms"].as_u64()
                         && o.sequence.first() == Some(&first)
@@ -566,7 +568,8 @@ fn replay(fixture: ProbeViews, persona: Arc<SshPersona>, wanted: fn(&str) -> boo
         // to its end before the client's NEWKEYS arrived.
         let latency = scenario.name.starts_with("rekey-");
         // The reference of the signed-name scenarios had the probe's key authorized.
-        let keyed = scenario.name.starts_with("user-") && scenario.name.contains("publickey");
+        let keyed = (scenario.name.starts_with("user-") && scenario.name.contains("publickey"))
+            || scenario.name == "publickey-rsa-queries";
         let view = rt.block_on(async {
             let (io, task) = serve_as(seed, persona.clone(), handler_for(keyed));
             let io: BoxedIo = if latency {

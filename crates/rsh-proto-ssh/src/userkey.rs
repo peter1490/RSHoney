@@ -165,6 +165,11 @@ pub fn certificate_base_type(t: &str) -> Option<String> {
 /// Parses a certificate blob. Signature of the CA checked; validity, principals and trust
 /// are left to the caller.
 pub fn parse_certificate(blob: &[u8]) -> Option<Certificate> {
+    read_certificate(blob).map(|(certificate, _)| certificate)
+}
+
+/// [`parse_certificate`], with the number of bytes left after the CA signature.
+fn read_certificate(blob: &[u8]) -> Option<(Certificate, usize)> {
     let mut r = Reader::new(blob);
     let cert_type = String::from_utf8_lossy(r.string().ok()?).into_owned();
     let base = certificate_base_type(&cert_type)?;
@@ -241,7 +246,7 @@ pub fn parse_certificate(blob: &[u8]) -> Option<Certificate> {
         verify_plain(&ca_key, &signature_algorithm, sig_blob, signed).check
     };
     let public_key = key.into_vec();
-    Some(Certificate {
+    let certificate = Certificate {
         cert_type,
         key_type: base,
         key_fingerprint_sha256: crate::hostkey::fingerprint_sha256(&public_key),
@@ -262,7 +267,95 @@ pub fn parse_certificate(blob: &[u8]) -> Option<Certificate> {
         ca_key,
         signature_algorithm,
         ca_signature,
+    };
+    Some((certificate, r.remaining()))
+}
+
+/// Whether `blob` is a key that is read in full and fits the request algorithm `alg`: the
+/// type named inside agrees with the algorithm, every field is there, nothing is left over,
+/// an ECDSA point lies on the curve its name says, and an RSA modulus has at least
+/// `min_rsa_bits`. The lab reference counts a `publickey` request as a login attempt, and
+/// checks what follows it, only for such a key (and an accepted algorithm).
+pub(crate) fn usable_key(blob: &[u8], alg: &str, min_rsa_bits: u32) -> bool {
+    let Some(key_type) = blob_key_type(blob) else {
+        return false;
+    };
+    if certificate_base_type(&key_type).is_none() {
+        return usable_plain(blob, &key_type, alg, min_rsa_bits);
+    }
+    let Some(base_alg) = certificate_base_type(alg) else {
+        return false;
+    };
+    read_certificate(blob).is_some_and(|(certificate, left)| {
+        left == 0
+            && usable_plain(
+                &certificate.public_key,
+                &certificate.key_type,
+                &base_alg,
+                min_rsa_bits,
+            )
     })
+}
+
+fn usable_plain(blob: &[u8], key_type: &str, alg: &str, min_rsa_bits: u32) -> bool {
+    if !sig_alg_matches_key(alg, key_type) {
+        return false;
+    }
+    let mut r = Reader::new(blob);
+    if r.string().is_err() {
+        return false;
+    }
+    let read = match key_type {
+        "ssh-ed25519" => r.string().is_ok_and(|pk| pk.len() == 32),
+        "ssh-rsa" => match (r.mpint(), r.mpint()) {
+            (Ok(e), Ok(n)) => {
+                mpint_magnitude(e).is_some()
+                    && mpint_magnitude(n).is_some_and(|n| modulus_bits(n) >= min_rsa_bits)
+            }
+            _ => false,
+        },
+        "ecdsa-sha2-nistp256" => usable_point(&mut r, b"nistp256", |p| {
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(p).is_ok()
+        }),
+        "ecdsa-sha2-nistp384" => usable_point(&mut r, b"nistp384", |p| {
+            p384::ecdsa::VerifyingKey::from_sec1_bytes(p).is_ok()
+        }),
+        "ecdsa-sha2-nistp521" => usable_point(&mut r, b"nistp521", |p| {
+            p521::ecdsa::VerifyingKey::from_sec1_bytes(p).is_ok()
+        }),
+        "sk-ssh-ed25519@openssh.com" => {
+            r.string().is_ok_and(|pk| pk.len() == 32) && r.string().is_ok()
+        }
+        "sk-ecdsa-sha2-nistp256@openssh.com" => {
+            usable_point(&mut r, b"nistp256", |p| {
+                p256::ecdsa::VerifyingKey::from_sec1_bytes(p).is_ok()
+            }) && r.string().is_ok()
+        }
+        // A type the engine cannot read: the persona's word that it is accepted is all
+        // there is.
+        _ => return true,
+    };
+    read && r.is_empty()
+}
+
+/// `string curve || string point`, an uncompressed point on that curve.
+fn usable_point(r: &mut Reader<'_>, curve: &[u8], on_curve: fn(&[u8]) -> bool) -> bool {
+    let (Ok(name), Ok(point)) = (r.string(), r.string()) else {
+        return false;
+    };
+    name == curve && point.first() == Some(&4) && on_curve(point)
+}
+
+/// Bits of an unsigned big-endian number without leading zero bytes, which is what
+/// [`mpint_magnitude`] returns.
+fn modulus_bits(n: &[u8]) -> u32 {
+    let Some((top, rest)) = n.split_first() else {
+        return 0;
+    };
+    let below = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+    below
+        .saturating_mul(8)
+        .saturating_add(8 - top.leading_zeros())
 }
 
 /// Like [`verify_signature`], and also for certificates (the certified key signs; the CA

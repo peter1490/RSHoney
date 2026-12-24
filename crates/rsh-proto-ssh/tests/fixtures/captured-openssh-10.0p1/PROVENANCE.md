@@ -386,16 +386,14 @@ with `probe_views.py ... add` (none that was there before changed):
 | `close-while-writing-later`, `-stderr`, `-then-exit`, `close-while-exiting`, `close-then-requests-while-sleeping`, `close-then-signal-while-sleeping`, `signal-while-sleeping` | after a client's CLOSE the program's first write ends it (`exit-signal` PIPE, CLOSE); a program that writes nothing ends by itself (`exit-status`); meanwhile channel requests are answered and a `signal` is delivered |
 | `close-while-scp-download`, `-upload`, `-download-large`, `close-after-input-for-cat`, `close-after-sftp-request`, `scp-upload-eof-midway`, `scp-download-eof-unanswered` | `scp` ends with status 1 when its input ends; a sink mid-file first sends `\x01scp: Broken pipe`; a source whose output still filled the pipe is ended by PIPE; `sftp-server` ended with status 0 in 29 of 35 runs and by PIPE in 6 |
 | `window-used-up-*`, `window-zero-*`, `window-one-to-spare` | output that uses the window to the last byte gets no EOF or CLOSE until the window is opened; one byte to spare gets both |
-| `window-excess-*` | data past the window is passed to the program up to 10 per cent of the 2 MiB window (209715 bytes) past it; one byte more ends the connection; an empty data message starts the count again |
+| `window-excess-*` | data past the window is passed to the program up to 10 per cent of the 2 MiB window (209715 bytes) past it; one byte more ends the connection |
 | `user-role-style-*` | `user/role:style` is a user, a role and a style |
 | `direct-streamlocal-*` | a NUL, a cut open or one that stops after its path ends the connection; a relative path reaches the forward of the same path under `/`; when the far end refuses, EOF comes at once and CLOSE only after the client's EOF, data or CLOSE |
 
 Besides the scenarios:
 
-- **Memory.** A client that alternates data past the window with empty data messages is taken
-  without end as far as the window rule goes. A channel whose program does not read took
-  134283264 bytes (128 MiB and 64 KiB) of that pattern; 1 KiB more ended the connection with no
-  DISCONNECT (`sshd`'s log: "append data: insufficient buffer space"). Hence
+- **Buffer bound.** What waits unread for one channel is bounded in the reference too; at the
+  bound it ends the connection without a DISCONNECT. Measured:
   `connection.window_overrun.buffer_bytes: 134217728`.
 - **Penalties** (`capture_penalties.py`, kinds `publickey-nouser`, `password-nouser` and
   `password-change`, paramiko 5.1.0, one restart of the server per experiment, from one host
@@ -416,6 +414,51 @@ for a program that reads late is dropped where the reference passes it on; a pro
 beyond the window waits in the engine, not in a pipe, so its status can come early; the
 `PIPE` ending of `sftp-server` in one run of six is not reproduced.
 
+### A third pass on 2026-12-24 (after review)
+
+Same image (ID above), the lab reference of `lab/up.sh openssh-10.0p1` and containers of the
+image on a Docker network without a route out. `gap-views.json` grew by the scenarios below,
+captured with `lab_probe --reps 4` to `12` and merged with `probe_views.py gap-views.json add`
+(which now counts views that differ only by the random part of a socket path as one).
+
+| Scenarios | What the reference did |
+|---|---|
+| `socket-loop-*` (13) | the two channels of a socket forwarded and opened by one connection are a stream in two directions: the client's EOF on one is the EOF of the other, and each direction goes on after the other has ended; CLOSE follows once both have, or the client's data finds nobody; EOF waits for window; extended data is dropped |
+| `requests-during-a-command`, `requests-while-output-is-held` | once a channel runs its program, `env`, `exec`, `shell`, `subsystem`, `pty-req`, `x11-req` and the agent request fail whatever follows their name; after the program ended `signal` and `break` fail, `window-change` succeeds |
+| `requests-after-the-close` | nothing follows the server's own CLOSE, not even the answer to a request |
+| `break-request-cut-short`, `eow-request-trailing` | a `break` without its length and an `eow@openssh.com` with a byte too many end the connection |
+| `extended-data-*`, `data-unreadable-before-program` | on a running channel extended data goes nowhere, costs no window and is read no further than its type (`Invalid extended_data message` without one); after the client's EOF it gets `Received extended_data after EOF on channel N.`; a session with no program ignores all data, whatever it holds |
+| `window-adjust-cut-short`, `open-confirmation-unasked`, `open-failure-unasked` | `Invalid window adjust message`, `Received open confirmation for non-opening channel N.` and the same for a failure |
+| `data-cut-after-close`, `eof-trailing-after-close`, `window-adjust-cut-after-close`, `open-confirmation-after-close` | after the client's CLOSE, with the program still running, what the client sends is read as ever |
+| `eow-*` (9, `--reps 6`, all identical) | after the client's `eow@openssh.com` no standard output and no EOF are sent; what waited for the window is dropped; a command (or `sftp-server`) that writes afterwards ends with `exit-signal` PIPE, but not one with a terminal, nor one asked for after the `eow`; standard error goes on |
+| `publickey-rsa-queries` (on a server with the probe's Ed25519 key and a 2048-bit RSA key in `authorized_keys`), `publickey-unused-key-trailing` | `ssh-rsa` (SHA-1) is refused whatever the key; bytes after a request end the connection only for an accepted algorithm and a key that is read whole |
+
+Besides the scenarios:
+
+- **Public-key penalties** (`publickey-penalties.json`, replayed by
+  `tests/admission_outcomes.rs`): connections until refused, one `publickey` query each, the
+  server restarted before each experiment, `RSHLAB_PENALTY_EXEMPT` empty. A request is a login
+  attempt only for a key of an accepted algorithm that is read in full: not for `ssh-rsa`, an
+  algorithm that does not fit the key, bytes left over in the blob, a short Ed25519 key, an RSA
+  key of 768 bits or an ECDSA point off its curve; an untrusted or expired certificate is one.
+- **`sshd -T`**: `pubkeyacceptedalgorithms` (in the persona's `accepted_algorithms`) and
+  `requiredrsasize 1024` (`minimum_rsa_bits`).
+- **Silent programs at the end of a session.** A program that writes nothing, or wrote its last
+  byte some time before it exits, has EOF first nearly always (`close_orders.sh HOST 30
+  'exit 3'`, 120 runs; `close_orders.py --silent` adds them to `close-orders.json`). The
+  persona keeps separate weights for the two (`session.close_orders`, `output_at_end`).
+- **Client half-close** was also checked with `ssh -L` to a forwarded socket and `socat` (the
+  engine returned nothing before this pass, 3 of 3; the reference all 11 bytes).
+
+Still different after this pass, besides what the list above says:
+
+- The reference reads every message it has before it writes, so a connection that ends on the
+  second of two messages sent together has no answer to the first; a `tcpip-forward`,
+  `keepalive` or UNIMPLEMENTED answer is written at once; and a channel closed and another
+  opened in one write get different numbers. The engine writes each answer as it goes.
+- A program that runs on after the client's EOF has EOF first nearly always on the reference;
+  the engine draws from the same weights as for one that ends at once (23 of 30).
+
 ## Known reference variability
 
 - The order of CHANNEL_EOF and `exit-status` at the end of a session is a race in the
@@ -435,11 +478,13 @@ beyond the window waits in the engine, not in a pipe, so its status can come ear
   python3 -I close_orders.py orders.log probes > close-orders.json
   ```
 
-  The shares move with the host's load, so a replay accepts any captured order.
+  The shares move with the host's load, so a replay accepts any captured order. The weights
+  for a program that writes nothing came from `close_orders.sh 10.231.7.10 30 'exit 3'` on
+  2026-12-24 and `close_orders.py --silent silent.log close-orders.json`.
 
   `close_orders.sh` run again on 2026-12-24 (x86_64 host, 30 runs of each), against the
   reference and against the engine (`lab_candidate --reference-fs`), gave the same orders, in
-  other shares. The persona's weights were not changed for this.
+  other shares. The persona's weights for output at the end were not changed for this.
 
   | stdin | pty | reference: EOF first, `eow` sent | engine: EOF first, `eow` sent |
   |---|---|---|---|

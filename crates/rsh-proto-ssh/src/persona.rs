@@ -553,6 +553,10 @@ pub struct PublicKeyPolicy {
     /// verify). Others are captured and rejected.
     #[serde(default)]
     pub accepted_algorithms: Vec<String>,
+    /// Shortest RSA modulus, in bits, a key may have (sshd's `RequiredRSASize`). A shorter
+    /// key is captured and refused, and its request is no login attempt.
+    #[serde(default = "default_rsa_bits")]
+    pub minimum_rsa_bits: u32,
     /// Answer USERAUTH_PK_OK to a query (no signature) for a key the policy accepts.
     #[serde(default = "yes")]
     pub answer_queries: bool,
@@ -660,10 +664,15 @@ fn yes() -> bool {
     true
 }
 
+fn default_rsa_bits() -> u32 {
+    1024
+}
+
 impl Default for PublicKeyPolicy {
     fn default() -> Self {
         Self {
             accepted_algorithms: Vec::new(),
+            minimum_rsa_bits: default_rsa_bits(),
             answer_queries: true,
             count_queries: true,
             certificates: CertificatePolicy::default(),
@@ -880,11 +889,20 @@ pub struct CloseOrder {
     /// (before it counts too); absent: any time.
     #[serde(default)]
     pub client_eof_within_ms: Option<u64>,
+    /// Only when the program's last output came (`true`) or did not come (`false`) within
+    /// [`SessionPolicy::output_at_end_ms`] of its end, so that it was still on its way when
+    /// the program exited; a program that wrote nothing did not. Absent: both.
+    #[serde(default)]
+    pub output_at_end: Option<bool>,
     /// Relative weight among the matching orders.
     #[serde(default = "weight_one")]
     pub weight: u32,
     /// The order.
     pub sequence: Vec<CloseStep>,
+}
+
+fn default_output_at_end_ms() -> u64 {
+    5
 }
 
 fn weight_one() -> u32 {
@@ -918,6 +936,10 @@ pub struct SessionPolicy {
     /// session. None matching (or empty): `close_sequence_pty` / `close_sequence`.
     #[serde(default)]
     pub close_orders: Vec<CloseOrder>,
+    /// How long before its end a program's output still counts as written at the end, for
+    /// [`CloseOrder::output_at_end`].
+    #[serde(default = "default_output_at_end_ms")]
+    pub output_at_end_ms: u64,
     /// Client software patterns (`*`, `?`; matched against the identification text after
     /// `SSH-x.y-`) that receive `CloseStep::Eow`. Empty: every client.
     #[serde(default)]
@@ -938,10 +960,21 @@ pub struct SessionPolicy {
     /// a short command ends.
     #[serde(default)]
     pub backend_delay: DelayRange,
-    /// Request types refused once the channel runs its program (a server that hands them to
-    /// no one by then). They are reported all the same.
+    /// Request types refused once the channel has started its program, without a look at
+    /// what follows their name (a server that hands them to no one by then, so that nothing
+    /// in them can end the connection). What can be read of them is reported all the same.
     #[serde(default)]
     pub refuse_after_start: Vec<String>,
+    /// Request types the server knows and reads to their end, so that bytes after the last
+    /// field are a violation, but refuses.
+    #[serde(default)]
+    pub read_and_refused: Vec<String>,
+    /// A client's `eow@openssh.com` stops the program's standard output: what waits for the
+    /// window is dropped, no EOF follows, and a program without a terminal that writes
+    /// afterwards is ended by `close_while_running.broken_pipe_signal`. The request itself is
+    /// answered as refused.
+    #[serde(default)]
+    pub eow_stops_output: bool,
     /// Reaction to a second `pty-req` on one channel. `None`: it is answered like the first.
     #[serde(default)]
     pub second_pty: Option<Reaction>,
@@ -1009,12 +1042,15 @@ impl Default for SessionPolicy {
             close_sequence: default_close_sequence(),
             close_sequence_pty: None,
             close_orders: Vec::new(),
+            output_at_end_ms: default_output_at_end_ms(),
             eow_client_software: Vec::new(),
             window_on_start: None,
             x11_refusal_debug: None,
             start_delay: DelayRange::default(),
             backend_delay: DelayRange::default(),
             refuse_after_start: Vec::new(),
+            read_and_refused: Vec::new(),
+            eow_stops_output: false,
             second_pty: None,
             agent_once: false,
             signal_names: Vec::new(),
@@ -1301,6 +1337,12 @@ pub struct ConnectionBehaviour {
     /// CLOSE go together.
     #[serde(default)]
     pub relay_close_waits_for_client: bool,
+    /// Extended data the client sends on an open channel goes nowhere, is not read past its
+    /// type and costs no window (a server that writes standard error and never takes it).
+    /// Off: it is input like any other data on a forwarding channel, and discarded on a
+    /// session.
+    #[serde(default)]
+    pub ignore_client_extended_data: bool,
 }
 
 /// The slack a server gives a client that sends more than the window allows.
@@ -1483,6 +1525,7 @@ impl Default for ConnectionBehaviour {
             adjust_window_by_use: false,
             direct_streamlocal: None,
             relay_close_waits_for_client: false,
+            ignore_client_extended_data: false,
         }
     }
 }
@@ -1708,6 +1751,18 @@ pub struct ViolationPolicy {
     /// instead of getting `trailing_bytes`.
     #[serde(default)]
     pub trailing_bytes_refused_requests: Vec<String>,
+    /// Per message number, the reaction to a channel message that cannot be read, instead
+    /// of `malformed_message` (93 window adjust, 95 extended data without its type).
+    #[serde(default)]
+    pub malformed_by_message: std::collections::BTreeMap<u8, Reaction>,
+    /// Per message number, the reaction to an open answer (91, 92) for a channel that was
+    /// not waiting for one, instead of `unexpected_message` (placeholder `{channel_id}`).
+    #[serde(default)]
+    pub unexpected_by_message: std::collections::BTreeMap<u8, Reaction>,
+    /// Extended data on an open channel after the client's EOF (placeholder
+    /// `{channel_id}`). `None`: it is treated like any other.
+    #[serde(default)]
+    pub extended_data_after_eof: Option<Reaction>,
     /// A WINDOW_ADJUST that takes the window beyond 2^32 - 1 (`None`: the window stays
     /// there).
     #[serde(default)]
@@ -1765,6 +1820,9 @@ impl Default for ViolationPolicy {
             window_exceeded: Reaction::Close,
             unknown_channel: Reaction::Close,
             unknown_channel_by_message: std::collections::BTreeMap::new(),
+            malformed_by_message: std::collections::BTreeMap::new(),
+            unexpected_by_message: std::collections::BTreeMap::new(),
+            extended_data_after_eof: None,
             compression_error: Reaction::Close,
             resource_limit: Reaction::Close,
             non_transport_before_kex: None,
