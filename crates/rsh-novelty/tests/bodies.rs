@@ -525,6 +525,74 @@ fn assert_payload_seen(raw: &[u8], what: &str) {
     }
 }
 
+/// A Zstandard skippable frame holding `content` (RFC 8878 section 3.1.2).
+fn zstd_skippable(content: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x50, 0x2a, 0x4d, 0x18];
+    out.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    out.extend_from_slice(content);
+    out
+}
+
+/// A Brotli stream of one metadata block holding `content` (at most 256 bytes) and the empty
+/// last block (RFC 7932 sections 9.1 and 9.2). `blocks` repeats the metadata block.
+fn brotli_metadata(content: &[u8], blocks: usize) -> Vec<u8> {
+    let len = content.len() - 1;
+    // WBITS=16 (one zero bit), ISLAST=0, MNIBBLES=0, reserved, MSKIPBYTES=1, the length.
+    let mut out = Vec::new();
+    for block in 0..blocks {
+        if block == 0 {
+            out.extend_from_slice(&[0x2c | ((len as u8 & 1) << 7), (len >> 1) as u8]);
+        } else {
+            // Without the window bit the header is one bit shorter.
+            out.extend_from_slice(&[0x16 | ((len as u8 & 3) << 6), (len >> 2) as u8]);
+        }
+        out.extend_from_slice(content);
+    }
+    out.push(0x03);
+    out
+}
+
+/// What a decoder passes over without decoding is not accounted for either.
+#[test]
+fn what_a_decoder_skips_is_scanned_as_sent() {
+    let real = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x02, 0x11, 0x00, 0x00, b'o', b'k',
+    ];
+    let skipped = zstd_skippable(PAYLOAD);
+    let mut before_a_frame = skipped.clone();
+    before_a_frame.extend_from_slice(&real);
+    let mut after_a_frame = real.to_vec();
+    after_a_frame.extend_from_slice(&skipped);
+    let mut after_another = zstd_skippable(b"ok");
+    after_another.extend_from_slice(&skipped);
+    after_another.extend_from_slice(&real);
+    let mut two_blocks = brotli_metadata(b"harmless", 1);
+    two_blocks.pop();
+    two_blocks.extend_from_slice(&brotli_metadata(PAYLOAD, 2)[2 + PAYLOAD.len()..]);
+    for (coding, body) in [
+        ("zstd", &skipped),
+        ("zstd", &before_a_frame),
+        ("zstd", &after_a_frame),
+        ("zstd", &after_another),
+        ("br", &brotli_metadata(PAYLOAD, 1)),
+        ("br", &brotli_metadata(PAYLOAD, 2)),
+        ("br", &two_blocks),
+    ] {
+        // The streams are what they say: the decoder accepts them as they are.
+        let raw = request(
+            "text/plain",
+            &format!("Content-Encoding: {coding}\r\n"),
+            body,
+        );
+        with_prepared(&raw, |_, p| assert!(!p.truncated, "{coding}"));
+        assert_payload_seen(&raw, coding);
+        assert_payload_seen(
+            &part_with(&format!("\r\nContent-Encoding: {coding}"), body),
+            coding,
+        );
+    }
+}
+
 #[test]
 fn what_follows_a_stream_is_scanned_as_sent() {
     for (coding, stream) in short_streams() {

@@ -182,7 +182,11 @@ of each other and have `merge_min_evidence` (2) kinds of evidence in common (art
 identifying tool) merge, after a multi-campaign join and at every `tick` (at most
 `max_merge_checks` pairs): the earlier campaign survives, the other emits `campaign_ended`,
 its actors are announced in the survivor (`campaign_actor_joined`), it is listed in
-`merged_from`, and `campaign(id)` / `resolve_campaign(id)` follow the old identifier.
+`merged_from`, and `campaign(id)` / `resolve_campaign(id)` follow the old identifier. Merging
+and taking apart judge a campaign by the same thing, what its participants contributed: a tool
+or payload that only a source turned away by `max_participants` brought is shown on the
+campaign and does not merge it with another. (Where a participant's contributions are not all
+kept, the record's sets count instead and the merged campaign is never taken apart.)
 
 **Undoing merges.** A merged campaign keeps what each original had (its *strands*). After an
 analyst operation or its undo, and at every `tick`, a campaign whose strands no longer have
@@ -206,7 +210,8 @@ of what each participant contributed, never by the sets of a campaign as a whole
 those the grouping ties back return. A campaign that others left, or were taken out of, keeps
 no tool, payload, product, flaw, decoy group or technique that only they brought (its themes
 excepted), as long as what the remaining participants contributed is complete. Passes without
-input therefore come to rest. Left alone: a campaign with a forgotten source,
+input therefore come to rest; a chain of merges, each made possible by the one before, takes
+a tick each. Left alone: a campaign with a forgotten source,
 a participant whose facts were not all kept, participants beyond the cap, or anything an
 analyst operation names (a `MergeCampaigns`, or sources set apart); and nothing is withdrawn
 while re-clustering is owed (`settle` first).
@@ -315,8 +320,8 @@ the clock pinned to each entry's processing time, so the recovered state is iden
 (tested on another clock). `restore` refuses a malformed snapshot: wrong format, a sketch
 shape different from the configuration, inconsistent actor membership, link keys or
 adjacency, unsorted postings. It then trims to the configuration it is given, whatever wrote
-the snapshot: evidence per source, sources (the longest unseen forgotten first, analyst-named
-ones last), links per source, indexed values, retired actors, lineage, and the campaign caps.
+the snapshot: evidence per source, sources (the longest unseen forgotten first; analyst-named
+ones are kept, also when the cap is then exceeded), links per source, indexed values, retired actors, lineage, and the campaign caps.
 What that changes in actors is reported by the next `settle` or `tick`. The snapshot format is
 unchanged (`SNAPSHOT_FORMAT` 1): the fields added since (seeds, departed campaigns, owed
 re-scoring) are optional, and a snapshot written by the previous version of this crate is
@@ -403,6 +408,9 @@ Nothing here is calibrated on real traffic.
 * A restore under smaller caps decides by age (and by strength for links), not by what a
   history under those caps would have kept. When nothing else can be forgotten, it drops the
   oldest values to fit.
+* A restore under a lower `max_retired_actors` scans the retired index once for every actor it
+  removes, so its time grows with the square of the number removed (seconds for tens of
+  thousands).
 * Cold start: without seeds, common values link sources temporarily and `settle` corrects
   this as counts grow. No seed list ships with the crate: populations are a measurement, to
   be taken from a deployment (`populations`), never written from memory.
@@ -423,9 +431,10 @@ order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `camp
 (3: a merge resting on many payloads, tools or artifacts survives the next tick);
 `merge_pins` (2: what an analyst merged stays together); `undo_exact` (5: undoing operations
 in any order gives back the earlier campaigns, as properties and fixed cases); `snapshot`
-(5, one of a previous-version snapshot); `withdrawal` (8: activity leaves a campaign and
-returns, and a property that passes without input change no campaign, whose case found on the
-earlier code is kept in `tests/withdrawal.proptest-regressions`); `retention` (5: expiry and populations, trimming at restore, seeds through export,
+(5, one of a previous-version snapshot); `withdrawal` (9: activity leaves a campaign and
+returns, a tool that only a turned-away source brought merges nothing, and a property that
+passes without input come to rest, also at small participant caps, with saved cases in
+`tests/withdrawal.proptest-regressions`); `retention` (5: expiry and populations, trimming at restore, seeds through export,
 journal and snapshot); `campaign_ops` (8: merges undone by evidence and by an analyst, nested merges, splits,
 conflicts, snapshot and journal, and random operations checking that no activity is lost or
 counted twice); `benchmark` (1: precision and recall on the synthetic population); `props`

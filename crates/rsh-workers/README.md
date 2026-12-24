@@ -726,6 +726,10 @@ Assumed, not verified against a production system:
 
 ## Known gaps
 
+- The end-to-end test `bus_to_store_on_the_doubles` (its real-backend twin shares the code)
+  fails now and then: it moves the test clock on as soon as nothing is in flight, so a session
+  can close before the bus has redelivered everything, and the update for the late event is
+  then held back by `update_interval_ms`. The event is counted, not lost.
 - Miss records: the shape rules are fixed. A value an attacker varies in a way they do not
   know (words, for example) makes new shapes, up to the limits; past `max_records` new shapes
   are only counted as left out until old records are removed. Marks of events older than the
@@ -761,7 +765,9 @@ Assumed, not verified against a production system:
   later event time than any change the replay makes. Both rows keep the highest value on
   purpose, so that writing old records again, as `rsh-workers replay` does, changes nothing.
   Also findings and documents written once under an engine sequence number (cluster changes).
-  Alerts and events are repaired:
+  And an alert row: when the replay brings another message first, the engine gives the alert
+  another identifier, and the crashed run's row stays beside the new one.
+  What the replay writes again, alerts and events, is repaired:
   - The alert records of a run that took up replayed messages are written with a `revision`
     (`Derived::revision`: when the run's alert stage started). Of two records that say as much
     (no fewer occurrences, no earlier last occurrence) the later run's title, summary,

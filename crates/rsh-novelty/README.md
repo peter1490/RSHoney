@@ -133,11 +133,14 @@ the budget of all parts together, every stage of a chain charged to it. Once it 
 part may still decode `max_output / max_parts` bytes (so all parts together stay under twice
 `max_output`), and what is cut off marks the request as not analysed in full.
 
-A coding never hides what it does not cover. Whatever a stage did not account for is scanned
-as that stage was given it, next to what did decode and in the same way (form, multipart,
-text): the bytes after the end of a stream, the whole input of a corrupt or incomplete one (a
-gzip member whose trailer does not give its length included), and whatever follows the last
-chunk or the point where chunked framing broke. Every member of a gzip stream and every frame
+What a stage did not account for is not hidden by its coding. It is scanned as that stage
+was given it, next to what did decode and in the same way (form, multipart, text): the bytes
+after the end of a stream, the whole input of a corrupt or incomplete one (a gzip member whose
+trailer does not give its length included), what a decoder passes over without decoding (the
+contents of zstd skippable frames and of Brotli metadata blocks, the latter as at most 16
+ranges with a few bytes around each), and whatever follows the last chunk or the point where
+chunked framing broke. Two things are still not scanned: the name, comment and extra fields of
+a gzip header, and chunk extensions. Every member of a gzip stream and every frame
 of a zstd stream is decoded, up to 64 (with more, the request counts as not analysed in full).
 Zero bytes and whitespace after a stream are taken as padding.
 
@@ -288,7 +291,8 @@ on recorded traffic with `replay`. Assumed behaviours:
   they declare, whether or not the emulated server would.
 - zlib's Adler-32 and gzip's CRC-32 are not checked (the gzip length is), so a stream a real
   server would refuse for its checksum is decoded all the same. Gzip header fields (name,
-  comment, extra) are skipped, not scanned.
+  comment, extra) and chunk extensions are skipped, not scanned, so a payload a server reads
+  there (because it ignores the coding) is missed without a mark.
 - Binary protocols are scanned through a strings view. Their framing is not parsed, so the
   caller supplies `operation`.
 - Candidates merge across length buckets only when their family id matches and the

@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 501b0f231d31d5cad3630c7a490f34d0018641b7b2af2eb6f9632865dad25978 # shrinks to steps = [Act(2, 0, None, None, Some(1)), Act(4, 0, Some(0), None, Some(1)), Act(0, 0, None, None, None), Reject(2, 4)]
+cc 6b465dca2d7cb72018d8527839cf741f5489d1e17260a9d9d4fcc67a47eaa379 # shrinks to steps = [Act(4, 0, Some(0), None, None), Act(4, 1, Some(0), Some(0), None), Act(2, 0, None, Some(2), None), Act(1, 1, None, None, None), Act(5, 1, None, Some(0), None), Act(1, 1, Some(0), Some(2), None), Act(1, 1, None, Some(1), None), Act(5, 1, None, Some(1), None)], cap = 1, widespread_payloads = false

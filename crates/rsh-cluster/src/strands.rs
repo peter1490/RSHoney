@@ -280,14 +280,40 @@ impl CampaignRecord {
 
 /// What can tie two parts of a campaign together.
 #[derive(Default)]
-struct Evidence {
+pub(crate) struct Evidence {
     artifacts: BTreeSet<ValueDigest>,
     tools: BTreeSet<String>,
     actors: BTreeSet<ActorId>,
 }
 
 impl Evidence {
-    fn of(participants: &BTreeMap<SourceId, Participation>, actor_of: ActorOf<'_>) -> Self {
+    /// What ties a whole campaign to another, for a merge. It is what
+    /// [`Campaigns::unmerge_unsupported`] judges the merged campaign by: what the
+    /// participants contributed, those the cap keeps only in strands included. The record's
+    /// own sets also hold what a source turned away by the cap brought, and a merge made on
+    /// that would be undone at once, again at every pass. Where a participant's
+    /// contributions are not all kept the merged campaign is never taken apart, and the
+    /// record's sets stand.
+    pub(crate) fn held_by(rec: &CampaignRecord, actor_of: ActorOf<'_>) -> Self {
+        let members: Vec<(&SourceId, &Participation)> = if rec.strands.is_empty() {
+            rec.participants.iter().collect()
+        } else {
+            rec.strands.values().flatten().collect()
+        };
+        if members.iter().any(|(_, p)| p.facts.partial) {
+            return Evidence {
+                artifacts: rec.artifacts.clone(),
+                tools: rec.tools.clone(),
+                actors: members.iter().filter_map(|(s, _)| actor_of(s)).collect(),
+            };
+        }
+        Self::of(members, actor_of)
+    }
+
+    fn of<'a>(
+        participants: impl IntoIterator<Item = (&'a SourceId, &'a Participation)>,
+        actor_of: ActorOf<'_>,
+    ) -> Self {
         let mut out = Evidence::default();
         for (s, p) in participants {
             out.artifacts.extend(p.facts.artifacts.iter().copied());
@@ -298,7 +324,7 @@ impl Evidence {
     }
 
     /// Kinds of evidence in common (artifact, actor, identifying tool).
-    fn shared(&self, o: &Evidence, identifying_tool: &dyn Fn(&str) -> bool) -> u32 {
+    pub(crate) fn shared(&self, o: &Evidence, identifying_tool: &dyn Fn(&str) -> bool) -> u32 {
         u32::from(!self.artifacts.is_disjoint(&o.artifacts))
             + u32::from(
                 self.tools

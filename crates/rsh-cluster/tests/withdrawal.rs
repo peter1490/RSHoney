@@ -330,9 +330,18 @@ proptest! {
     /// Whatever came in, and whatever was withdrawn or taken back, passes without input
     /// come to rest.
     #[test]
-    fn a_quiet_engine_changes_no_campaign(steps in proptest::collection::vec(step(), 1..40)) {
+    fn a_quiet_engine_changes_no_campaign(
+        steps in proptest::collection::vec(step(), 1..40),
+        cap in prop_oneof![1 => Just(1u32), 2 => Just(2u32), 1 => Just(3u32), 2 => Just(1000u32)],
+        widespread_payloads in proptest::bool::ANY,
+    ) {
         let mut cfg = ClusterConfig::default();
         cfg.campaign.max_tool_sources = 4;
+        cfg.campaign.max_participants = cap;
+        if widespread_payloads {
+            cfg.artifact.payload_hash.discount.full_until = 1;
+            cfg.artifact.payload_hash.discount.zero_at = 2;
+        }
         let mut c = engine_with(cfg);
         let mut t = 0u64;
         let mut done: Vec<OpId> = Vec::new();
@@ -386,11 +395,49 @@ proptest! {
                 }
             }
         }
-        quiet_pass(&mut c);
-        quiet_pass(&mut c);
+        // At a small cap merges can follow one another, a pass each: a merge gives the
+        // survivor themes that make the next pair eligible. Each removes a campaign, so
+        // there are no more such passes than campaigns.
+        let warm_up = if cap == 1000 { 2 } else { c.campaigns().len() + 2 };
+        for _ in 0..warm_up {
+            quiet_pass(&mut c);
+        }
         for pass in 0..4 {
             let events = quiet_pass(&mut c);
             prop_assert!(events.is_empty(), "pass {}: {:?}", pass, events);
         }
     }
+}
+
+/// A source that the participant cap turns away leaves its tool on the campaign's record.
+/// No participant contributed it, so it must not tie campaigns: a merge judged by it would
+/// be undone at once, again at every pass.
+#[test]
+fn a_turned_away_sources_tool_does_not_merge_campaigns() {
+    let mut cfg = ClusterConfig::default();
+    cfg.campaign.max_participants = 3;
+    // A payload so widespread that sharing it says nothing about who is who.
+    cfg.artifact.payload_hash.discount.full_until = 1;
+    cfg.artifact.payload_hash.discount.zero_at = 2;
+    let mut c = engine_with(cfg);
+    let payload = |o: Observation| o.with(EvidenceKind::PayloadHash, "drop");
+    for (i, s) in ["a0", "a1", "a2"].into_iter().enumerate() {
+        let o = payload(obs(s, i as u64 + 1));
+        ingest(&mut c, act(o, "CVE-2026-0008", None));
+    }
+    // One source more than are kept, with a tool.
+    let late = payload(obs("late", 10)).with(EvidenceKind::ToolIdentity, "kit0");
+    ingest(&mut c, act(late, "CVE-2026-0008", Some("kit0")));
+    // Another campaign, on another flaw, by one source with that tool.
+    let x0 = fp_pair(obs("x0", 11), "duo").with(EvidenceKind::ToolIdentity, "kit0");
+    ingest(&mut c, act(x0, "CVE-2026-0009", Some("kit0")));
+    // The crowd tries that flaw too, and one of it turns out to be the actor of x0.
+    ingest(&mut c, act(payload(obs("a2", 12)), "CVE-2026-0009", None));
+    let duo = payload(fp_pair(obs("a1", 13), "duo"));
+    ingest(&mut c, act(duo, "CVE-2026-0008", None));
+    quiet_pass(&mut c);
+    assert!(same(&c, "a1", "x0"), "{:?}", c.partition());
+    assert_quiet(&mut c);
+    // One kind of evidence (the actor) is not enough for a merge.
+    assert_eq!(ids(&c).len(), 2);
 }

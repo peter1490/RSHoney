@@ -27,7 +27,7 @@ use crate::events::Change;
 use crate::evidence::{Activity, Stage};
 use crate::ids::{ActorId, CampaignId, OpId, SourceId, Timestamp, ValueDigest, map_vec};
 use crate::source::bounded_insert;
-use crate::strands::Strands;
+use crate::strands::{Evidence, Strands};
 
 /// What a campaign is about.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -613,19 +613,6 @@ impl Campaigns {
         None
     }
 
-    /// Kinds of evidence two campaigns have in common (artifact, actor, identifying tool).
-    fn merge_evidence(
-        a: &CampaignRecord,
-        b: &CampaignRecord,
-        actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
-        identifying_tool: &dyn Fn(&str) -> bool,
-    ) -> u32 {
-        let artifact = !a.artifacts.is_disjoint(&b.artifacts);
-        let tool = a.tools.intersection(&b.tools).any(|t| identifying_tool(t));
-        let actor = !Self::actors_of(a, actor_of).is_disjoint(&Self::actors_of(b, actor_of));
-        u32::from(artifact) + u32::from(tool) + u32::from(actor)
-    }
-
     /// Merges campaigns that are one operation. With `scope`, only pairs among those
     /// campaigns are compared; otherwise pairs sharing a theme, at most `max_merge_checks`.
     pub fn merge_pass(
@@ -670,6 +657,8 @@ impl Campaigns {
         }
         let gap = rule.quiet_gap_secs.saturating_mul(1000);
         let mut changes = Vec::new();
+        // Walking the participants once per campaign, not once per pair.
+        let mut held: BTreeMap<CampaignId, Evidence> = BTreeMap::new();
         for (x, y) in pairs.into_iter().take(budget) {
             let (Some(x), Some(y)) = (self.resolve(&x), self.resolve(&y)) else {
                 continue;
@@ -686,7 +675,16 @@ impl Campaigns {
             {
                 continue;
             }
-            if Self::merge_evidence(a, b, actor_of, identifying_tool) < rule.merge_min_evidence {
+            for (id, rec) in [(&x, a), (&y, b)] {
+                if !held.contains_key(id) {
+                    held.insert(id.clone(), Evidence::held_by(rec, actor_of));
+                }
+            }
+            let shared = held
+                .get(&x)
+                .zip(held.get(&y))
+                .map_or(0, |(a, b)| a.shared(b, identifying_tool));
+            if shared < rule.merge_min_evidence {
                 continue;
             }
             let (survivor, absorbed) = if (a.started, &a.id) <= (b.started, &b.id) {
@@ -694,6 +692,8 @@ impl Campaigns {
             } else {
                 (y, x)
             };
+            held.remove(&survivor);
+            held.remove(&absorbed);
             changes.extend(self.absorb(&survivor, &absorbed, rule, actor_of));
         }
         changes
