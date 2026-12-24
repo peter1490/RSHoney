@@ -18,7 +18,7 @@ use rsh_core::ports::{ObjectStore, PortError};
 use rsh_store::config::{ObjectLockConfig, ObjectLockMode, S3Config};
 use rsh_store::conformance;
 use rsh_store::conformance::objects::ObjectCaps;
-use rsh_store::objects::{ObjectKind, ObjectStoreExt, PutOptions, S3ObjectStore};
+use rsh_store::objects::{MAX_VERSIONS, ObjectKind, ObjectStoreExt, PutOptions, S3ObjectStore};
 use rsh_store::observer::{Backend, StoreObserver};
 use rsh_store::retention::RetentionPolicy;
 use rsh_store::{Secret, StoreError};
@@ -262,7 +262,9 @@ async fn raw_list(port: u16, bucket: &str, prefix: &str) -> R<usize> {
 
 fn raw(port: u16, bucket: &str) -> R<(reqwest::Client, rusty_s3::Bucket, rusty_s3::Credentials)> {
     #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
     let client = reqwest::Client::builder().build().map_err(err("client"))?;
     let endpoint = url::Url::parse(&format!("http://127.0.0.1:{port}")).map_err(err("url"))?;
     let bucket = rusty_s3::Bucket::new(
@@ -385,6 +387,60 @@ async fn lifecycle(port: u16) -> R<()> {
     Ok(())
 }
 
+/// Sends `n` plain deletes of `key`: in a versioned bucket each adds a delete marker.
+async fn mark_deleted(cfg: &S3Config, key: &str, n: usize) -> R<()> {
+    use rusty_s3::actions::S3Action as _;
+    // An error says a provider is there already.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
+    let url = cfg.endpoint.parse().map_err(err("endpoint"))?;
+    let bucket = rusty_s3::Bucket::new(
+        url,
+        rusty_s3::UrlStyle::Path,
+        cfg.buckets.artifacts.clone(),
+        cfg.region.clone(),
+    )
+    .map_err(err("bucket url"))?;
+    let credentials = rusty_s3::Credentials::new(ACCESS, SECRET);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(err("client"))?;
+    // A small server answers 503 (SlowDown) when pressed: wait and send again, as the store
+    // does for its own requests.
+    let delete = |_| {
+        let (client, bucket, credentials) = (&client, &bucket, &credentials);
+        async move {
+            let mut pause = Duration::from_millis(100);
+            loop {
+                let url = bucket
+                    .delete_object(Some(credentials), key)
+                    .sign(Duration::from_secs(900));
+                let status = client
+                    .delete(url)
+                    .send()
+                    .await
+                    .map_err(err("delete"))?
+                    .status();
+                if status.is_success() {
+                    return Ok(());
+                }
+                if status.as_u16() != 503 || pause > Duration::from_secs(10) {
+                    return Err(format!("delete answered {status}"));
+                }
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
+        }
+    };
+    let mut deletes = futures::stream::iter((0..n).map(delete)).buffer_unordered(8);
+    while let Some(answer) = deletes.next().await {
+        answer?;
+    }
+    Ok(())
+}
+
 /// A versioned bucket (object lock turns versioning on): a delete only hides the object,
 /// `purge_versions` removes every version and marker, and neither a retention nor a legal hold
 /// is bypassed.
@@ -434,6 +490,42 @@ async fn versioned_purge(port: u16) -> R<()> {
     }
     if plain.head(&other).await.map_err(err("head"))?.is_none() {
         return Err("another object went too".into());
+    }
+
+    // More entries than one listing gives: the purge goes on round after round. The listing
+    // size is lowered for that; RSH_STORE_S3_FULL_PURGE=1 keeps the default (10 000) and
+    // writes more, which takes RustFS a long time (it rewrites the object's metadata, every
+    // version in it, for each).
+    let full = std::env::var_os("RSH_STORE_S3_FULL_PURGE").is_some();
+    let listing = if full { MAX_VERSIONS } else { 10 };
+    let bounded = plain.clone().with_versions_per_listing(listing);
+    let entries = listing + 6;
+    let many = plain
+        .put(Bytes::from_static(b"deleted over and over"))
+        .await
+        .map_err(err("put many"))?
+        .sha256;
+    mark_deleted(&cfg, &plain.key(&many), entries - 1).await?;
+    let listed = bounded
+        .versions(&many)
+        .await
+        .map_err(err("versions"))?
+        .len();
+    if listed != listing {
+        return Err(format!("{listed} of {entries} listed"));
+    }
+    let started = std::time::Instant::now();
+    let removed = bounded
+        .purge_versions(&many)
+        .await
+        .map_err(err("purge many"))?;
+    println!(
+        "versioned_purge: {removed} versions removed, {listing} listed at a time, in {:?}",
+        started.elapsed()
+    );
+    let left = plain.versions(&many).await.map_err(err("versions"))?;
+    if removed != entries as u64 || !left.is_empty() {
+        return Err(format!("removed {removed}, left {}", left.len()));
     }
 
     // A legal hold, on the live version and under a delete marker.

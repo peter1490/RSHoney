@@ -58,7 +58,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::events::query::{max_timestamp, min_timestamp};
 use crate::events::{
     AggregateQuery, AggregateResult, Aggregation, DeleteRequest, DimFilter, EventStore, Filter,
-    RefScope, References, Rollup, Spare, TimeRange,
+    RefScope, RefSet, References, Rollup, Spare, TimeRange,
 };
 use crate::objects::{ObjectKind, ObjectStoreExt};
 use crate::retention::RetentionPolicy;
@@ -69,12 +69,16 @@ use crate::state::model::{
 use crate::state::value::SqlField;
 use crate::state::{
     AlertDetails, AuditInput, ChangeSet, Cond, CredentialRow, EnrichmentRow, Entity, FindingRow,
-    Op, SessionRow, SqlValue, StateStore, StateStoreExt, Versioned, VisitRow,
+    ListQuery, Op, SessionRow, SqlValue, StateStore, StateStoreExt, Versioned, VisitRow,
 };
 
+mod documents;
 mod erasure;
 mod expiry;
+mod notation;
 mod recordings;
+#[cfg(test)]
+mod references_tests;
 mod sessions;
 
 pub use expiry::{
@@ -89,10 +93,9 @@ pub use recordings::{
 };
 pub use sessions::{AlertSessions, MAX_ALERT_SESSIONS, UNRECORDED_CUT, alert_key_digest};
 
-pub use erasure::{
-    ERASED, PassPosition, Resume, RowPosition, in_network, names_network, redact_addresses,
-    redact_json,
-};
+pub use documents::{ListedReference, ListedWhy, MAX_LISTED};
+pub use erasure::{PassPosition, Resume, RowPosition};
+pub use notation::{ERASED, in_network, names_network, redact_addresses, redact_json};
 
 /// Most records one job run lists from a table (bounds memory and run time; a later run
 /// continues).
@@ -302,6 +305,17 @@ pub struct ErasureReport {
     pub recording_objects_deleted: u64,
     /// Objects left because something else names them, or may.
     pub recording_objects_kept: u64,
+    /// Documents (the free text of cases, notes, approvals and other records, and the API's
+    /// documents) rewritten to stop naming the network.
+    pub documents_rewritten: u64,
+    /// History snapshots of those rows rewritten.
+    pub document_history_rewritten: u64,
+    /// Places that still name the network and were left for a person: values a program
+    /// reads, what a legal hold or a seal keeps, rendered files. Over all the runs of the
+    /// request, at most [`MAX_LISTED`]; never the address.
+    pub documents_listed: Vec<ListedReference>,
+    /// How many places there are, also past [`MAX_LISTED`].
+    pub documents_listed_total: u64,
     /// The per-run limit stopped one of the table passes; run the request again.
     pub more: bool,
     /// Where the passes that examine rows go on, when `more`.
@@ -353,13 +367,62 @@ enum Scope {
 /// Most cases, or values of one column, read in one query.
 const CASES_PER_QUERY: usize = 500;
 
+/// Event identifiers and store keys kept in memory before they are written to the store in
+/// parts.
+const SPILL_AT: usize = if cfg!(test) { 4 } else { 50_000 };
+
+/// Where the event identifiers and store keys that cases name go as they are read. Sessions
+/// and files stay in memory: rows and records are compared with them.
+#[derive(Clone, Copy, Debug)]
+enum Sink<'a> {
+    /// Into memory, all of them.
+    Memory,
+    /// Nowhere: the caller compares sessions and files only.
+    Rows,
+    /// Into the set of a scope that a delete reads, in parts once they are many.
+    Set(&'a RefScope),
+    /// Among what is protected from deletes, in parts once they are many.
+    Protect,
+}
+
 /// What some cases refer to ([`Jobs::refs`]).
 #[derive(Debug, Default)]
 struct Held {
     references: References,
+    /// Event identifiers and store keys that left memory.
+    moved_event_ids: u64,
+    moved_keys: u64,
+    /// The set being written in parts, and how many references it has so far.
+    set: Option<(RefSet, u64)>,
 }
 
 impl Held {
+    /// Event identifiers named; one that two cases name counts twice once they left memory.
+    fn event_ids(&self) -> u64 {
+        self.moved_event_ids
+            .saturating_add(self.references.event_ids.len() as u64)
+    }
+
+    /// Store keys named, counted as [`Held::event_ids`].
+    fn keys(&self) -> u64 {
+        self.moved_keys
+            .saturating_add(self.references.keys.len() as u64)
+    }
+
+    /// Takes the event identifiers and keys out of memory.
+    fn take_events(&mut self) -> References {
+        let part = References {
+            event_ids: std::mem::take(&mut self.references.event_ids),
+            keys: std::mem::take(&mut self.references.keys),
+            ..References::default()
+        };
+        self.moved_event_ids = self
+            .moved_event_ids
+            .saturating_add(part.event_ids.len() as u64);
+        self.moved_keys = self.moved_keys.saturating_add(part.keys.len() as u64);
+        part
+    }
+
     /// Whether a stored file is one the cases refer to.
     fn covers(&self, object: &ObjectRecord) -> bool {
         self.references.sha256.contains(&object.sha256)
@@ -498,81 +561,155 @@ impl Jobs<'_> {
     /// records than a run reads included) deletes nothing.
     /// What the cases refer to that retention spares.
     pub async fn case_references(&self) -> StoreResult<crate::events::References> {
-        Ok(self.refs(Scope::Retention).await?.references)
+        Ok(self.refs(Scope::Retention, Sink::Memory).await?.references)
     }
 
-    async fn refs(&self, scope: Scope) -> StoreResult<Held> {
+    async fn refs(&self, scope: Scope, sink: Sink<'_>) -> StoreResult<Held> {
         let cases = self.cases(scope).await?;
-        self.refs_of(cases).await
+        self.refs_of(cases, sink).await
     }
 
-    /// What `cases` refer to.
-    async fn refs_of(&self, cases: BTreeSet<Id<rsh_core::ids::kind::Case>>) -> StoreResult<Held> {
+    /// What `cases` refer to, read page by page. With a [`Sink::Set`] the set is written when
+    /// this returns, whole.
+    async fn refs_of(
+        &self,
+        cases: BTreeSet<Id<rsh_core::ids::kind::Case>>,
+        sink: Sink<'_>,
+    ) -> StoreResult<Held> {
         let cases: Vec<Id<rsh_core::ids::kind::Case>> = cases.into_iter().collect();
         let mut held = Held::default();
         for chunk in cases.chunks(CASES_PER_QUERY) {
             let ids = chunk.iter().map(|c| c.to_sql()).collect();
             let of_cases = vec![Cond::In("case_id".into(), ids)];
-            let items = self
-                .state
-                .list_all::<CaseItem>(of_cases.clone(), MAX_RECORDS_PER_RUN)
-                .await?;
-            for i in items {
-                let i = i.record;
-                let refs = &mut held.references;
-                if let Some(s) = i.sha256 {
-                    refs.sha256.insert(s);
+            let mut q = ListQuery::new(self.state.limits().max_list_rows);
+            q.conditions = of_cases.clone();
+            loop {
+                let page = self.state.list::<CaseItem>(&q).await?;
+                for i in page.items {
+                    self.item_refs(i.record, &mut held).await?;
                 }
-                match i.item_kind {
-                    CaseItemKind::Event if i.item_ref.starts_with("h:") => {
-                        refs.keys.insert(i.item_ref);
-                    }
-                    CaseItemKind::Event => {
-                        refs.event_ids.insert(i.item_ref);
-                    }
-                    CaseItemKind::Session => {
-                        refs.sessions.insert(i.item_ref);
-                    }
-                    CaseItemKind::Object => {
-                        refs.sha256.insert(i.item_ref);
-                    }
-                    CaseItemKind::Alert => {
-                        if let Ok(id) = i.item_ref.parse() {
-                            refs.sessions
-                                .extend(self.alert_sessions(id).await?.sessions);
-                        }
-                    }
-                    CaseItemKind::Actor | CaseItemKind::Indicator | CaseItemKind::Note => {}
+                self.move_events(sink, &mut held).await?;
+                match page.next {
+                    Some(n) => q.after = Some(n),
+                    None => break,
                 }
             }
             // Alerts linked from the alert: they name the case, no item does. The details
             // keep the identifier as text, and that is where the alert page puts it.
-            let linked = self
-                .state
-                .list_all::<Alert>(of_cases, MAX_RECORDS_PER_RUN)
-                .await?;
+            let mut linked = BTreeSet::new();
+            let mut q = ListQuery::new(self.state.limits().max_list_rows);
+            q.conditions = of_cases;
+            loop {
+                let page = self.state.list::<Alert>(&q).await?;
+                linked.extend(page.items.into_iter().map(|a| a.record.id));
+                match page.next {
+                    Some(n) => q.after = Some(n),
+                    None => break,
+                }
+            }
             let names = chunk
                 .iter()
                 .map(|c| SqlValue::Text(c.to_string()))
                 .collect();
-            let described = self
-                .state
-                .list_all::<AlertDetails>(
-                    vec![Cond::In("case_id".into(), names)],
-                    MAX_RECORDS_PER_RUN,
-                )
-                .await?;
-            let linked: BTreeSet<_> = linked
-                .into_iter()
-                .map(|a| a.record.id)
-                .chain(described.into_iter().map(|d| d.record.id))
-                .collect();
+            let mut q = ListQuery::new(self.state.limits().max_list_rows);
+            q.conditions = vec![Cond::In("case_id".into(), names)];
+            loop {
+                let page = self.state.list::<AlertDetails>(&q).await?;
+                linked.extend(page.items.into_iter().map(|d| d.record.id));
+                match page.next {
+                    Some(n) => q.after = Some(n),
+                    None => break,
+                }
+            }
             for alert in linked {
                 let of_alert = self.alert_sessions(alert).await?.sessions;
                 held.references.sessions.extend(of_alert);
             }
         }
+        self.finish_refs(sink, &mut held).await?;
         Ok(held)
+    }
+
+    /// Adds what one case item refers to.
+    async fn item_refs(&self, i: CaseItem, held: &mut Held) -> StoreResult<()> {
+        let refs = &mut held.references;
+        if let Some(s) = i.sha256 {
+            refs.sha256.insert(s);
+        }
+        match i.item_kind {
+            CaseItemKind::Event if i.item_ref.starts_with("h:") => {
+                refs.keys.insert(i.item_ref);
+            }
+            CaseItemKind::Event => {
+                refs.event_ids.insert(i.item_ref);
+            }
+            CaseItemKind::Session => {
+                refs.sessions.insert(i.item_ref);
+            }
+            CaseItemKind::Object => {
+                refs.sha256.insert(i.item_ref);
+            }
+            CaseItemKind::Alert => {
+                if let Ok(id) = i.item_ref.parse() {
+                    refs.sessions
+                        .extend(self.alert_sessions(id).await?.sessions);
+                }
+            }
+            CaseItemKind::Actor | CaseItemKind::Indicator | CaseItemKind::Note => {}
+        }
+        Ok(())
+    }
+
+    /// Takes event identifiers and keys out of memory when the sink has somewhere for them
+    /// and they are many.
+    async fn move_events(&self, sink: Sink<'_>, held: &mut Held) -> StoreResult<()> {
+        let many = held
+            .references
+            .event_ids
+            .len()
+            .saturating_add(held.references.keys.len())
+            >= SPILL_AT;
+        match sink {
+            Sink::Memory => {}
+            Sink::Rows => drop(held.take_events()),
+            Sink::Set(scope) if many => {
+                let part = held.take_events();
+                let set = match held.set {
+                    Some((set, _)) => set,
+                    None => self.events.open_references(scope).await?,
+                };
+                self.events.append_references(scope, set, &part).await?;
+                let before = held.set.map_or(0, |(_, n)| n);
+                held.set = Some((set, before.saturating_add(part.len() as u64)));
+            }
+            Sink::Protect if many => {
+                let part = held.take_events();
+                self.events.add_protected(&part).await?;
+            }
+            Sink::Set(_) | Sink::Protect => {}
+        }
+        Ok(())
+    }
+
+    /// Writes what is left where the sink puts it.
+    async fn finish_refs(&self, sink: Sink<'_>, held: &mut Held) -> StoreResult<()> {
+        match (sink, held.set) {
+            (Sink::Set(scope), Some((set, count))) => {
+                // Sessions, files and the last identifiers.
+                let rest = &held.references;
+                self.events.append_references(scope, set, rest).await?;
+                let count = count.saturating_add(rest.len() as u64);
+                self.events.seal_references(scope, set, count).await?;
+            }
+            (Sink::Set(scope), None) => {
+                self.events.set_references(scope, &held.references).await?;
+            }
+            (Sink::Protect, _) if !held.references.is_empty() => {
+                self.events.add_protected(&held.references).await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Executes an erasure request: deletes the events, source roll-up rows, objects,
@@ -652,7 +789,7 @@ impl Jobs<'_> {
     ) -> StoreResult<ErasureReport> {
         let request = req.record.id;
         // Events carry IPv4-mapped addresses as IPv4: so must the subject.
-        let subject: IpNet = erasure::canonical_network(req.record.subject);
+        let subject: IpNet = notation::canonical_network(req.record.subject);
         // Where an earlier run of this request stopped.
         let mut resume: Resume = req
             .record
@@ -664,12 +801,15 @@ impl Jobs<'_> {
         let now = self.state.now();
         // Before the cases are read: a hold recorded meanwhile is spared too.
         let since = self.events.reference_mark().await?;
-        let held = self.refs(Scope::LegalHold).await?;
+        // They are written, as they are read, into a set of this request's own, which the
+        // delete of events reads as it runs.
+        let scope = RefScope::Erasure(request_id.clone());
+        let held = self.refs(Scope::LegalHold, Sink::Set(&scope)).await?;
         let mut report = ErasureReport {
             subject: subject.to_string(),
-            held_event_ids: held.references.event_ids.len() as u64,
+            held_event_ids: held.event_ids(),
             held_sessions: held.references.sessions.len() as u64,
-            held_content_keys: held.references.keys.len() as u64,
+            held_content_keys: held.keys(),
             ..ErasureReport::default()
         };
         let cidr = Filter::Cidr {
@@ -710,10 +850,8 @@ impl Jobs<'_> {
         }
 
         // Events, sparing held evidence (by event id, by store key for events without one,
-        // by session and by file): in a set of this request's own, read by the delete as it
-        // runs, with whatever is protected after the mark.
-        let scope = RefScope::Erasure(request_id.clone());
-        self.events.set_references(&scope, &held.references).await?;
+        // by session and by file): the set written above, with whatever is protected after
+        // the mark.
         report.events_deleted = self
             .events
             .delete_sparing(
@@ -934,6 +1072,31 @@ impl Jobs<'_> {
         report.alert_details_rewritten = alert_details.rows;
         report.history_rewritten = alerts.history.saturating_add(alert_details.history);
         report.more |= alerts.more || alert_details.more;
+
+        // The documents: rewritten where they are prose, listed elsewhere. What earlier
+        // runs of the request listed stays listed.
+        let holds = documents::Holds::new(&self.cases(Scope::LegalHold).await?);
+        let found = self
+            .erase_documents(&subject, &holds, &request_id, &mut resume.documents, bound)
+            .await?;
+        report.documents_rewritten = found.rewritten;
+        report.document_history_rewritten = found.history;
+        report.more |= found.more;
+        let before_run = &req.record.report;
+        let mut listed: BTreeSet<ListedReference> = before_run
+            .get("documents_listed")
+            .and_then(|v| serde::Deserialize::deserialize(v).ok())
+            .unwrap_or_default();
+        let earlier = listed.len();
+        let total = before_run
+            .get("documents_listed_total")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        listed.extend(found.listed);
+        report.documents_listed_total =
+            total.saturating_add(listed.len().saturating_sub(earlier) as u64);
+        report.documents_listed = listed.into_iter().take(MAX_LISTED).collect();
+
         report.addresses_truncated |= known.truncated;
         report.resume = report.more.then_some(resume);
 
@@ -986,10 +1149,10 @@ impl Jobs<'_> {
         case: Id<rsh_core::ids::kind::Case>,
         on: bool,
     ) -> StoreResult<LegalHoldReport> {
-        let of_case = self.refs(Scope::One(case)).await?;
+        let of_case = self.refs(Scope::One(case), Sink::Rows).await?;
         let mut others = self.cases(Scope::LegalHold).await?;
         others.remove(&case);
-        let others = self.refs_of(others).await?;
+        let others = self.refs_of(others, Sink::Rows).await?;
         let mut report = LegalHoldReport {
             case: case.to_string(),
             on,

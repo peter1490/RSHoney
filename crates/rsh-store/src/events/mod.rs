@@ -12,9 +12,11 @@ pub mod columns;
 pub mod expiry;
 pub mod ingest;
 pub mod memory;
+pub mod pivot;
 pub mod query;
 pub mod rollup;
 pub mod schema;
+mod session_list;
 pub mod sql;
 
 use std::pin::Pin;
@@ -32,9 +34,10 @@ use crate::retention::RetentionPolicy;
 
 pub use clickhouse::ClickHouseEventStore;
 pub use columns::{ColumnInfo, ColumnOrigin, ColumnRef};
-pub use expiry::{RefMark, RefScope, References, Spare};
+pub use expiry::{RefMark, RefScope, RefSet, References, Spare};
 pub use ingest::{IngestError, IngestFailure, IngestStats, Ingester, Receipt};
 pub use memory::MemoryEventStore;
+pub use pivot::{SynFingerprint, SynMatch, TtlMatch};
 pub use query::{
     AggregateQuery, AggregateResult, Aggregation, Cursor, DeleteRequest, ExportQuery, Filter,
     HistogramBucket, Order, SearchPage, SearchQuery, StoredEvent, TailCursor, TailPage, TailQuery,
@@ -43,6 +46,7 @@ pub use query::{
 pub use rollup::{
     DimFilter, MetricValue, Rollup, RollupQuery, RollupRow, SessionOrder, SessionSummary,
 };
+pub use session_list::{SessionCursor, SessionKey, SessionListQuery, SessionMinimums, SessionPage};
 
 /// Longest deduplication key, bytes.
 pub const MAX_KEY_BYTES: usize = 512;
@@ -268,6 +272,19 @@ pub trait EventStore: Send + Sync + 'static {
     /// A roll-up query.
     fn rollup<'a>(&'a self, q: &'a RollupQuery) -> BoxFuture<'a, StoreResult<Vec<RollupRow>>>;
 
+    /// One page of the sessions of the daily per-session roll-up ([`Rollup::SessionDaily`]),
+    /// filtered and ordered as `q` asks.
+    fn session_list<'a>(
+        &'a self,
+        _q: &'a SessionListQuery,
+    ) -> BoxFuture<'a, StoreResult<SessionPage>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this events store does not list sessions",
+            ))
+        })
+    }
+
     /// Deletes matching rows (physically, synchronously) and returns how many matched.
     fn delete<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>>;
 
@@ -363,6 +380,35 @@ pub trait EventStore: Send + Sync + 'static {
         &'a self,
         _scope: &'a RefScope,
         _references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Starts a set of `scope` that is written in parts, for one too large to hold in
+    /// memory. No delete reads it before [`Self::seal_references`] says it is whole; the set
+    /// written before stays the one deletes read until then.
+    fn open_references<'a>(&'a self, _scope: &'a RefScope) -> BoxFuture<'a, StoreResult<RefSet>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Adds `references` to the set `set` of `scope`.
+    fn append_references<'a>(
+        &'a self,
+        _scope: &'a RefScope,
+        _set: RefSet,
+        _references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Makes `set` the set of `scope`, as [`Self::set_references`] would: `count` is the sum
+    /// of the lengths of the parts appended to it, and a delete takes nothing unless all of
+    /// them are there when it runs.
+    fn seal_references<'a>(
+        &'a self,
+        _scope: &'a RefScope,
+        _set: RefSet,
+        _count: u64,
     ) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async { no_retention() })
     }

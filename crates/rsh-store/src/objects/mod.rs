@@ -247,7 +247,7 @@ pub trait ObjectStoreExt: ObjectStore {
     }
 }
 
-/// Most versions of one object listed or purged in one call.
+/// Most versions of one object listed in one call (a purge goes on until none is left).
 pub const MAX_VERSIONS: usize = 10_000;
 
 /// Wraps `inner` so that it fails with [`StoreError::Integrity`] at the end when the bytes do

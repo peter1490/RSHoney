@@ -101,6 +101,11 @@ impl RefScope {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RefMark(pub u64);
 
+/// A set of references being written in parts
+/// ([`crate::events::EventStore::open_references`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RefSet(pub u64);
+
 /// What a delete spares.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spare {

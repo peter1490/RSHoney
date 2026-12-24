@@ -15,7 +15,7 @@ use rsh_core::digest::Sha256Digest;
 use rsh_core::ids::{Id, kind::Session};
 use uuid::Uuid;
 
-use super::super::{Jobs, Scope, before};
+use super::super::{Jobs, Scope, Sink, before};
 use super::{
     CHUNK, NewRecording, RECORDINGS_PER_STEP, UPLOAD_GRACE, register, severities_above_low,
 };
@@ -181,7 +181,7 @@ impl Jobs<'_> {
             return Ok(BTreeSet::new());
         }
         if walk.named.is_none() {
-            let mut named = self.refs(Scope::Any).await?.references.sessions;
+            let mut named = self.refs(Scope::Any, Sink::Rows).await?.references.sessions;
             named.extend(followed.iter().cloned());
             walk.named = Some(named.into_iter().collect());
         }

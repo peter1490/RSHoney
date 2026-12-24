@@ -10,15 +10,15 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use rsh_base::Env;
-use rsh_core::event::{Endpoint, FlatValue, Url, User};
+use rsh_core::event::{DecoyBlock, Endpoint, FlatValue, SessionBlock, Url, User};
 use rsh_core::{Dataset, Event, Timestamp};
 
 use super::{Failure, Outcome, ctx, ensure};
 use crate::error::StoreError;
 use crate::events::{
     AggregateQuery, AggregateResult, Aggregation, DeleteRequest, DimFilter, EventBatch, EventStore,
-    ExportQuery, Filter, MetricValue, Order, Rollup, RollupQuery, SearchQuery, TailQuery,
-    TimeRange, Value,
+    ExportQuery, Filter, MetricValue, Order, Rollup, RollupQuery, SearchQuery, SessionListQuery,
+    SessionMinimums, SessionOrder, TailQuery, TimeRange, Value,
 };
 
 const N: usize = 40;
@@ -152,7 +152,193 @@ pub async fn run(store: &dyn EventStore, env: &dyn Env, now: Timestamp) -> Outco
     export_and_tail(store, &run).await?;
     rollups(store, &run).await?;
     deletion(store, &run).await?;
+    session_lists(store, &run, &nonce).await?;
     Ok(())
+}
+
+/// Sessions of their own block (`…:<b+1>::/64`), listed from the daily roll-up: every order
+/// both ways, the filters, and pages of one and two.
+async fn session_lists(store: &dyn EventStore, run: &Run, nonce: &str) -> Outcome {
+    let other = run.b.wrapping_add(1);
+    let ip = |k: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, run.a, other, 0, 0, 0, k));
+    let block = format!("2001:db8:{:x}:{other:x}::/64", run.a);
+    let session = |k: u16| format!("conf-{nonce}-s{k}");
+    // (session, decoy, datasets by minute, score)
+    type Planned = (u16, &'static str, &'static [(u64, Dataset)], Option<f64>);
+    const H: Dataset = Dataset::Http;
+    const C: Dataset = Dataset::Command;
+    const P: Dataset = Dataset::Credential;
+    let planned: [Planned; 6] = [
+        (1, "dcy-a", &[(10, H)], Some(0.9)),
+        (2, "dcy-b", &[(20, H), (21, H), (22, C)], Some(0.5)),
+        (3, "dcy-a", &[(30, H), (31, P), (32, P)], None),
+        (4, "dcy-b", &[(40, H), (41, C)], Some(0.5)),
+        (
+            5,
+            "dcy-a",
+            &[(50, H), (51, H), (52, H), (53, H), (54, H)],
+            None,
+        ),
+        (6, "dcy-b", &[(54, H)], Some(0.1)),
+    ];
+    let mut events = Vec::new();
+    for (k, decoy, at, score) in planned {
+        for (n, (minute, dataset)) in at.iter().enumerate() {
+            let mut e = Event::new(run.at(*minute), *dataset);
+            e.event.id = Some(format!("conf-{nonce}-s{k}-{n}"));
+            e.source = Some(Endpoint {
+                ip: Some(ip(k)),
+                ..Default::default()
+            });
+            e.rshoney.session = Some(SessionBlock {
+                id: Some(session(k)),
+                ..Default::default()
+            });
+            e.rshoney.decoy = Some(DecoyBlock {
+                id: Some(decoy.into()),
+                ..Default::default()
+            });
+            e.rshoney.novelty = score;
+            events.push(e);
+        }
+    }
+    let (batch, rejected) = EventBatch::from_events(&events, 1 << 20);
+    ensure!(rejected.is_empty(), "events rejected: {rejected:?}");
+    store.insert(&batch).await.map_err(ctx("insert sessions"))?;
+    let day = run.base.unix_seconds().div_euclid(86_400) * 86_400;
+    let days = TimeRange::new(
+        Timestamp::from_unix_seconds(day).ok_or_else(|| Failure("day".into()))?,
+        Timestamp::from_unix_seconds(day + 86_400).ok_or_else(|| Failure("day".into()))?,
+    );
+    store.rebuild_rollups(&days).await.map_err(ctx("rebuild"))?;
+    let mut base = SessionListQuery::new(days, 50);
+    base.source = Some(block.parse().map_err(|_| Failure("block".into()))?);
+
+    let orders = [
+        (SessionOrder::LastSeen, false, [5u16, 6, 4, 3, 2, 1]),
+        (SessionOrder::LastSeen, true, [1, 2, 3, 4, 5, 6]),
+        (SessionOrder::Events, false, [5, 2, 3, 4, 1, 6]),
+        (SessionOrder::Events, true, [1, 6, 4, 2, 3, 5]),
+        (SessionOrder::CredentialAttempts, false, [3, 1, 2, 4, 5, 6]),
+        (SessionOrder::Commands, false, [2, 4, 1, 3, 5, 6]),
+        (SessionOrder::Novelty, false, [1, 2, 4, 6, 3, 5]),
+        (SessionOrder::Novelty, true, [3, 5, 6, 2, 4, 1]),
+    ];
+    for (order, ascending, expected) in orders {
+        let mut q = base.clone();
+        q.order = order;
+        q.ascending = ascending;
+        let expected: Vec<String> = expected.iter().map(|k| session(*k)).collect();
+        for limit in [1, 2, 50] {
+            q.limit = limit;
+            let got = listed(store, q.clone()).await?;
+            ensure!(
+                got == expected,
+                "{order:?} ascending={ascending} by {limit}: {got:?}"
+            );
+        }
+    }
+
+    let first = store.session_list(&base).await.map_err(ctx("list"))?;
+    let s3 = first
+        .items
+        .iter()
+        .find(|s| s.session_id == session(3))
+        .ok_or_else(|| Failure("s3 missing".into()))?;
+    ensure!(
+        (s3.events, s3.credential_attempts, s3.commands) == (3, 2, 0)
+            && s3.decoy_id == "dcy-a"
+            && s3.source_ip == ip(3).to_string()
+            && s3.first_seen == Some(run.at(30))
+            && s3.last_seen == Some(run.at(32))
+            && s3.max_novelty.is_none(),
+        "figures of a session: {s3:?}"
+    );
+
+    let filtered = |change: fn(&mut SessionListQuery)| {
+        let mut q = base.clone();
+        change(&mut q);
+        q
+    };
+    let commands = filtered(|q| {
+        q.at_least = SessionMinimums {
+            commands: 1,
+            ..SessionMinimums::default()
+        }
+    });
+    let mut before = base.clone();
+    before.active_before = Some(run.at(40));
+    let mut named = base.clone();
+    named.sessions = vec![session(2), session(6)];
+    let decoy = filtered(|q| q.decoys = vec!["dcy-a".into()]);
+    let mut host = base.clone();
+    host.source = Some(ip(4).into());
+    let busy = filtered(|q| {
+        q.at_least = SessionMinimums {
+            events: 3,
+            credential_attempts: 1,
+            ..SessionMinimums::default()
+        }
+    });
+    for (what, q, expected) in [
+        ("commands", commands, vec![4u16, 2]),
+        ("before", before, vec![3, 2, 1]),
+        ("named", named, vec![6, 2]),
+        ("decoy", decoy, vec![5, 3, 1]),
+        ("one address", host, vec![4]),
+        ("two minimums", busy, vec![3]),
+    ] {
+        let expected: Vec<String> = expected.iter().map(|k| session(*k)).collect();
+        let got = listed(store, q).await?;
+        ensure!(got == expected, "filter {what}: {got:?}");
+    }
+
+    let mut q = base.clone();
+    q.limit = 2;
+    let page = store.session_list(&q).await.map_err(ctx("page"))?;
+    q.after = page.next;
+    q.order = SessionOrder::Events;
+    ensure!(
+        matches!(store.session_list(&q).await, Err(StoreError::Invalid(_))),
+        "a cursor of another order is refused"
+    );
+    q.after = None;
+    q.limit = 0;
+    ensure!(store.session_list(&q).await.is_err(), "limit 0");
+
+    store
+        .delete(&DeleteRequest {
+            range: run.range,
+            filter: Filter::Cidr {
+                column: "source_ip".into(),
+                value: block,
+            },
+        })
+        .await
+        .map_err(ctx("cleanup sessions"))?;
+    store
+        .rebuild_rollups(&days)
+        .await
+        .map_err(ctx("rebuild after sessions"))?;
+    Ok(())
+}
+
+/// The session ids of every page of `q`.
+async fn listed(store: &dyn EventStore, mut q: SessionListQuery) -> Result<Vec<String>, Failure> {
+    let mut out = Vec::new();
+    for _ in 0..100 {
+        let page = store.session_list(&q).await.map_err(ctx("session list"))?;
+        ensure!(
+            page.items.len() <= q.limit as usize,
+            "a page over its limit"
+        );
+        out.extend(page.items.into_iter().map(|s| s.session_id));
+        match page.next {
+            Some(next) => q.after = Some(next),
+            None => return Ok(out),
+        }
+    }
+    Err(Failure("the pages do not end".into()))
 }
 
 async fn count(store: &dyn EventStore, run: &Run, f: Filter) -> Result<u64, Failure> {

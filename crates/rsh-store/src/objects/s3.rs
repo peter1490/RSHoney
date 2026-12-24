@@ -9,6 +9,7 @@
 //! Signing time comes from [`Env::now`], so the environment's clock must be close to the
 //! server's (SigV4 allows 15 minutes of skew).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,6 +56,11 @@ const MIN_PART: u64 = 5 << 20;
 const MAX_XML: usize = 8 << 20;
 /// How old a re-offer mark may be and still do.
 const MARKED_LATELY: Duration = Duration::from_secs(86_400);
+/// Most versions one multi-object delete names (the S3 limit).
+const DELETE_BATCH: usize = 1_000;
+/// Listings of one object a purge goes through before it gives up (10 million versions at the
+/// default listing size).
+const MAX_PURGE_ROUNDS: usize = 1_000;
 
 /// Object store over the S3 API, bound to the bucket of one [`ObjectKind`].
 /// Cloning is cheap; [`S3ObjectStore::for_kind`] shares the HTTP client.
@@ -64,6 +70,8 @@ pub struct S3ObjectStore {
     kind: ObjectKind,
     bucket: Bucket,
     observer: Arc<dyn StoreObserver>,
+    /// Most versions of one object listed at a time.
+    listing: usize,
 }
 
 struct Shared {
@@ -210,6 +218,7 @@ impl S3ObjectStore {
             kind,
             bucket,
             observer,
+            listing: MAX_VERSIONS,
         })
     }
 
@@ -221,7 +230,16 @@ impl S3ObjectStore {
 
     /// A store for another bucket, sharing the HTTP client and observer.
     pub fn for_kind(&self, kind: ObjectKind) -> StoreResult<Self> {
-        Self::build(self.shared.clone(), kind, self.observer.clone())
+        let other = Self::build(self.shared.clone(), kind, self.observer.clone())?;
+        Ok(other.with_versions_per_listing(self.listing))
+    }
+
+    /// The same store listing at most `max` versions of an object at a time (1 to
+    /// [`MAX_VERSIONS`], the default). A purge goes on round after round, so a smaller number
+    /// only bounds what one round holds.
+    pub fn with_versions_per_listing(mut self, max: usize) -> Self {
+        self.listing = max.clamp(1, MAX_VERSIONS);
+        self
     }
 
     /// Bucket name.
@@ -968,7 +986,7 @@ impl S3ObjectStore {
     }
 
     /// `ListObjectVersions` restricted to `key`: its versions and delete markers, newest
-    /// first, at most [`MAX_VERSIONS`].
+    /// first, at most [`MAX_VERSIONS`] (or [`S3ObjectStore::with_versions_per_listing`]).
     async fn versions_of(&self, key: &str) -> StoreResult<Vec<ObjectVersion>> {
         let mut out = Vec::new();
         let mut markers: Option<(String, String)> = None;
@@ -985,7 +1003,7 @@ impl S3ObjectStore {
             let resp = self.expect_success(req).await?;
             let text = bounded_text(resp, MAX_XML).await;
             for (tag, block) in xml_blocks(&text, &["Version", "DeleteMarker"]) {
-                if out.len() >= MAX_VERSIONS {
+                if out.len() >= self.listing {
                     return Ok(out);
                 }
                 if xml_text(block, "Key").map(|k| xml_unescape(&k)).as_deref() != Some(key) {
@@ -1022,6 +1040,38 @@ impl S3ObjectStore {
                 _ => return Ok(out),
             }
         }
+    }
+
+    /// Deletes versions and delete markers of `key` in one request, at most [`DELETE_BATCH`]
+    /// of them. A server that keeps every version of an object in one record rewrites it once
+    /// for the request, not once for each. A version the server refuses fails the call (the
+    /// others of the request may be gone).
+    async fn delete_versions(&self, key: &str, version_ids: &[&str]) -> StoreResult<()> {
+        let escape = super::lifecycle::xml_escape;
+        let key = escape(key);
+        let entries: String = version_ids
+            .iter()
+            .map(|id| {
+                format!(
+                    "<Object><Key>{key}</Key><VersionId>{}</VersionId></Object>",
+                    escape(id)
+                )
+            })
+            .collect();
+        let body = Bytes::from(format!(
+            "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>\
+             {entries}</Delete>"
+        ));
+        let req = Request::new(
+            "delete_versions",
+            Method::Post,
+            self.bucket.base_url().clone(),
+        )
+        .query("delete", "")
+        .header("content-md5", md5_b64(&body))
+        .body(body);
+        let resp = self.expect_success(req).await?;
+        delete_result(&bounded_text(resp, MAX_XML).await)
     }
 
     /// Deletes one version (or delete marker) of `key`.
@@ -1212,12 +1262,37 @@ impl ObjectStoreExt for S3ObjectStore {
                 )));
             }
             let mut removed = 0u64;
-            for v in &versions {
-                match &v.version_id {
-                    Some(id) => self.delete_version(&key, id).await?,
-                    None => self.delete_key(&key).await?,
+            let mut versions = versions;
+            // A listing gives at most `listing` versions of a key: delete what is listed and
+            // list again until nothing is left.
+            for round in 1.. {
+                let gone: HashSet<Option<String>> =
+                    versions.into_iter().map(|v| v.version_id).collect();
+                let ids: Vec<&str> = gone.iter().flatten().map(String::as_str).collect();
+                for batch in ids.chunks(DELETE_BATCH) {
+                    self.delete_versions(&key, batch).await?;
+                    removed = removed.saturating_add(batch.len() as u64);
                 }
-                removed = removed.saturating_add(1);
+                // A listing without version identifiers: the object itself.
+                if gone.contains(&None) {
+                    self.delete_key(&key).await?;
+                    removed = removed.saturating_add(1);
+                }
+                versions = self.versions_of(&key).await?;
+                if versions.is_empty() {
+                    break;
+                }
+                if versions.iter().any(|v| gone.contains(&v.version_id)) {
+                    return Err(StoreError::Unavailable(format!(
+                        "object {sha256}: the store still lists versions it said it deleted"
+                    )));
+                }
+                if round >= MAX_PURGE_ROUNDS {
+                    return Err(StoreError::LimitExceeded {
+                        what: "versions purged in one call",
+                        limit: removed,
+                    });
+                }
             }
             if self.kind == ObjectKind::Capture {
                 self.purge_mark(sha256).await;
@@ -1403,6 +1478,36 @@ async fn error_in_body(op: &'static str, resp: reqwest::Response) -> StoreResult
     Ok(())
 }
 
+/// What a multi-object delete answered. Every entry not reported as an error is gone, and an
+/// entry that was not there counts as gone.
+fn delete_result(body: &str) -> StoreResult<()> {
+    let codes: Vec<String> = xml_blocks(body, &["Error"])
+        .into_iter()
+        .map(|(_, e)| xml_text(e, "Code").unwrap_or_default())
+        .filter(|c| c != "NoSuchVersion" && c != "NoSuchKey")
+        .collect();
+    // A retention or a hold is the answer that matters, whatever else failed.
+    let refused = codes.iter().find(|c| *c == "AccessDenied");
+    if let Some(code) = refused.or_else(|| codes.first()) {
+        let msg = format!("S3 delete_versions: {code}");
+        return Err(match code.as_str() {
+            "AccessDenied" => StoreError::Forbidden(msg),
+            "InternalError" | "SlowDown" | "ServiceUnavailable" => StoreError::Unavailable(msg),
+            _ => StoreError::Rejected(msg),
+        });
+    }
+    let body = body.trim_end();
+    let whole = body.ends_with("</DeleteResult>")
+        || (body.contains("<DeleteResult") && body.ends_with("/>"));
+    if whole {
+        Ok(())
+    } else {
+        Err(StoreError::Unavailable(
+            "S3 delete_versions: the answer is not a whole DeleteResult".into(),
+        ))
+    }
+}
+
 /// The `<tag>…</tag>` blocks of `body` whose tag is one of `tags`, in document order.
 fn xml_blocks<'b>(body: &'b str, tags: &[&'static str]) -> Vec<(&'static str, &'b str)> {
     let mut out = Vec::new();
@@ -1505,6 +1610,65 @@ mod tests {
 
     fn store(cfg: S3Config) -> StoreResult<S3ObjectStore> {
         S3ObjectStore::new(&cfg, ObjectKind::Capture, Arc::new(TestEnv::default()))
+    }
+
+    #[test]
+    fn a_multi_object_delete_answer_is_read() {
+        let ns = r#"xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
+        // As RustFS 1.0.7 answered for a version under retention (HTTP 200).
+        let refused = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult {ns}><Error><Code>AccessDenied\
+             </Code><Key>l</Key><Message>Access Denied.</Message><VersionId>ba2d9c17</VersionId>\
+             </Error></DeleteResult>"
+        );
+        assert!(matches!(
+            delete_result(&refused),
+            Err(StoreError::Forbidden(_))
+        ));
+        let errors = |codes: &[&str]| {
+            let list: String = codes
+                .iter()
+                .map(|c| format!("<Error><Key>k</Key><Code>{c}</Code></Error>"))
+                .collect();
+            delete_result(&format!("<DeleteResult {ns}>{list}</DeleteResult>"))
+        };
+        assert!(errors(&[]).is_ok());
+        assert!(errors(&["NoSuchVersion", "NoSuchKey"]).is_ok());
+        assert!(matches!(
+            errors(&["SlowDown", "AccessDenied"]),
+            Err(StoreError::Forbidden(_))
+        ));
+        assert!(matches!(
+            errors(&["InternalError"]),
+            Err(StoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            errors(&["MalformedXML"]),
+            Err(StoreError::Rejected(_))
+        ));
+        assert!(delete_result(&format!("<DeleteResult {ns}/>")).is_ok());
+        // A request refused as a whole, and answers that are cut or are something else.
+        assert!(matches!(
+            delete_result("<Error><Code>SlowDown</Code></Error>"),
+            Err(StoreError::Unavailable(_))
+        ));
+        for partial in [
+            "",
+            "<DeleteResult><Deleted><Key>k</Key></Deleted>",
+            "<html/>",
+        ] {
+            assert!(
+                matches!(delete_result(partial), Err(StoreError::Unavailable(_))),
+                "{partial:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_multi_object_delete_answer_of_any_bytes_does_not_panic(body in ".{0,300}") {
+            let _ = delete_result(&body);
+        }
     }
 
     #[test]

@@ -20,11 +20,13 @@ use rsh_base::{Env, TestEnv};
 use rsh_core::Timestamp;
 use rsh_core::event::{Dataset, Event, FlatValue};
 use rsh_store::config::{ClickHouseConfig, QueryLimits};
-use rsh_store::events::schema::{EventsSchemaOptions, events_ddl};
+use rsh_store::events::pivot::layouts_query;
+use rsh_store::events::schema::{EventsSchemaOptions, column_type, events_ddl};
 use rsh_store::events::{
-    AggregateQuery, AggregateResult, Aggregation, ClickHouseEventStore, DeleteRequest, DimFilter,
-    EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, RefScope, References,
-    Rollup, RollupQuery, SearchQuery, Spare, StoredEvent, TailQuery, TimeRange,
+    AggregateQuery, AggregateResult, Aggregation, ClickHouseEventStore, ColumnRef, DeleteRequest,
+    DimFilter, EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, RefScope,
+    References, Rollup, RollupQuery, SearchQuery, SessionListQuery, SessionOrder, Spare,
+    StoredEvent, SynFingerprint, SynMatch, TailQuery, TimeRange,
 };
 use rsh_store::retention::RetentionPolicy;
 use rsh_store::{Secret, StoreError, StoreResult};
@@ -504,6 +506,7 @@ async fn clickhouse_backend() {
     step!("retention_delete_steps", retention_delete_steps(&container));
     step!("retention_grants", retention_grants(&container));
     step!("client_syn_columns", client_syn_columns(&container));
+    step!("large_reference_sets", large_reference_sets(&container));
     step!("round_trip_every_dataset", round_trip(port));
     step!("idempotent_reinsert_and_rollups", idempotent(port));
     step!("differential_queries", differential(port));
@@ -1399,35 +1402,79 @@ async fn retention_grants(c: &Container) -> R<()> {
     Ok(())
 }
 
-/// A table made before the client SYN columns gains them from `ensure_schema`; rows written
-/// before read as null, and new ones read and filter as in the double.
+/// `event_json` as an SQL string literal.
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// Inserts a row the way the layout before the client SYN columns had it: the event's time,
+/// key, source and document, and nothing for the columns that did not exist.
+fn insert_old(c: &Container, table: &str, id: &str, at: Timestamp, json: &str) -> R<()> {
+    client(
+        c,
+        &format!(
+            "INSERT INTO rsh.{table} (timestamp, event_id, store_event_key, event_json) VALUES \
+             (fromUnixTimestamp64Milli({}), '{id}', '{id}', {})",
+            at.unix_millis(),
+            literal(json)
+        ),
+    )
+    .map(drop)
+}
+
+const SYN_LIKE: &str = "name LIKE 'rshoney_connection_client_syn_%'";
+
+fn syn_columns(c: &Container, table: &str, extra: &str) -> R<String> {
+    client(
+        c,
+        &format!(
+            "SELECT count() FROM system.columns WHERE database = 'rsh' AND table = '{table}' \
+             AND {SYN_LIKE}{extra}"
+        ),
+    )
+}
+
+/// An upgrade from the schema before the client SYN columns, with rows: the columns are added
+/// with their default, the rows written before read their SYN from their own document, a
+/// second run changes nothing, and no row is lost. New rows read, filter and pivot as in the
+/// double. A table whose columns an earlier build added without a default gets it.
 async fn client_syn_columns(c: &Container) -> R<()> {
     let (ch, mem, _env) = fresh(c.host_port, "events_syn").await?;
     let names: Vec<&str> = syn::expected().iter().map(|(n, _)| *n).collect();
     let drops: Vec<String> = names.iter().map(|n| format!("DROP COLUMN `{n}`")).collect();
-    client(
-        c,
-        &format!("ALTER TABLE rsh.events_syn {}", drops.join(", ")),
-    )?;
-    let count = "SELECT count() FROM system.columns WHERE database = 'rsh' \
-                 AND table = 'events_syn' AND name LIKE 'rshoney_connection_client_syn_%'";
-    if client(c, count)? != "0" {
+    let previous = format!("ALTER TABLE rsh.events_syn {}", drops.join(", "));
+    client(c, &previous)?;
+    if syn_columns(c, "events_syn", "")? != "0" {
         return Err("columns not dropped".into());
     }
+
     let mut old = syn::event();
     old.event.id = Some("syn-old".into());
-    // A row written by the old layout: no value for the new columns.
-    client(
-        c,
-        &format!(
-            "INSERT INTO rsh.events_syn (timestamp, event_id, store_event_key, event_json) \
-             VALUES (fromUnixTimestamp64Milli({}), 'syn-old', 'syn-old', '{{}}')",
-            old.timestamp.unix_millis()
-        ),
-    )?;
-    ch.ensure_schema().await.map_err(err("upgrade"))?;
-    if client(c, count)? != names.len().to_string() {
-        return Err(format!("columns not added: {}", client(c, count)?));
+    let old_json = old.to_flat_row();
+    let Some(FlatValue::String(old_json)) = old_json.get("event_json") else {
+        return Err("no document".into());
+    };
+    let at = old.timestamp;
+    insert_old(c, "events_syn", "syn-old", at, old_json)?;
+    insert_old(c, "events_syn", "syn-old-none", at, "{}")?;
+    insert_old(c, "events_syn", "syn-old-junk", at, "not a document \\ ' {")?;
+    let count = "SELECT count() FROM rsh.events_syn";
+
+    let n = names.len().to_string();
+    for run in ["upgrade", "again"] {
+        ch.ensure_schema().await.map_err(err(run))?;
+        if syn_columns(c, "events_syn", "")? != n
+            || syn_columns(c, "events_syn", " AND default_kind = 'DEFAULT'")? != n
+        {
+            return Err(format!("{run}: columns not added with their defaults"));
+        }
+        if client(c, count)? != "3" {
+            return Err(format!("{run}: rows lost: {}", client(c, count)?));
+        }
+    }
+    let health = ch.health().await;
+    if !health.schema_current {
+        return Err(format!("schema not current: {health:?}"));
     }
 
     let with = syn::event();
@@ -1440,7 +1487,11 @@ async fn client_syn_columns(c: &Container) -> R<()> {
         .ok_or("no connection section")?
         .client_syn = None;
     insert(&ch, &[with.clone(), without.clone()]).await?;
-    insert(&mem, &[with.clone(), without]).await?;
+    // The double holds what the table now says it holds.
+    let mut old_none = without.clone();
+    old_none.event.id = Some("syn-old-none".into());
+    insert(&mem, &[with.clone(), without, old.clone(), old_none]).await?;
+
     let range = TimeRange::new(
         core_samples::ts()
             .checked_sub(Duration::from_secs(60))
@@ -1450,20 +1501,26 @@ async fn client_syn_columns(c: &Container) -> R<()> {
             .ok_or("ts")?,
     );
     let columns: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-    for filter in [
-        Filter::eq("rshoney_connection_client_syn_layout", "M,S,T,N,W"),
-        Filter::eq("rshoney_connection_client_syn_ip_ttl", 64u64),
-        Filter::eq("rshoney_connection_client_syn_ip_df", true),
-    ] {
-        let mut q = SearchQuery::new(range, filter, 100);
-        q.columns = Some(columns.clone());
-        let rows = search_all(&ch, q.clone()).await.map_err(err("search"))?;
-        if rows.len() != 1 || rows[0].row.0 != syn::expected() {
-            return Err(format!("{:?}: {rows:?}", q.filter));
+    // Parts merged afterwards keep the values they computed.
+    for merged in [false, true] {
+        if merged {
+            client(c, "OPTIMIZE TABLE rsh.events_syn FINAL")?;
         }
-        let double = search_all(&mem, q).await.map_err(err("double"))?;
-        if strip(&rows) != strip(&double) {
-            return Err(format!("differs from the double: {double:?}"));
+        for filter in [
+            Filter::eq("rshoney_connection_client_syn_layout", "M,S,T,N,W"),
+            Filter::eq("rshoney_connection_client_syn_ip_ttl", 64u64),
+            Filter::eq("rshoney_connection_client_syn_ip_df", true),
+        ] {
+            let mut q = SearchQuery::new(range, filter, 100);
+            q.columns = Some(columns.clone());
+            let rows = search_all(&ch, q.clone()).await.map_err(err("search"))?;
+            if rows.len() != 2 || rows.iter().any(|r| r.row.0 != syn::expected()) {
+                return Err(format!("merged {merged}, {:?}: {rows:?}", q.filter));
+            }
+            let double = search_all(&mem, q).await.map_err(err("double"))?;
+            if strip(&rows) != strip(&double) {
+                return Err(format!("differs from the double: {double:?}"));
+            }
         }
     }
     let mut q = SearchQuery::new(
@@ -1478,10 +1535,177 @@ async fn client_syn_columns(c: &Container) -> R<()> {
     let all_null = rows
         .iter()
         .all(|r| r.row.0.iter().all(|(_, v)| *v == FlatValue::Null));
-    if rows.len() != 2 || !all_null {
+    if rows.len() != 3 || !all_null {
         return Err(format!("rows without a SYN: {rows:?}"));
     }
+
+    // The pivot helpers, on both.
+    let fingerprint = SynFingerprint::from_event(&with).ok_or("no fingerprint")?;
+    let q = fingerprint.events_query(range, SynMatch::default(), 100);
+    let real = search_all(&ch, q.clone()).await.map_err(err("pivot"))?;
+    let keys: BTreeSet<&str> = real.iter().map(|r| r.key.as_str()).collect();
+    if keys != BTreeSet::from(["syn-1", "syn-old"]) {
+        return Err(format!("pivot found {keys:?}"));
+    }
+    let mut q = q;
+    q.columns = Some(SynFingerprint::columns());
+    let real = search_all(&ch, q).await.map_err(err("pivot columns"))?;
+    if real
+        .iter()
+        .any(|r| SynFingerprint::from_row(&r.row).as_ref() != Some(&fingerprint))
+    {
+        return Err(format!("a row gives another fingerprint: {real:?}"));
+    }
+    let q = layouts_query(range, 10);
+    let real = ch.aggregate(&q).await.map_err(err("layouts"))?;
+    let double = mem.aggregate(&q).await.map_err(err("layouts, double"))?;
+    if real != double {
+        return Err(format!("layouts: {real:?} / {double:?}"));
+    }
+
+    // Columns an earlier build added bare, over rows written before them, and a merge of
+    // those with a row written since, which puts null where the old part had no column.
+    let (ch, _, _env) = fresh(c.host_port, "events_syn_bare").await?;
+    client(c, &previous.replace("events_syn", "events_syn_bare"))?;
+    insert_old(c, "events_syn_bare", "syn-old", at, old_json)?;
+    let adds: Vec<String> = names
+        .iter()
+        .filter_map(|n| ColumnRef::by_name(n))
+        .map(|col| format!("ADD COLUMN `{}` {}", col.name(), column_type(col.info())))
+        .collect();
+    client(
+        c,
+        &format!("ALTER TABLE rsh.events_syn_bare {}", adds.join(", ")),
+    )?;
+    client(
+        c,
+        &format!(
+            "INSERT INTO rsh.events_syn_bare (timestamp, event_id, store_event_key, event_json, \
+             rshoney_connection_client_syn_ip_ttl) VALUES \
+             (fromUnixTimestamp64Milli({}), 'syn-new', 'syn-new', {}, 64)",
+            at.unix_millis(),
+            literal(old_json)
+        ),
+    )?;
+    client(c, "OPTIMIZE TABLE rsh.events_syn_bare FINAL")?;
+    let ttl = "SELECT arrayStringConcat(groupArray(ifNull(toString(v), 'null')), ',') FROM \
+               (SELECT rshoney_connection_client_syn_ip_ttl AS v FROM rsh.events_syn_bare \
+               ORDER BY event_id)";
+    if client(c, ttl)? != "64,null" {
+        return Err(format!("before the upgrade: {}", client(c, ttl)?));
+    }
+    let mutations = "SELECT countIf(NOT is_done), count() FROM system.mutations \
+                     WHERE database = 'rsh' AND table = 'events_syn_bare'";
+    ch.ensure_schema().await.map_err(err("upgrade bare"))?;
+    let mut waited = 0;
+    while !client(c, mutations)?.starts_with('0') {
+        waited += 1;
+        if waited > 100 {
+            return Err("the columns are still being cleared".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if syn_columns(c, "events_syn_bare", " AND default_kind = 'DEFAULT'")? != n
+        || client(c, ttl)? != "64,64"
+    {
+        return Err(format!("bare columns: {}", client(c, ttl)?));
+    }
+    // A second run finds nothing bare and clears nothing.
+    let before = client(c, mutations)?;
+    ch.ensure_schema().await.map_err(err("again, bare"))?;
+    if client(c, mutations)? != before {
+        return Err(format!(
+            "cleared twice: {before} then {}",
+            client(c, mutations)?
+        ));
+    }
     Ok(())
+}
+
+/// A set of a million references, written in parts as the jobs write one that does not fit in
+/// memory: a delete spares exactly what it names, a set with a part missing takes nothing.
+async fn large_reference_sets(c: &Container) -> R<()> {
+    const PARTS: u64 = 20;
+    const PART: u64 = 50_000;
+    let (store, _, _) = fresh(c.host_port, "large_refs").await?;
+    let events = one_day(100, "r")?;
+    insert(&store, &events).await?;
+    let (request, _) = whole_day(&events)?;
+    let mark = store.reference_mark().await.map_err(err("mark"))?;
+    let scope = RefScope::Erasure("large".into());
+    let started = std::time::Instant::now();
+    let set = store.open_references(&scope).await.map_err(err("open"))?;
+    let mut count = 0u64;
+    for part in 0..PARTS {
+        let mut references = References {
+            event_ids: (0..PART)
+                .map(|i| format!("evt_{part:04}_{i:022}"))
+                .collect(),
+            ..References::default()
+        };
+        if part + 1 == PARTS {
+            references
+                .event_ids
+                .extend((0..10).map(|i| format!("r-{i}")));
+        }
+        count += references.len() as u64;
+        store
+            .append_references(&scope, set, &references)
+            .await
+            .map_err(err("append"))?;
+    }
+    let spare = Spare {
+        scope: scope.clone(),
+        since: mark,
+    };
+    // Not sealed: nothing says it is whole.
+    if store.count_sparing(&request, &spare).await.is_ok() {
+        return Err("a set without its seal was read".into());
+    }
+    store
+        .seal_references(&scope, set, count)
+        .await
+        .map_err(err("seal"))?;
+    let written = started.elapsed();
+    let started = std::time::Instant::now();
+    let due = store
+        .count_sparing(&request, &spare)
+        .await
+        .map_err(err("count"))?;
+    let counted = started.elapsed();
+    let started = std::time::Instant::now();
+    let deleted = store
+        .delete_sparing(&request, &spare)
+        .await
+        .map_err(err("delete"))?;
+    let deleted_in = started.elapsed();
+    let rows = client(c, "SELECT count() FROM rsh.large_refs FINAL")?;
+    if (due, deleted, rows.as_str()) != (90, 90, "10") {
+        return Err(format!("{due} due, {deleted} deleted, {rows} rows left"));
+    }
+    client(c, "SYSTEM FLUSH LOGS")?;
+    let memory = client(
+        c,
+        "SELECT formatReadableSize(max(memory_usage)) FROM system.query_log \
+         WHERE type = 'QueryFinish' AND has(tables, 'rsh.large_refs_refs') \
+         AND query_kind = 'Select'",
+    )?;
+    println!(
+        "large_reference_sets: {count} references written in {written:?}, counted in \
+         {counted:?}, deleted in {deleted_in:?}, largest read {memory}"
+    );
+    // A part that goes missing after the seal: the delete takes nothing.
+    client(
+        c,
+        "ALTER TABLE rsh.large_refs_refs DELETE WHERE value LIKE 'evt_0001_%' \
+         SETTINGS mutations_sync = 2",
+    )?;
+    let again = store.delete_sparing(&request, &spare).await;
+    let rows = client(c, "SELECT count() FROM rsh.large_refs FINAL")?;
+    if again.is_ok() || rows != "10" {
+        return Err(format!("{again:?} with a part missing, {rows} rows left"));
+    }
+    store.drop_references(&scope).await.map_err(err("drop"))
 }
 
 /// Runs `query` with the server's own client inside the container.
@@ -1612,6 +1836,77 @@ async fn idempotent(port: u16) -> R<()> {
     Ok(())
 }
 
+/// Every order both ways, plain and filtered: the two stores give the same pages with the
+/// same cursors.
+async fn same_session_lists(
+    ch: &ClickHouseEventStore,
+    mem: &MemoryEventStore,
+    range: TimeRange,
+    events: &[Event],
+) -> R<()> {
+    let address = events
+        .iter()
+        .find_map(|e| e.source.as_ref().and_then(|s| s.ip))
+        .ok_or("no source")?;
+    let bits = if address.is_ipv4() { 16 } else { 32 };
+    let network = format!("{address}/{bits}")
+        .parse()
+        .map_err(err("network"))?;
+    let orders = [
+        SessionOrder::LastSeen,
+        SessionOrder::Events,
+        SessionOrder::CredentialAttempts,
+        SessionOrder::Commands,
+        SessionOrder::Novelty,
+    ];
+    let (mut listed, mut filtered) = (0usize, 0usize);
+    for order in orders {
+        for ascending in [false, true] {
+            let mut plain = SessionListQuery::new(range, 97);
+            plain.order = order;
+            plain.ascending = ascending;
+            let mut narrow = plain.clone();
+            narrow.source = Some(network);
+            let mut active = plain.clone();
+            active.at_least.events = 2;
+            active.active_before = Some(day(3));
+            for (kind, mut q) in [(0, plain), (1, narrow), (1, active)] {
+                for page in 0.. {
+                    let a = ch.session_list(&q).await.map_err(err("clickhouse list"))?;
+                    let b = mem.session_list(&q).await.map_err(err("memory list"))?;
+                    if a != b {
+                        let at = a.items.iter().zip(&b.items).position(|(x, y)| x != y);
+                        return Err(format!(
+                            "{order:?} ascending={ascending} {q:?} page {page}: {} and {} \
+                             items, first difference {at:?}: {:?} / {:?}, next {:?} / {:?}",
+                            a.items.len(),
+                            b.items.len(),
+                            at.and_then(|i| a.items.get(i)),
+                            at.and_then(|i| b.items.get(i)),
+                            a.next,
+                            b.next
+                        ));
+                    }
+                    if kind == 0 {
+                        listed += a.items.len();
+                    } else {
+                        filtered += a.items.len();
+                    }
+                    match a.next {
+                        Some(next) => q.after = Some(next),
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+    println!("session lists: {listed} rows paged alike, {filtered} with filters");
+    if listed == 0 || filtered == 0 {
+        return Err(format!("nothing compared: {listed} {filtered}"));
+    }
+    Ok(())
+}
+
 async fn differential(port: u16) -> R<()> {
     let (ch, mem, _env) = fresh(port, "events_diff").await?;
     let events = synth::events(4_000, day(2), 1_800, "w");
@@ -1664,6 +1959,7 @@ async fn differential(port: u16) -> R<()> {
     for q in rollup_queries(range) {
         same_rollup(&ch, &mem, &q).await?;
     }
+    same_session_lists(&ch, &mem, range, &events).await?;
     // A few absolute expectations, so that agreeing on a wrong answer is not enough.
     let n = total(&ch, range).await?;
     if n != 4_000 {

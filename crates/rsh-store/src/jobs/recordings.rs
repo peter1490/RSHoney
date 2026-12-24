@@ -38,7 +38,7 @@ mod register;
 
 use register::Registration;
 
-use super::{Held, Jobs, MAX_RECORDS_PER_RUN, Scope, StepGate, before, days, min_timestamp};
+use super::{Held, Jobs, MAX_RECORDS_PER_RUN, Scope, Sink, StepGate, before, days, min_timestamp};
 use crate::error::{StoreError, StoreResult};
 use crate::objects::{ObjectKind, ObjectStoreExt};
 use crate::state::model::{Alert, ObjectRecord, Setting, kind as model};
@@ -899,7 +899,7 @@ impl Jobs<'_> {
                 .push(Cond::Le("next_try".into(), SqlValue::Timestamp(now)));
         }
         q.after = walk.after;
-        let held = self.refs(Scope::Any).await?;
+        let held = self.refs(Scope::Any, Sink::Rows).await?;
         let page = self.state.list::<RecordingRow>(&q).await?;
         let kept = self
             .kept_sessions(&page.items, flagged, &mut walk.alerts)
@@ -1498,7 +1498,11 @@ impl Jobs<'_> {
         if self.objects.get(ObjectKind::Capture).is_none() || self.objects.manifests().is_none() {
             return Ok(());
         }
-        let sessions = self.refs(Scope::One(case)).await?.references.sessions;
+        let sessions = self
+            .refs(Scope::One(case), Sink::Rows)
+            .await?
+            .references
+            .sessions;
         let since = recordings_since(self.state, self.actor).await?;
         self.look_at_sessions(&sessions, since).await?;
         Ok(())

@@ -1,0 +1,674 @@
+//! References to an erased network in the documents people write and the ones the platform
+//! keeps for them: the free text of cases, case notes, approvals and the other analysts'
+//! records, and the API's documents in the `settings` table (its cases, reports and the
+//! files a report rendered).
+//!
+//! What is free text is rewritten, with its history. What a program reads (an identifier, an
+//! address standing alone as a value, a query, a matcher), what a legal hold or a seal keeps,
+//! and what cannot be rewritten (a rendered file, a soft-deleted row) is **listed** in the
+//! request's report for a person to decide. The list names rows and fields, never the
+//! address.
+//!
+//! Not looked at: the audit log (append-only and chained), events and pipeline rows of other
+//! sources that mention the address (a command line, say), and documents outside the state
+//! store.
+
+use std::collections::BTreeSet;
+
+use ipnet::IpNet;
+use rsh_core::digest::Sha256Digest;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::Jobs;
+use super::erasure::PassPosition;
+use super::notation::{MAX_JSON_DEPTH, names_network, redact_addresses, redact_opt, redact_string};
+use crate::error::{StoreError, StoreResult};
+use crate::objects::{ObjectKind, ObjectStoreExt};
+use crate::state::model::{
+    Actor, ActorLink, Approval, Campaign, Case, CaseItem, CaseItemKind, DecoyLink, Honeytoken,
+    Indicator, Integration, SavedSearch, Setting, SuppressionRule, TokenTrip,
+};
+use crate::state::{Entity, RowCursor, RowFilter, RowQuery, StateStoreExt, Versioned};
+
+/// Most places kept in a request's report (the total counts past it).
+pub const MAX_LISTED: usize = 1_000;
+/// Most places noted for one row.
+const MAX_PLACES_PER_ROW: usize = 64;
+/// Largest rendered file read to see whether it names the network.
+const MAX_FILE_BYTES: u64 = 16 << 20;
+
+/// Keys whose strings are free text even when they hold no space.
+const PROSE_KEYS: [&str; 9] = [
+    "text",
+    "note",
+    "notes",
+    "comment",
+    "summary",
+    "description",
+    "reason",
+    "title",
+    "message",
+];
+/// Keys under which every string is read by a program.
+const PROGRAM_KEYS: [&str; 7] = [
+    "q",
+    "query",
+    "filter",
+    "matcher",
+    "compiled",
+    "pattern",
+    "expression",
+];
+
+/// Why a place that names the network was not rewritten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListedWhy {
+    /// A program reads it (an identifier, an address as a value, a query, a matcher).
+    Value,
+    /// It belongs to a case under legal hold.
+    LegalHold,
+    /// A digest seals it.
+    Sealed,
+    /// The row is deleted and not yet purged.
+    Deleted,
+    /// A rendered file the document refers to names the network.
+    RenderedFile,
+    /// A rendered file the document refers to was not read (missing, too large or binary).
+    FileNotRead,
+}
+
+/// One place that names an erased address and was left as it is.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ListedReference {
+    /// Table of the row.
+    pub table: String,
+    /// The row.
+    pub id: String,
+    /// The field, or a JSON pointer inside it (addresses in keys replaced).
+    pub field: String,
+    /// Why it was not rewritten.
+    pub why: ListedWhy,
+}
+
+/// What one row names.
+#[derive(Debug, Default)]
+struct Found {
+    /// Free text that was rewritten, by place.
+    rewritten: Vec<String>,
+    /// Places a program reads: not rewritten.
+    listed: Vec<String>,
+}
+
+impl Found {
+    fn note(list: &mut Vec<String>, place: &str) {
+        if list.len() < MAX_PLACES_PER_ROW {
+            list.push(place.to_owned());
+        }
+    }
+
+    /// Free text.
+    fn text(&mut self, field: &str, s: &mut String, net: &IpNet) {
+        if redact_string(s, net) {
+            Self::note(&mut self.rewritten, field);
+        }
+    }
+
+    fn optional(&mut self, field: &str, s: &mut Option<String>, net: &IpNet) {
+        if redact_opt(s, net) {
+            Self::note(&mut self.rewritten, field);
+        }
+    }
+
+    /// A value a program reads.
+    fn value(&mut self, field: &str, s: &str, net: &IpNet) {
+        if names_network(net, s) || redact_addresses(s, net).is_some() {
+            Self::note(&mut self.listed, field);
+        }
+    }
+
+    /// A JSON document: its free text is rewritten, the rest listed.
+    fn document(&mut self, field: &str, v: &mut Value, net: &IpNet) {
+        let mut pointer = field.to_owned();
+        self.walk(v, net, &mut pointer, None, false, 0);
+    }
+
+    /// A JSON document a program reads: everything is listed.
+    fn program(&mut self, field: &str, v: &Value, net: &IpNet) {
+        let mut pointer = field.to_owned();
+        let mut copy = v.clone();
+        self.walk(&mut copy, net, &mut pointer, None, true, 0);
+    }
+
+    fn walk(
+        &mut self,
+        v: &mut Value,
+        net: &IpNet,
+        pointer: &mut String,
+        key: Option<&str>,
+        program: bool,
+        depth: usize,
+    ) {
+        if depth > MAX_JSON_DEPTH {
+            // Not read further: somebody has to look.
+            Self::note(&mut self.listed, pointer);
+            return;
+        }
+        match v {
+            Value::String(s) => {
+                let Some(redacted) = redact_addresses(s, net) else {
+                    if names_network(net, s) {
+                        Self::note(&mut self.listed, pointer);
+                    }
+                    return;
+                };
+                let free = !program
+                    && (key.is_some_and(|k| PROSE_KEYS.contains(&k))
+                        || s.trim().contains(char::is_whitespace));
+                if free {
+                    *s = redacted;
+                    Self::note(&mut self.rewritten, pointer);
+                } else {
+                    Self::note(&mut self.listed, pointer);
+                }
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter_mut().enumerate() {
+                    let end = pointer.len();
+                    pointer.push('/');
+                    pointer.push_str(&i.to_string());
+                    self.walk(item, net, pointer, key, program, depth + 1);
+                    pointer.truncate(end);
+                }
+            }
+            Value::Object(object) => {
+                for (k, item) in object.iter_mut() {
+                    let shown = redact_addresses(k, net);
+                    let end = pointer.len();
+                    pointer.push('/');
+                    pointer.push_str(
+                        &shown
+                            .as_deref()
+                            .unwrap_or(k)
+                            .replace('~', "~0")
+                            .replace('/', "~1"),
+                    );
+                    if shown.is_some() {
+                        // A key is how the value is found: it is not renamed.
+                        Self::note(&mut self.listed, pointer);
+                    }
+                    let program = program || PROGRAM_KEYS.contains(&k.as_str());
+                    self.walk(item, net, pointer, Some(k), program, depth + 1);
+                    pointer.truncate(end);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the cases under legal hold keep from being rewritten.
+#[derive(Debug, Default)]
+pub(super) struct Holds {
+    /// Identifiers of the held cases, as their typed and plain forms.
+    cases: BTreeSet<String>,
+}
+
+impl Holds {
+    pub(super) fn new<'a>(
+        cases: impl IntoIterator<Item = &'a rsh_core::ids::Id<rsh_core::ids::kind::Case>>,
+    ) -> Self {
+        Self {
+            cases: cases
+                .into_iter()
+                .flat_map(|c| [c.to_string(), c.uuid().to_string()])
+                .collect(),
+        }
+    }
+
+    /// Whether `v` refers to a held case.
+    fn named_in(&self, v: &Value, depth: usize) -> bool {
+        if self.cases.is_empty() || depth > MAX_JSON_DEPTH {
+            return false;
+        }
+        match v {
+            Value::String(s) => self.cases.contains(s),
+            Value::Array(a) => a.iter().any(|x| self.named_in(x, depth + 1)),
+            Value::Object(o) => o.values().any(|x| self.named_in(x, depth + 1)),
+            _ => false,
+        }
+    }
+}
+
+/// A row that holds text people wrote or documents.
+trait Document: Entity + Clone {
+    /// Rewrites the free text of the row, and says where it names the network.
+    fn redact(&mut self, net: &IpNet) -> Found;
+
+    /// Why the row is not rewritten at all.
+    fn kept_whole(&self, _holds: &Holds) -> Option<ListedWhy> {
+        None
+    }
+
+    /// The document whose references to rendered files are followed.
+    fn files_in(&self) -> Option<&Value> {
+        None
+    }
+}
+
+impl Document for Case {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.text("title", &mut self.title, net);
+        f.optional("summary", &mut self.summary, net);
+        f
+    }
+
+    fn kept_whole(&self, _: &Holds) -> Option<ListedWhy> {
+        self.legal_hold.then_some(ListedWhy::LegalHold)
+    }
+}
+
+impl Document for CaseItem {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.optional("note", &mut self.note, net);
+        if matches!(
+            self.item_kind,
+            CaseItemKind::Actor | CaseItemKind::Indicator | CaseItemKind::Note
+        ) {
+            f.value("item_ref", &self.item_ref, net);
+        }
+        f
+    }
+
+    fn kept_whole(&self, holds: &Holds) -> Option<ListedWhy> {
+        if holds.cases.contains(&self.case_id.to_string()) {
+            Some(ListedWhy::LegalHold)
+        } else {
+            self.sha256.is_some().then_some(ListedWhy::Sealed)
+        }
+    }
+}
+
+impl Document for Approval {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.text("reason", &mut self.reason, net);
+        f.value("subject", &self.subject, net);
+        f.document("payload", &mut self.payload, net);
+        f
+    }
+}
+
+impl Document for Actor {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.text("label", &mut self.label, net);
+        f.optional("summary", &mut self.summary, net);
+        for tag in &self.tags {
+            f.value("tags", tag, net);
+        }
+        f
+    }
+}
+
+impl Document for Campaign {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        // Unique: two names could become one.
+        f.value("name", &self.name, net);
+        f.optional("summary", &mut self.summary, net);
+        for tag in &self.tags {
+            f.value("tags", tag, net);
+        }
+        f
+    }
+}
+
+impl Document for DecoyLink {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.optional("note", &mut self.note, net);
+        f
+    }
+}
+
+impl Document for Honeytoken {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.text("label", &mut self.label, net);
+        f.optional("placement", &mut self.placement, net);
+        f
+    }
+}
+
+impl Document for SuppressionRule {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.text("name", &mut self.name, net);
+        f.text("reason", &mut self.reason, net);
+        f.program("matcher", &self.matcher, net);
+        f
+    }
+}
+
+impl Document for SavedSearch {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        // Unique for its owner.
+        f.value("name", &self.name, net);
+        f.program("query", &self.query, net);
+        f
+    }
+}
+
+impl Document for Indicator {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.value("value", &self.value, net);
+        f
+    }
+}
+
+impl Document for Integration {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.program("config", &self.config, net);
+        f
+    }
+}
+
+impl Document for ActorLink {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.value("target", &self.target, net);
+        f.document("evidence", &mut self.evidence, net);
+        f
+    }
+}
+
+impl Document for TokenTrip {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.document("detail", &mut self.detail, net);
+        f
+    }
+}
+
+impl Document for Setting {
+    fn redact(&mut self, net: &IpNet) -> Found {
+        let mut f = Found::default();
+        f.value("key", &self.key, net);
+        f.document("value", &mut self.value, net);
+        f
+    }
+
+    fn kept_whole(&self, holds: &Holds) -> Option<ListedWhy> {
+        // The API keys a document `api/<collection>/<id>`.
+        let keyed = self
+            .key
+            .split(['/', ':'])
+            .any(|part| holds.cases.contains(part));
+        (keyed || holds.named_in(&self.value, 0)).then_some(ListedWhy::LegalHold)
+    }
+
+    fn files_in(&self) -> Option<&Value> {
+        Some(&self.value)
+    }
+}
+
+/// The tables of the document pass, in order: the key of each one's position.
+pub(super) const DOCUMENT_TABLES: [&str; 14] = [
+    "cases",
+    "case_items",
+    "approvals",
+    "actors",
+    "campaigns",
+    "decoy_links",
+    "honeytokens",
+    "suppression_rules",
+    "saved_searches",
+    "published_indicators",
+    "integrations",
+    "actor_links",
+    "honeytoken_trips",
+    "settings",
+];
+
+/// What the document pass did in one run.
+#[derive(Debug, Default)]
+pub(super) struct DocumentErasure {
+    pub rewritten: u64,
+    pub history: u64,
+    pub listed: BTreeSet<ListedReference>,
+    pub more: bool,
+}
+
+/// A file a document refers to: its digest, and whether it is text.
+struct FileRef {
+    pointer: String,
+    sha256: Sha256Digest,
+    text: bool,
+}
+
+/// The objects of the form `{ "sha256": …, "media_type": … }` inside a document.
+fn file_refs(v: &Value, pointer: &mut String, depth: usize, out: &mut Vec<FileRef>) {
+    if depth > MAX_JSON_DEPTH || out.len() >= MAX_PLACES_PER_ROW {
+        return;
+    }
+    match v {
+        Value::Object(o) => {
+            if let (Some(Value::String(sha)), Some(Value::String(media))) =
+                (o.get("sha256"), o.get("media_type"))
+                && let Ok(sha256) = Sha256Digest::parse(sha)
+            {
+                let media = media.to_ascii_lowercase();
+                let text = media.starts_with("text/")
+                    || ["json", "xml", "csv", "html", "markdown", "yaml"]
+                        .iter()
+                        .any(|t| media.contains(t));
+                out.push(FileRef {
+                    pointer: pointer.clone(),
+                    sha256,
+                    text,
+                });
+            }
+            for (k, item) in o {
+                let end = pointer.len();
+                pointer.push('/');
+                pointer.push_str(&k.replace('~', "~0").replace('/', "~1"));
+                file_refs(item, pointer, depth + 1, out);
+                pointer.truncate(end);
+            }
+        }
+        Value::Array(a) => {
+            for (i, item) in a.iter().enumerate() {
+                let end = pointer.len();
+                pointer.push('/');
+                pointer.push_str(&i.to_string());
+                file_refs(item, pointer, depth + 1, out);
+                pointer.truncate(end);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Jobs<'_> {
+    /// Rewrites or lists what the documents of the state store say about `net`, going on from
+    /// `positions` and examining about `bound` rows of each table.
+    pub(super) async fn erase_documents(
+        &self,
+        net: &IpNet,
+        holds: &Holds,
+        request: &str,
+        positions: &mut std::collections::BTreeMap<String, PassPosition>,
+        bound: usize,
+    ) -> StoreResult<DocumentErasure> {
+        let mut out = DocumentErasure::default();
+        for table in DOCUMENT_TABLES {
+            let at = positions.entry(table.to_owned()).or_default();
+            // Past the one probe: the table is done.
+            if at.probe > 0 {
+                continue;
+            }
+            let pass = (net, holds, request, at, bound, &mut out);
+            match table {
+                "cases" => self.document_table::<Case>(pass).await?,
+                "case_items" => self.document_table::<CaseItem>(pass).await?,
+                "approvals" => self.document_table::<Approval>(pass).await?,
+                "actors" => self.document_table::<Actor>(pass).await?,
+                "campaigns" => self.document_table::<Campaign>(pass).await?,
+                "decoy_links" => self.document_table::<DecoyLink>(pass).await?,
+                "honeytokens" => self.document_table::<Honeytoken>(pass).await?,
+                "suppression_rules" => self.document_table::<SuppressionRule>(pass).await?,
+                "saved_searches" => self.document_table::<SavedSearch>(pass).await?,
+                "published_indicators" => self.document_table::<Indicator>(pass).await?,
+                "integrations" => self.document_table::<Integration>(pass).await?,
+                "actor_links" => self.document_table::<ActorLink>(pass).await?,
+                "honeytoken_trips" => self.document_table::<TokenTrip>(pass).await?,
+                "settings" => {
+                    self.document_table::<Setting>(pass).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    async fn document_table<E: Document>(
+        &self,
+        (net, holds, request, at, bound, out): (
+            &IpNet,
+            &Holds,
+            &str,
+            &mut PassPosition,
+            usize,
+            &mut DocumentErasure,
+        ),
+    ) -> StoreResult<()> {
+        let page_size = self.state.limits().max_list_rows.clamp(1, 200);
+        let mut listed = 0usize;
+        while at.probe == 0 {
+            if listed >= bound {
+                out.more = true;
+                break;
+            }
+            let mut q = RowQuery::new(page_size);
+            q.filter = RowFilter::All;
+            q.include_deleted = true;
+            q.after = at.after.map(|id| RowCursor {
+                values: Vec::new(),
+                id,
+            });
+            let page = self.state.query_records::<E>(&q).await?;
+            for v in page.items {
+                listed = listed.saturating_add(1);
+                self.document_row(v, net, holds, request, out).await?;
+            }
+            match page.next {
+                Some(next) => at.after = Some(next.id),
+                None => {
+                    *at = PassPosition {
+                        probe: 1,
+                        after: None,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn document_row<E: Document>(
+        &self,
+        row: Versioned<E>,
+        net: &IpNet,
+        holds: &Holds,
+        request: &str,
+        out: &mut DocumentErasure,
+    ) -> StoreResult<()> {
+        let id = row.record.id().to_string();
+        let mut add = |field: String, why: ListedWhy| {
+            out.listed.insert(ListedReference {
+                table: E::TABLE.name.to_owned(),
+                id: id.clone(),
+                field,
+                why,
+            });
+        };
+        let mut copy = row.record.clone();
+        let found = copy.redact(net);
+        if let Some(why) = row.record.kept_whole(holds) {
+            for place in found.rewritten.into_iter().chain(found.listed) {
+                add(place, why);
+            }
+            return self
+                .document_files(row.record.files_in(), net, &mut add)
+                .await;
+        }
+        for place in found.listed {
+            add(place, ListedWhy::Value);
+        }
+        if row.meta.deleted_at.is_some() {
+            for place in found.rewritten {
+                add(place, ListedWhy::Deleted);
+            }
+        }
+        self.document_files(row.record.files_in(), net, &mut add)
+            .await?;
+        let redact = |e: &mut E, net: &IpNet| !e.redact(net).rewritten.is_empty();
+        let (changed, history) = self.rewrite_row(row, net, request, &redact).await?;
+        out.rewritten += u64::from(changed);
+        out.history += history;
+        Ok(())
+    }
+
+    /// Lists the rendered files a document refers to that name `net`, or that cannot be read.
+    async fn document_files(
+        &self,
+        value: Option<&Value>,
+        net: &IpNet,
+        add: &mut (impl FnMut(String, ListedWhy) + Send),
+    ) -> StoreResult<()> {
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let mut files = Vec::new();
+        file_refs(value, &mut "value".to_owned(), 0, &mut files);
+        for file in files {
+            match self.file_names(&file, net).await? {
+                Some(false) => {}
+                Some(true) => add(file.pointer, ListedWhy::RenderedFile),
+                None => add(file.pointer, ListedWhy::FileNotRead),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the file names `net`; `None` when it was not read.
+    async fn file_names(&self, file: &FileRef, net: &IpNet) -> StoreResult<Option<bool>> {
+        let mut stores: Vec<&dyn ObjectStoreExt> = Vec::new();
+        for kind in ObjectKind::ALL {
+            stores.extend(self.objects.get(*kind));
+        }
+        for store in stores {
+            let Some(info) = store.head(&file.sha256).await? else {
+                continue;
+            };
+            if !file.text || info.size > MAX_FILE_BYTES {
+                return Ok(None);
+            }
+            let bytes = store
+                .get(&file.sha256)
+                .await
+                .map_err(|e| StoreError::Unavailable(format!("reading a referenced file: {e}")))?;
+            return Ok(bytes.map(|b| redact_addresses(&String::from_utf8_lossy(&b), net).is_some()));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests;

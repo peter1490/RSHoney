@@ -390,7 +390,7 @@ pub struct SessionSummary {
     pub session_id: String,
     /// Decoy.
     pub decoy_id: String,
-    /// Source address (canonical text; empty when the events carried none).
+    /// Source address (canonical text; `::` when the events carried none).
     pub source_ip: String,
     /// Events.
     pub events: u64,

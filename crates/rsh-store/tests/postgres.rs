@@ -138,6 +138,7 @@ async fn postgres_backend() {
     step!("audit_permissions", audit_permissions(&container));
     step!("concurrent_updates", concurrent_updates(port));
     step!("recording_jobs", recording_jobs(&container));
+    step!("erasure_documents", erasure_documents(&container));
     step!("miss_records", miss_records(&container, port));
     step!("outage_is_retryable", outage_is_retryable(&container));
     step!("audit_tamper_detected", audit_tamper(&container));
@@ -708,5 +709,218 @@ async fn recording_jobs(c: &Container) -> R<()> {
         return Err(format!("unnamed: {unnamed:?}"));
     }
     state.close().await;
+    Ok(())
+}
+
+/// An erasure request as `rsh_app`: the documents that name the address are rewritten with
+/// their history, or listed, as on the in-memory store.
+async fn erasure_documents(c: &Container) -> R<()> {
+    use rsh_store::events::MemoryEventStore;
+    use rsh_store::jobs::{Buckets, Jobs, ListedWhy};
+    use rsh_store::state::Entity;
+    use rsh_store::state::model::{
+        Approval, ApprovalStatus, Case, CaseItem, CaseItemKind, CaseStatus, ErasureRequest,
+        ErasureStatus, RuleKind, SuppressionRule,
+    };
+    const ADDRESS: &str = "203.0.113.5";
+    psql(c, "rsh", "CREATE DATABASE erasure_check")?;
+    let cfg = config(c.host_port, "erasure_check");
+    migrate(&cfg).await.map_err(err("migrate"))?;
+    let env = Arc::new(TestEnv::default());
+    let dyn_env: Arc<dyn Env> = env.clone();
+    let state = PgStateStore::connect(&cfg, dyn_env.clone()).map_err(err("connect"))?;
+    let events = MemoryEventStore::new(dyn_env, Default::default(), 1_000);
+    let policy = Default::default();
+
+    let analyst = User {
+        id: Id::generate(env.as_ref()),
+        username: "analyst".into(),
+        display_name: None,
+        email: None,
+        disabled: false,
+        auth_provider: "local".into(),
+        external_id: Some("analyst".into()),
+    };
+    state.create("a", &analyst).await.map_err(err("user"))?;
+    let case = |title: String, legal_hold| Case {
+        id: Id::generate(env.as_ref()),
+        title,
+        status: CaseStatus::Open,
+        severity: rsh_core::Severity::High,
+        summary: Some(format!("first seen from {ADDRESS}")),
+        assignee: None,
+        legal_hold,
+        closed_at: None,
+        retain_until: None,
+    };
+    let mut open = case(format!("scan from {ADDRESS}"), false);
+    let held = case(format!("incident {ADDRESS}"), true);
+    for row in [&open, &held] {
+        state.create("a", row).await.map_err(err("case"))?;
+    }
+    // A second revision, so that history holds the first.
+    let current = state
+        .get::<Case>(open.id)
+        .await
+        .map_err(err("get"))?
+        .ok_or("no case")?;
+    open.summary = Some("quiet since".into());
+    state
+        .update("a", &open, current.meta.revision)
+        .await
+        .map_err(err("update"))?;
+    let note = CaseItem {
+        id: Id::generate(env.as_ref()),
+        case_id: open.id,
+        item_kind: CaseItemKind::Note,
+        item_ref: "note-1".into(),
+        note: Some(format!("ran nmap, then {ADDRESS} again")),
+        sha256: None,
+        added_by: None,
+    };
+    state.create("a", &note).await.map_err(err("item"))?;
+    let approval = Approval {
+        id: Id::generate(env.as_ref()),
+        action: "egress.allow".into(),
+        subject: ADDRESS.into(),
+        reason: format!("callback to {ADDRESS} seen"),
+        requested_by: analyst.id,
+        status: ApprovalStatus::Pending,
+        decided_by: None,
+        decided_at: None,
+        expires_at: rsh_core::Timestamp::now(env.as_ref()),
+        payload: serde_json::json!({ "target": format!("{ADDRESS}:4444"), "n": 1 }),
+    };
+    state
+        .create("a", &approval)
+        .await
+        .map_err(err("approval"))?;
+    let rule = SuppressionRule {
+        id: Id::generate(env.as_ref()),
+        kind: RuleKind::Suppress,
+        name: format!("ignore {ADDRESS}"),
+        matcher: serde_json::json!({ "filter": { "value": ADDRESS } }),
+        reason: "our scanner 0313.0.0161.05".into(),
+        expires_at: None,
+        created_by: None,
+        enabled: true,
+    };
+    state.create("a", &rule).await.map_err(err("rule"))?;
+    let doc = Setting {
+        id: Id::generate(env.as_ref()),
+        key: "api/report/rpt_1".into(),
+        value: serde_json::json!({
+            "title": format!("Activity of {ADDRESS}"),
+            "subject": ADDRESS,
+            (ADDRESS): { "hits": 3 },
+        }),
+    };
+    state.create("a", &doc).await.map_err(err("setting"))?;
+    let request = ErasureRequest {
+        id: Id::generate(env.as_ref()),
+        subject: format!("{ADDRESS}/32").parse().map_err(err("subject"))?,
+        requested_by: None,
+        reason: "data subject request".into(),
+        status: ErasureStatus::Pending,
+        report: serde_json::json!({}),
+        completed_at: None,
+    };
+    state.create("a", &request).await.map_err(err("request"))?;
+
+    let jobs = Jobs {
+        events: &events,
+        state: &state,
+        objects: Buckets::new(),
+        policy: &policy,
+        actor: "system:retention",
+    };
+    let report = jobs.erase_source(request.id).await.map_err(err("erase"))?;
+    if report.more {
+        return Err(format!("not finished: {report:?}"));
+    }
+
+    // Rewritten, history included.
+    let case_now = state
+        .get::<Case>(open.id)
+        .await
+        .map_err(err("get case"))?
+        .ok_or("no case")?
+        .record;
+    let history = state
+        .history(Case::TABLE, open.id.uuid())
+        .await
+        .map_err(err("history"))?;
+    if case_now.title != "scan from [erased]"
+        || history.is_empty()
+        || history
+            .iter()
+            .any(|h| h.snapshot.to_string().contains(ADDRESS))
+    {
+        return Err(format!("case: {case_now:?} {history:?}"));
+    }
+    let note_now = state
+        .get::<CaseItem>(note.id)
+        .await
+        .map_err(err("get item"))?
+        .ok_or("no item")?
+        .record;
+    let rule_now = state
+        .get::<SuppressionRule>(rule.id)
+        .await
+        .map_err(err("get rule"))?
+        .ok_or("no rule")?
+        .record;
+    let doc_now = state
+        .get::<Setting>(doc.id)
+        .await
+        .map_err(err("get setting"))?
+        .ok_or("no setting")?
+        .record;
+    let held_now = state
+        .get::<Case>(held.id)
+        .await
+        .map_err(err("get held"))?
+        .ok_or("no held case")?
+        .record;
+    if note_now.note.as_deref() != Some("ran nmap, then [erased] again")
+        || rule_now.reason != "our scanner [erased]"
+        || rule_now.matcher != rule.matcher
+        || doc_now.value["title"] != "Activity of [erased]"
+        || doc_now.value["subject"] != ADDRESS
+        || held_now != held
+    {
+        return Err(format!(
+            "{note_now:?} {rule_now:?} {doc_now:?} {held_now:?}"
+        ));
+    }
+    // Listed.
+    for (table, field, why) in [
+        ("approvals", "subject", ListedWhy::Value),
+        ("approvals", "payload/target", ListedWhy::Value),
+        (
+            "suppression_rules",
+            "matcher/filter/value",
+            ListedWhy::Value,
+        ),
+        ("settings", "value/subject", ListedWhy::Value),
+        ("cases", "title", ListedWhy::LegalHold),
+    ] {
+        let found = report
+            .documents_listed
+            .iter()
+            .any(|l| l.table == table && l.field == field && l.why == why);
+        if !found {
+            return Err(format!(
+                "{table} {field} not listed: {:?}",
+                report.documents_listed
+            ));
+        }
+    }
+    let audit = state.verify_audit().await;
+    state.close().await;
+    let audit = audit.map_err(err("audit chain"))?;
+    if audit.broken.is_some() || audit.checked == 0 {
+        return Err(format!("audit chain: {audit:?}"));
+    }
     Ok(())
 }

@@ -27,13 +27,25 @@ trait EventStore { insert, search, aggregate, export, tail, rollup, delete,
                    apply_retention, retention_drift, remove_delete_rules(limit), count_matching,
                    reference_mark, set_references, add_protected, drop_references,
                    count_sparing, days_sparing, start_delete, delete_sparing,
-                   pending_deletes, cancel_deletes, sessions_matching }
+                   pending_deletes, cancel_deletes, sessions_matching,
+                   // large reference sets written in parts, and session lists
+                   open_references, append_references, seal_references, session_list }
 // Typed, serde-able queries: Filter (Eq/Ne/Lt/Le/Gt/Ge/In/IsNull/NotNull/Contains/Prefix/Has/
 // HasAny/Cidr/Text/And/Or/Not), Aggregation (Count/CountDistinct/TopN/Histogram),
 // SearchQuery with keyset Cursor, ExportQuery (streamed), TailQuery, RollupQuery.
-// Session lists at scale (Rollup::SessionDaily, ClickHouse):
+// Session lists from the daily roll-up: filters, either direction, keyset pages.
+let q = SessionListQuery { range, sessions: vec![], decoys: vec![], source: None,
+    at_least: SessionMinimums::default(), active_before: None, order: SessionOrder::LastSeen,
+    ascending: false, after: None, limit: 100 };
+let page = events.session_list(&q).await?;          // SessionPage { items, next }
+// The first rows of an order without paging (no filters but the dimensions):
 let rows = events.rollup(&SessionSummary::query(range, filters, SessionOrder::LastSeen, 100)).await?;
-let sessions: Vec<SessionSummary> = rows.iter().filter_map(SessionSummary::from_row).collect();
+// Client SYN pivots: who else announced this TCP/IP stack?
+if let Some(fp) = SynFingerprint::from_event(&event) {
+    events.search(&fp.events_query(range, SynMatch::default(), 100)).await?;
+    events.aggregate(&fp.sources_query(range, SynMatch::default(), 100)).await?;
+}
+events.aggregate(&layouts_query(range, 50)).await?;  // the commonest option layouts
 
 // State
 rsh_store::state::migrate(&cfg.postgres).await?;    // forward-only, checksummed, advisory-locked
@@ -106,6 +118,8 @@ captures.remove_delete_rules(&policy).await?;    // the capture expiry rule of o
 captures.apply_retention(&policy).await?;        // the bucket's lifecycle rules
 captures.retention_drift(&policy).await?;        // [] when the bucket reads as that
 jobs.erase_source(request_id).await?; jobs.set_case_legal_hold(case_id, true).await?;
+redact_addresses(text, &network, &known); names_network(text, &network, &known);  // Option / bool
+redact_json(&mut value, &network, &known); in_network(&network, ip);
 
 // Conformance suites for other crates' doubles and backends
 conformance::{events, state, query, objects, actor_state}::run(...)
@@ -135,8 +149,19 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   `rshoney.connection.client_syn` of the event document (the option list itself stays in
   `event_json`). `PreparedEvent::derived` carries them; queries filter, aggregate and select
   them by name, and the default projection leaves them out. An existing table gains them
-  through the `ADD COLUMN IF NOT EXISTS` statements of `ensure_schema` or the init SQL; rows
-  written before read as null.
+  through the `ADD COLUMN IF NOT EXISTS` statements of `ensure_schema` or the init SQL. Each
+  has a `DEFAULT` that reads the value out of `event_json`, so a row written before the
+  columns existed reads its SYN too. Columns an earlier build created without the default get
+  it from `ensure_schema`, which first drops what they store (a background mutation; a merge
+  since may have written null for older rows), so every value is read from the document again. `events::pivot` holds a `SynFingerprint` (what a sender's stack
+  chooses: option layout, window, MSS, initial TTL, don't-fragment, quirks, not what differs
+  from packet to packet), its filter, and the queries for the events and the sources that
+  share it.
+- **Session lists** (`EventStore::session_list`) come from `_session_daily`: one row per
+  session, decoy and source, summed over the days of the range (the range selects whole days),
+  filtered by session, decoy, source network, least activity and last activity, in five orders,
+  either way, with keyset pages (`SessionCursor`). Both stores answer alike. `rsh-api` does
+  not call it yet: it has its own path over the roll-up.
 - **`ReplacingMergeTree` ordered by `(timestamp, store_event_key)`.** The event key is
   `event.id`, or `h:` + the SHA-256 of the document when the event has no id. A re-delivered
   event collapses on merge and reads as one row with `FINAL`. Every query is time-bounded, so a
@@ -184,7 +209,10 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   mutation runs, not when it was sent. Scopes: `retention`, `preview` (never read by a delete
   under way), one per erasure request, and `protected`: what `add_protected` wrote, which every
   delete whose mark is older spares. Sets go in request bodies, so their size is not limited by
-  URL or form fields. A new set is written before the old one is removed. Entries of
+  URL or form fields. A set may also be written in parts (`open_references`,
+  `append_references`, `seal_references`): the jobs page a case's items, alerts and alert
+  details, and write a set of more than 50,000 references this way instead of holding it in
+  memory. A new set is written before the old one is removed. Entries of
   `protected` are removed after 24 hours. The table is created before every use, so one that
   was dropped is back at once, empty; a delete sent before the drop then takes nothing.
 - **A delete takes nothing unless its set is whole.** A set ends with a seal, a row with its
@@ -293,8 +321,10 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
 - **SSE** (`AES256` or `aws:kms` with a key id) and **object-lock retention** (mode and days)
   come from `S3Config`. Legal holds go through object lock, and `delete` refuses while a hold
   is set. `versions` reads `ListObjectVersions` for one key; `purge_versions` deletes every
-  version and delete marker (refused under a legal hold; a version still under object-lock
-  retention fails the call, never bypassed).
+  version and delete marker, 1 000 a request (a multi-object delete), and lists again until
+  none is left (refused under a legal hold; a version still under object-lock retention fails
+  the call, never bypassed). One call of `versions` lists at most 10 000 (`with_versions_per_listing` lowers
+  that, and with it what one round of a purge holds).
 - **Lifecycle rules** come from `RetentionPolicy`: abort incomplete uploads, expire staging,
   expire non-current versions, and an optional storage-class transition. No rule expires a
   stored object for its age: captures are deleted by the job, which checks flags, cases and
@@ -444,20 +474,43 @@ These are the interpretations, and they are assumptions:
   intake rows (sessions, visits, findings, source and actor links, credential records,
   enrichment updates, quarantines). It spares the evidence of cases on legal hold only (an
   open case is no reason to refuse an erasure): event ids, content keys (`h:…`), sessions (those
-  of attached alerts included) and objects. Alert rows, alert details and their history snapshots are
-  rewritten with the addresses replaced by `[erased]` (`ERASED`). Text is matched after
-  reading zero-padded IPv4 numbers as decimal and undoing up to two rounds of
-  percent-encoding; IPv4-mapped spellings are the same address, also as the subject. An IPv6
-  address is found behind a label that reads like hexadecimal (`source:…`, `added:…`). Keys of
-  JSON objects are redacted as their values are. Rows are found by parts every notation of a
-  known address has (any `%`, for encoded characters), then matched exactly. A run stops after
-  a bounded number of rows and reports `more` with the place it reached
-  (`ErasureReport.resume`), where the next run of the request goes on; the request is completed
-  only when nothing is left. That place covers the passes over `sessions`, `visits`,
-  `findings`, `credential_records` and `enrichment_updates` too (`RowPosition`): rows a legal
-  hold keeps are passed once, however many there are, and counted over all the runs
-  (`sessions_held` and the like). Objects and honeytoken trips are still listed whole, so a
-  network with more of them than one run takes (100,000) ends in an error.
+  of attached alerts included) and objects. Alert rows, alert details and their history
+  snapshots are rewritten with the addresses replaced by `[erased]` (`ERASED`). Keys of JSON
+  objects are redacted as their values are. Rows are found by parts every notation of a known
+  address has (any `%`, for encoded characters), then matched exactly. A run stops after a
+  bounded number of rows and reports `more` with the place it reached
+  (`ErasureReport.resume`), where the next run of the request goes on; the request is
+  completed only when nothing is left. That place covers the passes over `sessions`,
+  `visits`, `findings`, `credential_records`, `enrichment_updates` and the documents
+  (`RowPosition`, `PassPosition`): rows a legal hold keeps are passed once, however many there
+  are, and counted over all the runs (`sessions_held` and the like). Objects and honeytoken
+  trips are still listed whole, so a network with more of them than one run takes (100,000)
+  ends in an error.
+- **Notations** (`jobs/notation.rs`, public `redact_addresses`, `names_network`,
+  `redact_json`). Text is matched after reading zero-padded IPv4 numbers as decimal and
+  undoing up to two rounds of percent-encoding. Also found: "defanged" forms (`203[.]0..`),
+  an IPv6 address behind a label that reads as hexadecimal (`source:…`), `inet_aton` forms
+  (hexadecimal, octal, two or three parts, one number), and an IPv4 address inside an IPv6 one
+  (compatible, translated, NAT64, 6to4, Teredo, ISATAP: the whole address goes; a dotted tail
+  under any other prefix goes alone). A single number or a short form counts only when the
+  network is a /24 or longer, a short form of plain decimals only when its last number is
+  above 255 (version strings and numbers are common). Not read: reverse-DNS names, Unicode
+  digits, base64 and other encodings, addresses written as JSON numbers. A zero-padded
+  address is read as decimal, never octal.
+- **Documents** (`jobs/documents.rs`). After the alerts, erasure reads the tables of
+  `cases`, `case_items`, `approvals`, `actors`, `campaigns`, `decoy_links`, `honeytokens`,
+  `suppression_rules`, `saved_searches`, `published_indicators`, `integrations`,
+  `actor_links`, `honeytoken_trips` and `settings` (rsh-api's cases, reports and the like).
+  Free text (a string with a space in it, or one under `text`, `note`, `summary`,
+  `description`, `reason`, `title`, `message`…) is rewritten, history snapshots included.
+  Everything else that names the network is **listed** in the report
+  (`documents_listed`: table, row, field and why, never the address; at most 1,000 places,
+  `documents_listed_total` counts past that): values a program reads (an address alone, a
+  query, a matcher, a key), what a case under legal hold or a seal keeps, soft-deleted rows,
+  and a report's rendered files (textual ones of at most 16 MiB are read; others are listed
+  as not read). Counts are in `documents_rewritten` and `document_history_rewritten`.
+  Nothing else acts on the list yet. The audit log is not rewritten (it is append-only and
+  chained), nor are documents outside the state store.
 
 ## Verified against real systems (in throwaway containers, same images as compose.yaml)
 - **ClickHouse 26.8.**
@@ -479,8 +532,18 @@ These are the interpretations, and they are assumptions:
     checks with `clickhouse_commits_nothing_after_a_protection_has_killed_a_running_delete`
     that nothing commits once a protection has answered.
   - `retention_grants`: a user with only the grants listed above runs the whole flow.
-  - A table without the client SYN columns gains them; old rows read as null, new ones read
-    and filter as in the double.
+  - A table without the client SYN columns gains them, with their defaults, without losing a
+    row, also on a second run and after parts are merged; old rows with a SYN in their
+    document read and filter it, those without (and one with a broken document) read null.
+    Columns added bare, with a merge since, read their values after `ensure_schema`, which
+    clears them once.
+  - 1,000,010 references written in 20 parts and sealed, counted and deleted against; with a
+    part removed afterwards the delete takes nothing. Two runs on a development machine:
+    written in 5 to 7 s, counted in 0.4 to 0.9 s, deleted in 1.1 to 1.6 s, the largest query
+    reading the set used 275 MiB of server memory (the mutation's own memory was not
+    measured).
+  - Session lists, identical to the double: the five orders in both directions, paged to
+    the end, with source and activity filters, over the differential data set.
   - Byte-for-value round trip of every dataset's sample event.
   - Idempotent re-insert and roll-ups.
   - Differential queries against the memory store (4000 events, every filter and
@@ -510,6 +573,9 @@ These are the interpretations, and they are assumptions:
   - Concurrent updates: one winner, nine `Conflict`.
   - Miss records (`miss_records`): the same suite as on the double, four concurrent writers
     included.
+  - An erasure request run as `rsh_app` (`erasure_documents`): the address is rewritten in a
+    case (history included), a note, a rule and an API document, the held case is left and
+    listed with the values, and the audit chain verifies.
   - Audit tamper detection.
   - A read-only database and a missing table answer `Unavailable` through the port. A real
     failover between two servers was not staged.
@@ -521,7 +587,10 @@ These are the interpretations, and they are assumptions:
     source leaves nothing. (The request sequence for objects above 5 GiB, and its failures,
     are tested against an in-process double.)
   - A versioned bucket: `delete` leaves a marker, `purge_versions` removes every version and
-    marker, and refuses under a legal hold or a governance retention.
+    marker, over several listings (the suite lowers the listing size to 10; once with the
+    default 10 000 and `RSH_STORE_S3_FULL_PURGE=1`: 10 006 versions removed in 62 s on a
+    loaded development machine, after 36 minutes spent writing them), and refuses under a
+    legal hold or a governance retention, also inside a multi-object delete.
   - Hash mismatch detected after tampering behind the store's back (single and multipart
     objects).
   - A capture offered again is marked (single and multipart, plain and object-lock bucket);
@@ -549,24 +618,24 @@ might carry the old rules into the parts it has not reached yet: not tried.
   about 500 MiB, just above the memory held in the allocator, and dropping their tables did not
   raise it. That is why the load step runs on its own server. A long-running 1 GB node may hit
   the same ceiling, so this needs watching under real traffic.
-- Erasure rewrites addresses in alerts by text match (the addresses found, plus the subject
+- Erasure rewrites addresses by text match (the addresses found, plus the subject
   network's when it has at most 4096). For a larger network every alert, alert detail, source
-  link and actor link is read once (in runs of bounded size). Other notations (octal or integer IPv4, `[::]`-style
-  compression of an IPv4 address into a longer IPv6 one) are not recognised; a zero-padded
-  number is read as decimal, not octal. Text rows the probes list but do not change count
-  towards a run's row limit. A row written behind a run's cursor while the request is being
-  carried out is not read again by it. Other documents (case notes, approvals, reports in JSON settings)
-  are not rewritten.
-- A delete reads its references into memory on the server: cases that refer to millions of
-  values were not tried.
+  link and actor link is read once (in runs of bounded size). The notations listed above as
+  not read stay. Text rows the probes list but do not change count towards a run's row limit.
+  A row written behind a run's cursor while the request is being carried out is not read again
+  by it. The document pass reads its tables whole (in pages); no index narrows it.
+- A large reference set no longer loads in the job, but ClickHouse still builds the set in
+  memory when a count or a delete reads it: about 275 MiB for a million event ids in the one
+  measurement above, so size the server for the largest cases. The sessions and file digests
+  that cases and alerts name are still collected in the job's memory.
 - The memory double cannot delete a roll-up network without enumerating it (at most 4096
   addresses); larger networks fall back to the addresses found in the events.
-- `_session_daily` gives the session lists at scale, but the console reads the PostgreSQL
-  `sessions` rows (one per session) for the detail and lists today; moving the lists is the
-  API's change. A session spanning midnight has one row per day; the query merges them.
-- The generated init SQL in `deploy/dev/init/` was regenerated up to migration 0007, the
-  roll-ups and the references table (`RSH_UPDATE_SQL=1 cargo test --test ddl_fresh`);
-  regenerate it after any new migration.
+- `session_list` is not used by the console yet: it reads the PostgreSQL `sessions` rows
+  (one per session) for details and lists. A session spanning midnight has one row per day in
+  the roll-up; the query merges them.
+- The generated init SQL in `deploy/dev/init/` covers migration 0007, the roll-ups, the
+  references table and the SYN columns with their defaults (`RSH_UPDATE_SQL=1 cargo test
+  --test ddl_fresh`); regenerate it after any new migration.
 - Both keyed-document stores implement rsh-core's `ActorStateStore` revision methods
   (`supports_revisions`, `get_revisioned`, `compare_and_swap`, `delete_if_revision`) over
   `CasActorStateStore`, atomically (PostgreSQL: advisory lock and `FOR UPDATE` in one
@@ -577,5 +646,4 @@ might carry the old rules into the parts it has not reached yet: not tried.
 - Outbox sequence numbers can have gaps in PostgreSQL (rolled-back transactions). Consumers
   must not assume they are contiguous.
 - `delete` in a versioned bucket only adds a delete marker (the lifecycle rule expires the old
-  versions); erasure uses `purge_versions`, which handles at most 10 000 versions of one object
-  per call.
+  versions); erasure uses `purge_versions`.

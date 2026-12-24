@@ -1,0 +1,35 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative rules for tests: the products, versions, builds and formats below were written
+# from memory to exercise the checker. A real rule set comes with a captured profile.
+rules:
+  - id: build-of-7.2.4
+    message: that version ships as build 1396
+    when:
+      - { path: os.family, equals: fortios }
+      - { path: os.version, equals: "7.2.4" }
+    require:
+      - { path: os.build, equals: "1396" }
+      - { path: patch.level, like: "7.2.4*" }
+  - id: release-of-7.2
+    when:
+      - { path: os.family, equals: fortios }
+      - { path: os.version, version_at_least: "7.2", version_at_most: "7.2.99" }
+    require:
+      - { path: os.release_date, not_before: "2022-03-31T00:00:00Z", not_after: now }
+      - { path: patch.installed, not_before: "@os.release_date" }
+  - id: serial-follows-model
+    when:
+      - { path: facts.appliance.model, equals: FortiGate-60F }
+    require:
+      - { path: facts.appliance.serial, like: "FGT60F????????*" }
+  - id: administrator-is-local
+    severity: warning
+    require:
+      - { path: accounts.*.role, one_of: [administrator, operator, user, read_only] }
+      - { path: certificates.*.subject_cn, same_as: host.fqdn }
+  - id: no-windows-facts
+    when:
+      - { path: os.family, equals: fortios }
+    require:
+      - { path: facts.windows, exists: false }
+      - { path: host.netbios_name, exists: false }

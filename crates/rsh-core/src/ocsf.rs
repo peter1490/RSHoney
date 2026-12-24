@@ -45,9 +45,8 @@ use serde_json::{Map, Value};
 use crate::event::Event;
 use crate::timestamp::Timestamp;
 
-/// The copy of `schemas/ocsf-mapping.yaml` bundled with this crate (refreshed by hand when the
-/// published table changes; load the published file with [`OcsfMapping::from_yaml_str`] to be
-/// sure to use the current one).
+/// The copy of `schemas/ocsf-mapping.yaml` bundled with this crate, generated from it (a test
+/// fails when they differ). [`OcsfMapping::from_yaml_str`] loads another table.
 pub const BUNDLED_MAPPING_YAML: &str = include_str!("../data/ocsf-mapping.yaml");
 
 /// Largest mapping document accepted by [`OcsfMapping::from_yaml_str`].

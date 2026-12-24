@@ -8,13 +8,15 @@
 //!   `[a-z_][a-z0-9_]*` names, back-quoted anyway);
 //! * integers that do appear in the text (`LIMIT`) are formatted from typed Rust integers.
 
+use rsh_core::Timestamp;
 use rsh_core::event::ColumnType;
 
-use crate::events::columns::{ColumnRef, INSERTED_AT_COLUMN, KEY_COLUMN, TEXT_COLUMN};
+use crate::events::columns::{ColumnRef, INSERTED_AT_COLUMN, KEY_COLUMN, TEXT_COLUMN, ip_to_v6};
 use crate::events::query::{
     Cursor, Order, RAggregation, RFilter, TailCursor, TimeRange, TypedValue,
 };
-use crate::events::rollup::{DimType, MetricKind, RRollupQuery};
+use crate::events::rollup::{DimType, MetricKind, RRollupQuery, SessionOrder};
+use crate::events::session_list::{RSessionList, SessionKey};
 
 /// SQL text plus its parameters (`name`, value in ClickHouse's escaped text format).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -440,13 +442,13 @@ pub(crate) fn bucket_bound(b: &mut Builder, day: bool, secs: i64) -> String {
     }
 }
 
-/// Roll-up query.
-pub(crate) fn rollup(q: &RRollupQuery, events_table: &str) -> Sql {
-    let mut b = Builder::new();
+/// The columns and conditions every read of a roll-up shares: dimensions as `d0..`, the
+/// metrics of the specification as `m0..`, the range and value filters.
+fn rollup_parts(b: &mut Builder, q: &RRollupQuery) -> (Vec<String>, Vec<String>) {
     let spec = q.spec;
     let day = spec.bucket == crate::events::rollup::Bucket::Day;
-    let lo = bucket_bound(&mut b, day, q.lo);
-    let hi = bucket_bound(&mut b, day, q.hi);
+    let lo = bucket_bound(b, day, q.lo);
+    let hi = bucket_bound(b, day, q.hi);
     let mut wh = vec![format!("`bucket` >= {lo} AND `bucket` < {hi}")];
     for (d, values) in &q.filters {
         let list = values
@@ -480,17 +482,29 @@ pub(crate) fn rollup(q: &RRollupQuery, events_table: &str) -> Sql {
         };
         select.push(format!("{e} AS m{i}"));
     }
-    let group = if q.group_by.is_empty() {
+    (select, wh)
+}
+
+fn group_clause(dims: usize) -> String {
+    if dims == 0 {
         " HAVING count() > 0".to_string()
     } else {
         format!(
             " GROUP BY {}",
-            (0..q.group_by.len())
+            (0..dims)
                 .map(|i| format!("d{i}"))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
-    };
+    }
+}
+
+/// Roll-up query.
+pub(crate) fn rollup(q: &RRollupQuery, events_table: &str) -> Sql {
+    let mut b = Builder::new();
+    let spec = q.spec;
+    let (select, wh) = rollup_parts(&mut b, q);
+    let group = group_clause(q.group_by.len());
     let mut order = vec![format!("m{} DESC", q.order_by)];
     order.extend((0..q.group_by.len()).map(|i| format!("d{i} ASC")));
     let text = format!(
@@ -502,6 +516,95 @@ pub(crate) fn rollup(q: &RRollupQuery, events_table: &str) -> Sql {
         q.limit
     );
     b.finish(text)
+}
+
+/// One page of sessions ([`crate::events::SessionListQuery`]): the rows of [`rollup`] with the
+/// list's conditions on the sums, its order and position, and one row past the limit.
+pub(crate) fn session_list(q: &RSessionList, events_table: &str) -> Sql {
+    let mut b = Builder::new();
+    let rq = &q.rollup;
+    let spec = rq.spec;
+    let (select, mut wh) = rollup_parts(&mut b, rq);
+    let alias = |name: &str| {
+        spec.metrics
+            .iter()
+            .position(|m| m.name == name)
+            .map_or_else(|| "0".to_owned(), |i| format!("m{i}"))
+    };
+    if let Some(net) = q.network {
+        let lo = b.param("IPv6", ip_to_v6(net.network()).to_string());
+        let hi = b.param("IPv6", ip_to_v6(net.broadcast()).to_string());
+        wh.push(format!("`source_ip` >= {lo} AND `source_ip` <= {hi}"));
+    }
+    let mut having = Vec::new();
+    for (name, least) in [
+        ("events", q.at_least.events),
+        ("credential_attempts", q.at_least.credential_attempts),
+        ("commands", q.at_least.commands),
+        ("files", q.at_least.files),
+        ("exploit_events", q.at_least.exploit_events),
+    ] {
+        if least > 0 {
+            let p = b.param("UInt64", least.to_string());
+            having.push(format!("{} >= {p}", alias(name)));
+        }
+    }
+    let last_seen = alias("last_seen");
+    if let Some(before) = q.active_before {
+        let p = b.param("Int64", nanos(before));
+        having.push(format!("{last_seen} < {p}"));
+    }
+    // A missing score orders below every score.
+    let key = match q.order {
+        SessionOrder::LastSeen => last_seen,
+        SessionOrder::Events => alias("events"),
+        SessionOrder::CredentialAttempts => alias("credential_attempts"),
+        SessionOrder::Commands => alias("commands"),
+        SessionOrder::Novelty => format!("ifNull({}, -inf)", alias("max_novelty")),
+    };
+    let direction = if q.ascending { "ASC" } else { "DESC" };
+    if let Some(c) = &q.after {
+        let value = match c.key {
+            SessionKey::Time(t) => b.param("Int64", nanos(t)),
+            SessionKey::Count(n) => b.param("UInt64", n.to_string()),
+            // By its bits: a decimal text need not come back as the same number.
+            SessionKey::Score(Some(s)) => {
+                let bits = b.param("UInt64", s.to_bits().to_string());
+                format!("reinterpretAsFloat64({bits})")
+            }
+            SessionKey::Score(None) => "-inf".to_owned(),
+        };
+        let session = b.string(&c.session_id);
+        let decoy = b.string(&c.decoy_id);
+        let source = b.param("IPv6", c.source_ip.clone());
+        let past = if q.ascending { ">" } else { "<" };
+        having.push(format!(
+            "({key} {past} {value} OR ({key} = {value} AND (d0, d1, d2) > \
+             ({session}, {decoy}, {source})))"
+        ));
+    }
+    let having = if having.is_empty() {
+        String::new()
+    } else {
+        format!(" HAVING {}", having.join(" AND "))
+    };
+    let text = format!(
+        "SELECT {} FROM {} WHERE {}{}{having} ORDER BY {key} {direction}, d0 ASC, d1 ASC, d2 ASC \
+         LIMIT {}",
+        select.join(", "),
+        ident(&spec.table(events_table)),
+        wh.join(" AND "),
+        group_clause(rq.group_by.len()),
+        u64::from(q.limit).saturating_add(1)
+    );
+    b.finish(text)
+}
+
+/// Nanoseconds since the epoch, as `Builder::ts` writes them.
+fn nanos(t: Timestamp) -> String {
+    i64::try_from(t.unix_nanos())
+        .unwrap_or(i64::MAX)
+        .to_string()
 }
 
 #[cfg(test)]

@@ -2,25 +2,25 @@
 //! intake tables (purged), the cluster's source memberships (purged), and the alert rows and
 //! their history snapshots (rewritten so they no longer name an erased address).
 //!
-//! An address is "erased" when it lies inside the request's network. Text is scanned for
-//! address tokens (IPv4, IPv6, IPv4-mapped IPv6, `address:port`), also with zero-padded IPv4
-//! numbers (read as decimal), percent-encoded (once or twice) and behind a label that reads as
-//! hexadecimal (`source:2001:db8::5`), so any address of the network is found whatever the
-//! network's size; tokens are replaced by [`ERASED`].
+//! An address is "erased" when it lies inside the request's network. Every notation of it that
+//! [`super::notation`] reads is replaced.
 //!
 //! A pass that has to examine rows rather than delete them all goes on where the last run of
 //! the request stopped ([`Resume`]), so a request ends however many rows its probes list.
 //! Rows written behind a position after it was passed are not looked at again by that request.
 
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::Jobs;
+use super::notation::{
+    canonical, in_network, names_network, rare_probes, redact_json, redact_opt, redact_string,
+    text_probes,
+};
 use crate::error::{StoreError, StoreResult};
 use crate::state::model::{ActorLink, Alert};
 use crate::state::table::snapshot;
@@ -29,9 +29,6 @@ use crate::state::{
     RowQuery, SourceLinkRow, SqlValue, StateStoreExt, StoredRow, TextOp, Versioned,
 };
 
-/// What replaces an erased address inside text.
-pub const ERASED: &str = "[erased]";
-
 /// Most addresses enumerated to probe text columns by exact value (a network above this size
 /// is scanned instead).
 const MAX_PROBED_ADDRESSES: u64 = 4_096;
@@ -39,14 +36,8 @@ const MAX_PROBED_ADDRESSES: u64 = 4_096;
 const ALERT_PROBE_CHUNK: usize = 100;
 /// Fragment sets per probing query of the text columns (each costs up to ten filter nodes).
 const FRAGMENT_PROBE_CHUNK: usize = 40;
-/// Percent-decoding rounds tried on a text.
-const DECODE_ROUNDS: usize = 2;
 /// Attempts of a read-rewrite of one row under concurrent changes.
 const REWRITE_ATTEMPTS: usize = 8;
-/// Deepest JSON level a snapshot rewrite visits.
-const MAX_JSON_DEPTH: usize = 64;
-/// Longest address notation looked for inside a longer run of address characters.
-const MAX_NOTATION_BYTES: usize = 64;
 
 /// Where one pass of an erasure stopped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +71,8 @@ pub struct Resume {
     pub credential_records: RowPosition,
     /// `enrichment_updates`.
     pub enrichment_updates: RowPosition,
+    /// The documents, by table (`probe` 1: that table is done).
+    pub documents: BTreeMap<String, PassPosition>,
 }
 
 /// Where the pass over the rows of one table stands. A later run goes on behind the last row
@@ -91,413 +84,6 @@ pub struct RowPosition {
     pub after: Option<Uuid>,
     /// Rows a legal hold kept, over all the runs.
     pub kept: u64,
-}
-
-/// The address as the network sees it: IPv4-mapped IPv6 addresses as IPv4.
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        v4 => v4,
-    }
-}
-
-/// A network of IPv4-mapped IPv6 addresses as the IPv4 network it names.
-pub(super) fn canonical_network(net: IpNet) -> IpNet {
-    match (net, canonical(net.addr())) {
-        (IpNet::V6(v6), IpAddr::V4(a)) if v6.prefix_len() >= 96 => {
-            IpNet::new(IpAddr::V4(a), v6.prefix_len().saturating_sub(96)).map_or(net, |n| n.trunc())
-        }
-        _ => net.trunc(),
-    }
-}
-
-/// Whether `ip` lies inside `net`.
-pub fn in_network(net: &IpNet, ip: IpAddr) -> bool {
-    net.contains(&canonical(ip))
-}
-
-/// Whether `s`, as a whole, names an address or a network inside `net` (also as a cluster
-/// reference `source:<address>`).
-pub fn names_network(net: &IpNet, s: &str) -> bool {
-    let t = s.trim();
-    let t = t.strip_prefix("source:").unwrap_or(t);
-    let mut tokens = tokens_of(t);
-    for _ in 0..DECODE_ROUNDS {
-        match percent_decode(&tokens) {
-            Some(d) => tokens = d,
-            None => break,
-        }
-    }
-    let decoded = tokens
-        .iter()
-        .map(|k| char::from(k.byte))
-        .collect::<String>();
-    let plain = decoded.strip_prefix("source:").unwrap_or(&decoded);
-    if let Some(ip) = parse_address(t).or_else(|| parse_address(plain)) {
-        return in_network(net, ip);
-    }
-    if let Ok(n) = t.parse::<IpNet>() {
-        return net.contains(&canonical_network(n));
-    }
-    false
-}
-
-/// An IPv4 address whose numbers may carry leading zeros, read as decimal (`010` is ten).
-fn parse_padded_v4(s: &str) -> Option<Ipv4Addr> {
-    let mut octets = [0u8; 4];
-    let mut parts = s.split('.');
-    for o in &mut octets {
-        let p = parts.next()?;
-        if p.is_empty() || p.len() > 12 || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let digits = p.trim_start_matches('0');
-        *o = if digits.is_empty() {
-            0
-        } else {
-            digits.parse().ok()?
-        };
-    }
-    parts.next().is_none().then(|| Ipv4Addr::from(octets))
-}
-
-fn parse_address(s: &str) -> Option<IpAddr> {
-    s.parse()
-        .ok()
-        .or_else(|| parse_padded_v4(s).map(IpAddr::V4))
-}
-
-/// A byte of a text as read, with the range of the original it stands for.
-#[derive(Clone, Copy)]
-struct Token {
-    byte: u8,
-    from: usize,
-    to: usize,
-}
-
-fn tokens_of(s: &str) -> Vec<Token> {
-    s.bytes()
-        .enumerate()
-        .map(|(i, byte)| Token {
-            byte,
-            from: i,
-            to: i.saturating_add(1),
-        })
-        .collect()
-}
-
-/// One round of percent-decoding; `None` when there was nothing to decode.
-fn percent_decode(t: &[Token]) -> Option<Vec<Token>> {
-    let hex = |k: &Token| char::from(k.byte).to_digit(16);
-    let mut out = Vec::with_capacity(t.len());
-    let mut changed = false;
-    let mut i = 0usize;
-    while let Some(k) = t.get(i) {
-        if k.byte == b'%'
-            && let Some(hi) = t.get(i + 1).and_then(hex)
-            && let Some(low) = t.get(i + 2)
-            && let Some(lo) = hex(low)
-            && let Ok(byte) = u8::try_from(hi * 16 + lo)
-        {
-            out.push(Token {
-                byte,
-                from: k.from,
-                to: low.to,
-            });
-            changed = true;
-            i += 3;
-        } else {
-            out.push(*k);
-            i += 1;
-        }
-    }
-    changed.then_some(out)
-}
-
-fn is_addr_byte(b: u8) -> bool {
-    b.is_ascii_hexdigit() || b == b'.' || b == b':'
-}
-
-/// What stands at the start of a piece of text.
-enum Seen {
-    /// An address of the network, of this many bytes.
-    Inside(usize),
-    /// An address of another network.
-    Outside,
-    /// Not an address.
-    Nothing,
-}
-
-/// `c` read as an address, an `address:port` or an IPv6 `address.port`.
-fn read_address(net: &IpNet, c: &str) -> Seen {
-    let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    let found = parse_address(c)
-        .map(|ip| (ip, c.len()))
-        .or_else(|| {
-            let (host, p) = c.rsplit_once(':')?;
-            let ip = parse_padded_v4(host).filter(|_| port(p))?;
-            Some((IpAddr::V4(ip), host.len()))
-        })
-        .or_else(|| {
-            let (host, p) = c.rsplit_once('.')?;
-            let ip = host
-                .parse::<std::net::Ipv6Addr>()
-                .ok()
-                .filter(|_| port(p))?;
-            Some((IpAddr::V6(ip), host.len()))
-        });
-    match found {
-        Some((ip, len)) if in_network(net, ip) => Seen::Inside(len),
-        Some(_) => Seen::Outside,
-        None => Seen::Nothing,
-    }
-}
-
-/// The byte ranges inside `run` (a maximal run of address characters) of addresses in `net`.
-/// `word_before`: a letter, a digit, `_` or `-` stands right before the run.
-fn addresses_in_run(net: &IpNet, run: &str, word_before: bool, out: &mut Vec<(usize, usize)>) {
-    let core = run.trim_end_matches(['.', ':']);
-    let whole = read_address(net, core);
-    match whole {
-        Seen::Inside(len) => return out.push((0, len)),
-        // A whole address of another network, unless its start may be the end of a label
-        // (`src:2001:db8::5` reads as `c:2001:db8::5`; `feed:` is all hexadecimal).
-        Seen::Outside => {
-            let label = core.split(':').next().unwrap_or("");
-            let letters = !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphabetic());
-            if !(word_before || letters) {
-                return;
-            }
-        }
-        Seen::Nothing => {}
-    }
-    // What follows each colon, longest first.
-    let shortest = core.len().saturating_sub(MAX_NOTATION_BYTES);
-    for (i, _) in core.match_indices(':') {
-        // `::` belongs to the address behind a label, a single colon does not.
-        for start in [i, i.saturating_add(1)] {
-            let Some(rest) = core.get(start..).filter(|_| start >= shortest.max(1)) else {
-                continue;
-            };
-            if start == i && !rest.starts_with("::") {
-                continue;
-            }
-            if let Seen::Inside(len) = read_address(net, rest) {
-                return out.push((start, start.saturating_add(len)));
-            }
-        }
-    }
-    if matches!(whole, Seen::Outside) {
-        return;
-    }
-    // Not one address: an IPv4 address may still stand between hex letters and colons
-    // (`cafe203.0.113.5`).
-    let mut at = 0usize;
-    for part in run.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
-        let trimmed = part.trim_start_matches('.');
-        let start = at + (part.len() - trimmed.len());
-        let trimmed = trimmed.trim_end_matches('.');
-        if let Some(ip) = parse_padded_v4(trimmed)
-            && in_network(net, IpAddr::V4(ip))
-        {
-            out.push((start, start + trimmed.len()));
-        }
-        at += part.len() + 1;
-    }
-}
-
-/// The ranges of the original text that name an address of `net` in this reading of it.
-fn find_addresses(net: &IpNet, tokens: &[Token], out: &mut Vec<(usize, usize)>) {
-    let mut found = Vec::new();
-    let mut word_before = false;
-    for run in tokens.split_inclusive(|k| !is_addr_byte(k.byte)) {
-        // The run and, except at the end of the text, the byte that ends it.
-        let (run, end) = match run.split_last() {
-            Some((last, head)) if !is_addr_byte(last.byte) => (head, Some(last.byte)),
-            _ => (run, None),
-        };
-        let joined = word_before;
-        word_before = end.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-        if run.len() < 2 {
-            continue;
-        }
-        let text: String = run.iter().map(|k| char::from(k.byte)).collect();
-        found.clear();
-        addresses_in_run(net, &text, joined, &mut found);
-        for (a, b) in &found {
-            if let Some(first) = run.get(*a)
-                && let Some(last) = b.checked_sub(1).and_then(|i| run.get(i))
-            {
-                out.push((first.from, last.to));
-            }
-        }
-    }
-}
-
-/// `s` with every address of `net` replaced by [`ERASED`]; `None` when there is none.
-pub fn redact_addresses(s: &str, net: &IpNet) -> Option<String> {
-    let mut ranges = Vec::new();
-    let mut tokens = tokens_of(s);
-    find_addresses(net, &tokens, &mut ranges);
-    for _ in 0..DECODE_ROUNDS {
-        let Some(decoded) = percent_decode(&tokens) else {
-            break;
-        };
-        tokens = decoded;
-        find_addresses(net, &tokens, &mut ranges);
-    }
-    if ranges.is_empty() {
-        return None;
-    }
-    // Readings overlap: merge.
-    ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a < last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
-        }
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut last = 0usize;
-    for (a, b) in merged {
-        out.push_str(s.get(last..a).unwrap_or(""));
-        out.push_str(ERASED);
-        last = b;
-    }
-    out.push_str(s.get(last..).unwrap_or(""));
-    Some(out)
-}
-
-/// Substrings a text naming `address` (canonical form) holds, one list per family of
-/// notations: every string of one list occurs in it, ignoring case. Networks share lists.
-fn fragments(address: &str) -> Vec<Vec<String>> {
-    /// The two longest distinct values.
-    fn longest(mut parts: Vec<String>) -> Vec<String> {
-        parts.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        parts.dedup();
-        parts.truncate(2);
-        parts
-    }
-    match address.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => {
-            let o = v4.octets();
-            vec![
-                // Dotted, padded or with encoded dots.
-                longest(o.iter().take(3).map(u8::to_string).collect()),
-                // IPv4-mapped, written in hexadecimal.
-                vec![
-                    "ffff".to_owned(),
-                    format!("{:x}", u16::from_be_bytes([o[0], o[1]])),
-                ],
-            ]
-        }
-        Ok(IpAddr::V6(v6)) => {
-            let groups = v6
-                .segments()
-                .iter()
-                .filter(|g| **g != 0)
-                .map(|g| format!("{g:x}"))
-                .collect();
-            vec![longest(groups)]
-        }
-        Err(_) => vec![vec![address.to_lowercase()]],
-    }
-}
-
-/// The fragment lists that find, in a text column, any notation of one of `addresses`.
-fn text_probes(addresses: &[String]) -> Vec<Vec<String>> {
-    let mut out: BTreeSet<Vec<String>> = addresses
-        .iter()
-        .flat_map(|a| fragments(a))
-        .filter(|f| !f.is_empty())
-        .collect();
-    if !addresses.is_empty() {
-        // Characters of the address that are themselves percent-encoded: digits (`%32`),
-        // colons, hexadecimal letters (`%41`, `%66`), and an encoding encoded again.
-        out.insert(vec!["%".to_owned()]);
-    }
-    out.into_iter().collect()
-}
-
-/// Removes every mention of an address of `net` from `v`: a string naming such an address
-/// becomes `null` in an object and is dropped from an array; addresses inside other strings
-/// are replaced by [`ERASED`]. Returns whether anything changed.
-pub fn redact_json(v: &mut Value, net: &IpNet) -> bool {
-    redact_json_at(v, net, 0)
-}
-
-fn redact_json_at(v: &mut Value, net: &IpNet, depth: usize) -> bool {
-    if depth > MAX_JSON_DEPTH {
-        return false;
-    }
-    match v {
-        Value::String(s) => match redact_addresses(s, net) {
-            Some(r) => {
-                *s = r;
-                true
-            }
-            None => false,
-        },
-        Value::Array(a) => {
-            let before = a.len();
-            a.retain(|x| !matches!(x, Value::String(s) if names_network(net, s)));
-            let mut changed = a.len() != before;
-            for x in a.iter_mut() {
-                changed |= redact_json_at(x, net, depth + 1);
-            }
-            changed
-        }
-        Value::Object(o) => {
-            let mut changed = redact_keys(o, net);
-            for (_, x) in o.iter_mut() {
-                if matches!(x, Value::String(s) if names_network(net, s)) {
-                    *x = Value::Null;
-                    changed = true;
-                } else {
-                    changed |= redact_json_at(x, net, depth + 1);
-                }
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
-/// Replaces the addresses of `net` in the object's keys; entries whose keys become equal are
-/// told apart by their place.
-fn redact_keys(o: &mut serde_json::Map<String, Value>, net: &IpNet) -> bool {
-    if !o.keys().any(|k| redact_addresses(k, net).is_some()) {
-        return false;
-    }
-    for (i, (key, value)) in std::mem::take(o).into_iter().enumerate() {
-        let mut key = redact_addresses(&key, net).unwrap_or(key);
-        while o.contains_key(&key) {
-            key = format!("{key} {i}");
-        }
-        o.insert(key, value);
-    }
-    true
-}
-
-fn redact_opt(s: &mut Option<String>, net: &IpNet) -> bool {
-    match s.as_deref().and_then(|x| redact_addresses(x, net)) {
-        Some(r) => {
-            *s = Some(r);
-            true
-        }
-        None => false,
-    }
-}
-
-fn redact_string(s: &mut String, net: &IpNet) -> bool {
-    match redact_addresses(s, net) {
-        Some(r) => {
-            *s = r;
-            true
-        }
-        None => false,
-    }
 }
 
 /// An alert row without the erased addresses; whether it changed.
@@ -809,7 +395,11 @@ impl Jobs<'_> {
                     .collect(),
             )
         };
-        for chunk in text_probes(&addresses).chunks(FRAGMENT_PROBE_CHUNK) {
+        let mut probes = text_probes(&addresses);
+        probes.extend(rare_probes(&addresses));
+        probes.sort_unstable();
+        probes.dedup();
+        for chunk in probes.chunks(FRAGMENT_PROBE_CHUNK) {
             let over = |cols: &[&str]| {
                 RowFilter::Or(
                     chunk
@@ -891,7 +481,7 @@ impl Jobs<'_> {
 
     /// Rewrites one row and its history in one change set (retried when an analyst changes
     /// the row meanwhile). Returns whether the row changed and how many snapshots did.
-    async fn rewrite_row<E: Entity>(
+    pub(super) async fn rewrite_row<E: Entity>(
         &self,
         first: Versioned<E>,
         net: &IpNet,

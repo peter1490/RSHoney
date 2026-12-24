@@ -12,6 +12,7 @@ use rsh_core::{Severity, Timestamp};
 use super::*;
 use crate::config::QueryLimits;
 use crate::events::MemoryEventStore;
+use crate::jobs::notation::*;
 use crate::jobs::{Buckets, ErasureReport};
 use crate::retention::RetentionPolicy;
 use crate::state::model::{
@@ -421,9 +422,124 @@ fn what_is_not_the_address_stays() {
         "203%2E0%2E113%2E6",
         "::ffff:cb00:7106",
         "50% of %% and %zz, %2",
-        "2001:db8::203.0.113.5",
     ] {
         assert_eq!(redacted(text, "203.0.113.5/32"), text);
+    }
+}
+
+/// Octal, hexadecimal, integer and short forms, addresses inside IPv6 ones, defanged ones.
+#[test]
+fn numbers_and_embedded_forms_are_erased() {
+    for (text, expected) in [
+        ("0313.0.0161.05", "[erased]"),
+        ("00313.00000.00161.00005:80", "[erased]:80"),
+        ("0xcb.0x0.0x71.0x5", "[erased]"),
+        ("0XCB.0.113.0x05!", "[erased]!"),
+        ("203.0.28933", "[erased]"),
+        ("203.0x7105 and 0313.28933", "[erased] and [erased]"),
+        ("3405803781", "[erased]"),
+        ("http://3405803781/x", "http://[erased]/x"),
+        ("ip=0xCB007105,", "ip=[erased],"),
+        ("031300070405.", "[erased]."),
+        ("::203.0.113.5", "[erased]"),
+        ("::cb00:7105", "[erased]"),
+        ("::ffff:0:cb00:7105", "[erased]"),
+        ("64:ff9b::cb00:7105", "[erased]"),
+        ("64:ff9b:1::203.0.113.5", "[erased]"),
+        ("2002:cb00:7105::1", "[erased]"),
+        ("2002:cb00:7105::", "[erased]"),
+        ("2002:cb00:7105::.", "[erased]."),
+        // Teredo: the client's address inverted, then the server's.
+        ("2001:0:c633:6401:0:f227:34ff:8efa", "[erased]"),
+        ("2001:0:cb00:7105:0:f227:39cc:9bfb", "[erased]"),
+        ("fe80::5efe:203.0.113.5%eth0", "[erased]%eth0"),
+        ("2001:db8::200:5efe:cb00:7105", "[erased]"),
+        // A dotted tail under a prefix that means nothing: the tail alone.
+        ("2001:db8::203.0.113.5", "2001:db8::[erased]"),
+        ("via:2001:db8::203.0.113.5.", "via:2001:db8::[erased]."),
+        ("203[.]0[.]113[.]5", "[erased]"),
+        ("203.0.113(.)5:22", "[erased]:22"),
+        ("203[dot]0[DOT]113{.}5", "[erased]"),
+        ("%30%333405803781", "%30%333405803781"),
+        ("q=%33405803781", "q=[erased]"),
+    ] {
+        assert_eq!(redacted(text, "203.0.113.5/32"), expected, "{text}");
+    }
+    for (text, expected) in [
+        ("2001:db8:: seen", "[erased] seen"),
+        ("to 2001[:]db8[:][:]", "to [erased]"),
+    ] {
+        assert_eq!(redacted(text, "2001:db8::/128"), expected, "{text}");
+    }
+}
+
+/// Numbers that are not the address, and numbers a wide network does not take for one (one
+/// number and short forms count from /24 on).
+#[test]
+fn other_numbers_stay() {
+    for text in [
+        "203.0.113",
+        "203.0.113.0x6",
+        "3405803782",
+        "34058037810",
+        "x3405803781",
+        "3405803781_2",
+        "0xcb00",
+        "0313.0.0161",
+        "2002:cb00:7106::1",
+        "64:ff9b::cb00:7106",
+        "2001:db8::cb00:7105",
+        "20[.]3.0.113.5",
+    ] {
+        assert_eq!(redacted(text, "203.0.113.5/32"), text, "{text}");
+    }
+    // Version strings and counters inside a wide network: not addresses.
+    for text in ["10.0.19041", "167772161", "0x0a000001", "10.1"] {
+        for wide in ["10.0.0.0/8", "10.0.0.0/16", "10.0.0.0/23"] {
+            assert_eq!(redacted(text, wide), text, "{text} {wide}");
+        }
+    }
+    assert_eq!(redacted("167772161", "10.0.0.0/24"), ERASED);
+    assert_eq!(redacted("012.0.0.1", "10.0.0.0/8"), ERASED);
+    for s in [
+        "3405803781",
+        "0xcb007105",
+        "source:2002:cb00:7105::1",
+        "203[.]0[.]113[.]5",
+    ] {
+        assert!(names_network(&net("203.0.113.5/32"), s), "{s}");
+    }
+    assert!(!names_network(&net("10.0.0.0/8"), "167772161"));
+}
+
+/// The probes of a /24, common and rare notations together, stay a short list: one query.
+#[test]
+fn the_rare_notations_add_a_bounded_number_of_probes() {
+    let (all, _) = probe_addresses(&net("203.0.113.0/24"), &Known::default());
+    let mut probes = text_probes(&all);
+    probes.extend(rare_probes(&all));
+    probes.sort();
+    probes.dedup();
+    assert!(probes.len() <= FRAGMENT_PROBE_CHUNK / 2, "{probes:?}");
+}
+
+/// The probes of the job, common and rare, find `text`.
+fn probed_by_any(address: &str, text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let address = [address.to_owned()];
+    text_probes(&address)
+        .iter()
+        .chain(rare_probes(&address).iter())
+        .any(|f| f.iter().all(|p| lower.contains(p)))
+}
+
+/// A number as `inet_aton` reads it: decimal, hexadecimal or octal, with leading zeros.
+fn written(value: u32, radix: u8, zeros: usize) -> String {
+    match radix {
+        0 => value.to_string(),
+        1 => format!("0x{}{value:x}", "0".repeat(zeros)),
+        2 => format!("0X{value:X}"),
+        _ => format!("0{}{value:o}", "0".repeat(zeros)),
     }
 }
 
@@ -509,6 +625,69 @@ proptest! {
         let out = redact_addresses(&text, &n);
         prop_assert_eq!(out.as_deref(), Some("seen ([erased]) here"), "{}", text);
         prop_assert!(probed(&v4.to_string(), &text), "{}", text);
+    }
+
+    /// The numbers and the IPv6 forms of an IPv4 address are found by the probes and erased.
+    #[test]
+    fn every_numeric_and_embedded_form_is_probed_and_erased(
+        bits in 0x0100_0000_u32..,
+        form in 0u8..13,
+        radix in prop::array::uniform4(0u8..4),
+        zeros in 0usize..3,
+        other in any::<u32>(),
+        pick in prop_oneof![3 => Just(0u64), 1 => any::<u64>()],
+    ) {
+        let v4 = Ipv4Addr::from(bits);
+        let [a, b, c, d] = v4.octets();
+        let group = |x: u8, y: u8| u16::from_be_bytes([x, y]);
+        let (hi, lo) = (group(a, b), group(c, d));
+        let [e, f, g, h] = other.to_be_bytes();
+        let (x, y) = (group(e, f), group(g, h));
+        let part = |i: usize, v: u32| written(v, radix[i], zeros);
+        let mut before = String::new();
+        let plain = match form {
+            // Four numbers, each in its own radix.
+            0 => [a, b, c, d]
+                .iter()
+                .enumerate()
+                .map(|(i, v)| part(i, u32::from(*v)))
+                .collect::<Vec<_>>()
+                .join("."),
+            // Two and three numbers, the first hexadecimal so that the form is not decimal.
+            1 => format!("{}.{}", written(a.into(), 1, zeros), part(1, bits & 0x00ff_ffff)),
+            2 => format!(
+                "{}.{}.{}",
+                written(a.into(), 1, zeros),
+                part(1, b.into()),
+                part(2, bits & 0xffff)
+            ),
+            // One number.
+            3 => part(0, bits),
+            4 => format!("2002:{hi:x}:{lo:x}::{x:x}"),
+            5 => format!("64:ff9b::{hi:x}:{lo:x}"),
+            6 => format!("::{v4}"),
+            7 => format!("::FFFF:0:{hi:04X}:{lo:04X}"),
+            8 => format!("2001:0:{x:x}:{y:x}:0:f227:{:x}:{:x}", !hi, !lo),
+            9 => format!("2001:0:{hi:x}:{lo:x}:0:f227:{x:x}:{y:x}"),
+            10 => format!("fe80::5efe:{hi:x}:{lo:x}"),
+            11 => {
+                before = "2001:db8::".to_owned();
+                v4.to_string()
+            }
+            _ => {
+                let dot = ["[.]", "(.)", "{.}", "[dot]", "(dot)"][usize::from(radix[0])];
+                format!("{a}{dot}{b}{dot}{c}{dot}{d}")
+            }
+        };
+        // One number counts for values from 2^24 up, IPv4-compatible forms for a first
+        // octet that is not zero: the range of `bits`.
+        let text = format!("seen ({before}{}) here", encode(&plain, pick));
+        let expected = format!("seen ({before}[erased]) here");
+        let n = IpNet::from(IpAddr::V4(v4));
+        let out = redact_addresses(&text, &n);
+        prop_assert_eq!(out, Some(expected), "{}", text);
+        prop_assert!(probed_by_any(&v4.to_string(), &text), "{}", text);
+        prop_assert!(!names_network(&n, "seen"), "{}", text);
     }
 
     #[test]
