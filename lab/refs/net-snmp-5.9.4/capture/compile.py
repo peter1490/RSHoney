@@ -534,11 +534,6 @@ def main():
                    "resp": [compact(scrub(bytes.fromhex(r))) for r in e["resp"]]}
                   for e in b if e["group"] == "time_restarted"]
     restarted.sort(key=lambda x: x["t"])
-    # The request that makes this snmpd loop for ever, and the one it no longer answered.
-    hang = [{"group": "hang", "name": e["name"], "t": round(e["t"] - start_b, 3),
-             "req": compact(scrub(bytes.fromhex(e["req"]))),
-             "resp": [compact(scrub(bytes.fromhex(r))) for r in e["resp"]]}
-            for e in b if e["group"] == "hang"]
     # The row table conversations: one conversation on a fresh agent.
     groups = [g for g in dict.fromkeys(e["group"] for e in r)
               if g.startswith(("fresh_rows", "rows_", "values_"))]
@@ -551,8 +546,6 @@ def main():
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in restarted))
         f.write('\n],\n"tables": [\n')
         f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in tables))
-        f.write('\n],\n"hang": [\n')
-        f.write(",\n".join(json.dumps(x, separators=(",", ":")) for x in hang))
         f.write("\n]\n}\n")
     with open(os.path.join(out_dir, "classify.json"), "w") as f:
         json.dump(pack_classification(names), f, indent=0, separators=(",", ":"))

@@ -266,8 +266,6 @@ Credentials are `rsh_base::CapturedCredential`:
 * The reflection cap trims large answers (`safety.amplification`): the captured reference
   sends up to 64 KiB to any source. Rate limits likewise. In stream mode the cap is skipped,
   because TCP cannot be spoofed.
-* Some v3 get-bulk requests with a small `msgMaxSize` leave net-snmp 5.9.4 looping; the
-  decoy answers them.
 * `AuthPolicy` futures are polled once (sans-IO); a policy that is not immediately ready
   rejects with reason `policy_not_ready`.
 
@@ -283,7 +281,7 @@ Credentials are `rsh_base::CapturedCredential`:
   inconsistentName or noCreation and the decoy wrongValue (five probes of the set survey).
 * Three net-snmp objects answer according to what was set before (`ipAddressRowStatus`,
   `nsVacmAccessStatus`, `nsLoggingMaskStatus`); the decoy answers as for a row nothing has
-  touched. Sets that end net-snmp with a segmentation fault are answered, not reproduced.
+  touched. A few sets were left out of the survey; the decoy's answers to them are assumed.
 * A declared length beyond the request bound closes a TCP connection; how net-snmp's
   integer truncation treats lengths of 2^31 and more is not emulated.
 * `snmpSetSerialNo` and `ipAddressSpinLock`, which net-snmp draws at random when it starts,

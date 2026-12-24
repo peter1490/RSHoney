@@ -884,8 +884,7 @@ def v3_probes(c):
     q("security_model_1", "shauser", 5, name_pdu(), model=1)
     q("security_model_4", "shauser", 5, name_pdu(), model=4)
     q("max_size_484", "shauser", 5, get_pdu([OID_SYSDESCR] * 12), max_size=484)
-    # A response larger than msgMaxSize. (Some bounds make snmpd loop for ever: the hang
-    # group at the end of phase b records one.)
+    # A response larger than msgMaxSize.
     soft = "1.3.6.1.2.1.25.6.3.1.2"
     q("max_size_1000_bulk", "shauser", 5, bulk_pdu([soft], 0, 50), max_size=1000)
     q("max_size_600_bulk", "shauser", 5, bulk_pdu([soft], 0, 50), max_size=600)
@@ -1105,15 +1104,6 @@ def tcp_v3(c, target):
                                                    ("recv", 1)])
 
 
-def hang(c):
-    """A v3 get-bulk whose answer exceeds a small msgMaxSize makes this snmpd loop for ever.
-    Last, because nothing answers afterwards."""
-    v = V3(c)
-    v.ask("hang", "bulk_484", "shauser", 5, bulk_pdu(["1.3.6.1.2.1"], 0, 50), max_size=484)
-    time.sleep(2)
-    c.send("hang", "alive_after", s.get(1, RO, rid(), [OID_NAME]), wait=3)
-
-
 def restart_time(c, phase):
     """What moves with time and restarts."""
     g = f"time_{phase}"
@@ -1170,7 +1160,6 @@ def main():
     else:
         restart_time(c, "restarted")
         walks["monitor"] = walk(c, "walk_b", RO, 1, "", 20, s.GETBULK)
-        hang(c)
     with open(os.path.join(args.out, f"transcripts_{args.phase}.json"), "w") as f:
         json.dump(OUT, f, indent=0)
     with open(os.path.join(args.out, f"walks_{args.phase}.json"), "w") as f:

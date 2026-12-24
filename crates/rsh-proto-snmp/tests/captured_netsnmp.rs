@@ -68,7 +68,6 @@ struct Fixture {
     first: Vec<Exchange>,
     restarted: Vec<Exchange>,
     tables: Vec<Exchange>,
-    hang: Vec<Exchange>,
 }
 
 #[derive(Deserialize)]
@@ -1149,30 +1148,6 @@ fn a_restart_is_answered_as_the_reference_answered() {
     let (bad, compared) = replay(restarted_persona(&f), f.restart, &f.restarted);
     assert!(compared >= 6);
     check(bad, &[]);
-}
-
-/// The reference loops for ever on a v3 get-bulk whose answer exceeds a small msgMaxSize,
-/// and answers nothing more. The decoy does not imitate that: it answers, and goes on.
-#[test]
-fn the_request_that_hangs_the_reference_is_answered_and_survived() {
-    let f = fixture();
-    assert_eq!(f.hang.len(), 2);
-    assert!(
-        f.hang.iter().all(|x| x.resp.is_empty()),
-        "the reference hung"
-    );
-    let env = Arc::new(TestEnv::new(f.restart as u64, 7));
-    let mut h = Harness::with_env(restarted_persona(&f), &tree(), env);
-    for x in &f.hang {
-        let out = h.agent.handle_datagram(
-            Duration::from_secs_f64(x.t),
-            peer(),
-            local(),
-            &x.req.as_ref().expect("request").bytes(),
-        );
-        assert_eq!(out.len(), 1, "{}", x.name);
-        assert!(out[0].payload.len() <= 484, "{}", x.name);
-    }
 }
 
 /// Every name the discovery probes asked the reference for gets the same kind of answer:

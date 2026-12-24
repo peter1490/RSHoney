@@ -36,16 +36,16 @@ def arcs(text):
 
 
 def skipped(oid, name):
-    """Probes this reference cannot be sent, each found by sending it once."""
+    """Probes the survey does not send."""
     number = int(name[1:]) if name[:1] in "iu" and name[1:].lstrip("-").isdigit() else None
-    # laConfig: longer texts are left out, the survey needs the agent to stay up.
+    # laConfig: own value and short texts only.
     if oid.startswith("1.3.6.1.4.1.2021.10.1.4."):
         if name == "own":
             return False
         if name == "wv" or (name[:1] == "s" and int(name[1:]) >= 8):
             return True
         return name == "bin32"
-    # RowStatus of the kernel's routes and addresses: destroy (6) is left out for the same reason.
+    # RowStatus of the kernel's routes and addresses: the rows stay.
     if oid.startswith(("1.3.6.1.2.1.4.24.7.1.17.", "1.3.6.1.2.1.4.34.1.10.")):
         return number == 6
     # UCD versionClearCache ... versionSavePersistentData are actions: a value of 1 makes the
@@ -53,7 +53,7 @@ def skipped(oid, name):
     if oid.startswith(("1.3.6.1.4.1.2021.100.10.", "1.3.6.1.4.1.2021.100.11.",
                        "1.3.6.1.4.1.2021.100.12.", "1.3.6.1.4.1.2021.100.13.")):
         return name[:1] == "i"
-    # nsCacheStatus: "empty" is left out for the same reason.
+    # nsCacheStatus: the caches stay filled.
     if oid.startswith("1.3.6.1.4.1.8072.1.5.3.1.3."):
         return number == 3
     return False

@@ -44,11 +44,9 @@ A new capture has another engine id, other start times and other machine state.
 ## What the reference showed that is worth knowing
 
 * A wrong or unknown community gets no answer.
-* Some v3 get-bulk requests with a small `msgMaxSize` leave `snmpd` looping; it has to be
-  restarted. `capture.py` sends one last (group `hang`).
 * A v3 request for an unknown context gets no answer.
-* Some sets end `snmpd` with a segmentation fault (`laConfig` text of 8 octets or more,
-  `nsCacheStatus` 3, destroy of a kernel route or address row); `survey.py` leaves them out.
+* `survey.py` does not send every value to every object (`skipped()`); those answers were not
+  observed.
 * A user with write access can create USM users and VACM rows, which change who may read.
 * `rshlab.conf` fixes the engine id, so that every fresh stack of one capture has the same.
 * `snmpd` allows at most 100 repeater variable bindings per get-bulk

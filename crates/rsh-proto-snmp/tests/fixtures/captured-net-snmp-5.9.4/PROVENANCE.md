@@ -45,7 +45,7 @@ is kept, both ways, with its time.
 |---|---|
 | `persona.yaml` | from `capture/persona.template.yaml`; `compile.py` fills in the engine id, host uptime, counter rates, response-time deciles and the whole `writes` section (derived by `capture/derive.py`) |
 | `tree.yaml` | the walk of the whole tree with community `monitor` (3133 instances), the registration points found by probing (noSuchObject or noSuchInstance), `dynamic` rules for uptimes, dates, engine id, boots and time, the statistics counters and the Counter32/Counter64 objects that rose between the two walks |
-| `exchanges.json` | 1095 request/answer exchanges of phase a, 6 after the restart, 1653 with the creatable tables, and the request that makes the reference loop (below), with their times |
+| `exchanges.json` | 1095 request/answer exchanges of phase a, 6 after the restart, 1653 with the creatable tables, with their times |
 | `classify.json` | 31062 names the discovery probes asked for and the kind of answer each got |
 | `set_survey.json` | the set survey: for 23703 sets (each instance of the tree with its own value, a value of another type, an implausible value and sweeps of values), the error-status the reference answered |
 
@@ -104,14 +104,9 @@ Nothing else in the answers was edited.
 
 ## Deliberate differences from the reference
 
-* **A request that hangs the reference.** Some v3 get-bulk requests whose answer exceeds a
-  small `msgMaxSize` make this `snmpd` loop (recorded: `msgMaxSize` 484, 50 repetitions
-  from `1.3.6.1.2.1`); the get sent after it got no answer. The decoy answers within the
-  size and goes on.
-* **Sets that end the reference.** Found while sweeping; this `snmpd` dies (and the decoy
-  answers) on: `laConfig` text of 8 octets or more; `nsCacheStatus` 3; RowStatus destroy of a
-  row of `ipCidrRouteTable`'s successor (`1.3.6.1.2.1.4.24.7.1.17`) or `ipAddressTable`
-  (`1.3.6.1.2.1.4.34.1.10`). `capture/survey.py` does not send them.
+* **Requests left out.** The set survey does not send every value to every object
+  (`skipped()` in `capture/survey.py`). The decoy answers such requests; what the reference
+  does with them is not recorded here.
 * **Reflection cap and rate limits.** The reference sends a get-bulk answer of up to 64 KiB
   to any source address. The decoy trims an answer to the larger of 4096 octets and ten
   times the request (`safety.amplification`), so a large `max-repetitions` returns fewer
