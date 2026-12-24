@@ -90,7 +90,7 @@ def tgs_name(realm=REALM):
 def req_body(cname=None, sname=None, realm=REALM, options=FORWARDABLE | RENEWABLE_OK,
              etypes=(18, 17), till=None, rtime=None, start=None, sname_type=None,
              cname_type=NT_PRINCIPAL, n=None, addresses=None, additional=None, extra=b"",
-             till_raw=None):
+             till_raw=None, rtime_raw=None, start_raw=None):
     sname = tgs_name() if sname is None else sname
     if sname_type is None:
         sname_type = NT_SRV_INST
@@ -101,10 +101,14 @@ def req_body(cname=None, sname=None, realm=REALM, options=FORWARDABLE | RENEWABL
     parts.append(ctx(2, gstr(realm)))
     if sname != []:
         parts.append(ctx(3, principal(sname_type, sname)))
-    if start is not None:
+    if start_raw is not None:
+        parts.append(ctx(4, tlv(0x18, start_raw)))
+    elif start is not None:
         parts.append(ctx(4, gtime(start)))
     parts.append(ctx(5, gtime(till) if till_raw is None else tlv(0x18, till_raw)))
-    if rtime is not None:
+    if rtime_raw is not None:
+        parts.append(ctx(6, tlv(0x18, rtime_raw)))
+    elif rtime is not None:
         parts.append(ctx(6, gtime(rtime)))
     parts.append(ctx(7, integer(nonce() if n is None else n)))
     parts.append(ctx(8, seq(*[integer(e) for e in etypes])))
@@ -222,10 +226,12 @@ def ap_req(cred, auth_plain, ticket=None, auth_key=None, options=0, pvno=5, usag
 
 def tgs_req(cred, sname, options=FORWARDABLE | RENEWABLE_OK | CANONICALIZE, etypes=(18, 17),
             till=None, rtime=None, sname_type=None, realm=REALM, extra_pa=(), additional=None,
-            subkey_etype=None, auth_kw=None, ap_kw=None, n=None, body_extra=b"", subkey=None):
+            subkey_etype=None, auth_kw=None, ap_kw=None, n=None, body_extra=b"", subkey=None,
+            till_raw=None, rtime_raw=None, addresses=None):
     body = req_body(sname=names(sname) if isinstance(sname, str) else sname, realm=realm,
                     options=options, etypes=etypes, till=till, rtime=rtime,
-                    sname_type=sname_type, additional=additional, n=n, extra=body_extra)
+                    sname_type=sname_type, additional=additional, n=n, extra=body_extra,
+                    till_raw=till_raw, rtime_raw=rtime_raw, addresses=addresses)
     if subkey_etype is not None:
         subkey = kc.Key(subkey_etype, bytes(random.getrandbits(8)
                                             for _ in range(32 if subkey_etype == 18 else 16)))
@@ -264,3 +270,50 @@ def login(host, name, etype=18, options=FORWARDABLE | RENEWABLE_OK, till=None, r
     cred["user"] = name
     cred["step"] = step
     return cred
+
+
+# -- FX-FAST (RFC 6113) ----------------------------------------------------------------------
+
+def cf2(k1, k2, pepper1, pepper2):
+    return kc.cf2(k1.enctype, k1, k2, pepper1, pepper2)
+
+
+def random_key(etype=18):
+    size = 32 if etype == 18 else 16
+    return kc.Key(etype, bytes(random.getrandbits(8) for _ in range(size)))
+
+
+def encrypted(key, usage, plain):
+    return seq(ctx(0, integer(key.enctype)), ctx(2, octets(encrypt(key, usage, plain))))
+
+
+def armor_field(ap, armor_type=1):
+    """KrbFastArmor around an AP-REQ."""
+    return seq(ctx(0, integer(armor_type)), ctx(1, octets(ap)))
+
+
+def pa_fx_fast(armor_key, inner_pa, inner_body, cksum_over, armor=None, fast_options=0,
+               cksumtype=None, bad_cksum=False, cksum_usage=50, enc_usage=51, plain=None,
+               cksum_value=None):
+    """PA-FX-FAST with a KrbFastArmoredReq. `plain` replaces the KrbFastReq to be sealed,
+    `cksum_value` (a function of the covered octets) the checksum octets."""
+    if plain is None:
+        plain = seq(ctx(0, bits(fast_options)), ctx(1, padata(inner_pa)), ctx(2, inner_body))
+    kind = CKSUM_OF[armor_key.enctype] if cksumtype is None else cksumtype
+    value = checksum(CKSUM_OF[armor_key.enctype], armor_key, cksum_usage, cksum_over)
+    if cksum_value is not None:
+        value = cksum_value(cksum_over)
+    if bad_cksum:
+        value = bytes([value[0] ^ 1]) + value[1:]
+    parts = [] if armor is None else [ctx(0, armor)]
+    parts.append(ctx(1, seq(ctx(0, integer(kind)), ctx(1, octets(value)))))
+    parts.append(ctx(2, encrypted(armor_key, enc_usage, plain)))
+    return (136, ctx(0, seq(*parts)))
+
+
+def pa_challenge(armor_key, client_key, t=None):
+    """PA-ENCRYPTED-CHALLENGE of the client (RFC 6113 section 5.4.6)."""
+    key = cf2(armor_key, client_key, b"clientchallengearmor", b"challengelongterm")
+    now = time.time() if t is None else t
+    usec = int((now % 1) * 1_000_000)
+    return (138, encrypted(key, 54, seq(ctx(0, gtime(int(now))), ctx(1, integer(usec)))))

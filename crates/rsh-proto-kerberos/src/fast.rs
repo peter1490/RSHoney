@@ -6,6 +6,7 @@
 //! another realm issued opens anything.
 
 use crate::crypto::{self, Etype, Key};
+use crate::der::{DecodeError, Deviation};
 use crate::kdc::{Ctx, capture_fast_armor};
 use crate::msg::fast::{
     FX_FAST_ARMOR_AP_REQUEST, FastArmoredReq, FastReq, FastResponse, decode_fast_request,
@@ -26,28 +27,34 @@ pub(crate) const USAGE_CHALLENGE_CLIENT: u32 = 54;
 pub(crate) const USAGE_CHALLENGE_KDC: u32 = 55;
 /// FAST option bits 0..=15 are critical (RFC 6113 §5.4.2).
 const CRITICAL_OPTIONS: u32 = 0xFFFF_0000;
+/// hide-client-names, FAST option bit 1.
+const OPTION_HIDE_CLIENT_NAMES: u32 = 0x4000_0000;
+/// Unkeyed checksum types: RSA-MD4, RSA-MD5 and SHA-1. One that matches is still refused.
+const UNKEYED_CHECKSUMS: [i32; 3] = [2, 7, 14];
 
-/// Why armor could not be opened: the outcome, and the case that tells it apart.
-#[derive(Clone, Copy, Debug)]
+/// Why armor could not be opened: the outcome, the case that tells it apart and, once the
+/// armor key is made, the armor the error goes into.
+#[derive(Debug)]
 pub(crate) struct Refused {
     pub outcome: Outcome,
     pub case: Option<ErrorCase>,
+    pub state: Option<Box<FastState>>,
 }
 
-impl From<Outcome> for Refused {
-    fn from(outcome: Outcome) -> Self {
+impl Refused {
+    fn new(outcome: Outcome, case: ErrorCase) -> Self {
         Self {
             outcome,
-            case: None,
+            case: Some(case),
+            state: None,
         }
     }
 }
 
 /// PA-FX-FAST that is not an armored request.
-const UNREADABLE: Refused = Refused {
-    outcome: Outcome::Malformed,
-    case: Some(ErrorCase::FastUnreadable),
-};
+fn unreadable() -> Refused {
+    Refused::new(Outcome::Malformed, ErrorCase::FastUnreadable)
+}
 
 /// The armor of the request being served.
 #[derive(Clone, Debug)]
@@ -57,6 +64,8 @@ pub(crate) struct FastState {
     pub nonce: u32,
     /// The long-term key that opened the client's encrypted challenge.
     pub challenge_key: Option<Key>,
+    /// The client asked not to be named outside the armor, and the persona serves that.
+    pub hide_client: bool,
 }
 
 /// The challenge key of one side (RFC 6113 §5.4.6).
@@ -68,8 +77,37 @@ fn armor_key(subkey: &Key, ticket_session: &Key) -> Option<Key> {
     crypto::fx_cf2(subkey, ticket_session, b"subkeyarmor", b"ticketarmor").ok()
 }
 
-/// Verifies the request checksum over `covered`, decrypts the armored request and checks its
-/// options. Returns the request the client really made.
+/// What is wrong with the request checksum, if anything.
+fn checksum_fault(key: &Key, checksum: &crate::msg::Checksum, covered: &[u8]) -> Option<ErrorCase> {
+    let keyed = checksum.cksumtype == key.etype().checksum_type();
+    if !keyed && !UNKEYED_CHECKSUMS.contains(&checksum.cksumtype) {
+        return Some(ErrorCase::FastChecksumType);
+    }
+    let length =
+        crypto::checksum(checksum.cksumtype, key, USAGE_FAST_REQ_CHKSUM, &[]).map(|v| v.len());
+    if length.is_ok_and(|n| n != checksum.checksum.len()) {
+        return Some(ErrorCase::FastChecksumType);
+    }
+    let verified = matches!(
+        crypto::verify_checksum(
+            checksum.cksumtype,
+            key,
+            USAGE_FAST_REQ_CHKSUM,
+            covered,
+            &checksum.checksum,
+        ),
+        Ok(true)
+    );
+    match (verified, keyed) {
+        (false, _) => Some(ErrorCase::FastChecksum),
+        (true, false) => Some(ErrorCase::FastChecksumUnkeyed),
+        (true, true) => None,
+    }
+}
+
+/// Decrypts the armored request, then checks its checksum over `covered` and its options.
+/// Returns the request the client really made. Every fault from here on is answered inside
+/// the armor.
 fn open(
     ctx: &Ctx<'_>,
     cfg: &FastConfig,
@@ -77,36 +115,48 @@ fn open(
     fast: &FastArmoredReq,
     key: Key,
     covered: &[u8],
-) -> Result<(KdcReq, FastState), Outcome> {
-    let bad = cfg.invalid_armor;
-    if fast.req_checksum.cksumtype != key.etype().checksum_type()
-        || !matches!(
-            crypto::verify_checksum(
-                fast.req_checksum.cksumtype,
-                &key,
-                USAGE_FAST_REQ_CHKSUM,
-                covered,
-                &fast.req_checksum.checksum,
-            ),
-            Ok(true)
-        )
-    {
-        return Err(bad);
-    }
+) -> Result<(KdcReq, FastState), Refused> {
+    let state = |nonce: u32| FastState {
+        armor_key: key.clone(),
+        nonce,
+        challenge_key: None,
+        hide_client: false,
+    };
+    let refuse = |outcome: Outcome, case: ErrorCase| Refused {
+        state: Some(Box::new(state(outer.body.nonce))),
+        ..Refused::new(outcome, case)
+    };
+    let bad = |case: ErrorCase| refuse(cfg.invalid_armor, case);
+    let undecryptable = || bad(ErrorCase::FastRequestUndecryptable);
     if fast.enc_fast_req.etype != key.etype().id() {
-        return Err(bad);
+        return Err(undecryptable());
     }
-    let plain =
-        crypto::decrypt(&key, USAGE_FAST_ENC, &fast.enc_fast_req.cipher).map_err(|_| bad)?;
+    let plain = crypto::decrypt(&key, USAGE_FAST_ENC, &fast.enc_fast_req.cipher)
+        .map_err(|_| undecryptable())?;
     let mut dec = ctx.decoder();
-    let inner = FastReq::decode(&mut dec, &plain).map_err(|_| bad)?;
-    if inner.options.value() & CRITICAL_OPTIONS != 0 {
-        return Err(cfg.unsupported_option);
+    let mut inner =
+        FastReq::decode(&mut dec, &plain).map_err(|_| bad(ErrorCase::FastRequestUndecodable))?;
+    if ctx.persona.tickets.time32 && !crate::kdc::wrap_times(&mut inner.body) {
+        return Err(bad(ErrorCase::FastRequestUndecodable));
+    }
+    if let Some(case) = checksum_fault(&key, &fast.req_checksum, covered) {
+        return Err(bad(case));
+    }
+    let options = inner.options.value();
+    let served = if cfg.hide_client_names {
+        OPTION_HIDE_CLIENT_NAMES
+    } else {
+        0
+    };
+    if options & CRITICAL_OPTIONS & !served != 0 {
+        return Err(refuse(
+            cfg.unsupported_option,
+            ErrorCase::FastCriticalOption,
+        ));
     }
     let state = FastState {
-        armor_key: key,
-        nonce: inner.body.nonce,
-        challenge_key: None,
+        hide_client: options & served != 0,
+        ..state(inner.body.nonce)
     };
     let request = KdcReq {
         app_tag: outer.app_tag,
@@ -119,68 +169,122 @@ fn open(
     Ok((request, state))
 }
 
-/// Opens the explicit armor of an AS-REQ.
-pub(crate) fn open_as(
-    ctx: &Ctx<'_>,
-    cfg: &FastConfig,
-    req: &KdcReq,
-) -> Result<(KdcReq, FastState), Refused> {
-    let bad = Refused::from(cfg.invalid_armor);
-    // The armor ticket is telemetry whether or not it can be used.
-    capture_fast_armor(ctx, req);
-    let value = req.padata_of(pa::PA_FX_FAST).ok_or(bad)?;
+/// The armor key of AP-REQ armor: the ticket must be a ticket-granting ticket of this decoy,
+/// sealed with its key, and the authenticator must carry a subkey (RFC 6113 §5.4.1.1). The
+/// checks are made in MIT's order, which decides the answer to armor with several faults.
+fn armor_from_ap(ctx: &Ctx<'_>, cfg: &FastConfig, value: &[u8]) -> Result<Key, Refused> {
+    let bad = |case: ErrorCase| Refused::new(cfg.invalid_armor, case);
     let mut dec = ctx.decoder();
-    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| UNREADABLE)?;
-    let armor = fast.armor.as_ref().ok_or(bad)?;
-    if armor.armor_type != FX_FAST_ARMOR_AP_REQUEST {
-        return Err(bad);
-    }
-    let ap = ApReq::decode_bytes(&mut dec, &armor.armor_value, 0).map_err(|_| bad)?;
+    let ap = ApReq::decode_bytes(&mut dec, value, 0).map_err(|e| {
+        bad(
+            if matches!(e, DecodeError::Rejected(Deviation::BadPvno, _)) {
+                ErrorCase::FastArmorVersion
+            } else {
+                ErrorCase::FastArmorUnreadable
+            },
+        )
+    })?;
     let t = &ap.ticket;
-    // Only a ticket-granting ticket this decoy issued can be armor.
-    if !ctx.is_our_tgs(&t.sname, &t.realm.bytes) {
-        return Err(bad);
+    let is_tgs = ctx.is_our_tgs(&t.sname, &t.realm.bytes);
+    let service = if is_tgs {
+        None
+    } else {
+        let found = ctx
+            .persona
+            .realm_matches(&t.realm.bytes)
+            .then(|| crate::kdc::service_of(ctx, &t.sname))
+            .flatten();
+        Some(found.ok_or_else(|| bad(ErrorCase::FastArmorUnknownServer))?)
+    };
+    let kvno = match &service {
+        None => ctx
+            .handler
+            .principals()
+            .ticket_granting()
+            .map_or(1, |k| k.kvno),
+        Some(s) => s.kvno,
+    };
+    if t.enc_part.kvno.is_some_and(|k| k != 0 && k != kvno) {
+        return Err(bad(ErrorCase::FastArmorKvno));
     }
-    let tgt_key = Etype::from_id(t.enc_part.etype)
-        .and_then(|e| ctx.handler.state().secrets().tgt_key(e))
-        .ok_or(bad)?;
-    let plain = crypto::decrypt(tgt_key, 2, &t.enc_part.cipher).map_err(|_| bad)?;
-    let ticket = EncTicketPart::decode(&mut dec, &plain).map_err(|_| bad)?;
-    let (now, _) = ctx.now();
-    let skew = i64::from(ctx.persona.clock_skew_secs);
-    if ticket.endtime.unix < now.saturating_sub(skew)
-        || crate::kdc::not_yet_valid(&ticket, now, skew)
-    {
-        return Err(bad);
-    }
-    let session = ticket.key.to_key().ok_or(bad)?;
+    let keys = service
+        .as_ref()
+        .and_then(|s| crate::kdc::principal_keys(ctx, s));
+    let ticket_key = Etype::from_id(t.enc_part.etype)
+        .and_then(|e| match &service {
+            None => ctx
+                .handler
+                .state()
+                .secrets()
+                .tgt_key(e)
+                .filter(|_| crate::kdc::tgs_accepts(ctx, e)),
+            Some(_) => keys.as_ref().and_then(|k| k.get(e)),
+        })
+        .ok_or_else(|| bad(ErrorCase::FastArmorEtype))?;
+    let ticket_bad = || bad(ErrorCase::FastArmorTicket);
+    let plain = crypto::decrypt(ticket_key, 2, &t.enc_part.cipher).map_err(|_| ticket_bad())?;
+    let ticket = EncTicketPart::decode(&mut dec, &plain).map_err(|_| ticket_bad())?;
+    let session = ticket.key.to_key().ok_or_else(ticket_bad)?;
     if ap.authenticator.etype != session.etype().id() {
-        return Err(bad);
+        return Err(ticket_bad());
     }
     let auth = crypto::decrypt(
         &session,
         USAGE_ARMOR_AUTHENTICATOR,
         &ap.authenticator.cipher,
     )
-    .map_err(|_| bad)?;
-    let auth = Authenticator::decode(&mut dec, &auth).map_err(|_| bad)?;
+    .map_err(|_| ticket_bad())?;
+    let auth = Authenticator::decode(&mut dec, &auth).map_err(|_| ticket_bad())?;
     if auth.crealm.bytes != ticket.crealm.bytes || auth.cname.parts() != ticket.cname.parts() {
-        return Err(bad);
+        return Err(bad(ErrorCase::FastArmorClient));
     }
-    if auth.ctime.unix.saturating_sub(now).saturating_abs() > skew {
-        return Err(Refused::from(Outcome::ClockSkew));
+    let (now, _) = ctx.now();
+    let skew = i64::from(ctx.persona.clock_skew_secs);
+    if ticket.endtime.unix < now.saturating_sub(skew) {
+        return Err(bad(ErrorCase::FastArmorExpired));
+    }
+    if crate::kdc::not_yet_valid(&ticket, now, skew) {
+        return Err(ticket_bad());
+    }
+    if ctx.skewed(auth.ctime.unix, now) {
+        return Err(Refused::new(Outcome::ClockSkew, ErrorCase::FastArmorSkew));
+    }
+    if !is_tgs {
+        return Err(bad(ErrorCase::FastArmorNotTgt));
     }
     let subkey = auth
         .subkey
         .as_ref()
         .and_then(crate::msg::EncryptionKey::to_key)
-        .ok_or(bad)?;
-    let key = armor_key(&subkey, &session).ok_or(bad)?;
-    open(ctx, cfg, req, &fast, key, &req.body.raw).map_err(Refused::from)
+        .ok_or_else(|| bad(ErrorCase::FastArmorNoSubkey))?;
+    armor_key(&subkey, &session).ok_or_else(|| bad(ErrorCase::FastArmorNoSubkey))
 }
 
-/// Opens the implicit armor of a TGS-REQ: the TGT of PA-TGS-REQ is the armor ticket.
-/// `ap_req` is the PA-TGS-REQ value, which the request checksum covers.
+/// Opens the explicit armor of an AS-REQ.
+pub(crate) fn open_as(
+    ctx: &Ctx<'_>,
+    cfg: &FastConfig,
+    req: &KdcReq,
+) -> Result<(KdcReq, FastState), Refused> {
+    let bad = |case: ErrorCase| Refused::new(cfg.invalid_armor, case);
+    // The armor ticket is telemetry whether or not it can be used.
+    capture_fast_armor(ctx, req);
+    let value = req.padata_of(pa::PA_FX_FAST).ok_or_else(unreadable)?;
+    let mut dec = ctx.decoder();
+    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| unreadable())?;
+    let armor = fast
+        .armor
+        .as_ref()
+        .ok_or_else(|| bad(ErrorCase::FastArmorMissing))?;
+    if armor.armor_type != FX_FAST_ARMOR_AP_REQUEST {
+        return Err(bad(ErrorCase::FastArmorType));
+    }
+    let key = armor_from_ap(ctx, cfg, &armor.armor_value)?;
+    open(ctx, cfg, req, &fast, key, &req.body.raw)
+}
+
+/// Opens the armor of a TGS-REQ: the TGT of PA-TGS-REQ and its subkey, or (without a subkey)
+/// AP-REQ armor. `ap_req` is the PA-TGS-REQ value, which the request checksum covers.
 pub(crate) fn open_tgs(
     ctx: &Ctx<'_>,
     cfg: &FastConfig,
@@ -189,17 +293,22 @@ pub(crate) fn open_tgs(
     tgt_session: &Key,
     subkey: Option<&Key>,
 ) -> Result<(KdcReq, FastState), Refused> {
-    let bad = Refused::from(cfg.invalid_armor);
-    let value = req.padata_of(pa::PA_FX_FAST).ok_or(bad)?;
+    let bad = |case: ErrorCase| Refused::new(cfg.invalid_armor, case);
+    let value = req.padata_of(pa::PA_FX_FAST).ok_or_else(unreadable)?;
     let mut dec = ctx.decoder();
-    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| UNREADABLE)?;
-    // Explicit armor is not used with a TGT that already armors the request.
-    if fast.armor.is_some() {
-        return Err(bad);
-    }
-    let subkey = subkey.ok_or(bad)?;
-    let key = armor_key(subkey, tgt_session).ok_or(bad)?;
-    open(ctx, cfg, req, &fast, key, ap_req).map_err(Refused::from)
+    let fast = decode_fast_request(&mut dec, &value.value).map_err(|_| unreadable())?;
+    let key = match (&fast.armor, subkey) {
+        (Some(a), _) if a.armor_type != FX_FAST_ARMOR_AP_REQUEST => {
+            return Err(bad(ErrorCase::FastArmorType));
+        }
+        (Some(_), Some(_)) => return Err(bad(ErrorCase::FastArmorWithTgs)),
+        (Some(a), None) => armor_from_ap(ctx, cfg, &a.armor_value)?,
+        (None, Some(k)) => {
+            armor_key(k, tgt_session).ok_or_else(|| bad(ErrorCase::FastArmorNoSubkey))?
+        }
+        (None, None) => return Err(bad(ErrorCase::FastArmorMissing)),
+    };
+    open(ctx, cfg, req, &fast, key, ap_req)
 }
 
 /// The e-data of an armored KRB-ERROR: METHOD-DATA holding only PA-FX-FAST, whose armored

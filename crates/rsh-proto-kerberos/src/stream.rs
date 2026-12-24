@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use crate::events::{AnomalyKind, EndReason, KdcEventKind, SessionSummary};
 use crate::handler::KdcHandler;
 use crate::kdc::{self, Ctx};
-use crate::persona::{EmptyRecord, ErrorAction, KdcPersona, Outcome, PersonaError};
+use crate::persona::{CloseStyle, EmptyRecord, ErrorAction, KdcPersona, Outcome, PersonaError};
 
 /// Error before anything was served.
 #[derive(Debug, thiserror::Error)]
@@ -246,7 +246,9 @@ async fn run(
             break EndReason::RequestLimit;
         }
     };
-    let _ = io.shutdown().await;
+    if cfg.close == CloseStyle::Shutdown {
+        let _ = io.shutdown().await;
+    }
     summary.reason = reason;
     summary.credentials = credentials.load(std::sync::atomic::Ordering::Relaxed);
     ctx_for(env.monotonic()).emit(KdcEventKind::SessionEnd(summary.clone()));

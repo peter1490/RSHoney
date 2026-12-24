@@ -264,3 +264,20 @@ pub fn note_empty(dec: &mut Decoder<'_>, len: usize, at: &'static str) -> Result
     }
     Ok(())
 }
+
+/// Whether `bytes` has the outer shape of PA-S4U-X509-USER (MS-SFU §2.2.2): a SEQUENCE of a
+/// user-id SEQUENCE and a checksum SEQUENCE. Their contents are not read.
+pub fn decodes_as_s4u_x509_user(dec: &mut Decoder<'_>, bytes: &[u8]) -> bool {
+    const AT: &str = "PA-S4U-X509-USER";
+    let Ok(tlv) = dec.single(bytes, 1, AT) else {
+        return false;
+    };
+    let Ok(fields) = dec.fields(&tlv, 1, AT, &[0, 1]) else {
+        return false;
+    };
+    [0, 1].into_iter().all(|n| {
+        fields
+            .req(n)
+            .is_ok_and(|v| dec.fields(&v, 2, AT, &[0, 1, 2, 3, 4]).is_ok())
+    })
+}

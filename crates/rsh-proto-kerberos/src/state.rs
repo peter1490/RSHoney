@@ -486,6 +486,8 @@ pub struct DecoyState {
     policy_keys: Mutex<HashMap<String, PolicyKeys>>,
     store: Arc<dyn TicketStore>,
     store_id: String,
+    /// The last stamp of the `clock_count` microsecond mode: (seconds, microseconds).
+    last_stamp: Mutex<(i64, u32)>,
 }
 
 impl std::fmt::Debug for DecoyState {
@@ -511,6 +513,7 @@ impl DecoyState {
             policy_keys: Mutex::new(HashMap::new()),
             store: Arc::new(MemoryTicketStore::default()),
             store_id: String::new(),
+            last_stamp: Mutex::new((0, 0)),
         }
     }
 
@@ -547,6 +550,27 @@ impl DecoyState {
         s.store = store;
         s.store_id = decoy_id;
         s
+    }
+
+    /// The stamp of the `clock_count` microsecond mode for a clock reading of (`secs`,
+    /// `micros`), as MIT's `krb5_us_timeofday` gives it: within one second every further
+    /// stamp is one microsecond after the last, whatever the clock says, and a count that
+    /// passes the second carries into the next one.
+    pub(crate) fn stamp(&self, secs: i64, micros: u32) -> (i64, u32) {
+        let mut last = lock(&self.last_stamp);
+        let (last_secs, last_micros) = *last;
+        let count_on =
+            secs == last_secs.saturating_sub(1) || (secs == last_secs && micros >= last_micros);
+        let next = if count_on {
+            match last_micros.checked_add(1) {
+                Some(u) if u < 1_000_000 => (last_secs, u),
+                _ => (last_secs.saturating_add(1), 0),
+            }
+        } else {
+            (secs, micros)
+        };
+        *last = next;
+        next
     }
 
     /// Records a ticket this decoy issued.

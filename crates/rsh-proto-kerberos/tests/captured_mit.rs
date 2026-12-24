@@ -21,6 +21,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use proptest::prelude::*;
 use rsh_base::{ConnInfo, Env, TestEnv};
 use rsh_proto_kerberos::crypto::{self, Etype, Key};
+use rsh_proto_kerberos::pac::resign_pac;
 use rsh_proto_kerberos::persona::ServiceReferral;
 use rsh_proto_kerberos::state::{SealedSecrets, TicketStore};
 use rsh_proto_kerberos::{
@@ -459,6 +460,15 @@ enum How {
     Exact,
     /// Same length, any content.
     Length,
+    /// A microsecond count from the clock: any value from 0 to 999999, minimally encoded.
+    Usec,
+}
+
+fn is_usec(n: &Node) -> bool {
+    n.id == 0x02
+        && !n.content.is_empty()
+        && !(n.content.len() > 1 && n.content[0] == 0 && n.content[1] < 0x80)
+        && (0..1_000_000).contains(&n.int())
 }
 
 /// Compares two DER trees node by node, in order. `how` is asked with the path of context tag
@@ -478,6 +488,13 @@ fn diff(a: &Node, b: &Node, path: &mut Vec<u8>, how: &dyn Fn(&[u8]) -> How) -> R
             return at(format!("time differs by {d} s"));
         }
         return Ok(());
+    }
+    if how(path) == How::Usec && a.id == 0x02 {
+        return if is_usec(a) && is_usec(b) {
+            Ok(())
+        } else {
+            at(format!("microseconds {} and {}", a.int(), b.int()))
+        };
     }
     if how(path) == How::Length {
         if a.content.len() != b.content.len() {
@@ -561,16 +578,42 @@ fn encrypted(n: &Node) -> (i32, &[u8]) {
     )
 }
 
+/// A DER element that may be anything: `None` when it is not one.
+fn any_der(b: &[u8]) -> Option<Node> {
+    let (n, used) = Node::parse_one(b)?;
+    (used == b.len()).then_some(n)
+}
+
 /// The session key of the ticket-granting ticket in an AP-REQ, and the authenticator's subkey.
+/// `None` for an AP-REQ that is none (the armor of some scenarios).
 fn ap_req(keys: &Keys, ap: &Node, usage: u32) -> Option<(Key, Option<Key>)> {
-    let ticket = ap.req(3);
-    let (etype, cipher) = encrypted(ticket.req(3));
-    let tgs = keys.try_service(Side::Reference, &ticket.req(2).name(), etype)?;
-    let part = Node::parse(&crypto::decrypt(&tgs, 2, cipher).ok()?);
-    let session = key_of(part.req(1));
-    let (_, auth) = encrypted(ap.req(4));
-    let auth = Node::parse(&crypto::decrypt(&session, usage, auth).ok()?);
+    if ap.id != 0x6e {
+        return None;
+    }
+    let ticket = ap.field(3)?;
+    let (etype, cipher) = encrypted(ticket.field(3)?);
+    let tgs = keys.try_service(Side::Reference, &ticket.field(2)?.name(), etype)?;
+    let part = any_der(&crypto::decrypt(&tgs, 2, cipher).ok()?)?;
+    let session = key_of(part.field(1)?);
+    let (_, auth) = encrypted(ap.field(4)?);
+    let auth = any_der(&crypto::decrypt(&session, usage, auth).ok()?)?;
     Some((session, auth.field(6).map(key_of)))
+}
+
+/// The KrbFastArmoredReq of a PA-FX-FAST value, when it is one.
+fn armored_req(value: &[u8]) -> Option<Node> {
+    let n = any_der(value)?;
+    (n.id == 0xa0)
+        .then(|| n.children.first().cloned())
+        .flatten()
+        .filter(|s| s.field(1).is_some() && s.field(2).is_some())
+}
+
+/// The armor key of explicit AP-REQ armor, however the request then fares.
+fn explicit_armor(keys: &Keys, fast: &Node) -> Option<Key> {
+    let ap = any_der(&fast.field(0)?.field(1)?.content)?;
+    let (session, sub) = ap_req(keys, &ap, 11)?;
+    crypto::fx_cf2(&sub?, &session, b"subkeyarmor", b"ticketarmor").ok()
 }
 
 fn request(keys: &Keys, bytes: &[u8]) -> Option<Request> {
@@ -585,39 +628,35 @@ fn request(keys: &Keys, bytes: &[u8]) -> Option<Request> {
     let mut cname = body.field(1).map(Node::name);
     let mut reply = None;
     let mut armor = None;
+    let fast = pad(&pas, 136).and_then(|v| armored_req(v));
     if tgs {
-        if let Some(ap) = pad(&pas, 1).and_then(|v| Node::parse_one(v)).map(|n| n.0)
-            && ap.id == 0x6e
+        if let Some(ap) = pad(&pas, 1).and_then(|v| any_der(v))
             && let Some((session, sub)) = ap_req(keys, &ap, 7)
         {
-            if pad(&pas, 136).is_some()
-                && let Some(sub) = &sub
-            {
-                armor = Some(
-                    crypto::fx_cf2(sub, &session, b"subkeyarmor", b"ticketarmor").expect("cf2"),
-                );
-            }
+            armor = match (&fast, &sub) {
+                (Some(_), Some(sub)) => {
+                    crypto::fx_cf2(sub, &session, b"subkeyarmor", b"ticketarmor").ok()
+                }
+                (Some(f), None) => explicit_armor(keys, f),
+                (None, _) => None,
+            };
             reply = Some(match sub {
                 Some(k) => (k, 9),
                 None => (session, 8),
             });
         }
-    } else if let Some(fx) = pad(&pas, 136)
-        // Some scenarios send PA-FX-FAST that is no armored request: the outer request is
-        // then all there is to read.
-        && Node::parse_one(fx).is_some_and(|(n, _)| {
-            n.id == 0xa0 && n.children.first().is_some_and(|s| s.field(0).is_some())
-        })
+    } else if let Some(fast) = &fast
+        && let Some(key) = explicit_armor(keys, fast)
     {
-        let fast = Node::parse(fx);
-        let fast = fast.seq();
-        let explicit = fast.field(0)?;
-        let ap = Node::parse(&explicit.req(1).content);
-        let (session, sub) = ap_req(keys, &ap, 11)?;
-        let key = crypto::fx_cf2(&sub?, &session, b"subkeyarmor", b"ticketarmor").expect("cf2");
+        // Some scenarios send an armored request that does not open: the armor key is
+        // still what the refusal is made with.
         let (_, cipher) = encrypted(fast.req(2));
-        let inner = Node::parse(&crypto::decrypt(&key, 51, cipher).ok()?);
-        cname = inner.req(2).field(1).map(Node::name);
+        if let Some(inner) = crypto::decrypt(&key, 51, cipher)
+            .ok()
+            .and_then(|p| any_der(&p))
+        {
+            cname = inner.field(2).and_then(|b| b.field(1)).map(Node::name);
+        }
         armor = Some(key);
     }
     Some(Request {
@@ -681,7 +720,7 @@ fn same_error(keys: &Keys, req: Option<&Request>, a: &Node, b: &Node) -> Result<
                     &crypto::decrypt(armor, 52, cipher).map_err(|e| e.to_string())?,
                 ))
             };
-            same_fast_response(keys, &open(x)?, &open(y)?)?;
+            same_fast_response(keys, None, &open(x)?, &open(y)?)?;
             continue;
         }
         diff(x, y, &mut vec![tag], &exact).map_err(|e| format!("error {e}"))?;
@@ -697,8 +736,58 @@ fn same_error(keys: &Keys, req: Option<&Request>, a: &Node, b: &Node) -> Result<
     Ok(())
 }
 
+/// The client's long-term key on one side: the reference keyed its administrative principals
+/// at random, the decoy has passwords for them.
+fn client_key(keys: &Keys, side: Side, name: &str, etype: i32) -> Result<Key, String> {
+    if side == Side::Reference
+        && let Some(k) = keys.reference.get(&(name.to_owned(), etype))
+    {
+        return Key::from_bytes(Etype::from_id(etype).ok_or("etype")?, k)
+            .map_err(|e| e.to_string());
+    }
+    keys.of_password(name, etype)
+        .ok_or_else(|| format!("no client key for {name}"))
+}
+
+/// The KDC's encrypted challenge (RFC 6113 §5.4.6): the same structure and, decrypted, the
+/// same fields.
+fn same_challenge(keys: &Keys, armor: &Key, name: &str, a: &[u8], b: &[u8]) -> Result<(), String> {
+    let (x, y) = (Node::parse(a), Node::parse(b));
+    if x.fields() != y.fields() || x.req(0) != y.req(0) {
+        return Err("encrypted challenge structure".to_owned());
+    }
+    let open = |n: &Node, side: Side| -> Result<Node, String> {
+        let (etype, cipher) = encrypted(n);
+        let key = crypto::fx_cf2(
+            armor,
+            &client_key(keys, side, name, etype)?,
+            b"kdcchallengearmor",
+            b"challengelongterm",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Node::parse(
+            &crypto::decrypt(&key, 55, cipher).map_err(|e| format!("encrypted challenge: {e}"))?,
+        ))
+    };
+    same(
+        &open(&x, Side::Reference)?,
+        &open(&y, Side::Decoy)?,
+        "encrypted challenge",
+        &|path| match path {
+            [1] => How::Usec,
+            _ => How::Exact,
+        },
+    )
+}
+
 /// KrbFastResponse: padata in order, the armored error inside, lengths of what is random.
-fn same_fast_response(keys: &Keys, a: &Node, b: &Node) -> Result<(), String> {
+/// `client`: the armor key and the client's name, to read the KDC's encrypted challenge.
+fn same_fast_response(
+    keys: &Keys,
+    client: Option<(&Key, &str)>,
+    a: &Node,
+    b: &Node,
+) -> Result<(), String> {
     if a.fields() != b.fields() {
         return Err(format!(
             "fast response fields {:?} != {:?}",
@@ -715,9 +804,8 @@ fn same_fast_response(keys: &Keys, a: &Node, b: &Node) -> Result<(), String> {
         match t {
             137 => same_error(keys, None, &Node::parse(x), &Node::parse(y))?,
             138 if !x.is_empty() => {
-                if x.len() != y.len() {
-                    return Err("encrypted challenge length".to_owned());
-                }
+                let (armor, name) = client.ok_or("encrypted challenge without a client")?;
+                same_challenge(keys, armor, name, x, y)?;
             }
             _ if x != y => {
                 return Err(format!(
@@ -733,8 +821,9 @@ fn same_fast_response(keys: &Keys, a: &Node, b: &Node) -> Result<(), String> {
     for n in [1u8, 2] {
         if let (Some(x), Some(y)) = (a.field(n), b.field(n)) {
             same(x, y, "fast", &|path| match (n, path) {
-                // strengthen-key value, finished usec and ticket checksum.
-                (1, [1]) | (2, [1]) | (2, [4, 1]) => How::Length,
+                // strengthen-key value and finished ticket checksum; finished usec.
+                (1, [1]) | (2, [4, 1]) => How::Length,
+                (2, [1]) => How::Usec,
                 _ => How::Exact,
             })?;
         }
@@ -870,7 +959,8 @@ fn same_rep(keys: &Keys, req: &Request, a: &Node, b: &Node) -> Result<(), String
                 ))
             };
             let (r, s) = (open(v)?, open(w)?);
-            same_fast_response(keys, &r, &s)?;
+            let client = req.cname.as_deref().map(|name| (armor, name));
+            same_fast_response(keys, client, &r, &s)?;
             strengthen = (r.field(1).map(key_of), s.field(1).map(key_of));
         }
     }
@@ -886,19 +976,7 @@ fn same_rep(keys: &Keys, req: &Request, a: &Node, b: &Node) -> Result<(), String
             (k.clone(), *u)
         } else {
             let name = req.cname.as_deref().ok_or("no client name")?;
-            // The reference keyed its administrative principals at random; the decoy has
-            // passwords for them.
-            let reference = (side == Side::Reference)
-                .then(|| keys.reference.get(&(name.to_owned(), etype)))
-                .flatten()
-                .map(|k| Key::from_bytes(Etype::from_id(etype).expect("etype"), k).expect("key"));
-            let k = match reference {
-                Some(k) => k,
-                None => keys
-                    .of_password(name, etype)
-                    .ok_or_else(|| format!("no client key for {name}"))?,
-            };
-            (k, 3)
+            (client_key(keys, side, name, etype)?, 3)
         };
         if let Some(s) = strengthen {
             key = crypto::fx_cf2(s, &key, b"strengthenkey", b"replykey")
@@ -973,9 +1051,30 @@ const DIVERGENCES: &[(&str, Option<i64>, Option<i64>)] = &[
     ("tgs-u2u-service-ticket", Some(12), Some(26)),
 ];
 
+/// The error code of a reply that is a KRB-ERROR, bare or behind the password-change header.
 fn error_code(reply: &[u8]) -> Option<i64> {
-    let n = Node::parse(reply);
+    let der = if reply.first() == Some(&0x7e) {
+        reply
+    } else {
+        reply.get(6..)?
+    };
+    let n = any_der(der)?;
     (n.id == 0x7e).then(|| n.req(6).int())
+}
+
+/// `stime` (Unix seconds) and `susec` of a KRB-ERROR.
+fn error_stamp(reply: &[u8]) -> (i64, i64) {
+    let n = Node::parse(reply);
+    (unix(&n.req(4).content), n.req(5).int())
+}
+
+/// The first record of a stream, without its length.
+fn first_record(v: &[u8]) -> Vec<u8> {
+    v.get(..4)
+        .map(|l| u32::from_be_bytes(l.try_into().expect("4")) as usize)
+        .and_then(|n| v.get(4..4 + n))
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default()
 }
 
 /// Scenarios that run on one engine, in order.
@@ -986,6 +1085,7 @@ fn sequence(id: &str) -> &str {
         "as-resend-",
         "tgs-resend-",
         "toobig-preauth-",
+        "susec-",
     ] {
         if id.starts_with(prefix) {
             return prefix;
@@ -1001,6 +1101,8 @@ async fn captured_requests_get_the_reference_s_answers() {
     let (mut compared, mut diverged, mut failures) = (0usize, Vec::new(), Vec::new());
     // Reference and engine replies by scenario, without framing.
     let mut replies: BTreeMap<String, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+    // Error stamps of the scenarios that probe `susec`, in the order they were sent.
+    let mut stamps = Vec::new();
     for s in transcripts() {
         let (id, group) = (text(&s["id"]).to_owned(), text(&s["group"]));
         let variant = text(&s["kdc"]).to_owned();
@@ -1009,7 +1111,7 @@ async fn captured_requests_get_the_reference_s_answers() {
             continue;
         }
         let transport = text(&s["transport"]);
-        let port = if group == "kpasswd" || group == "kpwchange" {
+        let port = if ["kpasswd", "kpwchange", "kpwerr"].contains(&group) {
             464
         } else {
             88
@@ -1026,8 +1128,21 @@ async fn captured_requests_get_the_reference_s_answers() {
             let want = bytes(&step["received"]);
             // The reference's password-change tickets, sealed for the decoy.
             let original = sent.clone();
+            if group == "susec" {
+                // The reference counts microseconds within one of its seconds: the engine's
+                // clock stands in the same one, and moves on between requests as a real one.
+                let stamp = if transport == "tcp" {
+                    error_stamp(&first_record(&want))
+                } else {
+                    error_stamp(&want)
+                };
+                let second = u64::try_from(stamp.0).expect("stime") * 1000;
+                e.advance_to(second.max(e.now_ms + 1));
+            }
             if port == 464 {
                 reseal_changepw(&keys, &mut sent, transport == "tcp");
+            } else {
+                reseal_admin_tickets(&keys, &mut sent, transport == "tcp");
             }
             let local = if port == 464 {
                 // The reference's address: MIT puts it into the reply as s-address.
@@ -1035,7 +1150,7 @@ async fn captured_requests_get_the_reference_s_answers() {
             } else {
                 Engine::local(port)
             };
-            let (sent_msg, want, got) = if transport == "tcp" {
+            let (want, got) = if transport == "tcp" {
                 let half = id.contains("half-close");
                 let (got, closed) = e.stream(port, local, &sent, half).await;
                 let want_closed = step["closed"].as_bool().expect("closed");
@@ -1043,23 +1158,18 @@ async fn captured_requests_get_the_reference_s_answers() {
                     failures.push(format!("{id}: closed {closed}, reference {want_closed}"));
                 }
                 // Length framing: the first record of each side.
-                let first = |v: &[u8]| -> Vec<u8> {
-                    v.get(..4)
-                        .map(|l| u32::from_be_bytes(l.try_into().expect("4")) as usize)
-                        .and_then(|n| v.get(4..4 + n))
-                        .map(<[u8]>::to_vec)
-                        .unwrap_or_default()
-                };
-                if got.len() != 4 + first(&got).len() && !got.is_empty() {
+                if got.len() != 4 + first_record(&got).len() && !got.is_empty() {
                     failures.push(format!("{id}: more than one record came back"));
                 }
-                let sent_msg = sent.get(4..).unwrap_or_default().to_vec();
-                (sent_msg, first(&want), first(&got))
+                (first_record(&want), first_record(&got))
             } else {
                 let got = e.datagram(port, local, &sent).await;
-                (sent.clone(), want, got.unwrap_or_default())
+                (want, got.unwrap_or_default())
             };
             replies.insert(id.clone(), (want.clone(), got.clone()));
+            if group == "susec" && !got.is_empty() {
+                stamps.push((error_stamp(&want), error_stamp(&got)));
+            }
             let original = if transport == "tcp" {
                 original.get(4..).unwrap_or_default().to_vec()
             } else {
@@ -1077,7 +1187,7 @@ async fn captured_requests_get_the_reference_s_answers() {
             let result = match (want.is_empty(), got.is_empty()) {
                 (true, true) => Ok(()),
                 (false, false) if port == 464 => same_kpasswd(&keys, &original, &want, &got),
-                (false, false) => same_reply(&keys, &sent_msg, &want, &got),
+                (false, false) => same_reply(&keys, &original, &want, &got),
                 (w, _) => Err(if w {
                     format!("reference silent, engine sent {}", hex::encode(&got))
                 } else {
@@ -1095,6 +1205,24 @@ async fn captured_requests_get_the_reference_s_answers() {
         failures.len(),
         failures.join("\n")
     );
+    // Within one second every further answer is one microsecond after the last, over both
+    // transports; the next second starts from the clock.
+    let follows = |a: (i64, i64), b: (i64, i64)| a.0 == b.0 && b.1 == a.1 + 1;
+    let mut counted = 0;
+    for pair in stamps.windows(2) {
+        let (before, after) = (pair[0], pair[1]);
+        assert_eq!(
+            follows(before.0, after.0),
+            follows(before.1, after.1),
+            "susec: reference {:?} then {:?}, engine {:?} then {:?}",
+            before.0,
+            after.0,
+            before.1,
+            after.1
+        );
+        counted += usize::from(follows(before.0, after.0));
+    }
+    assert!(counted >= 30, "only {counted} counted answers compared");
     // A repeated request gets the same octets back, over either transport, until the reply is
     // forgotten.
     for (first, later, repeated) in [
@@ -1116,7 +1244,7 @@ async fn captured_requests_get_the_reference_s_answers() {
         "{compared} exchanges as the reference, {} known divergences",
         diverged.len()
     );
-    assert!(compared >= 297, "only {compared} exchanges compared");
+    assert!(compared >= 851, "only {compared} exchanges compared");
 }
 
 /// The ticket of a password-change request (without its record mark) that is for
@@ -1155,6 +1283,85 @@ fn reseal_changepw(keys: &Keys, sent: &mut [u8], framed: bool) {
         .position(|w| w == cipher)
         .expect("ticket in request");
     sent[at..at + resealed.len()].copy_from_slice(&resealed);
+}
+
+/// Every ticket for a principal the reference keyed at random (`kadmin/...`) inside a
+/// message, however deeply wrapped: its name, etype and ciphertext.
+fn admin_tickets(n: &Node, out: &mut Vec<(String, i32, Vec<u8>)>) {
+    if n.id == 0x61
+        && let Some(name) = n.field(2).map(Node::name)
+        && name.starts_with("kadmin/")
+    {
+        let (etype, cipher) = encrypted(n.req(3));
+        out.push((name, etype, cipher.to_vec()));
+    }
+    if n.id == 0x04
+        && let Some(inner) = any_der(&n.content)
+    {
+        admin_tickets(&inner, out);
+    }
+    for c in &n.children {
+        admin_tickets(c, out);
+    }
+}
+
+/// The PAC in the plaintext of a ticket, if there is one.
+fn ticket_pac(plain: &Node) -> Option<Vec<u8>> {
+    let entry = plain.field(10)?.children.first()?;
+    if entry.field(0)?.int() != 1 {
+        return None;
+    }
+    let inner = any_der(&entry.field(1)?.content)?;
+    let pac = inner.children.first()?;
+    (pac.field(0)?.int() == 128).then(|| pac.field(1).map(|d| d.content.clone()))?
+}
+
+/// The PAC's server signature is made with the key of the service: signs it again with the
+/// decoy's. Only for `kadmin/changepw`, whose PAC carries no ticket signature.
+fn resign_changepw_pac(keys: &Keys, plain: &mut [u8], ours: &Key) {
+    let Some(pac) = any_der(plain).as_ref().and_then(ticket_pac) else {
+        return;
+    };
+    let cfg = base_persona().tickets.pac.expect("pac");
+    let krbtgt = keys.service(Side::Reference, &format!("krbtgt/{REALM}"), 18);
+    let signed = resign_pac(&cfg, &pac, ours, &krbtgt, None).expect("PAC signatures");
+    assert_eq!(signed.len(), pac.len());
+    let at = plain
+        .windows(pac.len())
+        .position(|w| w == pac)
+        .expect("PAC in ticket");
+    plain[at..at + signed.len()].copy_from_slice(&signed);
+}
+
+/// Seals the administrative service tickets of a KDC request (without its record mark) under
+/// the decoy's keys: same plaintext but the PAC's signatures, same length.
+fn reseal_admin_tickets(keys: &Keys, sent: &mut [u8], framed: bool) {
+    let skip = if framed { 4 } else { 0 };
+    let Some(msg) = sent.get(skip..).and_then(any_der) else {
+        return;
+    };
+    let mut found = Vec::new();
+    admin_tickets(&msg, &mut found);
+    for (name, etype, cipher) in found {
+        let Some(reference) = keys.try_service(Side::Reference, &name, etype) else {
+            continue;
+        };
+        let Ok(mut plain) = crypto::decrypt(&reference, 2, &cipher) else {
+            continue;
+        };
+        let ours = keys.of_password(&name, etype).expect("decoy key");
+        if name == "kadmin/changepw" {
+            resign_changepw_pac(keys, &mut plain, &ours);
+        }
+        let confounder = vec![0x5a; ours.etype().confounder_len()];
+        let resealed = crypto::encrypt(&ours, 2, &plain, &confounder).expect("encrypt");
+        assert_eq!(resealed.len(), cipher.len());
+        let at = sent
+            .windows(cipher.len())
+            .position(|w| w == cipher)
+            .expect("ticket in request");
+        sent[at..at + resealed.len()].copy_from_slice(&resealed);
+    }
 }
 
 /// A password-change reply: AP-REP and KRB-PRIV (compared decrypted), or a KRB-ERROR.
@@ -1257,6 +1464,106 @@ fn same_kpasswd_error(keys: &Keys, want: &[u8], got: &[u8]) -> Result<(), String
     same_error(keys, None, &a, &b)
 }
 
+/// How one connection over a real loopback socket ends for the client: `fin`, `reset` (the
+/// server closed with input unread) or `open`; with whether anything came back.
+async fn loopback_end(
+    e: &Engine,
+    port: u16,
+    sent: &[u8],
+    half_close: bool,
+) -> (&'static str, bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let at = listener.local_addr().expect("address");
+    let mut client = tokio::net::TcpStream::connect(at).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    let conn = ConnInfo {
+        peer: peer(),
+        local: Engine::local(port),
+        ..ConnInfo::for_test()
+    };
+    let (persona, handler) = (e.persona.clone(), e.handler.clone());
+    let env: Arc<dyn Env> = e.env.clone();
+    let task = tokio::spawn(async move {
+        if port == 464 {
+            serve_kpasswd_connection(server, conn, persona, handler, env).await
+        } else {
+            serve_connection(server, conn, persona, handler, env).await
+        }
+    });
+    let _ = client.write_all(sent).await;
+    if half_close {
+        let _ = client.shutdown().await;
+    }
+    let (mut got, mut buf) = (0, [0u8; 4096]);
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(10), client.read(&mut buf)).await {
+            Ok(Ok(0)) => break "fin",
+            Ok(Ok(n)) => got += n,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => break "reset",
+            Ok(Err(err)) => panic!("read: {err}"),
+            Err(_) => break "open",
+        }
+    };
+    task.abort();
+    (end, got > 0)
+}
+
+/// How the reference ended each captured connection (an orderly end, or a reset when it
+/// closed with input unread), compared over real loopback connections. Scenarios sent in
+/// several pieces with pauses and those the reference left open are not repeated here.
+#[tokio::test]
+async fn captured_connections_end_as_the_reference_s_do() {
+    let keys = Keys::new();
+    let (mut compared, mut resets) = (0, 0);
+    for s in transcripts() {
+        let (id, group) = (text(&s["id"]).to_owned(), text(&s["group"]));
+        let tcp_scenario = ["tcp", "malformed", "kpasswd"].contains(&group)
+            && s["transport"] == "tcp"
+            && ![
+                "tcp-two-sequential",
+                "tcp-split-good",
+                "tcp-request-then-zero",
+            ]
+            .contains(&id.as_str());
+        let steps = s["steps"].as_array();
+        let Some(step) = steps.filter(|_| tcp_scenario).and_then(|x| x.first()) else {
+            continue;
+        };
+        let reference = text(&step["end"]);
+        if reference == "open" {
+            continue;
+        }
+        let port = if group == "kpasswd" { 464 } else { 88 };
+        let mut sent = bytes(&step["sent"]);
+        if port == 464 {
+            reseal_changepw(&keys, &mut sent, true);
+        }
+        let at = step["t_ms"].as_u64().expect("t_ms");
+        let e = Engine::new(&keys, persona_for(text(&s["kdc"])), at);
+        let (end, answered) = loopback_end(&e, port, &sent, id.contains("half-close")).await;
+        // Known difference: the engine has to read the octet after a record of length zero
+        // to learn that it arrived, so nothing is unread when it closes.
+        let want = if id == "tcp-zero-then-octet" {
+            assert_eq!(reference, "reset", "{id}: the capture");
+            "fin"
+        } else {
+            reference
+        };
+        assert_eq!(end, want, "{id}");
+        assert_eq!(
+            answered,
+            !bytes(&step["received"]).is_empty(),
+            "{id}: whether there is a reply"
+        );
+        compared += 1;
+        resets += usize::from(reference == "reset");
+    }
+    assert!(resets >= 5, "only {resets} resets");
+    assert!(compared >= 35, "only {compared} connections compared");
+}
+
 /// Client-tool runs whose exchanges do not replay: the variant is not emulated, the account is
 /// locked by a per-account policy, or the request is one the engine refuses.
 const TOOL_SKIPPED: &[&str] = &[
@@ -1356,7 +1663,7 @@ async fn captured_client_tool_requests_get_the_reference_s_answers() {
     );
     assert_eq!(diverged, TOOL_LOCKED.len() + TOOL_STILL_EXPIRED.len());
     println!("{compared} client-tool exchanges as the reference");
-    assert!(compared >= 90, "only {compared} exchanges compared");
+    assert!(compared >= 110, "only {compared} exchanges compared");
 }
 
 /// The parts of a framed password-change message: version, AP-REQ or AP-REP, KRB-PRIV.

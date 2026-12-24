@@ -11,7 +11,7 @@ use rsh_proto_kerberos::crackable;
 use rsh_proto_kerberos::crypto::{self, Etype};
 use rsh_proto_kerberos::der::{DecodeLimits, Decoder, Tolerances};
 use rsh_proto_kerberos::events::{
-    CredentialVerdict, HoneytokenUsage, IssuedKind, KdcEventKind, TicketRejection,
+    AnomalyKind, CredentialVerdict, HoneytokenUsage, IssuedKind, KdcEventKind, TicketRejection,
 };
 use rsh_proto_kerberos::msg::error::decode_method_data;
 use rsh_proto_kerberos::msg::flags;
@@ -707,4 +707,38 @@ async fn long_lists_are_answered_and_summarised_in_telemetry() {
         }
     }
     assert!(seen, "no request event");
+}
+
+/// Every timestamp of a request is tried up to the persona's limit; only the first few and
+/// the one that verifies are reported, and the rest are counted.
+#[tokio::test]
+async fn timestamps_beyond_the_reporting_limit_are_tried_and_counted() {
+    let mut persona = persona_a();
+    persona.as_exchange.preauth_attempts = Some(100);
+    persona.as_exchange.max_reported_preauth = Some(4);
+    let d = Decoy::new(persona);
+    let key = user_key(Etype::Aes256Sha1, HONEY_PW, &salt_of(HONEY_USER));
+    let wrong = user_key(Etype::Aes256Sha1, "not-the-password", &salt_of(HONEY_USER));
+    let now = d.now();
+    let mut req = Req::as_req(HONEY_USER, &[18], now);
+    for _ in 0..30 {
+        req.padata.push(enc_ts(&wrong, now, d.env.as_ref()));
+    }
+    req.padata.push(enc_ts(&key, now, d.env.as_ref()));
+    let rep = parse(&d.udp(&req.encode()).await.unwrap_or_default()).rep();
+    assert!(decrypt_part(&rep, &key, 3).is_some());
+    let verdicts: Vec<_> = credentials(&d).iter().map(|c| c.verdict).collect();
+    let mut want = vec![CredentialVerdict::Wrong; 4];
+    want.push(CredentialVerdict::Verified);
+    assert_eq!(verdicts, want);
+    let counted: Vec<String> = d
+        .kinds()
+        .into_iter()
+        .filter_map(|k| match k {
+            KdcEventKind::Anomaly(a) if a.kind == AnomalyKind::PreauthUnreported => Some(a.detail),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counted, ["26 timestamps of one request not reported"]);
+    assert_eq!(honeytokens(&d).len(), 1);
 }

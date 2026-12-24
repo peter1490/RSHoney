@@ -262,6 +262,11 @@ pub struct FastConfig {
     /// Write the KDC's encrypted challenge before the reply padata instead of after it.
     #[serde(default)]
     pub challenge_first: bool,
+    /// Serve the hide-client-names option (RFC 6113 §5.4.2): the reply and the KRB-ERROR
+    /// outside the armor name the anonymous principal. Absent: it is a critical option that
+    /// is not implemented (`unsupported_option`).
+    #[serde(default)]
+    pub hide_client_names: bool,
 }
 
 /// Realm configuration.
@@ -313,6 +318,10 @@ pub enum UsecMode {
     Random,
     /// The sub-second part of the `Env` clock.
     Clock,
+    /// MIT's: the clock at the first stamp of a second, one more for each further stamp of
+    /// that second. One counter per [`DecoyState`](crate::state::DecoyState), shared by every
+    /// transport; it also stamps the FAST finished message and the KDC's encrypted challenge.
+    ClockCount,
 }
 
 /// Encoding choices.
@@ -333,6 +342,10 @@ pub struct EncodingConfig {
     pub as_rep_enc_part_kvno: bool,
     /// Include a kvno in the TGS-REP enc-part (it is a session key: real servers omit it).
     pub tgs_rep_enc_part_kvno: bool,
+    /// Leave an empty address list of a request out of the ticket and the reply, instead of
+    /// writing an empty sequence.
+    #[serde(default)]
+    pub omit_empty_addresses: bool,
     /// Write a nonce above 2³¹−1 back as the negative number it was sent as (the nonce is a
     /// signed integer to such a server). False: as an unsigned number.
     #[serde(default)]
@@ -536,7 +549,11 @@ pub struct AsConfig {
     /// How many PA-ENC-TIMESTAMPs (or encrypted challenges) of one request are tried until
     /// one succeeds; the last tried one's error counts. Absent: 1 (the first).
     #[serde(default)]
-    pub preauth_attempts: Option<u8>,
+    pub preauth_attempts: Option<u16>,
+    /// Most of the timestamps of one request reported as credentials, one event each; the one
+    /// that verifies is always reported, and an anomaly counts the others. Absent: 64.
+    #[serde(default)]
+    pub max_reported_preauth: Option<u16>,
     /// Answer to PA-ENCRYPTED-CHALLENGE outside FAST and no encrypted timestamp. Absent:
     /// `unsupported_preauth`.
     #[serde(default)]
@@ -663,6 +680,11 @@ pub struct TicketConfig {
     /// answering `never_valid`.
     #[serde(default)]
     pub past_endtime: bool,
+    /// Read the times of requests and their timestamps as 32-bit values that wrap, as MIT
+    /// does: 0 means no limit, clock skew is measured modulo 2^32 seconds, and a time one
+    /// second before 1970 makes the request undecodable.
+    #[serde(default)]
+    pub time32: bool,
     /// Services (`name/instance`) with a shorter longest ticket life than the others,
     /// seconds.
     #[serde(default)]
@@ -821,6 +843,22 @@ pub struct TgsConfig {
     /// Renew service tickets this decoy issued, not only ticket-granting tickets.
     #[serde(default)]
     pub renew_service_tickets: bool,
+    /// Forwarded and proxy requests naming the server of a presented service ticket are
+    /// served with that service's key, like a renewal with `renew_service_tickets`.
+    #[serde(default)]
+    pub forward_service_tickets: bool,
+    /// Flag bit numbers copied from the presented ticket into a new one, whatever the request
+    /// asks (forwarded 2, proxy 4, hw-authent 11).
+    #[serde(default)]
+    pub copied_flags: Vec<u32>,
+    /// A renewal copies the presented ticket: its server name and its flags (the forwarded
+    /// and proxy options of the request add none).
+    #[serde(default)]
+    pub renew_copies_ticket: bool,
+    /// A ticket whose address list holds one NetBIOS address is not bound to any address
+    /// (case `tgs_bad_address`).
+    #[serde(default)]
+    pub lone_netbios_unbound: bool,
     /// A renewed ticket is renewable only when the renewal asked for it (with the request's
     /// renew-till rules), not because the renewed ticket was.
     #[serde(default)]
@@ -1033,6 +1071,64 @@ pub enum ErrorCase {
     /// A checksum of one of `tgs_exchange.other_key_checksums` that is not the session key's
     /// type (`checksum_invalid`).
     TgsChecksumKeyMismatch,
+    /// cname-in-addl-tkt without a second ticket, when it is answered apart from
+    /// `tgs_no_second_ticket` (`delegation_refused`).
+    TgsCnameNoTicket,
+    /// PA-FOR-USER that does not decode (`s4u_refused`). Without this entry it is answered
+    /// as a readable one.
+    TgsForUserUndecodable,
+    /// PA-S4U-X509-USER that does not decode (`s4u_refused`). Without this entry it is
+    /// answered as a readable one.
+    TgsX509UserUndecodable,
+    /// PA-PAC-OPTIONS of a TGS-REQ that does not decode (`malformed`). Without this entry it
+    /// is left unanswered.
+    TgsPacOptionsUndecodable,
+    /// The same in an AS-REQ (`malformed`). Without this entry it is left unanswered.
+    AsPacOptionsUndecodable,
+    /// A ticket of the ticket-granting service of another realm, sealed with a key this decoy
+    /// holds, presented for a ticket of this one (`ticket_not_tgt`).
+    TgsServerInstance,
+    /// FAST armor of another type than an AP-REQ (`fast.invalid_armor`, as are the other
+    /// `fast_*` cases below unless noted).
+    FastArmorType,
+    /// A FAST request with neither armor nor a TGS subkey.
+    FastArmorMissing,
+    /// AP-REQ armor in a TGS-REQ whose authenticator has a subkey.
+    FastArmorWithTgs,
+    /// Armor that is not an AP-REQ.
+    FastArmorUnreadable,
+    /// Armor AP-REQ of another protocol version.
+    FastArmorVersion,
+    /// Armor ticket naming a server this realm does not hold.
+    FastArmorUnknownServer,
+    /// Armor ticket of a key version this decoy does not have.
+    FastArmorKvno,
+    /// Armor ticket of an encryption type the server's keys do not have.
+    FastArmorEtype,
+    /// Armor ticket or authenticator that does not decrypt or decode.
+    FastArmorTicket,
+    /// Armor authenticator naming another client than the ticket.
+    FastArmorClient,
+    /// Expired armor ticket.
+    FastArmorExpired,
+    /// Armor authenticator outside the clock skew.
+    FastArmorSkew,
+    /// Armor ticket for another server than the ticket-granting service.
+    FastArmorNotTgt,
+    /// Armor authenticator without a subkey.
+    FastArmorNoSubkey,
+    /// Armored request that does not decrypt with the armor key.
+    FastRequestUndecryptable,
+    /// Armored request that decrypts to something else than a KrbFastReq.
+    FastRequestUndecodable,
+    /// Request checksum that does not verify.
+    FastChecksum,
+    /// Request checksum of a type or length the armor key cannot be checked against.
+    FastChecksumType,
+    /// Request checksum of an unkeyed type that matches.
+    FastChecksumUnkeyed,
+    /// A critical FAST option that is not implemented (`fast.unsupported_option`).
+    FastCriticalOption,
 }
 
 /// e-data of a KRB-ERROR.
@@ -1316,6 +1412,21 @@ pub struct StreamConfig {
     /// What a record of length zero gets.
     #[serde(default)]
     pub empty_record: EmptyRecord,
+    /// How the server ends a connection.
+    #[serde(default)]
+    pub close: CloseStyle,
+}
+
+/// How a stream connection is ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseStyle {
+    /// Shut the sending side down, then close.
+    #[default]
+    Shutdown,
+    /// Close at once (the stream is dropped): with input the server never read, the client
+    /// gets a reset instead of an orderly end.
+    Plain,
 }
 
 /// What a stream record of length zero gets.
@@ -1498,6 +1609,10 @@ pub struct KpasswdConfig {
     /// A request whose declared length differs from the received one is `malformed`.
     #[serde(default)]
     pub strict_length: bool,
+    /// A request with a KRB-PRIV whose AP-REQ cannot be decoded (or has another protocol
+    /// version) gets `auth_error`, not `malformed`.
+    #[serde(default)]
+    pub unreadable_ap_req_is_auth_error: bool,
     /// What a request that cannot be decoded gets: the KRB-ERROR with `malformed` (`reply`),
     /// nothing (`silence`), or nothing and a closed stream (`close`).
     #[serde(default)]
@@ -1666,10 +1781,16 @@ fn check_hints_in(path: &str, hints: &[PaHint], place: HintPlace) -> Result<(), 
                      tgs_exchange.encrypted_pa_data_on_request",
                 ));
             }
-            PaHint::PacOptions { .. } if place != HintPlace::TgsOnRequest => {
+            PaHint::PacOptions { .. }
+                if !matches!(
+                    place,
+                    HintPlace::AsEncryptedPaData | HintPlace::TgsOnRequest
+                ) =>
+            {
                 return Err(perr(
                     p,
-                    "pac_options belongs in tgs_exchange.encrypted_pa_data_on_request",
+                    "pac_options belongs in as_exchange.encrypted_pa_data or \
+                     tgs_exchange.encrypted_pa_data_on_request",
                 ));
             }
             _ => {}
@@ -1831,12 +1952,8 @@ impl KdcPersona {
         if self.as_exchange.invalid_options.iter().any(|b| *b > 31) {
             return Err(perr("as_exchange.invalid_options", "bit numbers 0..=31"));
         }
-        if self
-            .as_exchange
-            .preauth_attempts
-            .is_some_and(|n| !(1..=64).contains(&n))
-        {
-            return Err(perr("as_exchange.preauth_attempts", "1..=64"));
+        if self.as_exchange.preauth_attempts == Some(0) {
+            return Err(perr("as_exchange.preauth_attempts", "at least 1"));
         }
         if let Some(f) = &self.fast {
             check_hints_in("fast.error_padata", &f.error_padata, HintPlace::FastError)?;
@@ -2013,6 +2130,9 @@ impl KdcPersona {
             {
                 return Err(perr("tickets.tgs_flags", "flag bits are 0..=31"));
             }
+        }
+        if self.tgs_exchange.copied_flags.iter().any(|b| *b > 31) {
+            return Err(perr("tgs_exchange.copied_flags", "flag bits are 0..=31"));
         }
         if self.tgs_exchange.renew_flags.iter().any(|b| *b > 31) {
             return Err(perr("tgs_exchange.renew_flags", "flag bits are 0..=31"));

@@ -300,12 +300,29 @@ async fn unusable_armor_is_refused() {
         );
     };
 
+    // Once the armor key is made, the refusal goes inside the armor (captured from MIT).
+    let expect_armored = |armor: &Armor, reply: Reply, want: i32, what: &str| {
+        let e = reply.err();
+        assert_eq!(e.error_code, want, "{what}");
+        let outer =
+            with_decoder(|dec| decode_method_data(dec, e.e_data.as_deref().unwrap_or_default()))
+                .unwrap_or_else(|x| panic!("{what}: {x}"));
+        assert_eq!(
+            outer.iter().map(|p| p.padata_type).collect::<Vec<_>>(),
+            [136],
+            "{what}"
+        );
+        let response = armor.open(&outer[0].value);
+        assert_eq!(response.padata[0].padata_type, 137, "{what}");
+        assert_eq!(parse(&response.padata[0].value).err().error_code, want);
+    };
+
     let good = Armor::new(&d, tgt.clone());
     let r = send(&d, &good.request(&d, &inner, 0, true)).await;
-    expect(r, invalid, "request checksum altered");
+    expect_armored(&good, r, invalid, "request checksum altered");
 
     let r = send(&d, &good.request(&d, &inner, 0x4000_0000, false)).await;
-    expect(r, option, "critical option");
+    expect_armored(&good, r, option, "critical option");
 
     let mut no_subkey = Armor::new(&d, tgt.clone());
     no_subkey.subkey = None;
@@ -819,6 +836,12 @@ async fn only_a_current_changepw_ticket_changes_a_password() {
     change(&tgt, &tgt.session).await;
     // A KRB-PRIV under some other key.
     change(&changepw, &random_key(&d, Etype::Aes256Sha1)).await;
+    // An authenticator older than the clock skew: the password is read for the record and
+    // nothing is changed.
+    let late = change_request(&d, &changepw, &changepw.session, b"Illustrative-New-Pw");
+    d.env.advance(Duration::from_secs(1_000));
+    kp.handle_datagram(d.env.monotonic(), peer(), local(), &late)
+        .await;
     d.env.advance(Duration::from_secs(90_000));
     change(&changepw, &changepw.session).await;
 
@@ -830,6 +853,7 @@ async fn only_a_current_changepw_ticket_changes_a_password() {
             // It verifies, and changes nothing.
             (true, false, auth_error),
             (true, false, 7),
+            (true, true, auth_error),
             (true, false, auth_error),
         ]
     );

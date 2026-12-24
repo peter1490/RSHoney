@@ -10,7 +10,8 @@ use super::{CryptoError, ct_eq};
 /// the two KDC reply encrypted parts.
 fn translate(usage: u32) -> u32 {
     match usage {
-        3 | 9 => 8,
+        3 => 8,
+        23 => 13,
         u => u,
     }
 }

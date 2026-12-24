@@ -407,6 +407,8 @@ pub enum AnomalyKind {
     PreauthEtype,
     /// Pre-authentication value that does not decode.
     PreauthUndecodable,
+    /// Timestamps of one request beyond the number reported as credentials.
+    PreauthUnreported,
     /// The policy accepted a principal without key material.
     AcceptedWithoutKey,
     /// Request-body checksum unverifiable.
