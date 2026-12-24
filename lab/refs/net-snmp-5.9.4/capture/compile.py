@@ -380,23 +380,9 @@ def flow(value):
 NO_CREATION = 11
 # What the row tables answer for a cell of a row that is not there (derive.rows).
 NO_CREATION_ROW = 18
-# The view tree family table and nsExtend, as the conversation's set and row probes showed.
-VTF = "1.3.6.1.6.3.16.1.5.2.1"
-VTF_ROWS = {"entry": VTF, "status_column": 6,
-            "columns": [{"column": 3, "type": "octet-string", "default": "0400"},
-                        {"column": 4, "type": "integer", "default": "020101",
-                         "checks": [{"values": [[1, 2]]}]},
-                        {"column": 5, "type": "integer", "default": "020103"}],
-            "max_index_arcs": 128, "inconsistent_value": {"v1": 3, "v2": 12},
-            "wrong_value": {"v1": 3, "v2": 10}, "no_creation": {"v1": 2, "v2": 18},
-            "unknown_column": {"v1": 2, "v2": 17}}
-NSEXTEND_FAIL = [{"oid": f"1.3.6.1.4.1.8072.1.3.2.2.1.{c}", "error": {"v1": 5, "v2": 5},
-                  "missing": True} for c in (2, 3, 4, 5, 6, 7, 20, 21)]
-
-
 def write_rules(survey_data, row_entries_log, key_log, walked, engine_id):
     """The derived part of the persona's `writes`, as YAML."""
-    tables = derive.rows(row_entries_log, bytes.fromhex(engine_id)) + [VTF_ROWS]
+    tables = derive.rows(row_entries_log, bytes.fromhex(engine_id))
     for table in tables:
         shape = survey.INDEX_SHAPES.get(table["entry"])
         if shape is None:
@@ -429,6 +415,7 @@ def write_rules(survey_data, row_entries_log, key_log, walked, engine_id):
                         # refused is their last one.
                         column.pop("error", None)
                         column["checks"] = [c for c in column.get("checks", []) if "oids" not in c]
+                        column.pop("row_checks", None)
     writable, constraints, fails, spin_locks = derive.writes(survey_data, walked)
     entries = [t["entry"] for t in tables]
     under = lambda name: any(name == e or name.startswith(e + ".") for e in entries)
@@ -436,9 +423,10 @@ def write_rules(survey_data, row_entries_log, key_log, walked, engine_id):
     refused = [o for o, r in derive.instance_rules(survey_data).items() if r is None and under(o)]
     fails += [{"oid": o, "error": {"v1": 2, "v2": 17}, "any_type": True} for o in refused]
     writable = [w for w in writable if not under(w)] + entries
+    extend = derive.refusing_columns(row_entries_log, survey.NSEXTEND)
     lines = [f"  writable: {flow(writable)}",
-             f"  no_such_in: {flow(sorted(set(derive.missing_objects(survey_data, entries) + derive.ALSO_NO_SUCH), key=key))}"]
-    for name, items in (("constraints", constraints), ("fail", fails + NSEXTEND_FAIL),
+             f"  no_such_in: {flow(sorted(set(derive.missing_objects(survey_data, entries, row_entries_log)), key=key))}"]
+    for name, items in (("constraints", constraints), ("fail", fails + extend),
                         ("spin_locks", spin_locks), ("rows", tables)):
         lines.append(f"  {name}:")
         lines += [f"    - {flow(i)}" for i in items]
@@ -587,7 +575,8 @@ def main():
     restarted.sort(key=lambda x: x["t"])
     # The row table conversations: one conversation on a fresh agent.
     groups = [g for g in dict.fromkeys(e["group"] for e in r)
-              if g.startswith(("fresh_rows", "rows_", "values_", "readback_", "classes_"))
+              if g.startswith(("fresh_rows", "rows_", "values_", "readback_", "classes_",
+                               "follows_", "columns_", "late_"))
               and g.split("_", 1)[1] not in derive.UNREPRODUCED]
     start_r = start_estimate(r) if any(e["group"] == "v3" for e in r) else start_a
     tables = [x for x in exchanges(r, start_r, groups)]

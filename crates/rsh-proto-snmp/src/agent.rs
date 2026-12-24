@@ -397,6 +397,17 @@ fn reads_as_number(s: &[u8], (lo, hi): (i64, i64)) -> bool {
         .is_ok_and(|v| !(v < lo as f64 || v > hi as f64))
 }
 
+/// What `column` keeps of an accepted `value`.
+fn kept(column: Option<&RowColumnDesc>, value: &Value) -> Value {
+    if let Value::OctetString(s) = value
+        && column.is_some_and(|c| c.ends_at_nul)
+        && let Some(end) = s.iter().position(|&b| b == 0)
+    {
+        return Value::OctetString(s.slice(..end));
+    }
+    value.clone()
+}
+
 /// Whether `index` has the shape `parts` give it: every part there, no arc beyond an octet
 /// in a string, nothing left over.
 fn index_fits(parts: &[IndexPart], index: &[u32]) -> bool {
@@ -2614,6 +2625,25 @@ impl SnmpAgent {
         if index.is_empty() || index.len() > spec.max_index_arcs {
             return None;
         }
+        // Only an active row can be cloned.
+        let mut status = spec.entry.arcs().to_vec();
+        status.push(spec.status_column);
+        status.extend_from_slice(index);
+        let made = self
+            .overlays
+            .get(&src)
+            .and_then(|o| o.rows.get(&Oid::from(status.clone())).copied());
+        let held = match made {
+            Some(s) => Some(s),
+            None => self
+                .store
+                .find(&status)
+                .and_then(|i| self.value_tlv(i, src, now))
+                .and_then(|(tlv, _)| integer_of(&tlv)),
+        };
+        if held.is_some_and(|s| s != row_status::ACTIVE) {
+            return None;
+        }
         let mut cells = Vec::new();
         for &column in &clone.copy {
             let mut oid = spec.entry.arcs().to_vec();
@@ -2875,7 +2905,11 @@ impl SnmpAgent {
                         _ => return (fail(err(spec.wrong_value), idx), false),
                     }
                 }
-                staged.push(SetCell::Store(vb.name.clone(), vb.value.encode(&venc)));
+                let column = row
+                    .as_ref()
+                    .and_then(|(spec, _, col, _)| spec.columns.iter().find(|c| c.column == *col));
+                let value = kept(column, &vb.value).encode(&venc);
+                staged.push(SetCell::Store(vb.name.clone(), value));
                 continue;
             }
             let Some((spec, table, col, index)) = row else {
@@ -2915,7 +2949,10 @@ impl SnmpAgent {
             if let Some(r) = c.checks.iter().find_map(|c| check_value(c, &vb.value)) {
                 return (fail(err(refusal_error(w, r)), idx), false);
             }
-            if let Some(e) = refused_value(w, &vb.name, &vb.value) {
+            // `writes.constraints` were learnt on instances that exist: for a column with
+            // `row_checks` they, too, wait until the row is found.
+            let late = !c.row_checks.is_empty();
+            if !late && let Some(e) = refused_value(w, &vb.name, &vb.value) {
                 return (fail(err(e), idx), false);
             }
             // A row that is neither there nor made by this set is answered as missing,
@@ -2931,6 +2968,12 @@ impl SnmpAgent {
                         .is_some_and(|o| o.rows.contains_key(s))
             });
             if there {
+                if let Some(r) = c.row_checks.iter().find_map(|c| check_value(c, &vb.value)) {
+                    return (fail(err(refusal_error(w, r)), idx), false);
+                }
+                if late && let Some(e) = refused_value(w, &vb.name, &vb.value) {
+                    return (fail(err(e), idx), false);
+                }
                 let status = status_oid
                     .as_ref()
                     .and_then(|s| self.overlays.get(&src)?.rows.get(s).copied());
@@ -2959,17 +3002,18 @@ impl SnmpAgent {
                 }
             }
             if let Some(clone) = spec.clone.as_ref().filter(|x| x.column == col) {
-                let Some(mut cells) = self.cloned_cells(spec, clone, &vb.value, src, ctx.now)
-                else {
-                    return (fail(err(clone.no_source), idx), false);
-                };
-                // A row is cloned once: a second clone changes nothing.
+                // A row is cloned once: a later clone changes nothing, whatever it names.
                 let done = self.overlays.get(&src).is_some_and(|o| {
                     o.created.contains_key(&vb.name) && !o.defaulted.contains(&vb.name)
                 });
-                if done {
-                    cells.clear();
-                }
+                let cells = if done {
+                    Vec::new()
+                } else {
+                    match self.cloned_cells(spec, clone, &vb.value, src, ctx.now) {
+                        Some(cells) => cells,
+                        None => return (fail(err(clone.no_source), idx), false),
+                    }
+                };
                 for (column, enc) in cells {
                     if let Some(oid) = self.cell_oid(table, column, &index) {
                         staged.push(SetCell::Row {
@@ -2997,7 +3041,7 @@ impl SnmpAgent {
                 table,
                 index,
                 oid: vb.name.clone(),
-                enc: vb.value.encode(&venc),
+                enc: kept(Some(c), &vb.value).encode(&venc),
                 vb: idx,
             });
         }
@@ -3175,6 +3219,27 @@ impl SnmpAgent {
                     {
                         filled.push((o, value));
                     }
+                }
+            }
+            // The columns that hold what another holds, as this set leaves it.
+            for c in spec.columns.iter().filter(|_| next.is_some()) {
+                let Some((own, of)) = c.copy_of.and_then(|of| {
+                    Some((
+                        self.cell_oid(table, c.column, &index)?,
+                        self.cell_oid(table, of, &index)?,
+                    ))
+                }) else {
+                    continue;
+                };
+                let value = cells
+                    .iter()
+                    .rev()
+                    .chain(filled.iter())
+                    .find(|(o, _)| *o == of)
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| self.overlays.get(&src)?.created.get(&of).cloned());
+                if let Some(value) = value {
+                    filled.push((own, value));
                 }
             }
             match next {

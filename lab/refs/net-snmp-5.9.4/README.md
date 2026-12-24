@@ -31,7 +31,7 @@ The lab gateway forwards TCP only. UDP clients run in a container on the lab net
 |---|---|
 | `capture/run.sh [OUT]` | builds the client image, starts the stack fresh, records phase a, restarts `snmpd`, records phase b and the notification behaviour; then, each on a fresh stack, the set survey (s), the creatable tables (r) and, against a second reference with `variant-users.conf`, damaged messages and key changes (k) |
 | `capture/capture.py`, `capture/snmp.py` | the probes, with hand-built BER and USM so that malformed requests can be sent |
-| `capture/survey.py` | what a set of every instance is answered, the conversations with each table whose rows a manager can create, and the key changes on cloned users; `LEFT_OUT` lists objects that get only plain values |
+| `capture/survey.py` | what a set of every instance is answered, the conversations with each table whose rows a manager can create, sets of instances that do not exist, and the key changes on cloned users; `LEFT_OUT` lists objects that get only plain values |
 | `capture/derive.py` | the `writes` rules of the persona, derived from the survey and those conversations |
 | `capture/notify.py` | what `snmptrap` and `snmpinform` send, and which answers `snmpinform` accepts |
 | `capture/compile.py CAPTURE FIXTURE` | builds the persona, tree and replay fixtures from a capture |

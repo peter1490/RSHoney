@@ -336,6 +336,11 @@ def object_of(oid):
 
 # --- row tables -------------------------------------------------------------------------
 
+# The numbers each integer column of a new row is set to and then read back.
+READBACK = (-2147483648, -1, 0, 1, 2, 3, 4, 5, 6, 99, 2147483647)
+# And the string each string column is set to: what is kept may end at its NUL.
+NUL_TEXT = b"ab\x00cd"
+
 USM = "1.3.6.1.6.3.15.1.2.2.1"
 
 
@@ -347,6 +352,11 @@ def idx(label):
 # (the answers for the one-arc index of the survey's missing instances show which do).
 INDEX_SHAPES = {"1.3.6.1.2.1.88.1.3.1.1": ["string", "string", "integer"],
                 "1.3.6.1.2.1.88.1.4.2.1": ["string", "implied"]}
+
+
+# Read-only columns that hold what another column of the row holds, {table: {column: of}}:
+# where to look; derive.py requires the captured rows to show it.
+FOLLOWS = {"sched": {15: 14}}
 
 
 def row_tables(engine_id):
@@ -364,6 +374,9 @@ def row_tables(engine_id):
         "access": ("1.3.6.1.6.3.16.1.4.1", 9,
                    {4: I(1), 5: O("_all_"), 6: O("_all_"), 7: O("_all_"), 8: I(3)}, [],
                    lambda n: f"{idx(n)}.0.3.3"),
+        # A view tree family is indexed by its view name and a subtree.
+        "view": ("1.3.6.1.6.3.16.1.5.2.1", 6, {3: O(bytes([0xf0])), 4: I(2), 5: I(2)}, [],
+                 lambda n: f"{idx(n)}.3.1.3.6"),
         "target_addr": ("1.3.6.1.6.3.12.1.2.1", 9,
                         {2: D("1.3.6.1.6.1.1"), 3: O(bytes([10, 231, 23, 99, 0, 162])), 4: I(1500),
                          5: I(3), 6: O("tag1"), 7: O("p1"), 8: I(3)}, [], arcs),
@@ -378,7 +391,7 @@ def row_tables(engine_id):
         "sched": ("1.3.6.1.2.1.63.1.2.1", 20,
                   {3: O("job"), 4: U(60), 5: O(bytes(1)), 6: O(bytes(2)), 7: O(bytes(8)),
                    8: O(bytes(3)), 9: O(bytes(8)), 10: O(""), 11: D("1.3.6.1.2.1.1.7.0"),
-                   12: I(0), 13: I(1), 14: I(2), 19: I(3)}, [15, 16, 17, 18],
+                   12: I(0), 13: I(1), 14: I(2), 19: I(3)}, [15, 16, 17, 18, 21],
                   lambda n: f"{idx('o')}.{idx(n)}"),
         "trigger": ("1.3.6.1.2.1.88.1.2.2.1", 15,
                     {3: O("c"), 4: O(bytes([0x80])), 5: I(1), 6: D("1.3.6.1.2.1.1.3.0"), 7: I(2),
@@ -496,36 +509,127 @@ def row_admin(client, engine_id, set_pdu, rid):
             q("clone_again", [clone("d", "shauser")])
             see("clone_again_row", "d")
             q("clone_missing_source", [st(4, "e"), clone("e", "nobody")])
+            # A second clone of a cloned row, from anything.
+            q("clone_again_nobody", [clone("d", "nobody")])
+            q("clone_again_zero", [(col(4, "d"), s.oid("0.0"))])
+            see("clone_again_nobody_row", "d")
+            # Created rows as sources: not active, never cloned, the row itself, then active.
+            q("clone_from_waiting", [st(5, "f"), clone("f", "d")])
+            q("clone_from_itself", [st(5, "g"), clone("g", "g")])
+            q("clone_blank", [st(5, "h")])
+            q("clone_from_blank", [st(5, "i"), clone("i", "h")])
+            q("clone_source_activate", [st(1, "d")])
+            q("clone_from_active", [st(5, "j"), clone("j", "d")])
+            see("clone_from_active_row", "j")
+            for label in ("j", "h"):
+                q(f"clone_{label}_destroy", [st(6, label)])
             q("clone_priv_destroy", [st(6, "d")])
 
         # Every value of every column of a new row.
         label = "v"
         client.send(group, "values_wait", s.community(1, RW, set_pdu([st(5, label)])), wait=2, quiet=0.03)
-        sweep = f"values_{table}"
+        sweep, late = f"values_{table}", []
         for c, v in sorted(columns.items()):
+            seen = set()
             for name, value in probes_for(v[0]):
                 if not (c == 4 and table == "usm"):
-                    client.send(sweep, f"{c}_{name}", s.community(1, RW, set_pdu([(col(c, label), value)])),
-                                wait=2, quiet=0.03)
+                    got = client.send(sweep, f"{c}_{name}", s.community(1, RW, set_pdu([(col(c, label), value)])),
+                                      wait=2, quiet=0.03)
+                    error = 0 if got is None else s.decode(got)["pdu"]["error_status"]
+                    # Every refused number, and of the other types the first of each error.
+                    if error and (v[0] == s.INTEGER or error not in seen):
+                        seen.add(error)
+                        late.append((f"{c}_{name}", col(c, "x"), value))
         q("values_destroy", [st(6, label)])
+        # The refused values again, for a row that is not there: which checks come first.
+        for name, oid, value in late:
+            client.send(f"late_{table}", name, s.community(1, RW, set_pdu([(oid, value)])), wait=2, quiet=0.03)
 
-        # What is kept of an accepted number: a value may be taken and another one read back.
+        # What is kept of an accepted value: it may be taken and another one read back.
         back = f"readback_{table}"
         for c, v in sorted(columns.items()):
             if v[0] != s.INTEGER:
                 continue
-            for n in (1, 2, 3, 4, 5):
+            for n in READBACK:
                 label = f"k{c}x{n}"
                 for name, pairs in (("new", [st(5, label)]), ("set", [(col(c, label), s.integer(n))])):
                     client.send(back, f"{c}_{n}_{name}", s.community(1, RW, set_pdu(pairs)), wait=2, quiet=0.03)
                 client.send(back, f"{c}_{n}_get", s.get(1, RO, rid(), [col(c, label)]), wait=2, quiet=0.03)
                 client.send(back, f"{c}_{n}_end", s.community(1, RW, set_pdu([st(6, label)])), wait=2, quiet=0.03)
+        for c, v in sorted(columns.items()):
+            if v[0] != s.OCTETS:
+                continue
+            label = f"k{c}xnul"
+            client.send(back, f"{c}_nul_new", s.community(1, RW, set_pdu([st(5, label)])), wait=2, quiet=0.03)
+            got = client.send(back, f"{c}_nul_set",
+                              s.community(1, RW, set_pdu([(col(c, label), s.octets(NUL_TEXT))])), wait=2, quiet=0.03)
+            if got is not None and s.decode(got)["pdu"]["error_status"] == 0:
+                client.send(back, f"{c}_nul_get", s.get(1, RO, rid(), [col(c, label)]), wait=2, quiet=0.03)
+            client.send(back, f"{c}_nul_end", s.community(1, RW, set_pdu([st(6, label)])), wait=2, quiet=0.03)
+
+        for column, of in FOLLOWS.get(table, {}).items():
+            follow = f"follows_{table}"
+
+            def step(name, pairs):
+                client.send(follow, name, s.community(1, RW, set_pdu(pairs)), wait=2, quiet=0.03)
+                client.send(follow, f"{name}_row",
+                            s.get(1, RO, rid(), [col(of, "y"), col(column, "y"), col(status, "y")]),
+                            wait=2, quiet=0.03)
+
+            for name, pairs in (("wait", [st(5, "y")]), ("on", [(col(of, "y"), s.integer(1))]),
+                                ("off", [(col(of, "y"), s.integer(2))]),
+                                ("on_again", [(col(of, "y"), s.integer(1))]),
+                                ("activate", [st(1, "y")]), ("off_active", [(col(of, "y"), s.integer(2))]),
+                                ("on_active", [(col(of, "y"), s.integer(1))]), ("destroy", [st(6, "y")]),
+                                ("go_on", [st(4, "y"), (col(of, "y"), s.integer(1))]),
+                                ("go_destroy", [st(6, "y")])):
+                step(name, pairs)
 
         # Which columns of a row that does not exist are objects (noSuchInstance).
         for c in range(26):
             client.send(f"classes_{table}", f"{c}",
                         s.get(1, RO, rid(), [f"{entry}.{c}.{index('m')}"]), wait=2, quiet=0.03)
     client.send("rows_end", "alive", s.get(1, RO, rid(), ["1.3.6.1.2.1.1.5.0"]), wait=3, quiet=0.03)
+
+
+# --- instances that do not exist ----------------------------------------------------------
+
+NSEXTEND = "1.3.6.1.4.1.8072.1.3.2.2.1"
+
+
+def absent_instances(client, engine_id, set_pdu, rid):
+    """A set of an instance that does not exist, of every column of the tables the tree holds
+    that take no rows (the set survey asks only about those with a writable instance; row_admin
+    asks about the tables that do) and of every column of nsExtendConfigTable, which is empty.
+    Recorded for replay."""
+    creatable = tuple(t[0] + "." for t in row_tables(engine_id).values())
+    columns, cur = [], "1.3"
+    while True:
+        got = client.send("walk_find", "next", s.bulk(RO, rid(), [cur], 0, 40), wait=2, quiet=0.03,
+                          record=False)
+        vbs = s.decode(got)["pdu"]["varbinds"]
+        for name, tag, _ in vbs:
+            if tag == s.ENDOFMIBVIEW:
+                break
+            column = object_of(name)
+            if any(column.startswith(e + ".") for e in ENTRIES) and column not in columns \
+                    and not column.startswith(creatable):
+                columns.append(column)
+            cur = name
+        if not vbs or vbs[-1][1] == s.ENDOFMIBVIEW:
+            break
+    # A column no table has, too: nothing may be said of a table as a whole.
+    columns += [e + ".200" for e in ENTRIES if any(c.startswith(e + ".") for c in columns)]
+    for column in columns:
+        if not (column + ".").startswith(LEFT_OUT):
+            client.send("columns_missing", column,
+                        s.community(1, RW, set_pdu([(column + ".250", s.integer(1))])),
+                        wait=2, quiet=0.03)
+    for c in range(1, 23):
+        for label, value in (("i", s.integer(1)), ("s", s.octets("x"))):
+            client.send("columns_nsextend", f"{c}_{label}",
+                        s.community(1, RW, set_pdu([(f"{NSEXTEND}.{c}.{idx('none')}", value)])),
+                        wait=2, quiet=0.03)
 
 
 # --- keys of cloned users ---------------------------------------------------------------

@@ -776,7 +776,8 @@ pub enum IndexPart {
     Implied,
 }
 
-/// Copying a row (usmUserCloneFrom).
+/// Copying a row (usmUserCloneFrom). The source must be an active row, and a row is cloned
+/// once: a later set of the column is accepted and changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RowCloneDesc {
@@ -806,10 +807,18 @@ pub struct RowColumnDesc {
     /// Values the column refuses: the first of these a value fails answers it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<ConstraintDesc>,
+    /// Values refused only for a row that is there or being made, after `checks`: a set for a
+    /// missing row is answered as missing (`missing_row`), whatever the value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_checks: Vec<ConstraintDesc>,
     /// Answer to a set of this column of a row that does not exist and is not being
     /// created; an error-status of 0 accepts and forgets it. `None`: `no_creation`.
     #[serde(default)]
     pub missing_row: Option<VersionedError>,
+    /// An accepted string is kept up to its first NUL octet, in a created row as in a row of
+    /// the tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_at_nul: bool,
     /// The column cannot be set (it answers `unknown_column`) but a created row holds it.
     #[serde(default)]
     pub read_only: bool,
@@ -817,6 +826,10 @@ pub struct RowColumnDesc {
     /// counted from 0 (usmUserSecurityName is the index's user name).
     #[serde(default)]
     pub from_index: Option<usize>,
+    /// In a created row the column holds what this column of the row holds, whenever that
+    /// changes (schedOperStatus follows schedAdminStatus). Only for a `read_only` column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<u32>,
     /// The answer to every value of the right type that `check` passes; error-status 0
     /// accepts and forgets it. `None`: the value is stored.
     #[serde(default)]
@@ -1747,7 +1760,7 @@ impl SnmpPersona {
             }
             if r.columns
                 .iter()
-                .flat_map(|c| &c.checks)
+                .flat_map(|c| c.checks.iter().chain(&c.row_checks))
                 .any(|c| !ordered(c))
             {
                 return inv("writes.rows: a column check needs lo <= hi".into());
@@ -1759,6 +1772,51 @@ impl SnmpPersona {
                     && parse_hex(d)?.len() < 2
                 {
                     return inv("writes.rows: a column default is a whole value element".into());
+                }
+            }
+        }
+        for r in &self.writes.rows {
+            if !matches!(r.wait_status, None | Some(1 | 2 | 3 | 5)) {
+                return inv("writes.rows.wait_status must be 1, 2, 3 or 5".into());
+            }
+            if let Some(shape) = &r.index
+                && (shape.parts.is_empty()
+                    || shape
+                        .parts
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .any(|p| *p == IndexPart::Implied))
+            {
+                return inv("writes.rows.index needs parts, with implied only last".into());
+            }
+            let known = |c: u32| c == r.status_column || r.columns.iter().any(|x| x.column == c);
+            for c in &r.columns {
+                if c.ends_at_nul && c.value_type != crate::value::ValueType::OctetString {
+                    return inv("writes.rows: ends_at_nul is for an octet-string column".into());
+                }
+                if let Some(of) = c.copy_of
+                    && !(c.read_only
+                        && of != c.column
+                        && r.columns
+                            .iter()
+                            .any(|x| x.column == of && x.copy_of.is_none()))
+                {
+                    return inv(
+                        "writes.rows: copy_of is for a read_only column, of another column".into(),
+                    );
+                }
+                for case in &c.cases {
+                    if !case.holds.iter().all(|h| known(h.column)) {
+                        return inv(
+                            "writes.rows: a case holds a column the table does not have".into()
+                        );
+                    }
+                    if case.values.iter().any(|(lo, hi)| lo > hi)
+                        || case.length.is_some_and(|(lo, hi)| lo > hi)
+                    {
+                        return inv("writes.rows: a case needs lo <= hi".into());
+                    }
                 }
             }
         }

@@ -10,6 +10,7 @@ import snmp as s
 import survey
 
 WRONG_TYPE, WRONG_LENGTH, WRONG_VALUE, INCONSISTENT, NOT_WRITABLE, NO_CREATION = 7, 8, 10, 12, 17, 11
+GEN_ERR = 5
 
 # RFC 3584 section 4.4: the SNMPv1 error-status an SNMPv2 one becomes. snmpd also answers
 # noSuchName (2) in SNMPv2c itself for some columns of a missing row; it stays itself.
@@ -281,15 +282,19 @@ def writes(data, walked):
     return writable, constraints, fails, spin_locks
 
 
-# noCreation for any missing instance of ifEntry: seen for ifDescr and ifAdminStatus in the
-# set probes of the conversation; ifDescr itself is not writable, so the survey has no
-# missing instance of it.
-ALSO_NO_SUCH = ["1.3.6.1.2.1.2.2.1"]
-
-
-def missing_objects(data, row_entries):
-    """The objects a missing instance of which answers noCreation rather than notWritable."""
+def missing_objects(data, row_entries, absent):
+    """The objects a missing instance of which answers noCreation rather than notWritable:
+    those with a writable instance (the set survey) and the other table columns (`absent`,
+    survey.absent_instances)."""
     out = []
+    for column, got in sets(absent, "columns_missing").items():
+        if column in (o.rsplit(".", 1)[0] for o in data["missing"]) \
+                or any(column.startswith(e + ".") for e in row_entries):
+            continue
+        if got[0] == NO_CREATION:
+            out.append(column)
+        elif got[0] != NOT_WRITABLE:
+            raise SystemExit(f"survey: missing instance of {column} answered {got[0]}")
     locks = [o.rsplit(".", 1)[0] + "." for o, spin in data["spin"].items() if lock_of(spin)]
     for oid, probe in data["missing"].items():
         if any(oid.startswith(e + ".") for e in row_entries) or oid.startswith(tuple(locks)) \
@@ -300,6 +305,23 @@ def missing_objects(data, row_entries):
             out.append(oid.rsplit(".", 1)[0])
         elif status(r["own"]) != NOT_WRITABLE:
             raise SystemExit(f"survey: missing instance {oid} answered {r}")
+    return out
+
+
+def refusing_columns(entries, entry):
+    """The columns of a table without rows that fail every set with genErr."""
+    seen = {}
+    for name, (status_, _) in sets(entries, "columns_nsextend").items():
+        seen.setdefault(int(name.split("_")[0]), set()).add(status_)
+    out = []
+    for column, got in sorted(seen.items()):
+        if len(got) != 1 or not got <= {GEN_ERR, NOT_WRITABLE}:
+            raise SystemExit(f"survey: column {column} of {entry}: {got}")
+        if got == {GEN_ERR}:
+            out.append({"oid": f"{entry}.{column}", "error": {"v1": V1[GEN_ERR], "v2": GEN_ERR},
+                        "missing": True})
+    if not out:
+        raise SystemExit(f"survey: no refusing column of {entry}")
     return out
 
 
@@ -351,6 +373,37 @@ def column_rule(sweep, column, kind, default_element):
     return ([check] if check else []), (fails[0]["error"]["v2"] if fails else None)
 
 
+def split_checks(entries, table, sweep, column, kind, default, checks):
+    """(checks, row_checks): those a value meets whether or not the row is there, and those
+    only a row that is there meets, by what the refused values of the sweep are answered for a
+    row that is not (survey: late_<table>)."""
+    def errors(check):
+        out = {check["error"]["v2"] if "error" in check else WRONG_VALUE}
+        return out | {WRONG_LENGTH} if "length" in check else out
+
+    # A value refused otherwise than by a check is for the column's cases.
+    absent = {n: a[0] for n, a in answers(entries, f"late_{table}").items()
+              if n.startswith(f"{column}_") and any(sweep[n][0] in errors(c) for c in checks)}
+    late = {n for n, status_ in absent.items() if status_ != sweep[n][0]}
+    if not late:
+        return checks, []
+    if len(late) == len(absent):
+        return [], checks
+    if kind in (s.INTEGER, GAUGE):
+        # Some numbers are refused before the row is looked for and others after it.
+        first = {n: ((0 if n in late else a[0]), a[1]) for n, a in sweep.items()}
+        then = {n: ((0 if n in absent and n not in late else a[0]), a[1]) for n, a in sweep.items()}
+        return (column_rule(first, column, kind, default)[0],
+                column_rule(then, column, kind, default)[0])
+    out = ([], [])
+    for check in checks:
+        mine = {n for n in absent if sweep[n][0] in errors(check)}
+        if mine & late and not mine <= late:
+            raise SystemExit(f"survey: {table}: column {column}: {mine & late} of {mine} come late")
+        out[bool(mine & late)].append(check)
+    return out
+
+
 GAUGE = 0x42
 TYPE_NAMES = {s.INTEGER: "integer", s.OCTETS: "octet-string", s.OID: "oid", GAUGE: "gauge32",
               0x41: "counter32", 0x43: "timeticks"}
@@ -379,19 +432,51 @@ def active_cases(a, sweep, entry, status_column, column):
     return [{"status": [1], "error": err(active)}]
 
 
-def kept_cases(entries, table, entry, column):
+def kept_cases(entries, table, entry, column, default):
     """Numbers that are accepted and not read back: accepted and forgotten."""
     back = answers(entries, f"readback_{table}")
     lost = []
-    for n in (1, 2, 3, 4, 5):
+    for n in survey.READBACK:
         if f"{column}_{n}_set" not in back or back[f"{column}_{n}_set"][0]:
             continue
         if back[f"{column}_{n}_new"][0]:
             raise SystemExit(f"survey: {table}: no row for the read back of column {column}")
         got = column_values(back[f"{column}_{n}_get"][1], entry).get(column)
         if got != s.integer(n):
+            # Forgotten: the new row still holds what it was made with.
+            if got != default:
+                raise SystemExit(f"survey: {table}: column {column} set to {n} reads {got}")
             lost.append(n)
-    return [{"values": ranges((1, 2, 3, 4, 5), set(lost))}] if lost else []
+    return [{"values": ranges(survey.READBACK, set(lost))}] if lost else []
+
+
+def ends_at_nul(entries, table, entry, column):
+    """Whether a string column keeps what was sent only up to its first NUL."""
+    back = answers(entries, f"readback_{table}")
+    if f"{column}_nul_get" not in back:
+        return False
+    got = column_values(back[f"{column}_nul_get"][1], entry).get(column)
+    if got == s.octets(survey.NUL_TEXT):
+        return False
+    if got != s.octets(survey.NUL_TEXT.split(b"\0")[0]):
+        raise SystemExit(f"survey: {table}: column {column} set to a string with a NUL reads {got}")
+    return True
+
+
+def check_follows(entries, table, entry, column, of):
+    """Every captured row holds in `column` what it holds in `of`, and both states were seen."""
+    seen = set()
+    for group in (f"rows_{table}", f"follows_{table}"):
+        for _, row in answers(entries, group).values():
+            values = column_values(row, entry)
+            a, b = values.get(column), values.get(of)
+            if a is None or b is None or a[0] != s.INTEGER or b[0] != s.INTEGER:
+                continue
+            if a != b:
+                raise SystemExit(f"survey: {table}: column {column} is not column {of}: {a} {b}")
+            seen.add(bytes(a))
+    if seen != {s.integer(1), s.integer(2)}:
+        raise SystemExit(f"survey: {table}: column {column} seen as {seen} only")
 
 
 def sets(entries, group):
@@ -553,6 +638,11 @@ def rows(entries, engine_id):
                 if default is None:
                     continue
                 col = {"column": c, "type": TYPE_NAMES[default[0]], "read_only": True}
+                of = survey.FOLLOWS.get(table, {}).get(c)
+                if of is not None:
+                    check_follows(entries, table, entry, c, of)
+                    spec["columns"].append(dict(col, copy_of=of))
+                    continue
                 # The one read-only column here is a name taken from the index.
                 if element(default.hex())[1] == b"w":
                     col["from_index"] = 1
@@ -575,8 +665,11 @@ def rows(entries, engine_id):
                 # Only this value was ever accepted (usmNoAuthProtocol, usmNoPrivProtocol).
                 checks = checks + [{"oids": [s.oid_text(element(plausible.hex())[1])], "error": err(error)}]
                 error = None
+            checks, row_checks = split_checks(entries, table, sweep, c, kind, default, checks)
             if checks:
                 col["checks"] = checks
+            if row_checks:
+                col["row_checks"] = row_checks
             if error:
                 col["error"] = err(error)
             missing = st(f"missing_cell_{c}")
@@ -586,9 +679,11 @@ def rows(entries, engine_id):
             # on its status: key_cases says it.
             changes = [] if entry == survey.USM and c in (5, 8) \
                 else active_cases(a, sweep, entry, status_column, c)
-            cases = changes + kept_cases(entries, table, entry, c)
+            cases = changes + kept_cases(entries, table, entry, c, default)
             if cases:
                 col["cases"] = cases
+            if kind == s.OCTETS and ends_at_nul(entries, table, entry, c):
+                col["ends_at_nul"] = True
             spec["columns"].append(col)
         required = [c for c in spec["columns"] if c.get("required")]
         if waited != (3 if required else 2):

@@ -27,12 +27,13 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use rsh_base::{ConnInfo, Env, TestEnv};
 use rsh_proto_snmp::persona::{
-    ClockDesc, DelayDesc, EngineIdDesc, Overflow, SnmpPersona, V1ErrorIndex, from_yaml,
+    ClockDesc, DelayDesc, EngineIdDesc, IndexPart, Overflow, RowColumnDesc, SnmpPersona,
+    V1ErrorIndex, from_yaml,
 };
 use rsh_proto_snmp::store::InstanceDesc;
 use rsh_proto_snmp::stream::serve_connection;
 use rsh_proto_snmp::usm::{self, AuthProtocol, PrivProtocol};
-use rsh_proto_snmp::{ObjectStore, Oid, TreeDescriptor, Value};
+use rsh_proto_snmp::{ObjectStore, Oid, TreeDescriptor, Value, ValueType};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -53,7 +54,22 @@ const SURVEY_DIVERGENCES: &[(&str, &str, &str)] = &[
 const BAD_INDEX: &str = "the decoy does not check the shape of a row index: the reference \
                          answers inconsistentName or noCreation for one that cannot be";
 /// The same for the conversations with the creatable tables.
-const TABLE_DIVERGENCES: &[(&str, &str, &str)] = &[];
+const TABLE_DIVERGENCES: &[(&str, &str, &str)] = &[
+    ("readback_target_params", "2_-2147483648_get", REFUSED_READ),
+    ("readback_target_params", "2_-1_get", REFUSED_READ),
+    ("readback_target_params", "3_-2147483648_get", REFUSED_READ),
+    ("readback_target_params", "3_-1_get", REFUSED_READ),
+    ("readback_target_params", "3_0_get", REFUSED_READ),
+    ("readback_target_params", "5_-2147483648_get", REFUSED_READ),
+    ("readback_target_params", "5_-1_get", REFUSED_READ),
+    ("readback_target_params", "5_0_get", REFUSED_READ),
+    ("readback_target_params", "6_-2147483648_get", REFUSED_READ),
+    ("readback_target_params", "6_-1_get", REFUSED_READ),
+    ("readback_target_params", "6_0_get", REFUSED_READ),
+];
+const REFUSED_READ: &str = "after a value the reference refuses, its new row of \
+                            snmpTargetParamsTable reads another one; the decoy keeps the row as \
+                            it was";
 
 fn read(name: &str) -> String {
     std::fs::read_to_string(format!("{DIR}/{name}")).expect("captured fixture")
@@ -798,7 +814,27 @@ fn the_creatable_tables_are_answered_as_the_reference_answered() {
     check(bad, TABLE_DIVERGENCES);
 
     // The replay must notice a row table that behaves differently.
-    let changes: [Change; 10] = [
+    let changes: [Change; 13] = [
+        ("a string that ends at its NUL", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .flat_map(|r| &mut r.columns)
+                .for_each(|c| c.ends_at_nul = false);
+        }),
+        ("a check that waits for the row", |p| {
+            for c in p.writes.rows.iter_mut().flat_map(|r| &mut r.columns) {
+                let late = std::mem::take(&mut c.row_checks);
+                c.checks.extend(late);
+            }
+        }),
+        ("a column that follows another", |p| {
+            p.writes
+                .rows
+                .iter_mut()
+                .flat_map(|r| &mut r.columns)
+                .for_each(|c| c.copy_of = None);
+        }),
         ("two statuses in one set", |p| {
             p.writes
                 .rows
@@ -879,7 +915,7 @@ fn key_changes_on_cloned_users_are_answered_as_the_reference_answered() {
     };
     let (bad, compared) = replay_on(replay_persona(), with_users(), f.start, &f.keys);
     println!("compared {compared} exchanges, {} differ", bad.len());
-    check(bad, TABLE_DIVERGENCES);
+    check(bad, &[]);
 
     // The replay must notice a user table that takes keys or protocols differently.
     let changes: [Change; 2] = [
@@ -1201,9 +1237,39 @@ fn arbitrary_sets_of_writable_objects_never_panic() {
     assert!(harness.borrow().agent.overlay_sources() <= 3);
 }
 
+fn columns(p: &mut SnmpPersona) -> impl Iterator<Item = &mut RowColumnDesc> {
+    p.writes.rows.iter_mut().flat_map(|r| &mut r.columns)
+}
+
 #[test]
 fn the_new_persona_fields_are_validated() {
-    let changes: [Change; 4] = [
+    let changes: [Change; 10] = [
+        ("cut integer", |p| {
+            columns(p)
+                .filter(|c| c.value_type == ValueType::Integer)
+                .for_each(|c| c.ends_at_nul = true);
+        }),
+        ("implied index part before the last", |p| {
+            for r in &mut p.writes.rows {
+                if let Some(shape) = &mut r.index {
+                    shape.parts.insert(0, IndexPart::Implied);
+                }
+            }
+        }),
+        ("waiting status", |p| p.writes.rows[0].wait_status = Some(4)),
+        ("held column", |p| {
+            for case in columns(p).flat_map(|c| &mut c.cases) {
+                case.holds.iter_mut().for_each(|h| h.column = 4000);
+            }
+        }),
+        ("case values", |p| {
+            for case in columns(p).flat_map(|c| &mut c.cases) {
+                case.values.iter_mut().for_each(|v| *v = (2, 1));
+            }
+        }),
+        ("copied column", |p| {
+            columns(p).for_each(|c| c.copy_of = c.copy_of.map(|_| 4000));
+        }),
         ("length octets", |p| {
             p.safety.stream.max_length_octets = Some(9)
         }),

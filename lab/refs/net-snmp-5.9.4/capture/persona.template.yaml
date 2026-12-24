@@ -134,8 +134,7 @@ writes:
   empty_set_succeeds: true
   count_bad_community_use: false
   # Everything below is derived from the set survey and the row table conversations
-  # (capture/derive.py), except the nsExtend rules and the view tree family rows, which the
-  # set and row probes of the conversation showed.
+  # (capture/derive.py).
 @WRITES@
 timing:
   # Deciles of the response times seen from a client on the lab network.

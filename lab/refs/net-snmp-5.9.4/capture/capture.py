@@ -1218,6 +1218,7 @@ def main():
     elif args.phase == "r":
         engine_id = V3(c).engine_id
         survey.fresh_rows(c, set_pdu, rid)
+        survey.absent_instances(c, engine_id, set_pdu, rid)
         survey.row_admin(c, engine_id, set_pdu, rid)
     elif args.phase == "k":
         damaged(c)
