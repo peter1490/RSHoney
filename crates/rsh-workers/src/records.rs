@@ -27,7 +27,8 @@ pub struct Derived {
     /// Set on alert records once the pipeline has taken up messages an earlier run may have
     /// processed: when this run's alert stage started, Unix milliseconds. A replay in another
     /// order can end with the same occurrences and another title or summary: of two records
-    /// that say as much, the one of the later run stands. Not part of the record: two runs
+    /// that say as much, the one of the later run stands (within that run, the one written
+    /// last). Not part of the record: two runs
     /// that make the same record make equal records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,

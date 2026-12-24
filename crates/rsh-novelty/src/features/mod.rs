@@ -256,7 +256,8 @@ struct PartWalk<'a, F> {
     body: &'a crate::descriptor::BodyMarkers,
     /// Parts that may still be split off, all levels together.
     parts_left: usize,
-    /// Bytes that may still be produced by decoding parts' content codings.
+    /// Bytes that may still be produced by decoding parts' content codings, all stages
+    /// together.
     decode_left: usize,
     codings: Vec<crate::body::BodyCoding>,
 }
@@ -332,7 +333,52 @@ where
                     false,
                 );
             }
-            let content = self.content(b, view, part);
+            // The content, then what a decoder of its coding did not account for.
+            let contents = self.content(b, view, part);
+            let boundary = self
+                .header(view, part, "content-type")
+                .and_then(|v| crate::body::multipart_boundary(&v));
+            for content in contents {
+                if let Some(boundary) = &boundary {
+                    if depth < self.body.max_multipart_depth && self.parts_left > 0 {
+                        if let Some(inner) =
+                            crate::body::split_multipart(&content.bytes, boundary, self.parts_left)
+                        {
+                            b.truncated |= inner.overflow;
+                            self.parts_left = self.parts_left.saturating_sub(inner.parts.len());
+                            self.walk(
+                                fields,
+                                b,
+                                &content,
+                                end(&part.content),
+                                &inner,
+                                &label,
+                                depth.saturating_add(1),
+                            );
+                            continue;
+                        }
+                    } else {
+                        b.truncated = true;
+                    }
+                }
+                // A file is arbitrary content; anything else is a form value.
+                let (role, text) = if part.filenames.is_empty() {
+                    (Role::BodyParam, true)
+                } else {
+                    (Role::Body, false)
+                };
+                add_view(
+                    fields,
+                    b,
+                    Field::BodyParam(label.clone()),
+                    role,
+                    content,
+                    end(&part.content),
+                    text,
+                    false,
+                );
+            }
+            // After the content, so that long headers do not use up the budget before it.
             for h in &part.headers {
                 let header = lossy_name(&piece(&h.name).bytes, 64).to_ascii_lowercase();
                 add_view(
@@ -346,47 +392,6 @@ where
                     false,
                 );
             }
-            let boundary = self
-                .header(view, part, "content-type")
-                .and_then(|v| crate::body::multipart_boundary(&v));
-            if let Some(boundary) = boundary {
-                if depth < self.body.max_multipart_depth && self.parts_left > 0 {
-                    if let Some(inner) =
-                        crate::body::split_multipart(&content.bytes, &boundary, self.parts_left)
-                    {
-                        b.truncated |= inner.overflow;
-                        self.parts_left = self.parts_left.saturating_sub(inner.parts.len());
-                        self.walk(
-                            fields,
-                            b,
-                            &content,
-                            end(&part.content),
-                            &inner,
-                            &label,
-                            depth.saturating_add(1),
-                        );
-                        continue;
-                    }
-                } else {
-                    b.truncated = true;
-                }
-            }
-            // A file is arbitrary content; anything else is a form value.
-            let (role, text) = if part.filenames.is_empty() {
-                (Role::BodyParam, true)
-            } else {
-                (Role::Body, false)
-            };
-            add_view(
-                fields,
-                b,
-                Field::BodyParam(label),
-                role,
-                content,
-                end(&part.content),
-                text,
-                false,
-            );
         }
     }
 
@@ -403,8 +408,9 @@ where
             .map(|h| sub_view(view, h.value.start, h.value.end).bytes)
     }
 
-    /// The part's content as it was before it was encoded for transfer.
-    fn content(&mut self, b: &mut Budget, view: &View, part: &crate::body::Part) -> View {
+    /// The part's content as it was before it was encoded for transfer, followed by what a
+    /// decoder of its content coding did not account for, as sent.
+    fn content(&mut self, b: &mut Budget, view: &View, part: &crate::body::Part) -> Vec<View> {
         let mut content = sub_view(view, part.content.start, part.content.end);
         if let Some(coding) = self.header(view, part, &self.body.part_encoding) {
             let coding = coding.to_ascii_lowercase();
@@ -415,20 +421,35 @@ where
                 content = crate::body::unquote_printable(&content);
             }
         }
+        let mut unread = Vec::new();
         if let Some(value) = self.header(view, part, &self.body.content_encoding) {
             let chain = crate::body::coding_names(&value);
-            let cap = self.body.max_output.min(self.decode_left);
+            // A part may always decode a little, also once the shared budget is spent: a
+            // bomb in one part does not blind the next. All parts together stay within
+            // twice `max_output`.
+            let floor = self.body.max_output / self.body.max_parts.max(1);
+            let allowance = self.decode_left.max(floor);
             let mut decoded = content.clone();
-            let done = crate::body::undo_codings(&mut decoded, &chain, self.body, cap);
+            let done = crate::body::undo_codings(
+                &mut decoded,
+                &chain,
+                self.body,
+                self.body.max_output,
+                allowance,
+            );
             b.truncated |= done.truncated;
+            // Every stage is charged, not only the last one.
+            self.decode_left = self.decode_left.saturating_sub(done.produced);
             if !done.codings.is_empty() {
-                self.decode_left = self.decode_left.saturating_sub(decoded.len());
                 content = decoded;
+                unread = done.unread;
                 let room = MAX_PART_CODINGS_LISTED.saturating_sub(self.codings.len());
                 self.codings.extend(done.codings.into_iter().take(room));
             }
         }
-        content
+        let mut out = vec![content];
+        out.append(&mut unread);
+        out
     }
 }
 
@@ -580,88 +601,105 @@ pub fn prepare<'a>(
                 }
                 None => v.body_class(raw),
             };
+            // When all of it decoded to nothing, the class is that of what was left.
+            let class = match &decoded {
+                Some(d) if d.view.is_empty() => d
+                    .unread
+                    .first()
+                    .map_or(class, |u| v.body_class_of(raw, &u.bytes)),
+                _ => class,
+            };
             body_class = Some(class);
-            let boundary = (class == BodyClass::Multipart && desc.body.split_multipart)
-                .then(|| v.header_value(raw, "content-type"))
-                .flatten()
-                .and_then(crate::body::multipart_boundary);
+            let mut parts = PartWalk {
+                add_view: &add_view,
+                body: &desc.body,
+                parts_left: desc.body.max_parts,
+                decode_left: desc.body.max_output,
+                codings: Vec::new(),
+            };
             // A multipart body that does not split falls through and is scanned whole.
-            let multipart = boundary.and_then(|boundary| {
-                let (view, field_end) = match &decoded {
-                    Some(d) => (std::borrow::Cow::Borrowed(&d.view), d.field_end),
-                    None => {
-                        let take = v.body.len().min(lim.max_total_scan);
-                        let body = v.body.slice(raw);
-                        let body = body.get(..take).unwrap_or(body);
-                        let view = View::identity(body, v.body.start);
-                        (std::borrow::Cow::Owned(view), v.body.end)
+            let split_of = |class: BodyClass, view: &View, parts_left: usize| {
+                (class == BodyClass::Multipart && desc.body.split_multipart && parts_left > 0)
+                    .then(|| v.header_value(raw, "content-type"))
+                    .flatten()
+                    .and_then(crate::body::multipart_boundary)
+                    .and_then(|b| crate::body::split_multipart(&view.bytes, &b, parts_left))
+            };
+            if let Some(d) = decoded {
+                // Scan the decoded body, then what the decoders did not account for, each
+                // the same way; all bytes keep raw origins for evidence.
+                let views = std::iter::once((class, d.view)).chain(
+                    d.unread
+                        .into_iter()
+                        .map(|u| (v.body_class_of(raw, &u.bytes), u)),
+                );
+                for (class, view) in views {
+                    if let Some(split) = split_of(class, &view, parts.parts_left) {
+                        // Parts that were not taken apart are only scanned as raw bytes.
+                        b.truncated |= split.overflow;
+                        parts.parts_left = parts.parts_left.saturating_sub(split.parts.len());
+                        parts.walk(&mut fields, &mut b, &view, d.field_end, &split, "", 1);
+                        continue;
                     }
-                };
-                let split =
-                    crate::body::split_multipart(&view.bytes, &boundary, desc.body.max_parts)?;
-                Some((view, field_end, split))
-            });
-            if let Some((view, field_end, split)) = multipart {
-                // Parts that were not taken apart are only scanned as raw bytes.
-                if split.overflow || (decoded.is_none() && view.len() < v.body.len()) {
-                    b.truncated = true;
-                }
-                let mut parts = PartWalk {
-                    add_view: &add_view,
-                    body: &desc.body,
-                    parts_left: desc.body.max_parts.saturating_sub(split.parts.len()),
-                    decode_left: desc.body.max_output,
-                    codings: Vec::new(),
-                };
-                parts.walk(&mut fields, &mut b, &view, field_end, &split, "", 1);
-                body_codings.extend(parts.codings);
-            } else if let Some(d) = decoded {
-                // Scan the decoded body; its bytes keep raw origins for evidence.
-                match class {
-                    BodyClass::Empty => {}
-                    BodyClass::Form => {
-                        let pairs = form_pairs_in(&d.view.bytes, lim.max_fields.saturating_add(1));
-                        if pairs.len() > lim.max_fields {
-                            b.truncated = true;
-                        }
-                        for ((ks, ke), val) in pairs {
-                            let key = sub_view(&d.view, ks, ke);
-                            let name = lossy_name(&key.bytes, 64);
-                            add_view(
-                                &mut fields,
-                                &mut b,
-                                Field::BodyKey(name.clone()),
-                                Role::BodyKey,
-                                key,
-                                raw_end(&d.view, ke, d.field_end),
-                                true,
-                                true,
-                            );
-                            if let Some((vs, ve)) = val {
+                    match class {
+                        BodyClass::Empty => {}
+                        BodyClass::Form => {
+                            let pairs =
+                                form_pairs_in(&view.bytes, lim.max_fields.saturating_add(1));
+                            if pairs.len() > lim.max_fields {
+                                b.truncated = true;
+                            }
+                            for ((ks, ke), val) in pairs {
+                                let key = sub_view(&view, ks, ke);
+                                let name = lossy_name(&key.bytes, 64);
                                 add_view(
                                     &mut fields,
                                     &mut b,
-                                    Field::BodyParam(name),
-                                    Role::BodyParam,
-                                    sub_view(&d.view, vs, ve),
-                                    raw_end(&d.view, ve, d.field_end),
+                                    Field::BodyKey(name.clone()),
+                                    Role::BodyKey,
+                                    key,
+                                    raw_end(&view, ke, d.field_end),
                                     true,
                                     true,
                                 );
+                                if let Some((vs, ve)) = val {
+                                    add_view(
+                                        &mut fields,
+                                        &mut b,
+                                        Field::BodyParam(name),
+                                        Role::BodyParam,
+                                        sub_view(&view, vs, ve),
+                                        raw_end(&view, ve, d.field_end),
+                                        true,
+                                        true,
+                                    );
+                                }
                             }
                         }
+                        c => add_view(
+                            &mut fields,
+                            &mut b,
+                            Field::Body,
+                            Role::Body,
+                            view,
+                            d.field_end,
+                            c.expects_text(),
+                            false,
+                        ),
                     }
-                    c => add_view(
-                        &mut fields,
-                        &mut b,
-                        Field::Body,
-                        Role::Body,
-                        d.view,
-                        d.field_end,
-                        c.expects_text(),
-                        false,
-                    ),
                 }
+            } else if let Some((view, split)) = {
+                let take = v.body.len().min(lim.max_total_scan);
+                let body = v.body.slice(raw);
+                let view = View::identity(body.get(..take).unwrap_or(body), v.body.start);
+                split_of(class, &view, parts.parts_left).map(|split| (view, split))
+            } {
+                // Parts that were not taken apart are only scanned as raw bytes.
+                if split.overflow || view.len() < v.body.len() {
+                    b.truncated = true;
+                }
+                parts.parts_left = parts.parts_left.saturating_sub(split.parts.len());
+                parts.walk(&mut fields, &mut b, &view, v.body.end, &split, "", 1);
             } else {
                 match class {
                     BodyClass::Empty => {}
@@ -705,6 +743,7 @@ pub fn prepare<'a>(
                     ),
                 }
             }
+            body_codings.extend(parts.codings);
         }
         None => {
             let whole = Span::new(0, raw.len());

@@ -765,8 +765,10 @@ Assumed, not verified against a production system:
   - The alert records of a run that took up replayed messages are written with a `revision`
     (`Derived::revision`: when the run's alert stage started). Of two records that say as much
     (no fewer occurrences, no earlier last occurrence) the later run's title, summary,
-    severity and reasons stand; the document kind `alert_revision` remembers which run set
-    them.
+    severity and reasons stand, whichever of its records comes to say as much (also after its
+    first ones, which count fewer); within that run, the one written last. The document kind
+    `alert_revision` remembers the latest run that wrote, so that an earlier run's records
+    change no text.
   - An event marked as replayed is looked up in the event store first and not written again,
     so the roll-ups count it once. When the lookup fails the event is written
     (`..._replay_lookups_failed_total`) and counted twice until the day's roll-ups are rebuilt.

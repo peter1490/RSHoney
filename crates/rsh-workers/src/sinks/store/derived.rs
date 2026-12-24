@@ -688,12 +688,13 @@ impl StoreDerivedSink {
         else {
             return Ok(RowOutcome::Skipped);
         };
-        // A record of a later run than the one that set the texts may replace them even
-        // when it says no more (a replay in another order).
+        // A record of a run that is not behind the latest one seen may replace the texts even
+        // when it says no more (a replay in another order). Not only its first record: a
+        // replay starts from the beginning, and that record says less than what is stored.
         let entity = format!("alert-revision:{id}");
         let rewrites = s.revision > 0
             && s.revision
-                > self
+                >= self
                     .docs
                     .get(DocKind::AlertRevision, &entity)
                     .await?

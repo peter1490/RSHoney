@@ -201,7 +201,12 @@ shared artifact, an identifying tool). The group with the originator (else the e
 the campaign; each other group moves to a campaign of its own (`campaign_split` with the new
 identifier in `split_off`), or is only taken out when it gave the campaign no theme and takes
 part in another. What left remembers where it was and goes back when a tie returns (an undo,
-for instance), its identifier then resolving. Left alone: a campaign with a forgotten source,
+for instance), its identifier then resolving. Both directions are judged by the same grouping
+of what each participant contributed, never by the sets of a campaign as a whole, and only
+those the grouping ties back return. A campaign that others left, or were taken out of, keeps
+no tool, payload, product, flaw, decoy group or technique that only they brought (its themes
+excepted), as long as what the remaining participants contributed is complete. Passes without
+input therefore come to rest. Left alone: a campaign with a forgotten source,
 a participant whose facts were not all kept, participants beyond the cap, or anything an
 analyst operation names (a `MergeCampaigns`, or sources set apart); and nothing is withdrawn
 while re-clustering is owed (`settle` first).
@@ -410,7 +415,7 @@ Nothing here is calibrated on real traffic.
 
 ## Tests
 
-`cargo test` runs: unit tests (36); `links` (17: each evidence kind links correctly and not
+`cargo test` runs: unit tests (38); `links` (17: each evidence kind links correctly and not
 incorrectly, a public fingerprint across 1 000 sources links nobody, discounting, priors,
 infrastructure never alone); `clustering` (8: chain vs clique, ID stability, lineage, drift,
 order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `campaign_caps`
@@ -418,8 +423,9 @@ order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `camp
 (3: a merge resting on many payloads, tools or artifacts survives the next tick);
 `merge_pins` (2: what an analyst merged stays together); `undo_exact` (5: undoing operations
 in any order gives back the earlier campaigns, as properties and fixed cases); `snapshot`
-(5, one of a previous-version snapshot); `withdrawal` (4: activity leaves a campaign and
-returns); `retention` (5: expiry and populations, trimming at restore, seeds through export,
+(5, one of a previous-version snapshot); `withdrawal` (8: activity leaves a campaign and
+returns, and a property that passes without input change no campaign, whose case found on the
+earlier code is kept in `tests/withdrawal.proptest-regressions`); `retention` (5: expiry and populations, trimming at restore, seeds through export,
 journal and snapshot); `campaign_ops` (8: merges undone by evidence and by an analyst, nested merges, splits,
 conflicts, snapshot and journal, and random operations checking that no activity is lost or
 counted twice); `benchmark` (1: precision and recall on the synthetic population); `props`

@@ -173,24 +173,35 @@ impl Clusterer {
 
     /// `max_indexed_values` and `max_postings_per_value` (per kind).
     fn trim_index(&mut self) {
-        let max = cap(self.cfg.limits.max_indexed_values);
-        while self.st.index.len() > max {
-            // Values one source carries first, as ingest forgets them; then the rarest.
-            let key = match self.st.index.singletons.pop_first() {
-                Some((_, k)) => Some(k),
-                None => self
-                    .st
-                    .index
-                    .entries
-                    .iter()
-                    .min_by_key(|(k, e)| (e.df, e.first_seen, **k))
-                    .map(|(k, _)| *k),
-            };
-            let Some(key) = key else {
-                break;
-            };
-            self.st.index.entries.remove(&key);
-            self.st.index.evictions = self.st.index.evictions.saturating_add(1);
+        let index = &mut self.st.index;
+        let mut excess = index
+            .len()
+            .saturating_sub(cap(self.cfg.limits.max_indexed_values));
+        // Values one source carries first, as ingest forgets them; then the rarest, the
+        // oldest of them first.
+        while excess > 0
+            && let Some((_, k)) = index.singletons.pop_first()
+        {
+            if index.entries.remove(&k).is_some() {
+                index.evictions = index.evictions.saturating_add(1);
+                excess = excess.saturating_sub(1);
+            }
+        }
+        if excess > 0 {
+            // Chosen in one pass: a scan per value would be quadratic in the index.
+            let mut rest: Vec<(u32, Timestamp, IndexKey)> = index
+                .entries
+                .iter()
+                .map(|(k, e)| (e.df, e.first_seen, *k))
+                .collect();
+            if excess < rest.len() {
+                rest.select_nth_unstable(excess);
+                rest.truncate(excess);
+            }
+            for (_, _, k) in rest {
+                index.entries.remove(&k);
+                index.evictions = index.evictions.saturating_add(1);
+            }
         }
         let saturating: Vec<IndexKey> = self
             .st
@@ -221,4 +232,70 @@ fn oldest_value(st: &SourceState) -> Option<Victim> {
         .iter()
         .map(|(k, e)| ((e.last_seen, *k), Victim::Evidence(*k)));
     evidence.min_by_key(|(order, _)| *order).map(|(_, v)| v)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use rsh_base::TestEnv;
+
+    use super::*;
+    use crate::config::ClusterConfig;
+    use crate::evidence::{EvidenceKind, value_digest};
+    use crate::index::ValueEntry;
+
+    fn key(n: u32) -> IndexKey {
+        IndexKey::new(
+            EvidenceKind::PayloadHash,
+            value_digest(EvidenceKind::PayloadHash, &n.to_be_bytes()),
+        )
+    }
+
+    /// An index of `n` values that two or three sources carry each, none of them alone.
+    fn shared_values(n: u32, max: u32) -> Clusterer {
+        let mut cfg = ClusterConfig::default();
+        cfg.limits.max_indexed_values = max;
+        let mut c = Clusterer::new(cfg, Arc::new(TestEnv::new(1, 1))).unwrap();
+        for i in 0..n {
+            let e = ValueEntry {
+                df: 2 + i % 2,
+                postings: Vec::new(),
+                saturated: false,
+                first_seen: Timestamp(u64::from(i)),
+            };
+            c.st.index.entries.insert(key(i), e);
+        }
+        c
+    }
+
+    #[test]
+    fn the_rarest_and_oldest_values_go_first() {
+        let mut c = shared_values(10, 4);
+        c.trim_index();
+        // All of df 2 (the even ones) and the oldest of df 3 went.
+        let mut left: Vec<u64> =
+            c.st.index
+                .entries
+                .values()
+                .map(|e| e.first_seen.0)
+                .collect();
+        left.sort_unstable();
+        assert_eq!(left, [3, 5, 7, 9]);
+        assert_eq!(c.st.index.evictions, 6);
+        // Under the cap, nothing goes.
+        c.trim_index();
+        assert_eq!(c.st.index.len(), 4);
+    }
+
+    /// A scan of the index per evicted value would make about 3 * 10^10 steps here.
+    #[test]
+    fn a_large_index_without_single_holders_is_trimmed_in_one_pass() {
+        let mut c = shared_values(400_000, 200_000);
+        let t = Instant::now();
+        c.trim_index();
+        assert_eq!(c.st.index.len(), 200_000);
+        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+    }
 }

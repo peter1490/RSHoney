@@ -231,7 +231,7 @@ Metrics (`rsh_workers_stage_counter_total{stage="alert",name=…}` and the stage
 
 ## Verified and assumed
 
-Verified by tests (`tests/it/stage_alert.rs`, run with `cargo test --test it stage_alert::`, 17 tests): publication and severities, deduplication,
+Verified by tests (`tests/it/stage_alert.rs`, run with `cargo test --test it stage_alert::`, 21 tests): publication and severities, deduplication,
 every document shape, suppression lists, producer claims ignored, windows across events and a
 session close, rate caps and priority release, crafted keys and values, no secret in alerts,
 logs, metrics or snapshots, bounded state, snapshot and restore across a restart, identical ids

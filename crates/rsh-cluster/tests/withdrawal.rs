@@ -192,3 +192,205 @@ fn a_campaign_with_a_forgotten_source_is_left_as_it_is() {
     // s1 is gone; s2's tie to it cannot be judged.
     assert_eq!(ids(&c).len(), 1);
 }
+
+/// The campaign changes of one quiet pass: `settle` then `tick`, no input.
+fn quiet_pass(c: &mut Clusterer) -> Vec<ChangeEvent> {
+    let mut events = c.settle(None).changes;
+    events.extend(c.tick());
+    events
+        .into_iter()
+        .filter(|e| e.change.kind().starts_with("campaign"))
+        .collect()
+}
+
+/// Lets the engine settle, then asserts that further passes without input change nothing.
+fn assert_quiet(c: &mut Clusterer) {
+    quiet_pass(c);
+    quiet_pass(c);
+    let before = (ids(c), membership(c));
+    for pass in 0..5 {
+        let events = quiet_pass(c);
+        assert!(events.is_empty(), "pass {pass}: {events:?}");
+    }
+    assert_eq!((ids(c), membership(c)), before);
+}
+
+/// An activity of a source that names a tool, as evidence too.
+fn with_tool(o: Observation, tool: &str) -> Observation {
+    act(o, "CVE-2026-0006", Some(tool)).with(EvidenceKind::ToolIdentity, tool)
+}
+
+#[test]
+fn a_departed_source_that_used_a_tool_stays_departed() {
+    let mut c = engine();
+    ingest(
+        &mut c,
+        act(fp_pair(obs("s1", 0), "one"), "CVE-2026-0006", None),
+    );
+    ingest(&mut c, fp_pair(obs("s2", HOUR), "one"));
+    ingest(&mut c, with_tool(obs("s2", 2 * HOUR), "odd-kit"));
+    assert_eq!(membership(&c), [["s1", "s2"]]);
+    let first = ids(&c)[0].clone();
+    reject(&mut c);
+    assert_quiet(&mut c);
+    assert_eq!(membership(&c), [["s1"], ["s2"]]);
+    assert_eq!(ids(&c).len(), 2);
+    // The campaign that was left keeps nothing that only the departed source brought.
+    assert_eq!(c.campaign(&first).unwrap().tools, Vec::<String>::new());
+}
+
+#[test]
+fn a_tool_of_the_departed_group_does_not_call_it_back() {
+    // No analyst: the actors change as evidence arrives.
+    let mut c = engine();
+    let act_on = |o: Observation| act(o, "CVE-2026-0007", None);
+    ingest(&mut c, act_on(fp_pair(obs("s2", 600), "f0")));
+    ingest(&mut c, act_on(fp_pair(obs("s4", 1200), "f0")));
+    ingest(&mut c, act_on(fp_pair(obs("s4", 1800), "f2")));
+    ingest(
+        &mut c,
+        act(
+            fp_pair(obs("s0", 2400), "f2"),
+            "CVE-2026-0007",
+            Some("kit0"),
+        )
+        .with(EvidenceKind::ToolIdentity, "kit0"),
+    );
+    assert_quiet(&mut c);
+}
+
+#[test]
+fn only_those_tied_again_go_back() {
+    let mut cfg = ClusterConfig::default();
+    cfg.campaign.max_tool_sources = 4;
+    let mut c = engine_with(cfg);
+    ingest(
+        &mut c,
+        act(fp_pair(obs("s1", 0), "one"), "CVE-2026-0006", None),
+    );
+    ingest(
+        &mut c,
+        with_tool(fp_pair(obs("s2", HOUR), "one"), "odd-kit"),
+    );
+    ingest(&mut c, with_tool(obs("s3", 2 * HOUR), "odd-kit"));
+    assert_eq!(membership(&c), [["s1", "s2", "s3"]]);
+    let first = ids(&c)[0].clone();
+    // s2 and s3 are tied to each other by the tool, and leave together.
+    let op = reject(&mut c);
+    assert_quiet(&mut c);
+    assert_eq!(membership(&c), [vec!["s1"], vec!["s2", "s3"]]);
+    let departed = ids(&c).into_iter().find(|id| *id != first).unwrap();
+    // The tool turns out to be common, and the rejection is taken back: s2 is tied to s1
+    // again, s3 is tied to nobody.
+    for i in 0..6 {
+        ingest(
+            &mut c,
+            obs(&format!("x{i}"), 3 * HOUR).with(EvidenceKind::ToolIdentity, "odd-kit"),
+        );
+    }
+    c.undo(&op, "analyst", "wrong").unwrap();
+    assert_quiet(&mut c);
+    assert_eq!(sources(&c, &first), ["s1", "s2"]);
+    // What stayed away keeps its campaign and its identifier.
+    assert_eq!(sources(&c, &departed), ["s3"]);
+    assert_eq!(ids(&c).len(), 2);
+}
+
+use proptest::prelude::*;
+
+#[derive(Clone, Debug)]
+enum Step {
+    /// An activity of a source on a flaw, perhaps with a tool, a payload and fingerprints.
+    Act(u8, u8, Option<u8>, Option<u8>, Option<u8>),
+    Reject(u8, u8),
+    Undo(usize),
+    Pass,
+    /// Other sources showing a tool, which makes it common.
+    Noise(u8),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        8 => (
+            0u8..6,
+            0u8..2,
+            proptest::option::of(0u8..2),
+            proptest::option::of(0u8..4),
+            proptest::option::of(0u8..3),
+        )
+            .prop_map(|(s, v, t, a, f)| Step::Act(s, v, t, a, f)),
+        2 => (0u8..6, 0u8..6).prop_map(|(a, b)| Step::Reject(a, b)),
+        1 => (0usize..4).prop_map(Step::Undo),
+        3 => Just(Step::Pass),
+        1 => (0u8..2).prop_map(Step::Noise),
+    ]
+}
+
+proptest! {
+    /// Whatever came in, and whatever was withdrawn or taken back, passes without input
+    /// come to rest.
+    #[test]
+    fn a_quiet_engine_changes_no_campaign(steps in proptest::collection::vec(step(), 1..40)) {
+        let mut cfg = ClusterConfig::default();
+        cfg.campaign.max_tool_sources = 4;
+        let mut c = engine_with(cfg);
+        let mut t = 0u64;
+        let mut done: Vec<OpId> = Vec::new();
+        let mut noise = 0u32;
+        for s in &steps {
+            t += 600;
+            match s {
+                Step::Act(s, v, tool, artifact, fp) => {
+                    let mut o = obs(&format!("s{s}"), t);
+                    if let Some(f) = fp {
+                        o = fp_pair(o, &format!("f{f}"));
+                    }
+                    if let Some(a) = artifact {
+                        o = o.with(EvidenceKind::PayloadHash, format!("h{a}"));
+                    }
+                    let kit = tool.map(|x| format!("kit{x}"));
+                    if let Some(kit) = &kit {
+                        o = o.with(EvidenceKind::ToolIdentity, kit.as_str());
+                    }
+                    ingest(&mut c, act(o, &format!("CVE-2026-000{v}"), kit.as_deref()));
+                }
+                Step::Reject(a, b) if a != b => {
+                    let op = AnalystOp::new(
+                        "analyst",
+                        "no",
+                        AnalystAction::RejectLink {
+                            a: src(&format!("s{a}")),
+                            b: src(&format!("s{b}")),
+                        },
+                    );
+                    if let Ok(o) = c.apply(op) {
+                        done.push(o.op);
+                    }
+                }
+                Step::Reject(..) => {}
+                Step::Undo(i) => {
+                    if let Some(id) = done.get(*i) {
+                        let _ = c.undo(id, "analyst", "back");
+                    }
+                }
+                Step::Pass => {
+                    quiet_pass(&mut c);
+                }
+                Step::Noise(x) => {
+                    for _ in 0..5 {
+                        noise += 1;
+                        let o = obs(&format!("x{noise}"), t)
+                            .with(EvidenceKind::ToolIdentity, format!("kit{x}"));
+                        ingest(&mut c, o);
+                    }
+                }
+            }
+        }
+        quiet_pass(&mut c);
+        quiet_pass(&mut c);
+        for pass in 0..4 {
+            let events = quiet_pass(&mut c);
+            prop_assert!(events.is_empty(), "pass {}: {:?}", pass, events);
+        }
+    }
+}

@@ -4,11 +4,12 @@
 
 use crate::support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 
 use proptest::prelude::*;
@@ -22,12 +23,17 @@ use rsh_core::event::{ConnectionDetail, ConnectionPhase};
 use rsh_core::ports::{ActorStateStore, PortError};
 use rsh_core::{AttackStage, Dataset, Event, Severity};
 use rsh_store::actor_state::MemoryCasActorStateStore;
+use rsh_store::state::model::Alert;
+use rsh_store::state::{AlertDetails, StateStoreExt};
+use rsh_workers::WorkerError;
 use rsh_workers::harness::{Harness, TEST_START_UNIX_SECS};
+use rsh_workers::item::Origin;
 use rsh_workers::pipeline::{Pipeline, PipelineBuilder, PipelineConfig};
 use rsh_workers::records::DerivedRecord;
 use rsh_workers::registry::StageSelection;
+use rsh_workers::sinks::store::{StoreBackends, StoreSinkSettings, StoreSinks};
 use rsh_workers::sinks::{MemoryDerivedStore, MemoryEventStore, MemoryPublisher, Sinks};
-use rsh_workers::source::BusSource;
+use rsh_workers::source::{BusSource, Fetched, Incoming, MessageId, MessageSource, Settle};
 use rsh_workers::stage::Services;
 use rsh_workers::stages::alert::{AlertStateStore, ESTATE_NAMESPACE, EstateExposureStore};
 use rsh_workers::state::{MemoryStateBackend, StateBackend};
@@ -1754,4 +1760,142 @@ fn h_alerts(records: &[(String, DerivedRecord)]) -> Vec<(String, Severity, Strin
         .into_iter()
         .map(|(_, a)| (a.rule, a.severity, a.title))
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// A replay in another order, into the same store
+// ---------------------------------------------------------------------------------------------
+
+struct Acked;
+
+#[async_trait]
+impl Settle for Acked {
+    async fn ack(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+    async fn nak(self: Box<Self>, _: Duration) -> Result<(), String> {
+        Ok(())
+    }
+    async fn dead_letter(self: Box<Self>, detail: &str) -> Result<(), String> {
+        panic!("dead letter: {detail}");
+    }
+    async fn in_progress(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A source that hands out fixed messages as their `delivery`th delivery, then ends.
+struct Redelivered(VecDeque<Incoming>);
+
+impl Redelivered {
+    fn new(msgs: &[(u64, Event)], delivery: u32) -> Self {
+        let incoming = |(seq, ev): &(u64, Event)| {
+            let mut headers = rsh_bus::Headers::new();
+            headers.insert(rsh_bus::header::PRODUCER_ID, FARM);
+            Incoming {
+                payload: serde_json::to_vec(ev).unwrap().into(),
+                origin: Origin {
+                    subject: format!("rsh.farm.{FARM}"),
+                    stream: "EVENTS".into(),
+                    consumer: "ingest".into(),
+                    stream_sequence: *seq,
+                    delivery_count: delivery,
+                    published: None,
+                    headers,
+                },
+                producer: FARM.into(),
+                id: Some(MessageId {
+                    stream: "EVENTS".into(),
+                    sequence: *seq,
+                }),
+                settle: Box::new(Acked),
+            }
+        };
+        Self(msgs.iter().map(incoming).collect())
+    }
+}
+
+#[async_trait]
+impl MessageSource for Redelivered {
+    fn describe(&self) -> String {
+        "redelivered".into()
+    }
+    async fn fetch(&mut self, max: usize, _: Duration) -> Result<Fetched, WorkerError> {
+        if self.0.is_empty() {
+            return Ok(Fetched::End);
+        }
+        let n = max.min(self.0.len());
+        Ok(Fetched::Messages(self.0.drain(..n).collect()))
+    }
+}
+
+/// A run that is given `msgs` as the `delivery`th delivery, over the stores of `backends`,
+/// with its own state (what a run that died before its checkpoint leaves behind).
+async fn run_over(backends: &StoreBackends, msgs: &[(u64, Event)], delivery: u32, started: u64) {
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(TEST_START_UNIX_SECS + started, started));
+    let sinks = StoreSinks::build(backends, env.clone(), &StoreSinkSettings::default()).unwrap();
+    let pipeline = PipelineBuilder::new(env)
+        .stage_config(
+            "alert",
+            json!({
+                "rules_file": sa::fixture("illustrative-replay-rules.yaml"),
+                "engine_file": sa::fixture("illustrative-engine.yaml"),
+            }),
+        )
+        .config(PipelineConfig {
+            lanes: 1,
+            tick_interval_ms: 0,
+            checkpoint_interval_ms: 1_000_000,
+            fetch_wait_ms: 1,
+            fetch_batch: 1,
+            ..PipelineConfig::default()
+        })
+        .state(Arc::new(MemoryStateBackend::new()))
+        .sinks(sinks.sinks())
+        .start(Box::new(Redelivered::new(msgs, delivery)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), pipeline.wait())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_run_in_another_order_leaves_the_texts_of_the_later_run() {
+    let env = support::test_env(133);
+    let backends = StoreBackends::memory(env.clone());
+    let sid = support::session_id(&env);
+    let decoy = support::decoy_id(&env);
+    let attempt = |user: &str, secs: i64, n: u64| {
+        sa::credential(user, "pw", &sid, "203.0.113.5", &decoy, secs, n)
+    };
+    let (alice, bob, carol) = (
+        attempt("alice", 0, 1),
+        attempt("bob", 1000, 2),
+        attempt("carol", 1000, 3),
+    );
+    let summary = async |backends: &StoreBackends| {
+        let rows = backends.state.list_all::<Alert>(vec![], 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let details = backends
+            .state
+            .list_all::<AlertDetails>(vec![], 10)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].record.summary, details[0].record.summary);
+        assert_eq!(rows[0].record.title, details[0].record.title);
+        rows[0].record.summary.clone().unwrap()
+    };
+    let first = [(1, alice.clone()), (2, bob.clone()), (3, carol.clone())];
+    run_over(&backends, &first, 1, 3600).await;
+    let stored = summary(&backends).await;
+    assert!(stored.contains("bob"), "{stored}");
+    // The same messages again, carol before bob: this run renotifies at carol's attempt
+    // where the first run did at bob's. Its texts say no more than the stored ones; they
+    // stand because its run is the later one.
+    let again = [(1, alice), (3, carol), (2, bob)];
+    run_over(&backends, &again, 2, 7200).await;
+    let after = summary(&backends).await;
+    assert!(after.contains("carol"), "{after} (was {stored})");
 }

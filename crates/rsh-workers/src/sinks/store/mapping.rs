@@ -378,7 +378,6 @@ impl Projection {
     }
 }
 
-/// The typed writes of `d`, in the order they must be applied.
 /// What an alias record says ([`ALIAS_RECORD_KIND`]); `None` for any other record.
 pub fn alias_note(d: &Derived) -> Option<AliasNote> {
     match &d.record {
@@ -389,7 +388,8 @@ pub fn alias_note(d: &Derived) -> Option<AliasNote> {
     }
 }
 
-/// The rows a record is also written to.
+/// The typed writes of `d`, the rows a record is also written to, in the order they must be
+/// applied.
 pub fn projections(d: &Derived) -> Vec<Projection> {
     match &d.record {
         DerivedRecord::Custom(c) if c.kind == ALIAS_RECORD_KIND => {

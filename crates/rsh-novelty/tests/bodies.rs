@@ -387,8 +387,8 @@ fn a_bomb_in_a_part_is_bounded_and_so_is_a_run_of_them() {
             .filter(|f| f.field == param("b"))
             .map(|f| f.first().bytes.len())
             .sum();
-        // The budget is one for all parts; what is left over stays as sent.
-        assert!(decoded <= limit + bomb.len() * 40, "{decoded}");
+        // The budget is one for all parts; once spent, each part may still decode a little.
+        assert!(decoded <= 2 * limit, "{decoded}");
     });
     assert!(started.elapsed() < Duration::from_secs(5));
 }
@@ -465,4 +465,245 @@ fn codings_are_undone_in_the_reverse_of_the_order_listed() {
         assert_eq!(files.len(), 1);
         assert_eq!(text(files[0]), "../../../../etc/passwd");
     });
+}
+
+/// A gzip stream of one member.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    out.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
+    // The CRC is not checked; the length is.
+    out.extend([0; 4]);
+    out.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+    out
+}
+
+/// Short, complete streams of every coding, by the name that declares them.
+fn short_streams() -> Vec<(&'static str, Vec<u8>)> {
+    let zlib = |d: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(d, 6);
+    vec![
+        ("deflate", vec![0x03, 0x00]),
+        ("deflate", zlib(b"ok")),
+        ("deflate", zlib(b"")),
+        ("gzip", gzip(b"ok")),
+        ("gzip", gzip(b"")),
+        ("br", vec![0x06]),
+        (
+            "zstd",
+            vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00],
+        ),
+    ]
+}
+
+const PAYLOAD: &[u8] = b"../../../../etc/passwd;id|sh";
+
+fn part_with(headers: &str, content: &[u8]) -> Vec<u8> {
+    let headers = format!("Content-Disposition: form-data; name=\"cmd\"{headers}");
+    request(
+        "multipart/form-data; boundary=XY",
+        "",
+        &entity("XY", &[(&headers, content)]),
+    )
+}
+
+/// What the engine makes of `raw`: the score and the names of the traits that fired.
+fn assessed(raw: &[u8]) -> (f64, Vec<String>) {
+    let ctx = Ctx::new("example-app", "198.51.100.7").pre_auth();
+    let (analysis, score) = engine().assess(&http("o", 1, raw, &ctx));
+    let fired = analysis
+        .features
+        .iter()
+        .filter(|f| f.value > 0.0)
+        .map(|f| f.kind.name().to_owned())
+        .collect();
+    (score.total, fired)
+}
+
+fn assert_payload_seen(raw: &[u8], what: &str) {
+    let (_, traits) = assessed(raw);
+    for t in ["traversal", "injection"] {
+        assert!(traits.iter().any(|f| f == t), "{what}: {traits:?}");
+    }
+}
+
+#[test]
+fn what_follows_a_stream_is_scanned_as_sent() {
+    for (coding, stream) in short_streams() {
+        let mut body = stream.clone();
+        body.extend_from_slice(PAYLOAD);
+        let raw = part_with(&format!("\r\nContent-Encoding: {coding}"), &body);
+        assert_payload_seen(&raw, coding);
+        with_prepared(&raw, |_, p| {
+            assert!(
+                value(&p, &param("cmd"))
+                    .iter()
+                    .any(|f| f.first().bytes == PAYLOAD),
+                "{coding}"
+            );
+        });
+        let raw = request(
+            "text/plain",
+            &format!("Content-Encoding: {coding}\r\n"),
+            &body,
+        );
+        assert_payload_seen(&raw, coding);
+    }
+}
+
+#[test]
+fn what_a_broken_stream_hides_is_scanned_as_sent() {
+    // One stored block, then a block type that does not exist.
+    let mut broken = vec![0x00, 1, 0, 0xfe, 0xff, b'A', 0x07];
+    broken.extend_from_slice(PAYLOAD);
+    // A gzip member whose trailer does not give its length.
+    let mut lying = gzip(b"ok");
+    let n = lying.len();
+    lying[n - 4] = 9;
+    lying.extend_from_slice(PAYLOAD);
+    for (coding, body) in [("deflate", &broken), ("gzip", &lying)] {
+        assert_payload_seen(
+            &part_with(&format!("\r\nContent-Encoding: {coding}"), body),
+            coding,
+        );
+        let raw = request(
+            "text/plain",
+            &format!("Content-Encoding: {coding}\r\n"),
+            body,
+        );
+        assert_payload_seen(&raw, coding);
+    }
+}
+
+#[test]
+fn what_follows_broken_or_finished_chunking_is_scanned() {
+    for body in [
+        [b"1\r\nA\r\nzz".as_slice(), PAYLOAD].concat(),
+        [b"1\r\nA".as_slice(), PAYLOAD].concat(),
+        [b"1\r\nA\r\n0\r\n\r\n".as_slice(), PAYLOAD].concat(),
+    ] {
+        let mut raw = b"POST /in HTTP/1.1\r\nHost: d\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        raw.extend_from_slice(&body);
+        assert_payload_seen(&raw, "chunked");
+    }
+}
+
+#[test]
+fn part_headers_do_not_use_up_the_budget_before_the_content() {
+    // A small scan budget: what comes before the part leaves too little for both its
+    // headers and its content.
+    let mut descriptor = markers();
+    descriptor.limits.max_total_scan = 4096;
+    let compiled = descriptor.compile().unwrap();
+    let filler = "a".repeat(3000);
+    let headers = format!(
+        "Content-Disposition: form-data; name=\"cmd\"\r\nX-Long: {}",
+        "h".repeat(2000)
+    );
+    let body = entity("XY", &[(&headers, PAYLOAD)]);
+    let mut raw = format!(
+        "POST /in?q={filler} HTTP/1.1\r\nHost: d\r\nContent-Type: multipart/form-data; boundary=XY\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(&body);
+    let view = parse_http(&raw, &HttpLimits::default());
+    let p = prepare(&raw, Some(&view), "http", &compiled);
+    assert!(p.truncated);
+    assert_eq!(value(&p, &param("cmd"))[0].first().bytes, PAYLOAD);
+}
+
+#[test]
+fn every_member_of_a_gzip_stream_is_decoded() {
+    let body = [gzip(b"note=a&file=../"), gzip(b"../../../etc/passwd")].concat();
+    let raw = request(
+        "application/x-www-form-urlencoded",
+        "Content-Encoding: gzip\r\n",
+        &body,
+    );
+    with_prepared(&raw, |_, p| {
+        let got: Vec<String> = value(&p, &param("file")).iter().map(|f| text(f)).collect();
+        assert_eq!(got, ["../../../../etc/passwd"]);
+        assert!(!p.truncated);
+    });
+}
+
+#[test]
+fn a_spent_budget_leaves_later_parts_readable() {
+    let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b'a'; 1 << 20], 9);
+    let coded = miniz_oxide::deflate::compress_to_vec_zlib(PAYLOAD, 6);
+    let body = entity(
+        "XY",
+        &[
+            (
+                "Content-Disposition: form-data; name=\"b\"\r\nContent-Encoding: deflate",
+                &bomb,
+            ),
+            (
+                "Content-Disposition: form-data; name=\"cmd\"\r\nContent-Encoding: deflate",
+                &coded,
+            ),
+        ],
+    );
+    let raw = request("multipart/form-data; boundary=XY", "", &body);
+    with_prepared(&raw, |_, p| {
+        assert!(p.truncated);
+        assert_eq!(value(&p, &param("cmd"))[0].first().bytes, PAYLOAD);
+    });
+    assert_payload_seen(&raw, "after a bomb");
+}
+
+#[test]
+fn every_stage_of_a_parts_codings_is_charged() {
+    // Deflate within deflate: the inner stream is 250,000 bytes of empty blocks and
+    // decodes to nothing.
+    let mut inner = [0u8, 0, 0, 0xff, 0xff].repeat(50_000);
+    inner.extend([3, 0]);
+    let outer = miniz_oxide::deflate::compress_to_vec_zlib(&inner, 9);
+    let headers =
+        "Content-Disposition: form-data; name=\"p\"\r\nContent-Encoding: deflate, deflate";
+    let one = |n: usize| {
+        let parts: Vec<(&str, &[u8])> = std::iter::repeat_n((headers, &outer[..]), n).collect();
+        request(
+            "multipart/form-data; boundary=XY",
+            "",
+            &entity("XY", &parts),
+        )
+    };
+    with_prepared(&one(1), |_, p| assert!(!p.truncated));
+    // Two such parts are more work than the budget of all parts.
+    with_prepared(&one(2), |_, p| assert!(p.truncated));
+    let started = Instant::now();
+    with_prepared(&one(64), |_, p| assert!(p.truncated));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// A coding that does not cover a payload hides nothing of it.
+    #[test]
+    fn declaring_a_coding_before_a_payload_never_lowers_the_score(
+        filler in "[a-z =&+%./]{0,40}",
+        which in 0..short_streams().len(),
+        tail in prop::collection::vec(any::<u8>(), 0..24),
+        content_type in prop::sample::select(vec![
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "application/octet-stream",
+        ]),
+    ) {
+        let (coding, stream) = short_streams().swap_remove(which);
+        let payload = [filler.as_bytes(), PAYLOAD, &tail].concat();
+        let coded = [stream, payload.clone()].concat();
+        let plain = assessed(&request(content_type, "", &payload));
+        let declared = assessed(&request(
+            content_type,
+            &format!("Content-Encoding: {coding}\r\n"),
+            &coded,
+        ));
+        prop_assert!(declared.0 >= plain.0 - 1e-9, "body: {:?} < {:?}", declared, plain);
+        let header = format!("\r\nContent-Encoding: {coding}");
+        let plain = assessed(&part_with("", &payload));
+        let declared = assessed(&part_with(&header, &coded));
+        prop_assert!(declared.0 >= plain.0 - 1e-9, "part: {:?} < {:?}", declared, plain);
+    }
 }

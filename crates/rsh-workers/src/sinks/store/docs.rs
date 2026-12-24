@@ -118,8 +118,8 @@ doc_kinds! {
     /// Absorbed identifier → the one that took it in ([`crate::alias`], which lays out its
     /// own namespaces; named here for the retention).
     Alias => "alias",
-    /// Which run's record set an alert's texts (`alert-revision:<row id>`, version =
-    /// [`crate::records::Derived::revision`]).
+    /// The latest run that wrote an alert with a revision (`alert-revision:<row id>`, version
+    /// = [`crate::records::Derived::revision`]): records of earlier runs leave its texts.
     AlertRevision => "alert_revision",
 }
 

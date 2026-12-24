@@ -648,6 +648,10 @@ async fn a_replay_in_another_order_rewrites_an_alerts_texts() {
     // The same firings without a replay: the first texts stand.
     let same = write("r/2", "another text", 3, None).await;
     assert_eq!(same.0, "as the first run saw it");
+    // A replay starts from the beginning: its first record says less than what is stored
+    // and changes nothing, and must not use up what its later records are entitled to.
+    let opened = write("r/2a", "as the replay opened it", 1, Some(2_000)).await;
+    assert_eq!(opened, ("as the first run saw it".to_owned(), 3));
     // A later run that counts as many says it better.
     let replayed = write("r/3", "as the replay saw it", 3, Some(2_000)).await;
     assert_eq!(replayed, ("as the replay saw it".to_owned(), 3));

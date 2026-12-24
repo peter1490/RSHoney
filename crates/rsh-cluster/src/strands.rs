@@ -212,8 +212,12 @@ impl CampaignRecord {
     }
 
     /// Recomputes everything the record says from its participants. A set to which no
-    /// participant contributed keeps the value of `fallback` (participants recorded before
-    /// contributions were kept). Returns the participants dropped for good by the cap.
+    /// participant contributed keeps the value of `fallback` when what is missing may be
+    /// unknown (a participant recorded before contributions were kept, or left out by a
+    /// cap), and is empty when the participants' contributions are complete: a campaign
+    /// keeps nothing that only those who left it brought. The themes are the exception (a
+    /// campaign without one is matched by nothing). Returns the participants dropped for
+    /// good by the cap.
     fn rebuild(
         &mut self,
         fallback: &CampaignRecord,
@@ -225,8 +229,15 @@ impl CampaignRecord {
         for p in self.participants.values() {
             all.combine(&p.facts, rule.max_entries);
         }
+        let complete = self.participants_dropped == 0
+            && self.over_cap == 0
+            && self.participants.values().all(|p| !p.facts.partial);
         let keep = |got: BTreeSet<String>, old: &BTreeSet<String>| {
-            if got.is_empty() { old.clone() } else { got }
+            if got.is_empty() && !complete {
+                old.clone()
+            } else {
+                got
+            }
         };
         self.themes = if all.themes.is_empty() {
             fallback.themes.clone()
@@ -653,7 +664,7 @@ impl Campaigns {
 /// Groups of participants tied to each other, directly or through others, by an actor, an
 /// artifact or an identifying tool.
 fn tied_groups(
-    participants: &BTreeMap<SourceId, Participation>,
+    participants: &[(&SourceId, &Participation)],
     actor_of: ActorOf<'_>,
     identifying_tool: &dyn Fn(&str) -> bool,
 ) -> Vec<Vec<SourceId>> {
@@ -679,7 +690,7 @@ fn tied_groups(
         i
     }
     let mut seen: BTreeMap<Tie<'_>, usize> = BTreeMap::new();
-    for (i, (source, p)) in participants.iter().enumerate() {
+    for (i, &(source, p)) in participants.iter().enumerate() {
         let ties = actor_of(source)
             .map(Tie::Actor)
             .into_iter()
@@ -706,7 +717,7 @@ fn tied_groups(
         }
     }
     let mut groups: BTreeMap<usize, Vec<SourceId>> = BTreeMap::new();
-    for (i, source) in participants.keys().enumerate() {
+    for (i, &(source, _)) in participants.iter().enumerate() {
         let r = root(&mut parent, i);
         groups.entry(r).or_default().push(source.clone());
     }
@@ -753,7 +764,8 @@ impl Campaigns {
             {
                 continue;
             }
-            let mut groups = tied_groups(&rec.participants, w.actor_of, w.identifying_tool);
+            let participants: Vec<_> = rec.participants.iter().collect();
+            let mut groups = tied_groups(&participants, w.actor_of, w.identifying_tool);
             if groups.len() < 2 {
                 continue;
             }
@@ -853,32 +865,35 @@ impl Campaigns {
             if (w.exempt)(rec) || (w.exempt)(host) {
                 continue;
             }
-            let back: Vec<SourceId> = left
+            // The same test that lets activity leave decides what goes back: who is tied,
+            // directly or through others, to those in the home campaign, by what each of
+            // them did. What the records as a whole still say is not asked.
+            let back: BTreeSet<&SourceId> = left
                 .sources
                 .iter()
                 .filter(|s| rec.participants.contains_key(*s))
-                .cloned()
                 .collect();
-            let hosts: BTreeSet<ActorId> = host
+            let at_home: Vec<(&SourceId, &Participation)> = host
                 .participants
-                .keys()
-                .filter(|s| !back.contains(s))
-                .filter_map(|s| (w.actor_of)(s))
+                .iter()
+                .filter(|(s, _)| !back.contains(s))
                 .collect();
-            let tied = back.iter().any(|s| {
-                (w.actor_of)(s).is_some_and(|a| hosts.contains(&a))
-                    || rec.participants.get(s).is_some_and(|p| {
-                        !p.facts.artifacts.is_disjoint(&host.artifacts)
-                            || p.facts
-                                .tools
-                                .iter()
-                                .any(|t| host.tools.contains(t) && (w.identifying_tool)(t))
-                    })
-            });
-            if !tied {
+            let hosts: BTreeSet<&SourceId> = at_home.iter().map(|(s, _)| *s).collect();
+            let mut both = at_home;
+            both.extend(
+                back.iter()
+                    .filter_map(|s| rec.participants.get_key_value(*s)),
+            );
+            let returning: Vec<SourceId> = tied_groups(&both, w.actor_of, w.identifying_tool)
+                .into_iter()
+                .filter(|g| g.iter().any(|s| hosts.contains(s)))
+                .flatten()
+                .filter(|s| back.contains(s))
+                .collect();
+            if returning.is_empty() {
                 continue;
             }
-            let mut taken = self.extract(&id, &back, w.rule, w.actor_of);
+            let mut taken = self.extract(&id, &returning, w.rule, w.actor_of);
             for (_, strand, _) in &mut taken {
                 strand.clone_from(&home);
             }
@@ -887,7 +902,13 @@ impl Campaigns {
                 Some(ended) => changes.push(ended),
                 None => {
                     if let Some(r) = self.records.get_mut(&id) {
-                        r.left = None;
+                        // Those that stayed away may still go back later.
+                        let mut away = left.sources;
+                        away.retain(|s| r.participants.contains_key(s));
+                        r.left = (!away.is_empty()).then_some(Left {
+                            from: left.from,
+                            sources: away,
+                        });
                     }
                     for campaign in [id, home] {
                         changes.push(Change::CampaignSplit {

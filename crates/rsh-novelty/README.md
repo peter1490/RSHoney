@@ -129,7 +129,17 @@ A part that is itself `multipart/*` is taken apart too, down to `max_multipart_d
 levels with `max_parts` counted over all of them; its fields are named `outer.inner`, and what
 lies deeper is scanned as one value (not analysed in full). A part's own `Content-Encoding`
 is undone like the body's (same codings, after the transfer encoding), with `max_output` as
-the budget of all parts together; bytes past it stay as sent.
+the budget of all parts together, every stage of a chain charged to it. Once it is spent each
+part may still decode `max_output / max_parts` bytes (so all parts together stay under twice
+`max_output`), and what is cut off marks the request as not analysed in full.
+
+A coding never hides what it does not cover. Whatever a stage did not account for is scanned
+as that stage was given it, next to what did decode and in the same way (form, multipart,
+text): the bytes after the end of a stream, the whole input of a corrupt or incomplete one (a
+gzip member whose trailer does not give its length included), and whatever follows the last
+chunk or the point where chunked framing broke. Every member of a gzip stream and every frame
+of a zstd stream is decoded, up to 64 (with more, the request counts as not analysed in full).
+Zero bytes and whitespace after a stream are taken as padding.
 
 ## Scoring (`ScoringConfig`, version 1, docs/06 §5)
 
@@ -276,6 +286,9 @@ on recorded traffic with `replay`. Assumed behaviours:
 - Not opened: other content codings (`compress`, `xz`…), Zstandard dictionaries, multipart
   below `max_multipart_depth`, and a `message/*` entity inside a part. Parts are decoded as
   they declare, whether or not the emulated server would.
+- zlib's Adler-32 and gzip's CRC-32 are not checked (the gzip length is), so a stream a real
+  server would refuse for its checksum is decoded all the same. Gzip header fields (name,
+  comment, extra) are skipped, not scanned.
 - Binary protocols are scanned through a strings view. Their framing is not parsed, so the
   caller supplies `operation`.
 - Candidates merge across length buckets only when their family id matches and the
@@ -313,7 +326,9 @@ cargo fmt --check
 - `tests/bodies.rs`: `br` and `zstd` bodies made with the reference `brotli` 1.1.0 and `zstd`
   1.5.7 tools (`tests/fixtures/bodies/make_bodies.sh`), bombs, a 16 MiB window, damage,
   multipart parts, transfer encodings, nesting and per-part content codings (with a bomb in a
-  part), and arbitrary bytes. The multipart bodies are
+  part), payloads behind a finished, broken or lying stream and broken chunking, the budget of
+  all parts, arbitrary bytes, and a property that declaring a coding before a payload never
+  lowers its score. The multipart bodies are
   written by the test; none was captured from a client.
 - `tests/state_merge.rs`: repeated and overlapping baseline merges, the suppression limit.
 - `tests/props.rs`: arbitrary bytes as HTTP, HTTP-shaped and other protocols. These tests
