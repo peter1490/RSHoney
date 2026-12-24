@@ -428,6 +428,14 @@ pub fn evidence_lines(check: rsh_profile::GateCheck, e: &Evidence) -> Vec<String
             out.push(format!("measured {} against {}", t.at, t.reference));
             out.push(t.report.reason.clone());
             out.push(format!("test: {}", t.report.procedure));
+            if let Some(p) = &t.report.path {
+                out.push(format!(
+                    "floor of the decoy's path: {} µs in the warm-up rounds (answers padded by \
+                     it), {} µs (IQR {}) in the measured rounds, {} calibration request(s) \
+                     unanswered",
+                    p.floor_us, p.rounds_us, p.iqr_us, p.lost
+                ));
+            }
             for c in &t.report.classes {
                 let lost = &c.unanswered;
                 let lost = match (lost.reference, lost.control, lost.decoy) {
@@ -439,9 +447,16 @@ pub fn evidence_lines(check: rsh_profile::GateCheck, e: &Evidence) -> Vec<String
                         c.rounds, c.decoy_differs, c.reference_unsteady
                     ),
                 };
+                let unpadded = match c.unpadded {
+                    0 => String::new(),
+                    n => format!(
+                        "; {n} of {} answers due sooner than the floor, not padded",
+                        c.paced
+                    ),
+                };
                 out.push(format!(
                     "class {}: n={}, median µs reference {} (IQR {}), control {}, decoy {}{}; \
-                     {}{lost}",
+                     {}{lost}{unpadded}",
                     c.class,
                     c.samples,
                     c.reference_median_us,
@@ -542,6 +557,29 @@ mod tests {
     use rsh_profile::{CheckRecord, CheckState, GateCheck};
 
     use super::*;
+
+    #[test]
+    fn the_evidence_of_timing_says_the_floor_and_what_was_not_padded() {
+        let evidence: Evidence = serde_json::from_str(
+            r#"{"schema":"rsh-lab/measure@1","content_sha256":"00","timing":{"at":"t",
+            "reference":"r/a","report":{"verdict":"refused","reason":"why","procedure":"p",
+            "shift_us":1000,"alpha":0.05,"path":{"floor_us":310,"rounds_us":290,"iqr_us":40,
+            "lost":0},"classes":[{"class":"root","samples":40,"paced":40,"unpadded":3,
+            "reference_median_us":900,"control_median_us":910,"decoy_median_us":920,
+            "reference_iqr_us":50}]}}}"#,
+        )
+        .expect("evidence");
+        let lines = evidence_lines(GateCheck::Timing, &evidence).join("\n");
+        assert!(
+            lines.contains("floor of the decoy's path: 310 µs in the warm-up rounds"),
+            "{lines}"
+        );
+        assert!(lines.contains("290 µs (IQR 40)"), "{lines}");
+        assert!(
+            lines.contains("3 of 40 answers due sooner than the floor"),
+            "{lines}"
+        );
+    }
 
     #[test]
     fn a_measurement_that_is_not_recorded_can_still_be_reported() {

@@ -116,8 +116,8 @@ recognise::{find_dates, Alphabet, Structure, Transform, shannon}
 // the parts of the release gate `build` does not measure
 runner::gate::measure(&gate::Options, Arc<dyn Env>) -> Result<gate::Outcome, LabError>
 runner::gate::{load_evidence(bundle_dir, content_sha256) -> Option<Evidence>, merge(..)}
-runner::gate::timing::{classes_of, measure, judge}        // -> Rounds, TimingReport, .record()
-runner::gate::timing::{path_floor, check_floor}           // the decoy's path, before and after
+runner::gate::timing::{classes_of, measure, judge}        // -> (Rounds, PathSeen), TimingReport
+runner::gate::timing::Paced                               // the timed decoy (a Replica is one)
 runner::gate::{timed_sides, conclude}                     // what is timed; evidence, then teardown
 detectors_checks::run(&Subject) -> detectors::DetectorReport   // docs/03 §12; also one fn per check
 tools::{Relay::start(listen, to), LoopbackBridge::{open(docker, ports), on(address, ports)}}
@@ -450,12 +450,12 @@ bundle's verdict on those checks, which needs recording). With `--no-record` the
 changed and `--report` writes what was measured.
 
 Nothing is judged about a decoy that was not reached. Before any component runs, one request
-through the gateway must be answered as the decoy answers it directly; if not, `tools` and
-`timing` are not measured and the public detectors are skipped, with the reason (which names a
-loopback bridge that could not be opened). Each tool run against the decoy must also have made
-the decoy handle at least one request. Every run of a tool writes to a fresh directory of its
-own (`<work>/<role>/run-<n>/`), so a second measurement with the same `--work` cannot read the
-first one's output. On Ctrl-C or SIGTERM the running tool, its container and the gateway are
+through the gateway must be answered as the decoy answers it directly; if not, `tools` are not
+measured and the public detectors are skipped, with the reason (which names a loopback bridge
+that could not be opened). `timing` uses no gateway: it times the decoy on its own ports. Each
+tool run against the decoy must also have made the decoy handle at least one request. Every run
+of a tool writes to a fresh directory of its own (`<work>/<role>/run-<n>/`), so a second
+measurement with the same `--work` cannot read the first one's output. On Ctrl-C or SIGTERM the running tool, its container and the gateway are
 removed before the program ends. What was measured is written to `<work>/measure.json` before
 the gateway is taken down; a gateway that will not come down is a warning that names the
 candidate, not the end of the run.
@@ -472,7 +472,7 @@ release build of `rsh-lab` (a build without optimisation refuses to time the dec
 |---|---|---|---|
 | `tools` | the wrappers nmap, whatweb, nuclei (and wpscan for `wordpress-*`), reference and decoy each behind a lab gateway, normalised by `lab/tools/compare.py` | a tool concluded differently, and the same about the reference on a second run | a tool did not run, or differs from itself on the reference: incomplete |
 | `detectors` | `lab/tools/honeypot.sh` on both sides, then the checks below | any hit | a check, or a part of one, did not run: incomplete |
-| `timing` | three arms in interleaved rounds | a route class, or the omnibus test, tells the decoy from the reference, or the decoy does not answer what the reference answers | refused (see below): not measured; a pass for a shift above 1000 µs: incomplete |
+| `timing` | four arms in interleaved rounds | a route class, or the omnibus test, tells the decoy from the reference, or the decoy does not answer what the reference answers | refused (see below): not measured; a pass for a shift above 1000 µs: incomplete |
 
 The check `value` is the share of tools with the same verdict, and the number of detector hits.
 
@@ -522,56 +522,77 @@ run, so its record is never a pass.
 ### Timing
 
 One sample is the time from the end of a request to the first byte of its answer, on a fresh
-connection. In each round the reference, the reference again (the control) and the decoy are
-asked in random order. The reference is timed where its captures were taken, with no hop added.
-The decoy is behind the lab's gateway, and the replica takes the floor of that whole path,
-measured with calibration answers, out of the latency it adds, so a decoy as fast as the product
-shows the reference's times. Routes are grouped by the `class:` tag of the probes of the bundle's
-probe sets (at most 10 classes, single-request probes only).
+connection. In each round the reference, the reference again (the control), the decoy and a
+calibration request to the decoy are sent in random order. The calibration request gets a fixed
+reply after 2 ms, by the path of any answer of the decoy. The reference is timed where its
+captures were taken, with no hop added. The decoy is timed on its own loopback ports, with no hop
+either: the captured times already hold the reference's path, and the replica takes the floor of
+its own path out of them, so a hop on the decoy's side would only add to what that floor may be
+wrong by. The floor is the median of what the calibration requests of the warm-up rounds (at
+least 64 of them) took over their 2 ms; it is measured among the other requests, as the samples
+are. Routes are grouped by the `class:` tag of the probes of the bundle's probe sets (at most 10
+classes, single-request probes only).
 
 Every exchange counts, also one without a first byte (nothing within 5 s, or a connection ended
 without an answer): these are the slowest ones. They are counted per class and arm, in
 `.lab/measure.json` and in the report.
 
 - A round in which the decoy does not do what both sessions against the reference did is never
-  a pass. The run **fails** when the reference did the same both times in every round, or when the
-  decoy differs in clearly more rounds than the reference from itself (Fisher's exact test,
+  a pass. The run **fails** when the reference did the same both times in every round and no
+  calibration request was lost, or when the decoy differs in clearly more rounds than the
+  reference from itself and than the path lost calibration requests (Fisher's exact test,
   one-sided, 5 %), and is **refused** otherwise.
 - A round in which the two sessions against the reference differ refuses the run, and so does
   one in which the reference sent nothing to either and the decoy did something else (that says
   more of the reference than of the decoy).
 - A request that neither server ever answers is not timed.
 
+The run is also **refused** when the decoy's path lost most calibration requests (it broke: this
+refuses a failure too). A verdict on times is **refused** when:
+
+- the floor the calibration requests of the measured rounds show is more than a quarter of
+  `--shift-us` (250 µs) from the floor the answers were padded by;
+- more than 5 % of the decoy's answers of a class were due sooner than that floor. They could not
+  be padded, so their times are the path's, whatever the bundle says: a class compiled too slow
+  would go unseen, and one compiled fast would be blamed for the path.
+
 The test per class is the exact two-sample Kolmogorov–Smirnov test with Holm–Bonferroni over the
-classes and the van Elteren omnibus test, at a family-wise level of 5 %. The run is **refused**,
-never passed or failed, when:
+classes and the van Elteren omnibus test, at a family-wise level of 5 %. The run is **refused**
+also when (some rules refuse only a pass or only a failure, and say so):
 
 - a class has fewer than 20 answered samples in an arm;
 - the control already differs from the reference (the machine is too noisy, or drifting);
 - a shift of `--shift-us` (1000 µs) in one class alone, slower or faster, would go unseen: for
   each class and direction, the reference's own samples (both sets) are split at random into two
-  parts 200 times, one part is shifted and tested at the strictest level of the family, and the
-  difference must be found in at least 90 % of splits;
+  parts 200 times, the noise of the decoy's path (what the calibration requests took about their
+  median) is added to both, one part is shifted by `--shift-us` less what the floor was off by,
+  and tested at the strictest level of the family; the difference must be found in at least 90 %
+  of splits;
 - the two sets of the reference have medians more than the shift apart: no pass when that happens
   in any class, and no failure when every class that differs is one of them (a loaded machine
   gives several modes, between which a median jumps);
 - the decoy's median is more than the shift from the reference's in a class although no test
   rejects: no pass;
-- the floor of the decoy's path, measured again after the rounds, differs from the one its
-  answers were padded by by more than half the shift, or the path gives no calibration answer
-  any more (it broke: this refuses a failure too).
+- the difference found is gone with the decoy's times all moved by up to a quarter of the shift
+  (what its floor may be wrong by), against the reference's times or against those with the
+  path's noise added: no failure.
 
-A pass therefore means: every request was answered by the decoy as by the reference; no
+A pass therefore means: every request was answered by the decoy as by the reference; in every
+class at most 5 % of the decoy's answers were due sooner than the floor of its path; no
 difference in times was found by a test that found none between the reference and itself and
-would have found a 1 ms shift in any one class in at least 90 % of runs; and every median of the
-control and of the decoy was within 1 ms of the reference's. It does not mean the times are equal:
-a difference in the tail alone can go unseen, and a pass can still happen with a 1 ms shift in up
-to 10 % of runs. With `--shift-us` above 1000 the pass says less than the gate asks and is
-recorded as `incomplete`.
+would have found, in at least 90 % of runs, a 1 ms shift of any one class (less what the floor
+was off by, at most 0.25 ms) through the path's noise; and every median of the control and of the
+decoy was within 1 ms of the reference's. It does not mean the times are equal: a difference in
+the tail alone can go unseen, a pass can still happen with a 1 ms shift in up to 10 % of runs,
+and a latency the bundle asks for in at most 5 % of a class's answers is not judged. A failure
+means a difference that neither a floor wrong by 0.25 ms nor the noise of the path, as the
+calibration requests of the same rounds show it, explains. With `--shift-us` above 1000 the pass
+says less than the gate asks and is recorded as `incomplete`.
 
-The report also shows, per class, the median of the latency class the bundle pads to
-(`profile's class`). A decoy that is slower than today's reference by about what that median
-exceeds it was compiled from captures taken under slower conditions: capture and build again.
+The report gives the floor in both sets of rounds, and per class the median of the latency class
+the bundle pads to (`profile's class`) and the answers that could not be padded. A decoy that is
+slower than today's reference by about what that median exceeds it was compiled from captures
+taken under slower conditions: capture and build again.
 
 ## TLS behaviour of a server
 
@@ -758,12 +779,28 @@ If it is lost, or the machine is not trusted any more:
       the public detectors are otherwise clean.
     - timing: refused (a 1 ms faster `notfound` class would have been found in 62 % of
       splits).
-  - nginx 1.30.9, timing alone, five runs with 200 samples per class at load 7 to 9: four
-    refused because the floor of the decoy's path moved by more than 500 µs during the run
-    (between 0.5 and 3.3 ms), one failed: `request-line`, reference median 2513 µs, decoy
-    3960 µs. In the first two runs, both refused, the decoy's `request-line` median was also
-    about 1 ms above the reference's: the bundle pads that class to 1592 µs, measured when
-    it was captured. No run passed, and none was made on a quiet machine.
+  - nginx 1.30.9, timing alone, five runs with 200 samples per class at load 7 to 9, by an
+    earlier form of the rules (the decoy timed through a lab gateway, the floor of its path
+    taken from requests sent one after another before and after the rounds): four refused
+    because that floor moved by more than 500 µs during the run (between 0.5 and 3.3 ms),
+    one failed: `request-line`, reference median 2513 µs, decoy 3960 µs. **That failure
+    cannot be told from a wrong floor** (the two floors of a run were kept only when they
+    refused it), and it is no evidence about the bundle. No run passed.
+  - The floor of that replica's path, nginx reference and bundle, load 16 to 18: through a
+    lab gateway 3.4 to 8.6 ms at the median (10th percentile 1.1 to 3.3 ms); on the replica's
+    own port 0.2 to 0.4 ms (10th percentile about 0.1 ms). The bundle pads its classes to
+    0.75 to 2.1 ms: the decoy is therefore timed with no hop.
+  - With the rules above, the same bundle and reference, timing alone, 150 samples per class,
+    load about 22: refused, the floor (451 µs; 283 µs in the measured rounds) is not below
+    what the bundle asks in 19 of 150 answers of `bad-uri`. The reference's class medians
+    were 6.3 to 9.9 ms at that load, the decoy's 0.7 to 3.2 ms.
+  - A stand-in that is ideal by construction (it answers after latencies drawn from those the
+    nginx reference showed just before, less its floor), 7 runs of 150 samples per class at
+    load 15 to 30: one passed (load 15, floor 85 µs in the warm-up rounds and 94 µs in the
+    measured ones), six were refused (two of them on the floor: 1262 and 198 µs, 764 and
+    457 µs; four because a 1 ms shift would go unseen). The same stand-in 2 ms slower, 4 runs
+    of 150 and 3 of 300 samples at load 15 to 26: all refused. No run of these rules on a
+    bundle has passed or failed, and none was made on a quiet machine.
   - A TCP hop in front of the reference alone (the lab's relay, 200 samples, debug build, load
     7) added 130 to 160 µs at the 10th percentile and 290 to 340 µs at the median: the
     reference is therefore timed with none.
@@ -807,9 +844,10 @@ If it is lost, or the machine is not trusted any more:
   interleaves the two. `build` replaces the whole record of a measurement, so run `measure`
   after the last `build`.
 - `measure` times single requests on fresh connections over HTTP and TLS: not keep-alive,
-  pipelining, load or long uptime. On a loaded machine it refuses often, most of all because
-  the floor of the decoy's path moves during a run. The floor is measured before and after the
-  rounds only: a drift that comes and goes between the two is not seen by it.
+  pipelining, load or long uptime. On a loaded machine it refuses (see Timing). A product
+  that answers some class sooner than the replica's own path takes is refused on any machine:
+  padding only adds. The floor is one median over a run for all routes, HTTPS ones included,
+  taken from a plain HTTP request with a short fixed answer.
 - The detector checks speak HTTP and TLS. Other protocols get `ports` and the public templates,
   and an incomplete record. `authentication` tries HTTP Basic only, not login forms. Nothing
   checks behaviour after long uptime or state shared between sessions of one decoy.

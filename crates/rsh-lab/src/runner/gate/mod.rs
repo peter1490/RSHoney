@@ -7,8 +7,8 @@
 //! through the lab's gateway (`lab/candidate.sh`), on a network of its own, as they see a
 //! reference; on a Linux engine a [`LoopbackBridge`] carries the gateway's connections to the
 //! decoy on the host's loopback. Response times are compared with the reference where its
-//! captures were taken; the decoy takes the floor of its own path out of the captured times
-//! ([`timed_sides`]).
+//! captures were taken; the decoy is timed on its own loopback ports and takes the floor of
+//! that path out of the captured times ([`timed_sides`]).
 //!
 //! Nothing is judged about a decoy that was not reached: before the tools run, the decoy must
 //! answer through the gateway as it answers on its own port ([`decoy::reachable`]), and each
@@ -22,6 +22,7 @@ pub mod timing;
 pub mod verdicts;
 pub mod wrappers;
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,8 +41,8 @@ use crate::corpus::{Probe, load_set};
 use crate::detectors::DetectorReport;
 use crate::detectors_checks::{self, Endpoint, Pair, Subject};
 use crate::error::LabError;
-use crate::replica::{CALIBRATION_DELAY, Replica};
-use crate::target::TargetDef;
+use crate::replica::Replica;
+use crate::target::{ServiceDef, TargetDef};
 use crate::tools::LoopbackBridge;
 
 use decoy::{Gateway, Reference};
@@ -53,9 +54,6 @@ use wrappers::Wrappers;
 pub const EVIDENCE_SCHEMA: &str = "rsh-lab/measure@1";
 /// The evidence file of a bundle, under `.lab/`.
 pub const EVIDENCE_FILE: &str = "measure.json";
-/// Calibration answers measured through the decoy's path, before the rounds and after them.
-const CALIBRATIONS: usize = 64;
-
 fn invalid(what: impl Into<String>) -> LabError {
     LabError::Invalid(what.into())
 }
@@ -313,13 +311,36 @@ async fn second_installation(
     Ok((Second { reference, replica }, unmapped))
 }
 
-/// The two targets a decoy is timed against and at: the reference and the decoy behind the
-/// gateway. The reference stays where its captures were taken, with nothing added on its way:
-/// the replica takes the floor of its whole path out of the captured times
-/// ([`timing::path_floor`]), so a decoy as fast as the product shows the reference's times
-/// there, and a hop added on the reference's side alone would count against the decoy.
-pub fn timed_sides(reference: &TargetDef, gateway: &TargetDef) -> (TargetDef, TargetDef) {
-    (reference.clone(), gateway.clone())
+/// The two targets a decoy is timed against and at. The reference stays where its captures
+/// were taken, with nothing added on its way. The decoy is timed on its own ports, `http` and
+/// `https`, with no hop before them: the captured times already hold the reference's path, and
+/// the replica takes the floor of its own path out of them, so every hop on the decoy's side
+/// would only add to what the floor may be wrong by, and to what the bundle's latencies cannot
+/// be padded below ([`timing::PathSeen`]). Its host and TLS names are the reference's.
+pub fn timed_sides(
+    reference: &TargetDef,
+    http: SocketAddr,
+    https: Option<SocketAddr>,
+) -> (TargetDef, TargetDef) {
+    let mut decoy = reference.clone();
+    decoy.services = [("http", Some(http)), ("https", https)]
+        .into_iter()
+        .filter_map(|(name, addr)| {
+            let mut service = reference.services.get(name).cloned().or_else(|| {
+                // The calibration requests are sent over "http" whatever the reference has.
+                (name == "http").then(|| ServiceDef {
+                    host: String::new(),
+                    port: 0,
+                    sni: None,
+                    vhost: None,
+                })
+            })?;
+            let addr = addr?;
+            (service.host, service.port) = (addr.ip().to_string(), addr.port());
+            Some((name.to_owned(), service))
+        })
+        .collect();
+    (reference.clone(), decoy)
 }
 
 /// The median the bundle's latency class `name` pads to.
@@ -331,26 +352,10 @@ fn profile_median(bundle: &Bundle, name: &str) -> Option<u64> {
     }
 }
 
-/// The floor of the decoy's path, from calibration answers of the replica.
-async fn floor_of(gateway: &TargetDef, replica: &Replica, env: &Arc<dyn Env>) -> Option<Duration> {
-    replica.set_calibrating(true);
-    let floor = timing::path_floor(
-        gateway,
-        "http",
-        CALIBRATION_DELAY,
-        CALIBRATIONS,
-        env.clone(),
-    )
-    .await;
-    replica.set_calibrating(false);
-    floor
-}
-
 async fn time_decoy(
     opts: &Options,
     bundle: &Bundle,
     reference: &TargetDef,
-    gateway: &TargetDef,
     replica: &Replica,
     env: &Arc<dyn Env>,
 ) -> Result<TimingReport, LabError> {
@@ -361,31 +366,29 @@ async fn time_decoy(
         ));
     }
     let probes = probes_of(bundle, &opts.corpora)?;
+    let (reference, decoy) = timed_sides(reference, replica.addr(), replica.tls_addr());
     let classes: Vec<(String, Vec<Probe>)> = timing::classes_of(&probes, &opts.timing)
         .into_iter()
         .map(|(c, v)| {
             let known = v
                 .into_iter()
                 .filter(|p| reference.service(&p.service).is_some())
-                .filter(|p| gateway.service(&p.service).is_some())
+                .filter(|p| decoy.service(&p.service).is_some())
                 .collect::<Vec<_>>();
             (c, known)
         })
         .filter(|(_, v)| !v.is_empty())
         .collect();
-    let (reference, gateway) = timed_sides(reference, gateway);
-    let floor = floor_of(&gateway, replica, env)
-        .await
-        .ok_or_else(|| invalid("no calibration answer through the decoy's path"))?;
-    replica.set_floor(floor);
-    tracing::info!(
-        floor_us = floor.as_micros(),
-        "replica floor through its path"
-    );
-    let rounds = timing::measure(&classes, &reference, &gateway, &opts.timing, env.clone()).await;
-    let mut report = timing::judge(&rounds, &opts.timing);
-    let after = floor_of(&gateway, replica, env).await;
-    timing::check_floor(&mut report, floor, after);
+    let (rounds, path) = timing::measure(
+        &classes,
+        &reference,
+        &decoy,
+        Some(replica),
+        &opts.timing,
+        env.clone(),
+    )
+    .await;
+    let mut report = timing::judge(&rounds, path.as_ref(), &opts.timing);
     for c in &mut report.classes {
         c.profile_median_us = profile_median(bundle, &c.class);
     }
@@ -393,7 +396,7 @@ async fn time_decoy(
 }
 
 fn refused(opts: &TimingOptions, why: impl Into<String>) -> TimingReport {
-    let mut t = timing::judge(&Default::default(), opts);
+    let mut t = timing::judge(&Default::default(), None, opts);
     t.verdict = TimingVerdict::Refused;
     t.reason = why.into();
     t
@@ -682,19 +685,9 @@ pub async fn measure(opts: &Options, env: Arc<dyn Env>) -> Result<Outcome, LabEr
 
     // Last, with nothing else of this run on the machine.
     if has(Component::Timing) {
-        let report = match (&gateway, &sides) {
-            (Ok(g), Ok(_)) => time_decoy(opts, &bundle, &main.target, &g.target, &replica, &env)
-                .await
-                .unwrap_or_else(|e| refused(&opts.timing, e.to_string())),
-            (_, Err(why)) => refused(
-                &opts.timing,
-                format!("no path like the reference's to the decoy: {why}"),
-            ),
-            (Err(why), _) => refused(
-                &opts.timing,
-                format!("no path like the reference's to the decoy: {why}"),
-            ),
-        };
+        let report = time_decoy(opts, &bundle, &main.target, &replica, &env)
+            .await
+            .unwrap_or_else(|e| refused(&opts.timing, e.to_string()));
         records.push((GateCheck::Timing, report.record()));
         evidence.timing = Some(Taken {
             at: at.clone(),

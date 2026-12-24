@@ -1,11 +1,13 @@
 //! Response times (docs/03 §10, §11): a decoy against the reference, with a control that says
 //! whether this machine can judge them at all.
 //!
-//! Three arms are measured in interleaved rounds, in a random order within each round: the
-//! reference, the reference again (its own separate connections) and the decoy. One sample is
-//! the time from the end of a request to the first byte of its answer, on a fresh connection.
-//! The reference is timed where its captures were taken; the replica takes the floor of its own
-//! path, measured with [`path_floor`], out of the captured times.
+//! Four arms are measured in interleaved rounds, in a random order within each round: the
+//! reference, the reference again (its own separate connections), the decoy, and a calibration
+//! request to the decoy (a fixed reply after a known delay, by the path of any answer). One
+//! sample is the time from the end of a request to the first byte of its answer, on a fresh
+//! connection. The reference is timed where its captures were taken. The replica takes the floor
+//! of its own path out of the captured times; the floor is what the calibration requests of the
+//! warm-up rounds took over their delay, so it is measured as the samples are ([`PathSeen`]).
 //!
 //! Every exchange counts, also one without a first byte ([`Exchange`]), because those are the
 //! slowest ones. A round in which the decoy does not do what both sessions against the reference
@@ -17,8 +19,15 @@
 //! reference sent nothing to either session and the decoy did something else, which says more of
 //! the reference than of the decoy. A request that neither server ever answers is not timed.
 //!
-//! The floor is measured again after the rounds ([`check_floor`]): the decoy's answers were
-//! padded by the first one, so a verdict on times is refused when the two differ.
+//! The calibration requests of the measured rounds say what the decoy's path did meanwhile, and
+//! a decoy is not blamed for that. A verdict is refused when the path lost most of them, and a
+//! failure for requests the decoy did not answer also when the path lost about as many. A
+//! verdict on times is refused when the floor they show is more than a quarter of `shift_us`
+//! from the one the answers were padded by, and when more than [`MAX_UNPADDED`] of the answers
+//! of a class were due no later than that floor: those could not be padded, so what the decoy
+//! does in such a class says nothing about its bundle. A difference in times counts against the
+//! decoy only if it remains with its times moved by any amount up to a quarter of the shift, and
+//! also against the reference's times as the path's noise would show them.
 //!
 //! The test per route class is the two-sample Kolmogorov–Smirnov test with exact p-values,
 //! Holm–Bonferroni over the classes and the stratified van Elteren omnibus test
@@ -29,7 +38,8 @@
 //!    machine's noise, or its drift, already exceeds what the test would blame on a decoy.
 //! 2. **Power**: a shift of `shift_us` in one class alone, slower or faster, would be found.
 //!    Estimated for every class by splitting the reference's own samples (both of its sets)
-//!    into two at random, shifting one part and testing them at the strictest level of the
+//!    into two at random, adding the noise of the decoy's path to both, shifting one by
+//!    `shift_us` less what the floor was off by, and testing them at the strictest level of the
 //!    family: at least [`MIN_POWER`] of [`POWER_TRIALS`] splits must show it. If not, a pass
 //!    would only say that nothing was seen.
 //!
@@ -52,6 +62,7 @@ use crate::capture::model::RecvEnd;
 use crate::capture::rig::{RigConfig, RunIds, run_probe};
 use crate::corpus::{Probe, RecvSpec, Step, TransportKind, Until};
 use crate::differ::{DiffOptions, TimingClass, timing_family};
+use crate::replica::{CALIBRATION_DELAY, FirstAnswer, Replica};
 use crate::stats::{ks_critical_d, ks_distance, median_u64, quantile_u64};
 use crate::target::TargetDef;
 
@@ -64,6 +75,21 @@ pub const MIN_POWER: f64 = 0.9;
 pub const DEFAULT_SHIFT_US: u64 = 1000;
 /// Longest wait for a connection and for the first byte of an answer, in ms.
 const WAIT_MS: u64 = 5000;
+/// Fewest calibration requests of the warm-up rounds, from which the floor is taken: more
+/// rounds are run than [`TimingOptions::warmup`] says when it takes that.
+const MIN_CALIBRATIONS: usize = 64;
+/// Largest share of the decoy's answers of one class that may be due sooner than the floor of
+/// its path, and so come late by what they could not be padded.
+pub const MAX_UNPADDED: f64 = 0.05;
+/// Moves of the decoy's times tried on each side before a difference counts against it.
+const SHIFT_STEPS: u64 = 25;
+/// Quantiles that stand for the noise of the decoy's path.
+const NOISE_POINTS: usize = 101;
+
+/// What the floor of the decoy's path may be wrong by without being noticed, in µs.
+fn floor_tolerance(shift_us: u64) -> u64 {
+    shift_us / 4
+}
 
 /// Times of one arm, per class, in µs: of the exchanges that were answered.
 pub type Samples = BTreeMap<String, Vec<u64>>;
@@ -112,6 +138,102 @@ pub struct Round {
 
 /// Every round, by route class.
 pub type Rounds = BTreeMap<String, Vec<Round>>;
+
+/// The decoy being timed, as far as the measurement steers it. A [`Replica`] is one.
+pub trait Paced: Send + Sync {
+    /// While on, every request is answered with a fixed reply [`CALIBRATION_DELAY`] after it
+    /// came, by the path of any answer.
+    fn calibration_mode(&self, on: bool);
+    /// Takes `floor` off the latency of every later answer.
+    fn pad_less_by(&self, floor: Duration);
+    /// The latency asked for, and the floor taken off it, of each answer since the last call.
+    fn answered_since(&self) -> Vec<FirstAnswer>;
+}
+
+impl Paced for Replica {
+    fn calibration_mode(&self, on: bool) {
+        self.set_calibrating(on);
+    }
+
+    fn pad_less_by(&self, floor: Duration) {
+        self.set_floor(floor);
+    }
+
+    fn answered_since(&self) -> Vec<FirstAnswer> {
+        self.take_first_answers().into_values().collect()
+    }
+}
+
+/// The decoy's answers of one class for which a latency was asked, and those of them that were
+/// due no later than the floor of its path takes: nothing could be padded to that latency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Padding {
+    pub answers: u32,
+    pub unpadded: u32,
+}
+
+/// What a measurement saw of the decoy's path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PathSeen {
+    /// The floor the decoy's answers were padded by, µs: the median of what the calibration
+    /// requests of the warm-up rounds took over their delay. None when too few were answered.
+    pub floor_us: Option<u64>,
+    /// What each calibration request of the measured rounds took over its delay, µs.
+    pub rounds_us: Vec<u64>,
+    /// Calibration requests of the measured rounds without an answer.
+    pub lost: u64,
+    /// The padding of the decoy's answers in the measured rounds, by class.
+    pub padding: BTreeMap<String, Padding>,
+}
+
+/// The floor of the decoy's path as a report keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathTiming {
+    /// The floor the answers were padded by, µs.
+    pub floor_us: u64,
+    /// The median floor the calibration requests of the measured rounds show, µs.
+    pub rounds_us: u64,
+    /// Interquartile range of those, µs.
+    pub iqr_us: u64,
+    /// Calibration requests of the measured rounds without an answer.
+    pub lost: u64,
+}
+
+impl PathSeen {
+    fn summary(&self) -> Option<PathTiming> {
+        Some(PathTiming {
+            floor_us: self.floor_us?,
+            rounds_us: median_u64(&self.rounds_us),
+            iqr_us: quantile_u64(&self.rounds_us, 0.75)
+                .saturating_sub(quantile_u64(&self.rounds_us, 0.25)),
+            lost: self.lost,
+        })
+    }
+
+    /// The noise of the path: [`NOISE_POINTS`] quantiles of what its calibration requests took,
+    /// each less their median. Empty without any.
+    fn noise(&self) -> Vec<i64> {
+        let Some(last) = self.rounds_us.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        let mut sorted = self.rounds_us.clone();
+        sorted.sort_unstable();
+        let median = signed(median_u64(&sorted));
+        (0..NOISE_POINTS)
+            .filter_map(|i| sorted.get(last.saturating_mul(i) / (NOISE_POINTS - 1)))
+            .map(|&us| signed(us).saturating_sub(median))
+            .collect()
+    }
+}
+
+fn signed(us: u64) -> i64 {
+    i64::try_from(us).unwrap_or(i64::MAX)
+}
+
+/// `us` moved by `by`, at least 0.
+fn moved(us: u64, by: i64) -> u64 {
+    us.saturating_add_signed(by)
+}
 
 /// Settings of a timing measurement.
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +305,12 @@ pub struct ClassTiming {
     /// got anything where the decoy did.
     #[serde(default)]
     pub reference_unsteady: u32,
+    /// Answers of the decoy for which the bundle asked a latency, and those of them due no
+    /// later than the floor of its path: they could not be padded.
+    #[serde(default)]
+    pub paced: u32,
+    #[serde(default)]
+    pub unpadded: u32,
     pub reference_median_us: u64,
     pub control_median_us: u64,
     pub decoy_median_us: u64,
@@ -210,6 +338,9 @@ pub struct TimingReport {
     pub procedure: String,
     pub shift_us: u64,
     pub alpha: f64,
+    /// The floor of the decoy's path, when it was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathTiming>,
     pub classes: Vec<ClassTiming>,
 }
 
@@ -221,6 +352,7 @@ impl TimingReport {
             procedure: procedure(opts),
             shift_us: opts.shift_us,
             alpha: opts.alpha,
+            path: None,
             classes: Vec::new(),
         }
     }
@@ -252,27 +384,35 @@ impl TimingReport {
 
 fn procedure(opts: &TimingOptions) -> String {
     format!(
-        "interleaved rounds of reference, reference again (control) and decoy in random order, \
-         with a wait of {wait} s for the first byte; a round in which the decoy does not do what \
-         both sessions against the reference do (answer, end without an answer, send nothing) is \
-         a failure when the reference never differs from itself or differs in clearly fewer \
-         rounds (Fisher's exact test, one-sided, level {alpha}), and is refused otherwise; a \
-         round in which the reference differs from itself, or sends nothing where the decoy \
-         does something, refuses; \
-         two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes \
-         and the van Elteren omnibus, family-wise level {alpha}; at least {n} samples per class \
-         and arm. Refused when the control differs from the reference; when a shift of {shift} \
-         µs in one class alone, either way, is found in fewer than {power:.0} % of {trials} \
-         random splits of the reference's samples at the strictest level of the family; when \
-         the two sets of the reference have medians \
-         more than {shift} µs apart (for a pass: in any class; for a failure: in every class it \
-         rests on); and no pass when a decoy median is more than {shift} µs from the \
-         reference's; and refused when the floor of the decoy's path, by which its answers are \
-         padded, differs before and after the rounds by more than half that shift",
+        "interleaved rounds of reference, reference again (control), decoy and a calibration \
+         request to the decoy (a fixed reply after a known delay) in random order, with a wait \
+         of {wait} s for the first byte; the floor of the decoy's path, by which its answers are \
+         padded, is what the calibration requests of the warm-up rounds took over their delay; \
+         a round in which the decoy does not do what both sessions against the reference do \
+         (answer, end without an answer, send nothing) is a failure when the reference and the \
+         path lose nothing, or in clearly fewer rounds (Fisher's exact test, one-sided, level \
+         {alpha}), and is refused otherwise; a round in which the reference differs from \
+         itself, or sends nothing where the decoy does something, refuses; two-sample \
+         Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the \
+         van Elteren omnibus, family-wise level {alpha}; at least {n} samples per class and \
+         arm. Refused when the path loses most calibration requests; when the floor the \
+         calibration requests of the measured rounds show is more than {within} µs from the one \
+         the answers were padded by; when more than {unpadded:.0} % of the answers of a class \
+         are due no later than that floor; when the control differs from the reference; when a \
+         shift of {shift} µs in one class alone, either way (less what the floor was off by, \
+         and seen through the path's noise), is found in fewer than {power:.0} % of {trials} random \
+         splits of the reference's samples at the strictest level of the family; when the two \
+         sets of the reference have medians more than {shift} µs apart (for a pass: in any \
+         class; for a failure: in every class it rests on); no pass when a decoy median is more \
+         than {shift} µs from the reference's; and no failure on times when the difference is \
+         gone with the decoy's times moved by up to {within} µs, against the reference's times \
+         or against them with the path's noise added",
         alpha = opts.alpha,
         wait = WAIT_MS / 1000,
         n = opts.min_samples,
         shift = opts.shift_us,
+        within = floor_tolerance(opts.shift_us),
+        unpadded = MAX_UNPADDED * 100.0,
         power = MIN_POWER * 100.0,
         trials = POWER_TRIALS,
     )
@@ -318,8 +458,18 @@ fn next(state: &mut u64) -> u64 {
 /// The share of random splits of `pool` into sets of `n` and the rest in which the test of one
 /// class finds, at `level`, a shift of `shift` µs of the second set (slower when `slower`, else
 /// faster). The samples of `pool` are draws from one distribution, so every split is two
-/// independent sets of them, as the reference's two sets are.
-fn power(pool: &[u64], n: usize, shift: u64, slower: bool, level: f64, seed: u64) -> f64 {
+/// independent sets of them, as the reference's two sets are. Both sets get the `noise` of the
+/// decoy's path added, which is what a shift of the decoy has to be seen through: added to the
+/// decoy's side alone, the noise itself would be what the test finds.
+fn power(
+    pool: &[u64],
+    n: usize,
+    shift: u64,
+    slower: bool,
+    noise: &[i64],
+    level: f64,
+    seed: u64,
+) -> f64 {
     let m = pool.len().saturating_sub(n);
     // The smallest distance the test rejects at this level.
     let Some(critical) = ks_critical_d(n, m, level) else {
@@ -334,12 +484,19 @@ fn power(pool: &[u64], n: usize, shift: u64, slower: bool, level: f64, seed: u64
             order.swap(i, usize::try_from(r).unwrap_or(0));
         }
         let (first, second) = order.split_at(n.min(order.len()));
-        let mut a: Vec<f64> = first.iter().map(|&x| x as f64).collect();
+        let mut seen = |x: u64| match noise.len() {
+            0 => x,
+            len => {
+                let at = usize::try_from(next(&mut state) % (len as u64)).unwrap_or(0);
+                moved(x, noise.get(at).copied().unwrap_or(0))
+            }
+        };
+        let mut a: Vec<f64> = first.iter().map(|&x| seen(x) as f64).collect();
         let mut b: Vec<f64> = second
             .iter()
             .map(|&x| match slower {
-                true => x.saturating_add(shift) as f64,
-                false => x.saturating_sub(shift) as f64,
+                true => seen(x).saturating_add(shift) as f64,
+                false => seen(x).saturating_sub(shift) as f64,
             })
             .collect();
         a.sort_by(f64::total_cmp);
@@ -355,6 +512,8 @@ fn power(pool: &[u64], n: usize, shift: u64, slower: bool, level: f64, seed: u64
 fn unseen_shift(
     reference: &Samples,
     control: &Samples,
+    shift: u64,
+    noise: &[i64],
     opts: &TimingOptions,
 ) -> Option<(String, bool, f64)> {
     // Holm rejects a single difference only at the strictest level of the family: the classes
@@ -366,7 +525,7 @@ fn unseen_shift(
         pool.extend(control.get(class).into_iter().flatten().copied());
         for slower in [true, false] {
             let seed = (i as u64) * 2 + u64::from(slower) + 1;
-            let p = power(&pool, r.len(), opts.shift_us, slower, level, seed);
+            let p = power(&pool, r.len(), shift, slower, noise, level, seed);
             if p < MIN_POWER && weakest.as_ref().is_none_or(|w| p < w.2) {
                 weakest = Some((class.clone(), slower, p));
             }
@@ -468,11 +627,73 @@ fn differences(rounds: &Rounds) -> String {
     shown.join("; ")
 }
 
-/// Judges the rounds. Pure: every condition of a verdict is here.
-pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
+/// The reference's times as a decoy that is as fast would show them through a path with this
+/// noise: for each class as many values as it has, spread evenly over every sum of one of its
+/// times and one of the noise.
+fn through_path(reference: &Samples, noise: &[i64]) -> Samples {
+    reference
+        .iter()
+        .map(|(class, times)| {
+            let mut all: Vec<u64> = times
+                .iter()
+                .flat_map(|&t| noise.iter().map(move |&e| moved(t, e)))
+                .collect();
+            all.sort_unstable();
+            let n = times.len();
+            let spread = (0..n)
+                .filter_map(|i| all.get((i * 2 + 1) * all.len() / (n * 2)))
+                .copied()
+                .collect();
+            (class.clone(), spread)
+        })
+        .collect()
+}
+
+/// The move of the decoy's times, at most `within` µs either way, with which the difference to
+/// the reference is gone, and whether that takes the noise of its path added to the reference's
+/// times: then the difference is not the decoy's to answer for.
+fn excused(
+    reference: &Samples,
+    decoy: &Samples,
+    noise: &[i64],
+    within: u64,
+    opts: &DiffOptions,
+) -> Option<(i64, bool)> {
+    let through = (!noise.is_empty()).then(|| through_path(reference, noise));
+    let step = (within / SHIFT_STEPS).max(1);
+    // From no move outwards.
+    for k in 0..=within.div_ceil(step) {
+        let by = signed(k.saturating_mul(step).min(within));
+        for by in [by, -by] {
+            let shifted: Samples = decoy
+                .iter()
+                .map(|(class, v)| (class.clone(), v.iter().map(|&t| moved(t, by)).collect()))
+                .collect();
+            let same = |base: &Samples| timing_family(base, &shifted, opts).1 == Some(true);
+            if same(reference) {
+                return Some((by, false));
+            }
+            if through.as_ref().is_some_and(same) {
+                return Some((by, true));
+            }
+        }
+    }
+    None
+}
+
+/// Judges the rounds, with what was seen of the decoy's path when it was watched. Pure: every
+/// condition of a verdict is here.
+pub fn judge(rounds: &Rounds, path: Option<&PathSeen>, opts: &TimingOptions) -> TimingReport {
+    if path.is_some_and(|p| p.floor_us.is_none()) {
+        return TimingReport::refused(
+            opts,
+            "no calibration answer through the decoy's path in the warm-up rounds",
+        );
+    }
     if rounds.values().all(Vec::is_empty) {
         return TimingReport::refused(opts, "no route class was measured");
     }
+    let path_report = path.and_then(PathSeen::summary);
     let mut reference = times_of(rounds, |r| r.reference);
     let mut control = times_of(rounds, |r| r.control);
     let decoy = times_of(rounds, |r| r.decoy);
@@ -484,6 +705,10 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
             let c = control.get(class).unwrap_or(&none);
             let d = decoy.get(class).unwrap_or(&none);
             let (unanswered, decoy_differs, reference_unsteady) = count_losses(all);
+            let padding = path
+                .and_then(|p| p.padding.get(class))
+                .copied()
+                .unwrap_or_default();
             ClassTiming {
                 class: class.clone(),
                 samples: r.len().min(d.len()),
@@ -491,6 +716,8 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
                 unanswered,
                 decoy_differs,
                 reference_unsteady,
+                paced: padding.answers,
+                unpadded: padding.unpadded,
                 reference_median_us: median_u64(r),
                 control_median_us: median_u64(c),
                 decoy_median_us: median_u64(d),
@@ -507,8 +734,25 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
         procedure: procedure(opts),
         shift_us: opts.shift_us,
         alpha: opts.alpha,
+        path: path_report,
         classes: classes.to_vec(),
     };
+
+    // A path that broke: nothing that was seen through it is the decoy's doing.
+    if let Some(p) = path
+        && (p.rounds_us.len() as u64) < p.lost.max(1)
+    {
+        return report(
+            TimingVerdict::Refused,
+            format!(
+                "the decoy's path broke during the run: {} of its calibration requests had no \
+                 answer and {} had one, so what was seen through it says nothing",
+                p.lost,
+                p.rounds_us.len()
+            ),
+            &classes,
+        );
+    }
 
     // Exchanges without an answer first: they are what the samples below leave out.
     let total: u64 = rounds.values().map(|r| r.len() as u64).sum();
@@ -523,6 +767,18 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
              the reference did ({})",
             differences(rounds)
         );
+        // What the path loses of calibration requests, one a round, it may of the decoy's.
+        let lost = path.map_or(0, |p| p.lost);
+        if lost > 0 && fisher_higher(differs, total, lost, total) > opts.alpha {
+            return report(
+                TimingVerdict::Refused,
+                format!(
+                    "{said}, but the decoy's path left {lost} of {total} calibration requests \
+                     unanswered too: not judged"
+                ),
+                &classes,
+            );
+        }
         if unsteady == 0 {
             return report(TimingVerdict::Failed, said, &classes);
         }
@@ -595,6 +851,47 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
             );
         }
     }
+    // What the decoy's path must have done for any verdict on times.
+    let within = floor_tolerance(opts.shift_us);
+    let mut off_by = 0;
+    let mut noise = Vec::new();
+    if let (Some(p), Some(seen)) = (path, path_report) {
+        off_by = seen.rounds_us.abs_diff(seen.floor_us);
+        if off_by > within {
+            return report(
+                TimingVerdict::Refused,
+                format!(
+                    "too noisy to judge: the floor of the decoy's path was {} µs in the warm-up \
+                     rounds, by which its answers were padded, and {} µs in the measured ones, \
+                     more than {within} µs apart",
+                    seen.floor_us, seen.rounds_us
+                ),
+                &classes,
+            );
+        }
+        let unpadded: Vec<&ClassTiming> = classes
+            .iter()
+            .filter(|c| f64::from(c.unpadded) > f64::from(c.paced) * MAX_UNPADDED)
+            .collect();
+        if let Some(c) = unpadded.first() {
+            return report(
+                TimingVerdict::Refused,
+                format!(
+                    "the floor of the decoy's path ({} µs) is not below the latency the bundle \
+                     asks in {} of {} answers of class {} ({} class(es) like it): those could \
+                     not be padded, so their times are the path's and not the bundle's",
+                    seen.floor_us,
+                    c.unpadded,
+                    c.paced,
+                    c.class,
+                    unpadded.len()
+                ),
+                &classes,
+            );
+        }
+        noise = p.noise();
+    }
+
     let tested: Samples = decoy
         .iter()
         .filter(|(class, _)| reference.contains_key(*class))
@@ -626,7 +923,10 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
             &classes,
         );
     }
-    if let Some((class, slower, share)) = unseen_shift(&reference, &control, opts) {
+    // A decoy off by the shift shows at least this much of it through a floor that was off.
+    let shift = opts.shift_us.saturating_sub(off_by);
+    let unseen = unseen_shift(&reference, &control, shift, &noise, opts);
+    if let Some((class, slower, share)) = unseen {
         return report(
             TimingVerdict::Refused,
             format!(
@@ -697,11 +997,16 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
                     "no class differs: {} classes, {} samples each; a shift of {shift} µs in \
                      any one class, either way, would have been found (in at least {:.0} % of \
                      splits of the reference's samples), and every median of the control and \
-                     the decoy is within {shift} µs of the reference's{untimed}",
+                     the decoy is within {shift} µs of the reference's{floor}{untimed}",
                     timed.len(),
                     timed.iter().map(|c| c.samples).min().unwrap_or(0),
                     MIN_POWER * 100.0,
                     shift = opts.shift_us,
+                    floor = path_report.map_or_else(String::new, |p| format!(
+                        "; the floor of the decoy's path was {} µs in the warm-up rounds and {} \
+                         µs in the measured ones",
+                        p.floor_us, p.rounds_us
+                    )),
                 ),
                 &classes,
             )
@@ -723,6 +1028,26 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
                          own median moves by more than {} µs between two sets of sessions ({})",
                         opts.shift_us,
                         names(&wandering)
+                    ),
+                    &classes,
+                );
+            }
+            if let Some((by, with_noise)) = excused(&reference, &tested, &noise, within, &diff) {
+                let seen = if found.is_empty() {
+                    "the omnibus test".to_owned()
+                } else {
+                    names(&found)
+                };
+                let how = if with_noise {
+                    " and the noise of its path added to the reference's"
+                } else {
+                    ""
+                };
+                return report(
+                    TimingVerdict::Refused,
+                    format!(
+                        "not blamed on the decoy: the difference ({seen}) is gone with its times \
+                         moved by {by} µs{how}; its floor may be wrong by {within} µs"
                     ),
                     &classes,
                 );
@@ -757,36 +1082,6 @@ pub fn judge(rounds: &Rounds, opts: &TimingOptions) -> TimingReport {
             &classes,
         ),
     }
-}
-
-/// Refuses a verdict when the decoy's path, measured again after the rounds, is not the path
-/// they ran through. When it gives no calibration answer any more, it broke: nothing that was
-/// seen through it is the decoy's doing. When its floor differs from the one the decoy's answers
-/// were padded by, by more than half the shift the test looks for, a verdict on times does not
-/// hold; what the decoy did not answer does not rest on times.
-pub fn check_floor(report: &mut TimingReport, before: Duration, after: Option<Duration>) {
-    if report.verdict == TimingVerdict::Refused {
-        return;
-    }
-    let reason = match after {
-        None => "the decoy's path gave no calibration answer after the rounds: it broke during \
-                 the run, so what was seen through it says nothing"
-            .to_owned(),
-        Some(after)
-            if after.abs_diff(before) <= Duration::from_micros(report.shift_us / 2)
-                || report.classes.iter().any(|c| c.decoy_differs > 0) =>
-        {
-            return;
-        }
-        Some(after) => format!(
-            "too noisy to judge: the floor of the decoy's path was {} µs before the rounds and {} \
-             µs after them, so its answers may have been padded to the wrong time",
-            before.as_micros(),
-            after.as_micros()
-        ),
-    };
-    report.verdict = TimingVerdict::Refused;
-    report.reason = reason;
 }
 
 // ---- measuring ----------------------------------------------------------------------------
@@ -889,21 +1184,74 @@ async fn sample(probe: &Probe, target: &TargetDef, env: &Arc<dyn Env>, seq: u64)
     }
 }
 
+/// The calibration request: a decoy in calibration mode answers it with a fixed reply after
+/// [`CALIBRATION_DELAY`].
+fn calibration_probe() -> Probe {
+    Probe {
+        id: "rsh-lab.calibration".into(),
+        description: None,
+        tags: Vec::new(),
+        transport: TransportKind::Tcp,
+        service: "http".to_owned(),
+        steps: vec![
+            Step::SendBytes(b"GET / HTTP/1.1\r\nHost: calibration\r\n\r\n".to_vec()),
+            Step::Recv(RecvSpec {
+                until: Until::Close,
+                timeout_ms: WAIT_MS,
+                ..RecvSpec::default()
+            }),
+        ],
+        file: std::path::PathBuf::new(),
+        fresh_server: false,
+    }
+}
+
+/// What a calibration request took over its delay, µs.
+fn over_delay(x: Exchange) -> Option<u64> {
+    let delay = u64::try_from(CALIBRATION_DELAY.as_micros()).unwrap_or(u64::MAX);
+    x.time().map(|us| us.saturating_sub(delay))
+}
+
 /// Runs the rounds. `reference` and `decoy` are target definitions whose services lead to the
-/// two servers; the control is `reference` again.
+/// two servers; the control is `reference` again. With `paced`, every round also sends the
+/// decoy's "http" service a calibration request: the floor is taken from those of the warm-up
+/// rounds and given to the decoy, and what was seen of its path comes back with the rounds.
+/// Without it (too few calibration answers) nothing is measured.
 pub async fn measure(
     classes: &[(String, Vec<Probe>)],
     reference: &TargetDef,
     decoy: &TargetDef,
+    paced: Option<&dyn Paced>,
     opts: &TimingOptions,
     env: Arc<dyn Env>,
-) -> Rounds {
+) -> (Rounds, Option<PathSeen>) {
     let mut out: Rounds = classes
         .iter()
         .map(|(class, _)| (class.clone(), Vec::new()))
         .collect();
+    let calibration = calibration_probe();
+    let (arms, warmup) = match paced {
+        Some(_) => {
+            let rounds = MIN_CALIBRATIONS.div_ceil(classes.len().max(1));
+            (4, opts.warmup.max(rounds))
+        }
+        None => (3, opts.warmup),
+    };
+    let mut path = PathSeen::default();
+    let mut warm = Vec::new();
     let mut seq = 0u64;
-    for round in 0..opts.warmup.saturating_add(opts.samples) {
+    for round in 0..warmup.saturating_add(opts.samples) {
+        let measured = round >= warmup;
+        if round == warmup
+            && let Some(p) = paced
+        {
+            let asked = warmup.saturating_mul(classes.len()).max(1);
+            path.floor_us = (warm.len().saturating_mul(2) >= asked).then(|| median_u64(&warm));
+            match path.floor_us {
+                Some(floor) => p.pad_less_by(Duration::from_micros(floor)),
+                None => break,
+            }
+        }
         for ci in permutation(classes.len(), env.as_ref()) {
             let Some((class, probes)) = classes.get(ci) else {
                 continue;
@@ -911,19 +1259,49 @@ pub async fn measure(
             let Some(probe) = probes.get(round % probes.len().max(1)) else {
                 continue;
             };
-            let mut seen = [Exchange::Silent; 3];
-            for arm in permutation(3, env.as_ref()) {
+            let mut seen = [Exchange::Silent; 4];
+            for arm in permutation(arms, env.as_ref()) {
                 seq += 1;
-                let target = if arm == 2 { decoy } else { reference };
-                let got = sample(probe, target, &env, seq).await;
+                let got = match (arm, paced) {
+                    (2, Some(p)) => {
+                        // What was answered before is not of this sample.
+                        p.answered_since();
+                        let got = sample(probe, decoy, &env, seq).await;
+                        let answers = p.answered_since();
+                        if measured {
+                            let padding = path.padding.entry(class.clone()).or_default();
+                            for a in answers {
+                                padding.answers = padding.answers.saturating_add(1);
+                                if a.delay_us <= a.floor_us {
+                                    padding.unpadded = padding.unpadded.saturating_add(1);
+                                }
+                            }
+                        }
+                        got
+                    }
+                    (2, None) => sample(probe, decoy, &env, seq).await,
+                    (3, Some(p)) => {
+                        p.calibration_mode(true);
+                        let got = sample(&calibration, decoy, &env, seq).await;
+                        p.calibration_mode(false);
+                        got
+                    }
+                    _ => sample(probe, reference, &env, seq).await,
+                };
                 if let Some(slot) = seen.get_mut(arm) {
                     *slot = got;
                 }
             }
-            if round >= opts.warmup
-                && let Some(v) = out.get_mut(class)
-            {
-                let [reference, control, decoy] = seen;
+            let [reference, control, decoy, calibrated] = seen;
+            if paced.is_some() {
+                match over_delay(calibrated) {
+                    Some(us) if measured => path.rounds_us.push(us),
+                    Some(us) => warm.push(us),
+                    None if measured => path.lost = path.lost.saturating_add(1),
+                    None => {}
+                }
+            }
+            if measured && let Some(v) = out.get_mut(class) {
                 v.push(Round {
                     reference,
                     control,
@@ -932,45 +1310,7 @@ pub async fn measure(
             }
         }
     }
-    out
-}
-
-/// The overhead of the decoy's path: `n` calibration answers (a fixed reply after `delay`)
-/// measured as the samples are. The decoy must be in calibration mode.
-pub async fn path_floor(
-    target: &TargetDef,
-    service: &str,
-    delay: Duration,
-    n: usize,
-    env: Arc<dyn Env>,
-) -> Option<Duration> {
-    let probe = Probe {
-        id: "rsh-lab.calibration".into(),
-        description: None,
-        tags: Vec::new(),
-        transport: TransportKind::Tcp,
-        service: service.to_owned(),
-        steps: vec![
-            Step::SendBytes(b"GET / HTTP/1.1\r\nHost: calibration\r\n\r\n".to_vec()),
-            Step::Recv(RecvSpec {
-                until: Until::Close,
-                timeout_ms: 5000,
-                ..RecvSpec::default()
-            }),
-        ],
-        file: std::path::PathBuf::new(),
-        fresh_server: false,
-    };
-    let mut samples = Vec::new();
-    for i in 0..n {
-        if let Some(us) = sample(&probe, target, &env, i as u64).await.time() {
-            samples.push(us);
-        }
-    }
-    if samples.len() * 2 < n {
-        return None;
-    }
-    Some(Duration::from_micros(median_u64(&samples)).saturating_sub(delay))
+    (out, paced.map(|_| path))
 }
 
 #[cfg(test)]
@@ -1023,7 +1363,7 @@ mod tests {
     }
 
     fn verdict(r: &Samples, c: &Samples, d: &Samples) -> TimingReport {
-        judge(&rounds(r, c, d), &TimingOptions::default())
+        judge(&rounds(r, c, d), None, &TimingOptions::default())
     }
 
     #[test]
@@ -1155,11 +1495,16 @@ mod tests {
         let pool = |spread| -> Vec<u64> { (0..80).map(|i| 1000 + noise(5, i, spread)).collect() };
         let level = 0.05 / 11.0;
         for slower in [true, false] {
-            assert!(power(&pool(200), 40, 1000, slower, level, 1) > 0.99);
-            assert!(power(&pool(40_000), 40, 1000, slower, level, 1) < 0.1);
+            assert!(power(&pool(200), 40, 1000, slower, &[], level, 1) > 0.99);
+            assert!(power(&pool(40_000), 40, 1000, slower, &[], level, 1) < 0.1);
+            // The noise of the decoy's path hides what quiet samples would show.
+            let noise: Vec<i64> = (-20..=20).map(|k| k * 1000).collect();
+            let later: Vec<u64> = pool(200).iter().map(|x| x + 30_000).collect();
+            assert!(power(&later, 40, 1000, slower, &[], level, 1) > 0.99);
+            assert!(power(&later, 40, 1000, slower, &noise, level, 1) < 0.1);
         }
         // Nothing to draw from, nothing seen.
-        assert!(power(&[], 40, 1000, true, level, 1) < 0.1);
+        assert!(power(&[], 40, 1000, true, &[], level, 1) < 0.1);
     }
 
     #[test]
@@ -1195,40 +1540,174 @@ mod tests {
         );
     }
 
+    /// A path with a floor of 200 µs in the warm-up rounds, whose calibration requests in the
+    /// 120 measured rounds took `floor` µs and, at most, `spread` µs more.
+    fn path(floor: u64, spread: u64) -> PathSeen {
+        PathSeen {
+            floor_us: Some(200),
+            rounds_us: (0..120).map(|i| floor + noise(77, i, spread)).collect(),
+            lost: 0,
+            padding: ["root", "notfound", "static"]
+                .iter()
+                .map(|c| {
+                    let all = Padding {
+                        answers: 40,
+                        unpadded: 0,
+                    };
+                    ((*c).to_owned(), all)
+                })
+                .collect(),
+        }
+    }
+
+    fn on_path(decoy: u64, path: &PathSeen) -> TimingReport {
+        let (r, c) = (arm(1, 900, 200, 40), arm(2, 900, 200, 40));
+        let rounds = rounds(&r, &c, &arm(3, decoy, 200, 40));
+        judge(&rounds, Some(path), &TimingOptions::default())
+    }
+
     #[test]
     fn a_floor_that_moved_refuses_a_verdict_on_times() {
-        let (r, c) = (arm(1, 900, 200, 40), arm(2, 900, 200, 40));
-        let us = Duration::from_micros;
-        let passed = verdict(&r, &c, &arm(3, 900, 200, 40));
-        let failed = verdict(&r, &c, &arm(3, 2400, 200, 40));
-        for judged in [passed, failed] {
-            for (after, verdict) in [
-                (Some(us(1500)), judged.verdict),
-                (Some(us(1501)), TimingVerdict::Refused),
-                (Some(us(499)), TimingVerdict::Refused),
-                (None, TimingVerdict::Refused),
-            ] {
-                let mut t = judged.clone();
-                check_floor(&mut t, us(1000), after);
-                assert_eq!(t.verdict, verdict, "{after:?}: {}", t.reason);
-                assert_eq!(
-                    t.reason.contains("the decoy's path"),
-                    verdict != judged.verdict
-                );
+        // A quarter of the shift is the most the floor may be off: 250 µs.
+        for (seen, ideal, slow) in [
+            (450, TimingVerdict::Passed, TimingVerdict::Failed),
+            (451, TimingVerdict::Refused, TimingVerdict::Refused),
+            (0, TimingVerdict::Passed, TimingVerdict::Failed),
+            (2000, TimingVerdict::Refused, TimingVerdict::Refused),
+        ] {
+            for (decoy, verdict) in [(900, ideal), (2400, slow)] {
+                let t = on_path(decoy, &path(seen, 1));
+                assert_eq!(t.verdict, verdict, "{seen}, {decoy}: {}", t.reason);
+                let said = t.path.expect("path");
+                assert_eq!((said.floor_us, said.rounds_us), (200, seen));
+                if verdict == TimingVerdict::Refused {
+                    assert!(t.reason.contains("floor"), "{}", t.reason);
+                    assert_eq!(t.record().state, CheckState::NotMeasured);
+                }
             }
         }
-        // Requests the decoy does not answer are no matter of its times.
+    }
+
+    #[test]
+    fn a_path_that_loses_calibration_requests_is_not_the_decoys_fault() {
+        // Unanswered requests of the decoy are no matter of times: the floor does not excuse
+        // them.
+        let (r, c) = (arm(1, 900, 200, 40), arm(2, 900, 200, 40));
         let mut lost = rounds(&r, &c, &arm(3, 900, 200, 40));
-        lost.get_mut("root").expect("root")[0].decoy = Exchange::Silent;
-        let mut t = judge(&lost, &TimingOptions::default());
+        for x in lost.get_mut("root").expect("root").iter_mut().take(3) {
+            x.decoy = Exchange::Silent;
+        }
+        let opts = TimingOptions::default();
+        let t = judge(&lost, Some(&path(3000, 1)), &opts);
         assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
-        check_floor(&mut t, us(1000), Some(us(9000)));
-        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
-        // Unless the path to it broke, and the calibration answers are lost too.
-        check_floor(&mut t, us(1000), None);
+        // Unless the path loses requests too.
+        let mut p = path(200, 1);
+        (p.lost, p.rounds_us) = (3, vec![200; 117]);
+        let t = judge(&lost, Some(&p), &opts);
         assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
-        assert!(t.reason.contains("it broke"), "{}", t.reason);
-        assert_eq!(t.record().state, CheckState::NotMeasured);
+        assert!(
+            t.reason.contains("3 of 120 calibration requests"),
+            "{}",
+            t.reason
+        );
+        // Or gives none at all any more: then it broke.
+        for answered in [0, 40] {
+            (p.lost, p.rounds_us) = (120 - answered, vec![200; answered as usize]);
+            let t = judge(&lost, Some(&p), &opts);
+            assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+            assert!(t.reason.contains("broke"), "{}", t.reason);
+        }
+        p.floor_us = None;
+        let t = judge(&lost, Some(&p), &opts);
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("warm-up"), "{}", t.reason);
+    }
+
+    #[test]
+    fn answers_that_could_not_be_padded_refuse() {
+        // 2 of 40 answers due sooner than the floor are 5 %, 3 are more.
+        for (unpadded, verdict) in [
+            (2, TimingVerdict::Passed),
+            (3, TimingVerdict::Refused),
+            (40, TimingVerdict::Refused),
+        ] {
+            let mut p = path(200, 1);
+            p.padding.get_mut("notfound").expect("class").unpadded = unpadded;
+            for (decoy, expected) in [(900, verdict), (2400, TimingVerdict::Refused)] {
+                let t = on_path(decoy, &p);
+                if unpadded > 2 {
+                    assert_eq!(t.verdict, expected, "{unpadded}: {}", t.reason);
+                    assert!(t.reason.contains("class notfound"), "{}", t.reason);
+                    assert_eq!(t.record().state, CheckState::NotMeasured);
+                } else if decoy == 900 {
+                    assert_eq!(t.verdict, expected, "{unpadded}: {}", t.reason);
+                }
+                let c = t.classes.iter().find(|c| c.class == "notfound");
+                assert_eq!(c.map(|c| (c.paced, c.unpadded)), Some((40, unpadded)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_difference_the_floor_may_account_for_is_not_the_decoys() {
+        // Times 200 µs wide: a move of 220 µs is found by the test, and is within what the
+        // floor may be wrong by (250 µs). One of 400 µs is not.
+        for (decoy, verdict) in [
+            (1120, TimingVerdict::Refused),
+            (680, TimingVerdict::Refused),
+            (1300, TimingVerdict::Failed),
+            (500, TimingVerdict::Failed),
+        ] {
+            let t = on_path(decoy, &path(200, 1));
+            assert_eq!(t.verdict, verdict, "{decoy}: {}", t.reason);
+            assert!(t.classes.iter().all(|c| c.passed == Some(false)), "{t:?}");
+            if verdict == TimingVerdict::Refused {
+                assert!(t.reason.contains("not blamed"), "{}", t.reason);
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_noise_of_the_path_adds_is_not_the_decoys() {
+        // A decoy as fast as the product, seen through a path that adds up to 3 ms to some
+        // answers: a test of its times against the reference's finds them wider, which the
+        // calibration requests of the same rounds show of the path too.
+        let noisy = |i: u64| {
+            if i.is_multiple_of(2) {
+                0
+            } else {
+                noise(99, i, 3000)
+            }
+        };
+        let (r, c) = (arm(1, 900, 200, 40), arm(2, 900, 200, 40));
+        let mut decoy = arm(3, 900, 200, 40);
+        for v in decoy.values_mut() {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x += noisy(i as u64);
+            }
+        }
+        let mut p = path(200, 1);
+        p.rounds_us = (0..120).map(|i| 200 + noisy(i)).collect();
+        // The floor was the median of what the path does, as in the measured rounds.
+        p.floor_us = Some(median_u64(&p.rounds_us));
+        let t = judge(&rounds(&r, &c, &decoy), Some(&p), &TimingOptions::default());
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        // Without the path, the same times are a failure.
+        let t = verdict(&r, &c, &decoy);
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
+        // A path's noise does not excuse a decoy that answers in one time where the product
+        // does not.
+        let spread = |seed| arm(seed, 900, 2000, 40);
+        let constant: Samples = ["root", "notfound", "static"]
+            .iter()
+            .map(|c| ((*c).to_owned(), vec![1900; 40]))
+            .collect();
+        let t = judge(
+            &rounds(&spread(1), &spread(2), &constant),
+            Some(&path(200, 100)),
+            &TimingOptions::default(),
+        );
+        assert_eq!(t.verdict, TimingVerdict::Failed, "{}", t.reason);
     }
 
     /// Passing rounds of three classes, then `change` applied to the `i`-th round of `root`.
@@ -1241,7 +1720,7 @@ mod tests {
         for (i, r) in all.get_mut("root").expect("root").iter_mut().enumerate() {
             change(i, r);
         }
-        judge(&all, &TimingOptions::default())
+        judge(&all, None, &TimingOptions::default())
     }
 
     #[test]
@@ -1335,7 +1814,7 @@ mod tests {
             decoy: Exchange::Closed,
         };
         all.insert("dropped".to_owned(), vec![dropped; 40]);
-        let t = judge(&all, &TimingOptions::default());
+        let t = judge(&all, None, &TimingOptions::default());
         assert_eq!(t.verdict, TimingVerdict::Passed, "{}", t.reason);
         assert!(t.reason.contains("not timed (dropped)"), "{}", t.reason);
         let c = t
@@ -1346,7 +1825,7 @@ mod tests {
         assert_eq!((c.samples, c.passed, c.unanswered.decoy), (0, None, 40));
         // Nothing answered anywhere.
         let all = Rounds::from([("dropped".to_owned(), vec![dropped; 40])]);
-        let t = judge(&all, &TimingOptions::default());
+        let t = judge(&all, None, &TimingOptions::default());
         assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
         assert!(t.reason.contains("by either server"), "{}", t.reason);
     }
@@ -1358,6 +1837,19 @@ mod tests {
         assert!((fisher_higher(0, 40, 5, 80) - 1.0).abs() < 1e-9);
         assert!(fisher_higher(30, 120, 1, 240) < 1e-9);
         assert!(fisher_higher(1, 120, 0, 240) > 0.3);
+    }
+
+    #[test]
+    fn a_floor_that_was_off_asks_the_test_to_see_a_smaller_shift() {
+        // Uniform noise 2400 µs wide: 1000 µs would be seen, 760 µs not.
+        let (r, c) = (arm(1, 900, 2400, 40), arm(2, 900, 2400, 40));
+        let rounds = rounds(&r, &c, &arm(3, 900, 2400, 40));
+        let opts = TimingOptions::default();
+        let t = judge(&rounds, Some(&path(200, 1)), &opts);
+        assert_eq!(t.verdict, TimingVerdict::Passed, "{}", t.reason);
+        let t = judge(&rounds, Some(&path(440, 1)), &opts);
+        assert_eq!(t.verdict, TimingVerdict::Refused, "{}", t.reason);
+        assert!(t.reason.contains("would go unseen"), "{}", t.reason);
     }
 
     #[test]
