@@ -398,6 +398,11 @@ pub struct Pop3Maildrop {
     /// not lock.
     #[serde(default)]
     pub locked: Option<Pop3Reply>,
+    /// RETR and TOP of a message which another session removed (`{msg}`). With it, a QUIT
+    /// whose deleted messages are already gone succeeds. Absent: both answer
+    /// `errors.server_failure`.
+    #[serde(default)]
+    pub expunged: Option<Pop3Reply>,
 }
 
 /// Responses of commands with a single outcome.
@@ -552,6 +557,7 @@ impl Pop3Persona {
             ("errors.number_too_large", &self.errors.number_too_large),
             ("errors.size_too_large", &self.errors.size_too_large),
             ("replies.quit_deleted_ok", &self.replies.quit_deleted_ok),
+            ("maildrop.expunged", &self.maildrop.expunged),
         ] {
             if let Some(r) = r {
                 f(p, r);

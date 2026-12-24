@@ -6,6 +6,7 @@
 //! Depth and part count are bounded by [`MimeLimits`]; past the bounds, parts are treated as
 //! opaque leaves.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Most header fields recorded per part.
@@ -27,6 +28,12 @@ pub(crate) struct MimeLimits {
     /// A multipart closed right before an outer delimiter keeps the line break after its
     /// closing delimiter; by RFC 2046 it belongs to the outer one.
     pub keep_close_break: bool,
+    /// Only `message/rfc822` holds a message to look into: `message/global` is a part like
+    /// any other.
+    pub global_is_basic: bool,
+    /// A header ends at a blank line only: a line which is no field belongs to it. Else it
+    /// ends before such a line too.
+    pub header_ends_at_blank_line: bool,
 }
 
 /// One header field, as offsets into the message.
@@ -40,34 +47,45 @@ pub(crate) struct Field {
     pub line: Range<usize>,
 }
 
-/// A parsed `Content-Type`.
+/// Parameters of a structured header value: names and values as the bytes written.
+pub(crate) type Params = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// A parsed `Content-Type`. Its texts are the bytes of the header, 8-bit ones included.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContentType {
-    pub mtype: String,
-    pub subtype: String,
-    pub params: Vec<(String, String)>,
+    pub mtype: Vec<u8>,
+    pub subtype: Vec<u8>,
+    pub params: Params,
     /// The header was present and parsable.
     #[allow(dead_code)]
     pub explicit: bool,
     /// The header was present and not parsable: what could be read of the type.
-    pub broken: Option<String>,
+    pub broken: Option<Vec<u8>>,
 }
 
 impl ContentType {
     pub fn is(&self, t: &str, s: &str) -> bool {
-        self.mtype.eq_ignore_ascii_case(t) && self.subtype.eq_ignore_ascii_case(s)
+        self.mtype.eq_ignore_ascii_case(t.as_bytes())
+            && self.subtype.eq_ignore_ascii_case(s.as_bytes())
     }
     pub fn is_multipart(&self) -> bool {
-        self.mtype.eq_ignore_ascii_case("multipart")
+        self.mtype.eq_ignore_ascii_case(b"multipart")
     }
-    pub fn is_message(&self) -> bool {
-        self.is("message", "rfc822") || self.is("message", "global")
-    }
-    pub fn param(&self, name: &str) -> Option<&str> {
+    pub fn param(&self, name: &str) -> Option<&[u8]> {
         self.params
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+            .find(|(k, _)| k.eq_ignore_ascii_case(name.as_bytes()))
+            .map(|(_, v)| v.as_slice())
+    }
+    /// `text/plain; charset=us-ascii`, what a part without a usable type is.
+    fn plain(broken: Option<Vec<u8>>) -> Self {
+        Self {
+            mtype: b"text".to_vec(),
+            subtype: b"plain".to_vec(),
+            params: vec![(b"charset".to_vec(), b"us-ascii".to_vec())],
+            explicit: false,
+            broken,
+        }
     }
 }
 
@@ -125,7 +143,7 @@ fn parse_entity(
     ctx: &mut Ctx,
 ) -> Part {
     ctx.parts = ctx.parts.saturating_add(1);
-    let (header, fields) = parse_header(raw, range.clone());
+    let (header, fields) = parse_header(raw, range.clone(), ctx.limits.header_ends_at_blank_line);
     let body = header.end..range.end.max(header.end);
     let mut part = Part {
         header,
@@ -146,27 +164,21 @@ fn parse_entity(
     part.ctype = match ct {
         Some(c) => c,
         None if digest => ContentType {
-            mtype: "message".into(),
-            subtype: "rfc822".into(),
+            mtype: b"message".to_vec(),
+            subtype: b"rfc822".to_vec(),
             params: Vec::new(),
             explicit: false,
             broken,
         },
-        None => ContentType {
-            mtype: "text".into(),
-            subtype: "plain".into(),
-            params: vec![("charset".into(), "us-ascii".into())],
-            explicit: false,
-            broken,
-        },
+        None => ContentType::plain(broken),
     };
     let deeper = depth.saturating_add(1) < ctx.limits.depth && ctx.parts < ctx.limits.parts;
     if part.ctype.is_multipart() && deeper {
-        if let Some(b) = part.ctype.param("boundary").map(str::to_owned)
+        if let Some(b) = part.ctype.param("boundary").map(<[u8]>::to_vec)
             && !b.is_empty()
         {
-            let is_digest = part.ctype.subtype.eq_ignore_ascii_case("digest");
-            let split = split_multipart(raw, body.clone(), b.as_bytes());
+            let is_digest = part.ctype.subtype.eq_ignore_ascii_case(b"digest");
+            let split = split_multipart(raw, body.clone(), &b);
             for (r, next_delimiter) in split.parts {
                 if ctx.parts >= ctx.limits.parts {
                     break;
@@ -190,20 +202,17 @@ fn parse_entity(
                 header: body.start..body.start,
                 body: body.start..body.start,
                 fields: Vec::new(),
-                ctype: ContentType {
-                    mtype: "text".into(),
-                    subtype: "plain".into(),
-                    params: vec![("charset".into(), "us-ascii".into())],
-                    explicit: false,
-                    broken: None,
-                },
+                ctype: ContentType::plain(None),
                 children: Vec::new(),
                 message: None,
                 closed: false,
                 ends_in_close: false,
             });
         }
-    } else if part.ctype.is_message() && deeper {
+    } else if (part.ctype.is("message", "rfc822")
+        || !ctx.limits.global_is_basic && part.ctype.is("message", "global"))
+        && deeper
+    {
         let inner = parse_entity(raw, body, depth.saturating_add(1), false, ctx);
         part.ends_in_close = inner.ends_in_close;
         part.message = Some(Box::new(inner));
@@ -224,7 +233,11 @@ fn extend(part: &mut Part, end: usize) {
 }
 
 /// Finds the header block in `range`: returns its range (blank line included) and fields.
-fn parse_header(raw: &[u8], range: Range<usize>) -> (Range<usize>, Vec<Field>) {
+fn parse_header(
+    raw: &[u8],
+    range: Range<usize>,
+    at_blank_line_only: bool,
+) -> (Range<usize>, Vec<Field>) {
     let start = range.start;
     let end = range.end.min(raw.len());
     let mut fields: Vec<Field> = Vec::new();
@@ -253,6 +266,17 @@ fn parse_header(raw: &[u8], range: Range<usize>) -> (Range<usize>, Vec<Field>) {
                     fields.push(Field {
                         name: pos..pos + name_len(content, colon),
                         value: vstart..pos + content.len(),
+                        line: pos..line_end,
+                    });
+                }
+                pos = line_end;
+            }
+            _ if at_blank_line_only => {
+                // A field without a name, which no search for a field finds.
+                if fields.len() < MAX_FIELDS {
+                    fields.push(Field {
+                        name: pos..pos,
+                        value: pos..pos + content.len(),
                         line: pos..line_end,
                     });
                 }
@@ -541,16 +565,11 @@ impl<'a> Cursor<'a> {
 
     /// `;name=value` parameters up to the end. A piece which is not one is passed over, and
     /// of two parameters with one name the first is kept.
-    fn params(&mut self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
+    fn params(&mut self) -> Params {
+        let mut out: Params = Vec::new();
         while self.peek().is_some() && out.len() < MAX_PARAMS {
             match self.param() {
-                Some((k, v)) => {
-                    let k = String::from_utf8_lossy(&k).into_owned();
-                    if !out.iter().any(|(x, _)| x.eq_ignore_ascii_case(&k)) {
-                        out.push((k, String::from_utf8_lossy(&v).into_owned()));
-                    }
-                }
+                Some((k, v)) => push_first(&mut out, k, v),
                 None => self.bump(),
             }
         }
@@ -591,30 +610,29 @@ impl<'a> Cursor<'a> {
 }
 
 /// Parses `type/subtype; k=v; k="v"`. The error holds what could be read of the type.
-fn read_content_type(v: &[u8]) -> Result<ContentType, String> {
+fn read_content_type(v: &[u8]) -> Result<ContentType, Vec<u8>> {
     let mut c = Cursor::new(v);
-    let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     if c.skip() != Some(true) {
-        return Err(String::new());
+        return Err(Vec::new());
     }
     let main = c.run(is_token);
     match c.skip() {
         // The value ends where the `/` should be.
-        Some(false) | None => return Err(lossy(main)),
-        Some(true) if main.is_empty() || !c.at(b'/') => return Err(String::new()),
+        Some(false) | None => return Err(main.to_vec()),
+        Some(true) if main.is_empty() || !c.at(b'/') => return Err(Vec::new()),
         Some(true) => c.bump(),
     }
     if c.skip() != Some(true) {
-        return Err(String::new());
+        return Err(Vec::new());
     }
     let sub = c.run(is_token);
-    let more = c.skip().ok_or_else(String::new)?;
+    let more = c.skip().ok_or_else(Vec::new)?;
     if sub.is_empty() || (more && !c.at(b';')) {
-        return Err(String::new());
+        return Err(Vec::new());
     }
     Ok(ContentType {
-        mtype: lossy(main),
-        subtype: lossy(sub),
+        mtype: main.to_vec(),
+        subtype: sub.to_vec(),
         params: c.params(),
         explicit: true,
         broken: None,
@@ -626,9 +644,6 @@ fn read_content_type(v: &[u8]) -> Result<ContentType, String> {
 pub(crate) fn parse_content_type(v: &[u8]) -> Option<ContentType> {
     read_content_type(v).ok()
 }
-
-/// Parameters of a structured header value, names as written.
-pub(crate) type Params = Vec<(String, String)>;
 
 /// Splits a structured value `main; k=v; …` into the main token (which may be empty) and
 /// its parameters. `None` when not even the token can be read.
@@ -672,45 +687,48 @@ pub(crate) fn atom_list(v: &[u8], max: usize) -> Vec<&[u8]> {
 struct Segment {
     index: u32,
     encoded: bool,
-    value: String,
+    value: Vec<u8>,
 }
 
 /// `name*N*`, `name*N`, `name*` → (base name, index if numbered, encoded); `None` for a
 /// plain name.
-fn rfc2231_key(k: &str) -> Option<(&str, Option<u32>, bool)> {
-    let (base, rest) = k.split_once('*')?;
+fn rfc2231_key(k: &[u8]) -> Option<(&[u8], Option<u32>, bool)> {
+    let star = k.iter().position(|&b| b == b'*')?;
+    let (base, rest) = (k.get(..star)?, k.get(star + 1..)?);
     if base.is_empty() {
         return None;
     }
     if rest.is_empty() {
         return Some((base, None, true));
     }
-    let (num, encoded) = match rest.strip_suffix('*') {
+    let (num, encoded) = match rest.strip_suffix(b"*") {
         Some(n) => (n, true),
         None => (rest, false),
     };
-    if num.is_empty() || num.len() > 3 || !num.bytes().all(|b| b.is_ascii_digit()) {
+    if num.is_empty() || num.len() > 3 || !num.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    if num.len() > 1 && num.starts_with('0') {
+    if num.len() > 1 && num.starts_with(b"0") {
         return None;
     }
-    Some((base, Some(num.parse().ok()?), encoded))
+    let index = num
+        .iter()
+        .fold(0u32, |n, &d| n * 10 + u32::from(d.saturating_sub(b'0')));
+    Some((base, Some(index), encoded))
 }
 
 /// Percent-encodes what an RFC 2231 extended value cannot carry as is.
-fn pct_encode(v: &str, out: &mut String) {
-    for b in v.bytes() {
+fn pct_encode(v: &[u8], out: &mut Vec<u8>) {
+    for &b in v {
         if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
-            out.push(char::from(b));
+            out.push(b);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
         }
     }
 }
 
-fn pct_decode(v: &str) -> Vec<u8> {
-    let b = v.as_bytes();
+fn pct_decode(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0usize;
     while let Some(&c) = b.get(i) {
@@ -731,7 +749,7 @@ fn pct_decode(v: &str) -> Vec<u8> {
 }
 
 /// Adds a parameter unless one of that name is already there.
-fn push_first(out: &mut Vec<(String, String)>, name: String, value: String) {
+fn push_first(out: &mut Params, name: Vec<u8>, value: Vec<u8>) {
     if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)) {
         out.push((name, value));
     }
@@ -741,9 +759,9 @@ fn push_first(out: &mut Vec<(String, String)>, name: String, value: String) {
 /// with `decode` turns an extended value (`charset'language'%XX`) into text. The joined
 /// ones follow the others, in the order of their names; of two parameters with one name
 /// the first is kept. Segments which do not start at 0 or leave a gap stay apart.
-pub(crate) fn rfc2231(params: &[(String, String)], decode: bool) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::with_capacity(params.len());
-    let mut numbered: Vec<(&str, Segment)> = Vec::new();
+pub(crate) fn rfc2231(params: &[(Vec<u8>, Vec<u8>)], decode: bool) -> Params {
+    let mut out: Params = Vec::with_capacity(params.len());
+    let mut numbered: Vec<(&[u8], Segment)> = Vec::new();
     for (k, v) in params {
         match rfc2231_key(k) {
             Some((base, Some(index), encoded)) => numbered.push((
@@ -779,36 +797,39 @@ pub(crate) fn rfc2231(params: &[(String, String)], decode: bool) -> Vec<(String,
             continue;
         }
         for s in segs {
+            let mut name = base.to_vec();
+            name.extend_from_slice(format!("*{}", s.index).as_bytes());
             if s.encoded && decode {
-                let name = format!("{base}*{}", s.index);
                 let (_, value) = join_segments(base, &[s], true);
                 push_first(&mut out, name, value);
             } else {
-                let star = if s.encoded { "*" } else { "" };
-                push_first(&mut out, format!("{base}*{}{star}", s.index), s.value);
+                if s.encoded {
+                    name.push(b'*');
+                }
+                push_first(&mut out, name, s.value);
             }
         }
     }
     out
 }
 
-fn join_segments(base: &str, segs: &[Segment], decode: bool) -> (String, String) {
+fn join_segments(base: &[u8], segs: &[Segment], decode: bool) -> (Vec<u8>, Vec<u8>) {
     let extended = segs.first().is_some_and(|s| s.encoded);
     if !extended {
-        let v: String = segs.iter().map(|s| s.value.as_str()).collect();
-        return (base.to_owned(), v);
+        let v: Vec<u8> = segs.iter().flat_map(|s| s.value.iter().copied()).collect();
+        return (base.to_vec(), v);
     }
     // charset'language'value in the first segment.
-    let first = segs.first().map_or("", |s| s.value.as_str());
-    let mut it = first.splitn(3, '\'');
+    let first = segs.first().map_or(&[][..], |s| &s.value);
+    let mut it = first.splitn(3, |&b| b == b'\'');
     let (charset, lang, v0) = match (it.next(), it.next(), it.next()) {
         (Some(c), Some(l), Some(v)) => (c, l, v),
-        _ => ("", "", first),
+        _ => (&[][..], &[][..], first),
     };
-    let mut encoded = v0.to_owned();
+    let mut encoded = v0.to_vec();
     for s in segs.iter().skip(1) {
         if s.encoded {
-            encoded.push_str(&s.value);
+            encoded.extend_from_slice(&s.value);
         } else {
             pct_encode(&s.value, &mut encoded);
         }
@@ -816,20 +837,27 @@ fn join_segments(base: &str, segs: &[Segment], decode: bool) -> (String, String)
     if decode {
         let bytes = pct_decode(&encoded);
         let cs = charset.to_ascii_lowercase();
-        let text = match cs.as_str() {
-            "utf-8" | "utf8" | "us-ascii" | "" => {
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            }
-            "iso-8859-1" | "latin1" | "iso_8859-1" => {
-                Some(bytes.iter().map(|&b| char::from(b)).collect())
-            }
+        let text = match cs.as_slice() {
+            b"utf-8" | b"utf8" | b"us-ascii" | b"" => Some(bytes),
+            b"iso-8859-1" | b"latin1" | b"iso_8859-1" => Some(
+                bytes
+                    .iter()
+                    .map(|&b| char::from(b))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
             _ => None,
         };
         if let Some(t) = text {
-            return (base.to_owned(), t);
+            return (base.to_vec(), t);
         }
     }
-    (format!("{base}*"), format!("{charset}'{lang}'{encoded}"))
+    let mut name = base.to_vec();
+    name.push(b'*');
+    let mut value = [charset, lang].join(&b'\'');
+    value.push(b'\'');
+    value.extend_from_slice(&encoded);
+    (name, value)
 }
 
 /// One element of an address list.
@@ -1304,17 +1332,53 @@ fn decode_one_word(v: &[u8], start: usize, ends: &mut WordEnds) -> Option<(Vec<u
         }
         _ => return None,
     };
-    let cs = String::from_utf8_lossy(charset).to_ascii_lowercase();
-    let cs = cs.split('*').next().unwrap_or("").to_owned();
-    let decoded = if cs == "iso-8859-1" || cs == "latin1" || cs == "windows-1252" {
-        raw.iter()
-            .map(|&b| char::from(b))
-            .collect::<String>()
-            .into_bytes()
-    } else {
-        raw
-    };
+    let cs = charset.split(|&b| b == b'*').next().unwrap_or(b"");
+    let decoded = utf8_lossy(cs, &raw).into_owned();
     Some((decoded, 2 + text_start + end + 2))
+}
+
+/// Text of the charset `label` as UTF-8, with what cannot be read replaced. Bytes of
+/// US-ASCII, UTF-8 and of a charset which is not known stay as they are.
+pub(crate) fn utf8_lossy<'a>(label: &[u8], bytes: &'a [u8]) -> Cow<'a, [u8]> {
+    let as_is = [&b""[..], b"us-ascii", b"utf-8", b"utf8"];
+    if as_is.iter().any(|a| label.eq_ignore_ascii_case(a)) {
+        return Cow::Borrowed(bytes);
+    }
+    match encoding_rs::Encoding::for_label(label) {
+        Some(e) => match e.decode_without_bom_handling(bytes).0 {
+            Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+            Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+        },
+        None => Cow::Borrowed(bytes),
+    }
+}
+
+/// Text of the charset `label` as UTF-8; `None` when the charset is not known or the bytes
+/// are not text of it.
+pub(crate) fn utf8_strict(label: &[u8], bytes: &[u8]) -> Option<Vec<u8>> {
+    let utf8 = [&b""[..], b"us-ascii", b"utf-8", b"utf8"];
+    if utf8.iter().any(|a| label.eq_ignore_ascii_case(a)) {
+        return std::str::from_utf8(bytes)
+            .ok()
+            .map(|s| s.as_bytes().to_vec());
+    }
+    match encoding_rs::Encoding::for_label(label) {
+        Some(e) => e
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .map(|s| s.into_owned().into_bytes()),
+        // A charset which is listed but cannot be converted: its ASCII is taken as it is.
+        None => bytes.is_ascii().then(|| bytes.to_vec()),
+    }
+}
+
+/// Whether `hay` holds `needle`, whatever the case of either. Letters outside ASCII are
+/// compared by their lower-case forms.
+pub(crate) fn contains_text(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_ascii() {
+        return contains_ci(hay, needle);
+    }
+    let lower = |b: &[u8]| String::from_utf8_lossy(b).to_lowercase().into_bytes();
+    contains_ci(&lower(hay), &lower(needle))
 }
 
 /// Tolerant quoted-printable decoder.
@@ -1524,6 +1588,8 @@ mod tests {
 
     const L: MimeLimits = MimeLimits {
         keep_close_break: false,
+        global_is_basic: false,
+        header_ends_at_blank_line: false,
         depth: 8,
         parts: 64,
     };
@@ -1566,6 +1632,8 @@ mod tests {
             raw.as_bytes(),
             MimeLimits {
                 keep_close_break: false,
+                global_is_basic: false,
+                header_ends_at_blank_line: false,
                 depth: 1,
                 parts: 64,
             },
@@ -1584,8 +1652,8 @@ mod tests {
     #[test]
     fn content_type_params() {
         let c = parse_content_type(b" text/plain; charset=\"utf-8\" (c); format=flowed").unwrap();
-        assert_eq!(c.param("CHARSET"), Some("utf-8"));
-        assert_eq!(c.param("format"), Some("flowed"));
+        assert_eq!(c.param("CHARSET"), Some(&b"utf-8"[..]));
+        assert_eq!(c.param("format"), Some(&b"flowed"[..]));
         assert!(parse_content_type(b"garbage").is_none());
     }
 

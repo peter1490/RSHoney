@@ -56,8 +56,8 @@ impl Default for StoreLimits {
             append_bytes_per_principal: 50 << 20,
             folders_per_principal: 256,
             messages_per_folder: 10_000,
-            keywords_per_folder: 64,
-            flags_per_message: 32,
+            keywords_per_folder: 256,
+            flags_per_message: 128,
             folder_name_max: 255,
         }
     }
@@ -116,6 +116,10 @@ pub struct MemoryStore {
     parents_implied: bool,
     subscriptions_by_name: bool,
     bare_lf_as_crlf: bool,
+    cr_as_from_lf_store: bool,
+    keywords_in_folder_order: bool,
+    modseq_per_keyword: bool,
+    special_use_by_name: bool,
     limits: StoreLimits,
     inner: Mutex<Inner>,
     penalties: LoginPenalties,
@@ -155,6 +159,16 @@ impl MemoryStore {
             };
             history.apply(mb, &path)?;
         }
+        if seed.keywords_in_folder_order {
+            for f in accounts.values_mut().flat_map(|mb| &mut mb.folders) {
+                let FolderState {
+                    messages, keywords, ..
+                } = f;
+                for m in messages {
+                    order_keywords(&mut m.flags, keywords);
+                }
+            }
+        }
         if let Some(d) = &seed.default_account
             && !accounts.contains_key(d)
         {
@@ -166,6 +180,10 @@ impl MemoryStore {
             parents_implied: seed.parents_implied,
             subscriptions_by_name: seed.subscriptions_by_name,
             bare_lf_as_crlf: seed.bare_lf_as_crlf,
+            cr_as_from_lf_store: seed.cr_as_from_lf_store,
+            keywords_in_folder_order: seed.keywords_in_folder_order,
+            modseq_per_keyword: seed.modseq_per_keyword,
+            special_use_by_name: seed.special_use_by_name,
             wildcard_names: seed.wildcard_names,
             seed: Compiled {
                 accounts,
@@ -175,6 +193,7 @@ impl MemoryStore {
                     quota_bytes: None,
                     metadata: Default::default(),
                     subscription_order: Vec::new(),
+                    special_names: Vec::new(),
                 },
             },
             limits,
@@ -266,6 +285,13 @@ impl MemoryStore {
         }
     }
 
+    fn line_ends(&self) -> LineEnds {
+        LineEnds {
+            crlf: self.bare_lf_as_crlf,
+            as_from_lf: self.cr_as_from_lf_store,
+        }
+    }
+
     fn valid_name(&self, name: &str) -> bool {
         let d = self.delimiter;
         !name.is_empty()
@@ -276,6 +302,14 @@ impl MemoryStore {
             && !name.starts_with(d)
             && !name.split(d).any(str::is_empty)
     }
+}
+
+/// The special use the account was seeded with for a mailbox of this name.
+fn special_of(mb: &MailboxState, name: &str) -> Option<String> {
+    mb.special_names
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, s)| s.clone())
 }
 
 /// Keeps the subscription of a name which no longer has a mailbox, within bounds.
@@ -306,12 +340,48 @@ fn prune_emptied(p: &mut Principal, delimiter: char) {
     });
 }
 
+/// How the line endings of an uploaded message are kept.
+#[derive(Clone, Copy)]
+struct LineEnds {
+    crlf: bool,
+    as_from_lf: bool,
+}
+
 /// The form an uploaded message is kept in.
-fn kept_form(message: Bytes, crlf: bool) -> Bytes {
-    match crlf.then(|| with_crlf(&message)).flatten() {
+fn kept_form(message: Bytes, ends: LineEnds) -> Bytes {
+    let message = match ends.as_from_lf.then(|| as_lf_stored(&message)).flatten() {
+        Some(converted) => converted,
+        None => message,
+    };
+    match ends.crlf.then(|| with_crlf(&message)).flatten() {
         Some(converted) => converted,
         None => message,
     }
+}
+
+/// `message` without the CR which a store of LF line endings takes from a CRLF: `CR LF`
+/// becomes `LF`, a run of CRs before an LF loses one of them, and a CR at the very end goes.
+/// `None` when nothing would change.
+fn as_lf_stored(message: &[u8]) -> Option<Bytes> {
+    let mut out = Vec::with_capacity(message.len());
+    let mut held = false;
+    for &b in message {
+        match b {
+            b'\r' if held => out.push(b'\r'),
+            b'\r' => held = true,
+            b'\n' => {
+                held = false;
+                out.push(b'\n');
+            }
+            _ => {
+                if std::mem::take(&mut held) {
+                    out.push(b'\r');
+                }
+                out.push(b);
+            }
+        }
+    }
+    (out.len() != message.len()).then(|| Bytes::from(out))
 }
 
 /// `message` with a CR before every LF which had none; `None` when there is no such LF.
@@ -367,6 +437,17 @@ fn meta(m: &Msg) -> MessageMeta {
     }
 }
 
+/// Removed messages whose flags are remembered per folder, for a session which has not
+/// been told of the removal.
+const GONE_FLAGS: usize = 256;
+
+/// Records the flags of messages about to be removed.
+fn log_flags<'a>(f: &mut Vec<(u32, Vec<String>, u64)>, gone: impl Iterator<Item = &'a Msg>) {
+    f.extend(gone.map(|m| (m.uid, m.flags.clone(), m.modseq)));
+    let drop = f.len().saturating_sub(GONE_FLAGS);
+    f.drain(..drop);
+}
+
 /// Records expunged UIDs at modification sequence `modseq`, forgetting the oldest beyond
 /// the log size.
 fn log_vanished(f: &mut FolderState, uids: &[u32], modseq: u64) {
@@ -412,7 +493,7 @@ fn admit_flags(
     let mut out = Vec::new();
     for f in flags {
         let c = canonical_flag(f);
-        if c == "\\Recent" || out.contains(&c) {
+        if c == "\\Recent" || out.iter().any(|x: &String| x.eq_ignore_ascii_case(&c)) {
             continue;
         }
         if c.starts_with('\\') {
@@ -424,14 +505,42 @@ fn admit_flags(
             }
             continue;
         }
-        if folder.keywords.iter().any(|k| k.eq_ignore_ascii_case(&c)) {
-            out.push(c);
+        // The folder's spelling of a keyword is the one it keeps.
+        if let Some(k) = folder.keywords.iter().find(|k| k.eq_ignore_ascii_case(&c)) {
+            out.push(k.clone());
         } else if allow_new && folder.keywords.len() < limits.keywords_per_folder {
             folder.keywords.push(c.clone());
             out.push(c);
         }
     }
     out
+}
+
+/// Puts the keywords of a message, after its system flags, in the order its folder saw
+/// them first.
+fn order_keywords(flags: &mut [String], folder: &[String]) {
+    flags.sort_by_cached_key(|f| {
+        if f.starts_with('\\') {
+            0
+        } else {
+            let at = folder.iter().position(|k| k.eq_ignore_ascii_case(f));
+            at.map_or(usize::MAX, |i| i.saturating_add(1))
+        }
+    });
+}
+
+/// Keywords among `flags`.
+fn keywords_of(flags: &[String]) -> impl Iterator<Item = &String> {
+    flags.iter().filter(|f| !f.starts_with('\\'))
+}
+
+/// The system flags of `flags`, in no particular order.
+fn system_flags(flags: &[String]) -> std::collections::BTreeSet<&str> {
+    flags
+        .iter()
+        .filter(|f| f.starts_with('\\'))
+        .map(String::as_str)
+        .collect()
 }
 
 fn next_uid(folder: &mut FolderState) -> StoreResult<u32> {
@@ -449,12 +558,22 @@ fn push_message(
     internal_date: MailDate,
     message: Bytes,
     limits: &StoreLimits,
+    (per_keyword, in_folder_order): (bool, bool),
 ) -> StoreResult<AppendResult> {
-    let admitted = admit_flags(f, flags, true, limits);
+    let mut admitted = admit_flags(f, flags, true, limits);
+    admitted.truncate(limits.flags_per_message);
     let uid = next_uid(f)?;
     let guid = derive_guid(f.uid_validity, uid, &message);
     let uid_validity = f.uid_validity;
-    let modseq = f.bump_modseq();
+    let mut modseq = f.bump_modseq();
+    if per_keyword {
+        let named = u64::try_from(keywords_of(&admitted).count()).unwrap_or(u64::MAX);
+        modseq = modseq.saturating_add(named);
+        f.highest_modseq = modseq;
+    }
+    if in_folder_order {
+        order_keywords(&mut admitted, &f.keywords);
+    }
     f.messages.push(Msg {
         uid,
         flags: admitted,
@@ -489,6 +608,7 @@ impl MemoryStore {
         to: &str,
         remove: bool,
     ) -> StoreResult<CopyResult> {
+        let in_folder_order = self.keywords_in_folder_order;
         self.with(principal, |p, limits| {
             let src_i = find(&p.mailbox, from).ok_or(StoreError::NoSuchFolder)?;
             let dst_i = find(&p.mailbox, to).ok_or(StoreError::NoSuchFolder)?;
@@ -524,13 +644,19 @@ impl MemoryStore {
             } else {
                 dst.bump_modseq()
             };
-            for m in picked {
+            for mut m in picked {
                 let uid = next_uid(dst)?;
-                for k in m.flags.iter().filter(|f| !f.starts_with('\\')) {
-                    if !dst.keywords.contains(k) && dst.keywords.len() < limits.keywords_per_folder
-                    {
-                        dst.keywords.push(k.clone());
+                for k in m.flags.iter_mut().filter(|f| !f.starts_with('\\')) {
+                    match dst.keywords.iter().find(|x| x.eq_ignore_ascii_case(k)) {
+                        Some(known) => k.clone_from(known),
+                        None if dst.keywords.len() < limits.keywords_per_folder => {
+                            dst.keywords.push(k.clone());
+                        }
+                        None => {}
                     }
+                }
+                if in_folder_order {
+                    order_keywords(&mut m.flags, &dst.keywords);
                 }
                 mapping.push((m.uid, uid));
                 added.push(Msg {
@@ -546,6 +672,10 @@ impl MemoryStore {
                 // New UIDs are above every existing one, so this drops only the originals,
                 // also when moving into the same folder.
                 let moved: Vec<u32> = mapping.iter().map(|(s, _)| *s).collect();
+                log_flags(
+                    &mut src.gone_flags,
+                    src.messages.iter().filter(|m| moved.contains(&m.uid)),
+                );
                 src.messages.retain(|m| !moved.contains(&m.uid));
                 if !moved.is_empty() {
                     let at = src.bump_modseq();
@@ -712,13 +842,24 @@ impl MailStore for MemoryStore {
         flags: &'a [String],
         allow_new_keywords: bool,
     ) -> BoxFuture<'a, StoreResult<FlagUpdates>> {
+        let (per_keyword, in_folder_order) =
+            (self.modseq_per_keyword, self.keywords_in_folder_order);
         let r = self.with(principal, |p, limits| {
             let f = find_mut(&mut p.mailbox, folder)?;
             let admitted = admit_flags(f, flags, allow_new_keywords, limits);
             let mut out = Vec::new();
-            let mut changed = false;
-            let next = f.highest_modseq.saturating_add(1);
-            for m in f.messages.iter_mut().filter(|m| uids.contains(&m.uid)) {
+            let mut changed = Vec::new();
+            let mut system_changed = false;
+            // What a replacement takes away, for the count of changes.
+            let mut dropped: std::collections::BTreeSet<String> = Default::default();
+            let FolderState {
+                messages, keywords, ..
+            } = f;
+            for (i, m) in messages
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, m)| uids.contains(&m.uid))
+            {
                 let before = m.flags.clone();
                 match op {
                     FlagOp::Replace => {
@@ -739,14 +880,43 @@ impl MailStore for MemoryStore {
                     }
                 }
                 m.flags.truncate(limits.flags_per_message);
+                if in_folder_order {
+                    order_keywords(&mut m.flags, keywords);
+                }
                 // The same flags in another order are not a change (RFC 7162 §3.1.11).
                 if before.len() != m.flags.len() || !before.iter().all(|x| m.flags.contains(x)) {
-                    changed = true;
-                    m.modseq = next;
+                    changed.push(i);
+                    system_changed |= system_flags(&before) != system_flags(&m.flags);
+                    if op == FlagOp::Replace {
+                        dropped.extend(
+                            keywords_of(&before)
+                                .filter(|k| !m.flags.contains(k))
+                                .cloned(),
+                        );
+                    }
                 }
                 out.push((m.uid, m.flags.clone()));
             }
-            if changed {
+            if !changed.is_empty() {
+                let steps = if per_keyword {
+                    let named = match op {
+                        FlagOp::Remove => flags.iter().filter(|f| !f.starts_with('\\')).count(),
+                        FlagOp::Add | FlagOp::Replace => keywords_of(&admitted).count(),
+                    };
+                    usize::from(system_changed)
+                        .saturating_add(named)
+                        .saturating_add(dropped.len())
+                        .max(1)
+                } else {
+                    1
+                };
+                let steps = u64::try_from(steps).unwrap_or(u64::MAX);
+                let next = f.highest_modseq.saturating_add(steps);
+                for i in changed {
+                    if let Some(m) = f.messages.get_mut(i) {
+                        m.modseq = next;
+                    }
+                }
                 f.highest_modseq = next;
                 p.changed();
             }
@@ -764,9 +934,12 @@ impl MailStore for MemoryStore {
         let r = self.with(principal, |p, _| {
             let f = find_mut(&mut p.mailbox, folder)?;
             let mut gone = Vec::new();
+            let doomed = |m: &Msg| {
+                m.flags.iter().any(|x| x == "\\Deleted") && only.is_none_or(|o| o.contains(&m.uid))
+            };
+            log_flags(&mut f.gone_flags, f.messages.iter().filter(|m| doomed(m)));
             f.messages.retain(|m| {
-                let del = m.flags.iter().any(|x| x == "\\Deleted")
-                    && only.is_none_or(|o| o.contains(&m.uid));
+                let del = doomed(m);
                 if del {
                     gone.push(m.uid);
                 }
@@ -818,7 +991,8 @@ impl MailStore for MemoryStore {
         folder: &'a str,
         messages: Vec<AppendMessage>,
     ) -> BoxFuture<'a, StoreResult<Vec<AppendResult>>> {
-        let crlf = self.bare_lf_as_crlf;
+        let ends = self.line_ends();
+        let counting = (self.modseq_per_keyword, self.keywords_in_folder_order);
         let r = self.with(principal, |p, limits| {
             let total = messages
                 .iter()
@@ -844,8 +1018,9 @@ impl MailStore for MemoryStore {
                     f,
                     &m.flags,
                     m.internal_date,
-                    kept_form(m.message, crlf),
+                    kept_form(m.message, ends),
                     limits,
+                    counting,
                 )?);
             }
             p.appended = p.appended.saturating_add(total);
@@ -865,7 +1040,8 @@ impl MailStore for MemoryStore {
         internal_date: MailDate,
         message: Bytes,
     ) -> BoxFuture<'a, StoreResult<AppendResult>> {
-        let crlf = self.bare_lf_as_crlf;
+        let ends = self.line_ends();
+        let counting = (self.modseq_per_keyword, self.keywords_in_folder_order);
         let r = self.with(principal, |p, limits| {
             let size = message.len() as u64;
             if p.appended.saturating_add(size) > limits.append_bytes_per_principal {
@@ -878,7 +1054,8 @@ impl MailStore for MemoryStore {
             if f.messages.len() >= limits.messages_per_folder {
                 return Err(StoreError::LimitReached("messages per folder".into()));
             }
-            let done = push_message(f, flags, internal_date, kept_form(message, crlf), limits)?;
+            let kept = kept_form(message, ends);
+            let done = push_message(f, flags, internal_date, kept, limits, counting)?;
             p.appended = p.appended.saturating_add(size);
             p.changed();
             Ok(done)
@@ -895,6 +1072,7 @@ impl MailStore for MemoryStore {
         let d = self.delimiter;
         let subscribed = self.new_folders_subscribed;
         let implied = self.parents_implied;
+        let by_special = self.special_use_by_name;
         let name = name.strip_suffix(d).unwrap_or(name);
         let valid = self.valid_name(name);
         let r = self.with(principal, |p, limits| {
@@ -927,6 +1105,9 @@ impl MailStore for MemoryStore {
             for n in to_create {
                 let uv = uid_validity_for_new(&p.mailbox, now);
                 let mut folder = FolderState::empty(&n, uv);
+                if by_special {
+                    folder.special_use = special_of(&p.mailbox, &n);
+                }
                 let kept = p.names.absent.iter().position(|(a, _)| *a == n);
                 folder.subscribed = subscribed || kept.is_some();
                 if let Some(i) = kept {
@@ -1023,6 +1204,7 @@ impl MailStore for MemoryStore {
         let valid = self.valid_name(to);
         let implied = self.parents_implied;
         let by_name = self.subscriptions_by_name;
+        let by_special = self.special_use_by_name;
         let r = self.with(principal, |p, limits| {
             if from.eq_ignore_ascii_case("INBOX") || to.eq_ignore_ascii_case("INBOX") {
                 return Err(StoreError::InboxRefused);
@@ -1079,6 +1261,7 @@ impl MailStore for MemoryStore {
                 return Err(StoreError::AlreadyExists);
             }
             let mut left: Vec<(String, Option<String>)> = Vec::new();
+            let special_names = p.mailbox.special_names.clone();
             for f in &mut p.mailbox.folders {
                 let Some(n) = renamed(&f.name) else { continue };
                 if by_name {
@@ -1090,6 +1273,12 @@ impl MailStore for MemoryStore {
                     if let Some(i) = kept {
                         p.names.absent.remove(i);
                     }
+                }
+                if by_special {
+                    f.special_use = special_names
+                        .iter()
+                        .find(|(name, _)| *name == n)
+                        .map(|(_, s)| s.clone());
                 }
                 f.name = n;
             }
@@ -1145,6 +1334,23 @@ impl MailStore for MemoryStore {
             Ok(())
         });
         Box::pin(async move { r })
+    }
+
+    fn expunged_state<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        uid: u32,
+    ) -> BoxFuture<'a, Option<(Vec<String>, u64)>> {
+        let r: StoreResult<_> = self.with(principal, |p, _| {
+            let f = find_mut(&mut p.mailbox, folder)?;
+            Ok(f.gone_flags
+                .iter()
+                .rev()
+                .find(|(u, _, _)| *u == uid)
+                .map(|(_, flags, modseq)| (flags.clone(), *modseq)))
+        });
+        Box::pin(async move { r.ok().flatten() })
     }
 
     fn expunged_since<'a>(

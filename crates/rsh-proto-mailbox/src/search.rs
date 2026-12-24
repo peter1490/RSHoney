@@ -1,6 +1,7 @@
 //! Sequence sets and search criteria: their representation and their evaluation against a
 //! message. Public so other [`crate::MailStore`] implementations can reuse [`matches`].
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::mime::{self, Part};
@@ -209,6 +210,48 @@ pub enum SearchKey {
 }
 
 impl SearchKey {
+    /// The key with every string it searches for passed through `f`; `None` when `f`
+    /// refuses one.
+    pub(crate) fn map_strings(&self, f: &impl Fn(&[u8]) -> Option<Vec<u8>>) -> Option<Self> {
+        Some(match self {
+            Self::Bcc(v) => Self::Bcc(f(v)?),
+            Self::Cc(v) => Self::Cc(f(v)?),
+            Self::From(v) => Self::From(f(v)?),
+            Self::To(v) => Self::To(f(v)?),
+            Self::Subject(v) => Self::Subject(f(v)?),
+            Self::Body(v) => Self::Body(f(v)?),
+            Self::Text(v) => Self::Text(f(v)?),
+            Self::Header(h, v) => Self::Header(h.clone(), f(v)?),
+            Self::Not(k) => Self::Not(Box::new(k.map_strings(f)?)),
+            Self::Or(a, b) => Self::Or(Box::new(a.map_strings(f)?), Box::new(b.map_strings(f)?)),
+            Self::And(v) => Self::And(
+                v.iter()
+                    .map(|k| k.map_strings(f))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            other => other.clone(),
+        })
+    }
+
+    /// Adds the keywords named by KEYWORD and UNKEYWORD to `out`, at most `max` of them.
+    pub(crate) fn keywords(&self, out: &mut Vec<String>, max: usize) {
+        match self {
+            Self::Keyword(k) | Self::Unkeyword(k) => {
+                // `KEYWORD \Seen` is parsed as the empty keyword, which names nothing.
+                if out.len() < max && !k.is_empty() && !out.contains(k) {
+                    out.push(k.clone());
+                }
+            }
+            Self::Not(k) => k.keywords(out, max),
+            Self::Or(a, b) => {
+                a.keywords(out, max);
+                b.keywords(out, max);
+            }
+            Self::And(v) => v.iter().for_each(|k| k.keywords(out, max)),
+            _ => {}
+        }
+    }
+
     /// Whether evaluating the key scans message text.
     pub fn has_text_keys(&self) -> bool {
         match self {
@@ -351,6 +394,8 @@ impl Eval<'_> {
             depth: self.limits.mime_depth,
             parts: self.limits.mime_parts,
             keep_close_break: false,
+            global_is_basic: false,
+            header_ends_at_blank_line: false,
         };
         self.parsed.get_or_insert_with(|| mime::parse(raw, limits))
     }
@@ -368,7 +413,7 @@ impl Eval<'_> {
             }
             found_field = true;
             let v = mime::decode_words(&mime::unfold(raw.get(f.value.clone()).unwrap_or(&[])));
-            if mime::contains_ci(&v, needle) {
+            if mime::contains_text(&v, needle) {
                 return true;
             }
         }
@@ -388,7 +433,7 @@ impl Eval<'_> {
 
     fn body_contains(&mut self, needle: &[u8]) -> bool {
         let raw = self.raw;
-        let leaves: Vec<(std::ops::Range<usize>, String)> = {
+        let leaves: Vec<(std::ops::Range<usize>, String, Vec<u8>)> = {
             let part = self.part();
             let mut leaves: Vec<&Part> = Vec::new();
             collect_text_leaves(part, &mut leaves, 0);
@@ -399,21 +444,40 @@ impl Eval<'_> {
                         .field(raw, "Content-Transfer-Encoding")
                         .map(|v| String::from_utf8_lossy(&mime::unfold(v)).to_ascii_lowercase())
                         .unwrap_or_default();
-                    (leaf.body.clone(), enc)
+                    let charset = leaf.ctype.param("charset").unwrap_or(b"").to_vec();
+                    (leaf.body.clone(), enc, charset)
                 })
                 .collect()
         };
-        for (range, enc) in leaves {
+        for (range, enc, charset) in leaves {
             let body = raw.get(range).unwrap_or(&[]);
             if !self.charge(body.len()) {
                 return false;
             }
-            let hit = match enc.as_str() {
-                "base64" => mime::contains_ci(&mime::decode_base64(body), needle),
-                "quoted-printable" => mime::contains_ci(&mime::decode_qp(body), needle),
-                _ => mime::contains_ci(body, needle),
+            let decoded = match enc.trim() {
+                "base64" => Cow::Owned(mime::decode_base64(body)),
+                "quoted-printable" => Cow::Owned(mime::decode_qp(body)),
+                _ => Cow::Borrowed(body),
             };
-            if hit {
+            if mime::contains_text(&mime::utf8_lossy(&charset, &decoded), needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a header of the message, of one of its parts or of a message inside it holds
+    /// `needle`.
+    fn headers_contain(&mut self, needle: &[u8]) -> bool {
+        let raw = self.raw;
+        let mut headers = Vec::new();
+        collect_headers(self.part(), &mut headers, 0);
+        for range in headers {
+            let h = raw.get(range).unwrap_or(&[]);
+            if !self.charge(h.len()) {
+                return false;
+            }
+            if mime::contains_text(&mime::decode_words(h), needle) {
                 return true;
             }
         }
@@ -453,15 +517,7 @@ impl Eval<'_> {
             SearchKey::Subject(v) => self.header_contains("Subject", v),
             SearchKey::Header(h, v) => self.header_contains(h, v),
             SearchKey::Body(v) => self.body_contains(v),
-            SearchKey::Text(v) => {
-                let raw = self.raw;
-                let header = self.part().header.clone();
-                let h = raw.get(header).unwrap_or(&[]);
-                if self.charge(h.len()) && mime::contains_ci(&mime::decode_words(h), v) {
-                    return true;
-                }
-                self.body_contains(v)
-            }
+            SearchKey::Text(v) => self.headers_contain(v) || self.body_contains(v),
             SearchKey::Before(d) => day(m.internal_date.unix, m.internal_date.offset_minutes) < *d,
             SearchKey::On(d) => day(m.internal_date.unix, m.internal_date.offset_minutes) == *d,
             SearchKey::Since(d) => day(m.internal_date.unix, m.internal_date.offset_minutes) >= *d,
@@ -482,8 +538,22 @@ impl Eval<'_> {
 
     fn sent_day(&mut self) -> Option<i64> {
         let raw = self.raw;
-        let v = self.part().field(raw, "Date")?.to_vec();
-        mime::header_date_days(&v)
+        let undated = self.limits.dateless_sent_at_epoch.then_some(0);
+        let date = self.part().field(raw, "Date").map(<[u8]>::to_vec);
+        date.and_then(|v| mime::header_date_days(&v)).or(undated)
+    }
+}
+
+fn collect_headers(p: &Part, out: &mut Vec<std::ops::Range<usize>>, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    out.push(p.header.clone());
+    for c in &p.children {
+        collect_headers(c, out, depth + 1);
+    }
+    if let Some(m) = &p.message {
+        collect_headers(m, out, depth + 1);
     }
 }
 
@@ -497,7 +567,7 @@ fn collect_text_leaves<'p>(p: &'p Part, out: &mut Vec<&'p Part>, depth: usize) {
         }
     } else if let Some(m) = &p.message {
         collect_text_leaves(m, out, depth + 1);
-    } else if p.ctype.mtype.eq_ignore_ascii_case("text") {
+    } else if p.ctype.mtype.eq_ignore_ascii_case(b"text") {
         out.push(p);
     }
 }
@@ -545,6 +615,7 @@ mod tests {
         scan_bytes: 1 << 20,
         mime_depth: 8,
         mime_parts: 64,
+        dateless_sent_at_epoch: false,
     };
 
     #[test]

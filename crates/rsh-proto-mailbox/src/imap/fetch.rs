@@ -28,15 +28,14 @@ pub(crate) struct FetchStyle {
     pub header_blanks_kept: bool,
 }
 
-fn cased(s: &str, c: BodyCase) -> String {
+fn cased(s: &[u8], c: BodyCase) -> Vec<u8> {
     match c {
-        BodyCase::Preserve => s.to_owned(),
+        BodyCase::Preserve => s.to_vec(),
         BodyCase::Upper => s.to_ascii_uppercase(),
         BodyCase::Lower => s.to_ascii_lowercase(),
     }
 }
 
-/// A header value, unfolded and trimmed; `None` when absent.
 /// A header value as a text of ENVELOPE or BODYSTRUCTURE: unfolded and, unless the style
 /// keeps them, without surrounding blanks.
 fn header_text(v: &[u8], st: &FetchStyle) -> Vec<u8> {
@@ -54,6 +53,7 @@ fn header_text(v: &[u8], st: &FetchStyle) -> Vec<u8> {
         .collect()
 }
 
+/// A header value, unfolded and trimmed; `None` when absent.
 fn header_value(raw: &[u8], part: &Part, name: &str, st: &FetchStyle) -> Option<Vec<u8>> {
     part.field(raw, name).map(|v| header_text(v, st))
 }
@@ -204,7 +204,7 @@ pub(crate) fn envelope(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchSty
     out.push(b')');
 }
 
-fn params(out: &mut Vec<u8>, p: &[(String, String)], st: &FetchStyle) {
+fn params(out: &mut Vec<u8>, p: &[(Vec<u8>, Vec<u8>)], st: &FetchStyle) {
     let joined;
     let p = match st.rfc2231 {
         Rfc2231Mode::Raw => p,
@@ -222,9 +222,9 @@ fn params(out: &mut Vec<u8>, p: &[(String, String)], st: &FetchStyle) {
         if i > 0 {
             out.push(b' ');
         }
-        wire::string(out, cased(k, st.case).as_bytes(), st.strings);
+        wire::string(out, &cased(k, st.case), st.strings);
         out.push(b' ');
-        wire::string(out, v.as_bytes(), st.strings);
+        wire::string(out, v, st.strings);
     }
     out.push(b')');
 }
@@ -242,8 +242,7 @@ fn disposition(out: &mut Vec<u8>, raw: &[u8], part: &Part, st: &FetchStyle) {
         return;
     }
     out.push(b'(');
-    let t = String::from_utf8_lossy(&value);
-    wire::string(out, cased(&t, st.case).as_bytes(), st.strings);
+    wire::string(out, &cased(&value, st.case), st.strings);
     out.push(b' ');
     params(out, &p, st);
     out.push(b')');
@@ -305,11 +304,7 @@ pub(crate) fn body_structure(
             body_structure(out, raw, c, extended, st);
         }
         out.push(b' ');
-        wire::string(
-            out,
-            cased(&part.ctype.subtype, st.case).as_bytes(),
-            st.strings,
-        );
+        wire::string(out, &cased(&part.ctype.subtype, st.case), st.strings);
         if extended {
             out.push(b' ');
             params(out, &part.ctype.params, st);
@@ -326,13 +321,13 @@ pub(crate) fn body_structure(
         .as_deref()
         .filter(|_| st.structure.broken_type_shown);
     let (mtype, subtype) = match broken {
-        Some(main) => (main, ""),
-        None => (part.ctype.mtype.as_str(), part.ctype.subtype.as_str()),
+        Some(main) => (main, &[][..]),
+        None => (part.ctype.mtype.as_slice(), part.ctype.subtype.as_slice()),
     };
-    let is_text = mtype.eq_ignore_ascii_case("text");
-    wire::string(out, cased(mtype, st.case).as_bytes(), st.strings);
+    let is_text = mtype.eq_ignore_ascii_case(b"text");
+    wire::string(out, &cased(mtype, st.case), st.strings);
     out.push(b' ');
-    wire::string(out, cased(subtype, st.case).as_bytes(), st.strings);
+    wire::string(out, &cased(subtype, st.case), st.strings);
     out.push(b' ');
     let mut type_params = match broken {
         Some(_) => Vec::new(),
@@ -342,9 +337,9 @@ pub(crate) fn body_structure(
         && is_text
         && !type_params
             .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("charset"))
+            .any(|(k, _)| k.eq_ignore_ascii_case(b"charset"))
     {
-        type_params.push(("charset".to_owned(), charset.clone()));
+        type_params.push((b"charset".to_vec(), charset.clone().into_bytes()));
     }
     params(out, &type_params, st);
     out.push(b' ');
@@ -358,25 +353,20 @@ pub(crate) fn body_structure(
         Some(default) => part
             .field(raw, "Content-Transfer-Encoding")
             .and_then(mime::single_token)
-            .map_or_else(
-                || default.clone(),
-                |e| cased(&String::from_utf8_lossy(e), st.case),
-            ),
+            .map_or_else(|| default.clone().into_bytes(), |e| cased(e, st.case)),
         None => {
-            let written = header_value(raw, part, "Content-Transfer-Encoding", st)
-                .map(|e| String::from_utf8_lossy(&e).into_owned())
-                .filter(|e| !e.is_empty());
+            let written =
+                header_value(raw, part, "Content-Transfer-Encoding", st).filter(|e| !e.is_empty());
             match written {
                 Some(e) => cased(&e, st.case),
-                None if st.case == BodyCase::Lower => "7bit".to_owned(),
-                None => "7BIT".to_owned(),
+                None if st.case == BodyCase::Lower => b"7bit".to_vec(),
+                None => b"7BIT".to_vec(),
             }
         }
     };
-    wire::string(out, enc.as_bytes(), st.strings);
+    wire::string(out, &enc, st.strings);
     out.extend_from_slice(format!(" {}", body.len()).as_bytes());
     if broken.is_none()
-        && part.ctype.is_message()
         && let Some(m) = &part.message
     {
         out.push(b' ');
@@ -405,19 +395,26 @@ fn numbered(m: &Part) -> Vec<&Part> {
     }
 }
 
-/// Resolves a part path (`1.2.3`) from the top-level message. `None`: no such part.
-fn resolve<'p>(top: &'p Part, path: &[u32]) -> Option<&'p Part> {
+/// Resolves a part path (`1.2.3`) from the top-level message. `None`: no such part. With
+/// `leaf_one`, a part of a multipart which holds no parts has itself as its part 1.
+fn resolve<'p>(top: &'p Part, path: &[u32], leaf_one: bool) -> Option<&'p Part> {
     let mut parts = numbered(top);
     let mut cur: Option<&Part> = None;
+    // Whether `parts` are those of a multipart.
+    let mut of_multipart = top.ctype.is_multipart() && !top.children.is_empty();
     for (i, &n) in path.iter().enumerate() {
         let idx = usize::try_from(n).ok()?.checked_sub(1)?;
         let p = *parts.get(idx)?;
         cur = Some(p);
         if i + 1 < path.len() {
             parts = if p.ctype.is_multipart() && !p.children.is_empty() {
+                of_multipart = true;
                 p.children.iter().collect()
-            } else if p.ctype.is_message() {
-                numbered(p.message.as_deref()?)
+            } else if let Some(m) = p.message.as_deref() {
+                of_multipart = m.ctype.is_multipart() && !m.children.is_empty();
+                numbered(m)
+            } else if leaf_one && of_multipart && path.get(i + 1..) == Some(&[1][..]) {
+                return Some(p);
             } else {
                 return None;
             };
@@ -444,17 +441,19 @@ fn header_fields(raw: &[u8], m: &Part, not: bool, fields: &[Vec<u8>]) -> Vec<u8>
 }
 
 /// The bytes of a section; `None` when the part does not exist.
-pub(crate) fn section_bytes<'r>(raw: &'r [u8], top: &Part, s: &Section) -> Option<Cow<'r, [u8]>> {
+pub(crate) fn section_bytes<'r>(
+    raw: &'r [u8],
+    top: &Part,
+    s: &Section,
+    leaf_one: bool,
+) -> Option<Cow<'r, [u8]>> {
     let slice = |r: std::ops::Range<usize>| Cow::Borrowed(raw.get(r).unwrap_or(&[]));
     // The message entity HEADER/TEXT apply to.
     let (entity, part) = if s.part.is_empty() {
         (Some(top), None)
     } else {
-        let p = resolve(top, &s.part)?;
-        (
-            p.message.as_deref().filter(|_| p.ctype.is_message()),
-            Some(p),
-        )
+        let p = resolve(top, &s.part, leaf_one)?;
+        (p.message.as_deref(), Some(p))
     };
     Some(match &s.text {
         None => match part {
@@ -487,11 +486,12 @@ pub(crate) fn binary_bytes<'r>(
     raw: &'r [u8],
     top: &Part,
     path: &[u32],
+    leaf_one: bool,
 ) -> Option<Option<Cow<'r, [u8]>>> {
     if path.is_empty() {
         return Some(Some(Cow::Borrowed(raw)));
     }
-    let p = resolve(top, path)?;
+    let p = resolve(top, path, leaf_one)?;
     let body = raw.get(p.body.clone()).unwrap_or(&[]);
     let cte = p
         .field(raw, "Content-Transfer-Encoding")
@@ -502,10 +502,10 @@ pub(crate) fn binary_bytes<'r>(
         .unwrap_or_default();
     Some(match cte.as_str() {
         "" | "7bit" | "8bit" | "binary" => Some(Cow::Borrowed(body)),
-        "base64" if !p.ctype.is_multipart() && !p.ctype.is_message() => {
+        "base64" if !p.ctype.is_multipart() && p.message.is_none() => {
             Some(Cow::Owned(crate::mime::decode_base64(body)))
         }
-        "quoted-printable" if !p.ctype.is_multipart() && !p.ctype.is_message() => {
+        "quoted-printable" if !p.ctype.is_multipart() && p.message.is_none() => {
             Some(Cow::Owned(crate::mime::decode_qp(body)))
         }
         _ => None,
@@ -573,6 +573,8 @@ mod tests {
 
     const LIM: MimeLimits = MimeLimits {
         keep_close_break: false,
+        global_is_basic: false,
+        header_ends_at_blank_line: false,
         depth: 16,
         parts: 256,
     };
@@ -610,6 +612,7 @@ mod tests {
                 part: part.to_vec(),
                 text,
             },
+            false,
         )
         .map(|c| String::from_utf8_lossy(&c).into_owned())
     }
@@ -728,6 +731,9 @@ mod tests {
                 broken_type_shown: true,
                 empty_disposition_shown: true,
                 closing_delimiter_line_break_kept: true,
+                message_global_basic: false,
+                leaf_part_one_is_itself: false,
+                header_ends_at_blank_line: false,
             },
             header_blanks_kept: true,
             ..style(BodyCase::Preserve)
@@ -739,6 +745,8 @@ mod tests {
             raw,
             MimeLimits {
                 keep_close_break: true,
+                global_is_basic: false,
+                header_ends_at_blank_line: false,
                 ..LIM
             },
         );

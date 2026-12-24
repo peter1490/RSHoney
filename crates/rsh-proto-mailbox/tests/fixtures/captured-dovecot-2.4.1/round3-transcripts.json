@@ -1,0 +1,449 @@
+{
+  "transcripts": [
+    {
+      "id": "r3-compress-gz",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 158,
+          "eof": false
+        },
+        {
+          "sent": "b COMPRESS GZ\r\n",
+          "recv": "b NO Unsupported compression mechanism (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-compress-bz2",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 236,
+          "eof": false
+        },
+        {
+          "sent": "b COMPRESS BZ2\r\n",
+          "recv": "b NO Unsupported compression mechanism (0.001 + 0.000 secs).\r\n",
+          "ms": 11,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-compress-zstd",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 138,
+          "eof": false
+        },
+        {
+          "sent": "b COMPRESS ZSTD\r\n",
+          "recv": "b NO Unsupported compression mechanism (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-compress-lz77",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 94,
+          "eof": false
+        },
+        {
+          "sent": "b COMPRESS LZ77\r\n",
+          "recv": "b NO Unknown compression mechanism (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-compress-none",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 98,
+          "eof": false
+        },
+        {
+          "sent": "b COMPRESS NONE\r\n",
+          "recv": "b NO Unknown compression mechanism (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-compress-unsupported",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 72,
+          "eof": false
+        },
+        {
+          "sent": "b COMPRESS UNSUPPORTED\r\n",
+          "recv": "b NO Unsupported compression mechanism (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-keyword-length",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 88,
+          "eof": false
+        },
+        {
+          "sent": "b SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\nb OK [READ-WRITE] Select completed (0.003 + 0.000 + 0.002 secs).\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "c STORE 1 +FLAGS (kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk)\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk \\*)] Flags permitted.\r\n* 1 FETCH (FLAGS (\\Seen kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk))\r\nc OK Store completed (0.003 + 0.000 + 0.002 secs).\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "d STORE 1 +FLAGS (KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK)\r\n",
+          "recv": "d NO [CANNOT] Keyword length too long (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "e STORE 1 +FLAGS (ok1 KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK)\r\n",
+          "recv": "e NO [CANNOT] Keyword length too long (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "f FETCH 1 FLAGS\r\n",
+          "recv": "* 1 FETCH (FLAGS (\\Seen kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk))\r\nf OK Fetch completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "g SEARCH KEYWORD KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK\r\n",
+          "recv": "* SEARCH\r\ng OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "h APPEND Junk (KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK) {3+}\r\nabc\r\n",
+          "recv": "h NO [CANNOT] Keyword length too long (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "i STATUS Junk (MESSAGES)\r\n",
+          "recv": "* STATUS Junk (MESSAGES 0)\r\ni OK Status completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "j NOOP\r\n",
+          "recv": "j OK NOOP completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-rename-order",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 16,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 153,
+          "eof": false
+        },
+        {
+          "sent": "b RENAME nosuch nosuch.sub\r\n",
+          "recv": "b NO Can't rename mailbox under its own child (0.001 + 0.000 secs).\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "c RENAME nosuch ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\r\n",
+          "recv": "c NO [CANNOT] Mailbox name too long (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "d RENAME Archive ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\r\n",
+          "recv": "d NO [SERVERBUG] Internal error occurred. Refer to server log for more information. [2026-12-24 12:01:51] (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "e CREATE Archive.ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\r\n",
+          "recv": "e NO [CANNOT] Mailbox name too long (0.001 + 0.000 + 0.004 secs).\r\n",
+          "ms": 24,
+          "eof": false
+        },
+        {
+          "sent": "f CREATE Archive.ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\r\n",
+          "recv": "f NO [NONEXISTENT] Not found (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "g RENAME INBOX INBOX.sub\r\n",
+          "recv": "g NO Can't rename mailbox under its own child (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "h LIST \"\" *\r\n",
+          "recv": "* LIST (\\HasNoChildren \\Trash) \".\" Trash\r\n* LIST (\\HasChildren) \".\" Archive\r\n* LIST (\\HasNoChildren) \".\" Archive.2025\r\n* LIST (\\HasNoChildren \\Sent) \".\" Sent\r\n* LIST (\\HasNoChildren \\Drafts) \".\" Drafts\r\n* LIST (\\HasNoChildren \\Junk) \".\" Junk\r\n* LIST (\\HasNoChildren) \".\" INBOX\r\nh OK List completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-envelope-bad",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 18,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 245,
+          "eof": false
+        },
+        {
+          "sent": "x APPEND Junk {71+}\r\nFrom: \"Unterminated <x@y.example>\r\nCc: <>\r\nTo: bob\r\nSubject: bad\r\n\r\nb\r\n\r\n",
+          "recv": "x OK [APPENDUID 1773650005 1] Append completed (0.010 + 0.000 + 0.009 secs).\r\n",
+          "ms": 12,
+          "eof": false
+        },
+        {
+          "sent": "b SELECT Junk\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Flags permitted.\r\n* 1 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 1] First unseen.\r\n* OK [UIDVALIDITY 1773650005] UIDs valid\r\n* OK [UIDNEXT 2] Predicted next UID\r\nb OK [READ-WRITE] Select completed (0.001 + 0.000 secs).\r\n",
+          "ms": 7,
+          "eof": false
+        },
+        {
+          "sent": "c FETCH 1 (ENVELOPE)\r\n",
+          "recv": "* 1 FETCH (ENVELOPE (NIL \"bad\" ((NIL NIL \"MISSING_MAILBOX\" \"MISSING_DOMAIN\")) ((NIL NIL \"MISSING_MAILBOX\" \"MISSING_DOMAIN\")) ((NIL NIL \"MISSING_MAILBOX\" \"MISSING_DOMAIN\")) ((NIL NIL \"bob\" \"MISSING_DOMAIN\")) ((NIL NIL \"MISSING_MAILBOX\" \"MISSING_DOMAIN\")) NIL NIL NIL))\r\nc OK Fetch completed (0.001 + 0.000 secs).\r\n",
+          "ms": 3,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-charset-koi",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 244,
+          "eof": false
+        },
+        {
+          "sent": "x APPEND Junk {117+}\r\nSubject: =?koi8-r?B?0NLJ18XU?=\r\nContent-Type: text/plain; charset=koi8-r\r\nContent-Transfer-Encoding: 8bit\r\n\r\nÐÒÉ×ÅÔ\r\n\r\n",
+          "recv": "x OK [APPENDUID 1773650005 1] Append completed (0.009 + 0.000 + 0.008 secs).\r\n",
+          "ms": 22,
+          "eof": false
+        },
+        {
+          "sent": "b SELECT Junk\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Flags permitted.\r\n* 1 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 1] First unseen.\r\n* OK [UIDVALIDITY 1773650005] UIDs valid\r\n* OK [UIDNEXT 2] Predicted next UID\r\nb OK [READ-WRITE] Select completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "c SEARCH CHARSET KOI8-R BODY {6+}\r\nÐÒÉ×ÅÔ\r\n",
+          "recv": "* SEARCH 1\r\nc OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "d SEARCH CHARSET KOI8-R SUBJECT {6+}\r\nÐÒÉ×ÅÔ\r\n",
+          "recv": "* SEARCH 1\r\nd OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "e SEARCH CHARSET UTF-8 SUBJECT {12+}\r\nÐ¿ÑÐ¸Ð²ÐµÑ\r\n",
+          "recv": "* SEARCH 1\r\ne OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "f SEARCH CHARSET UTF-8 BODY {12+}\r\nÐÐ ÐÐÐÐ¢\r\n",
+          "recv": "* SEARCH 1\r\nf OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "g SEARCH CHARSET UTF-7 BODY {1+}\r\nx\r\n",
+          "recv": "* SEARCH\r\ng OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "h SEARCH CHARSET UTF-16 BODY {1+}\r\nx\r\n",
+          "recv": "h BAD Error in IMAP command SEARCH: Invalid search key (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "i SEARCH CHARSET latin1 BODY {1+}\r\nx\r\n",
+          "recv": "* SEARCH\r\ni OK Search completed (0.004 + 0.000 + 0.003 secs).\r\n",
+          "ms": 5,
+          "eof": false
+        },
+        {
+          "sent": "j SEARCH CHARSET \"\" ALL\r\n",
+          "recv": "* SEARCH 1\r\nj OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "k NOOP\r\n",
+          "recv": "k OK NOOP completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "r3-search-nested",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 233,
+          "eof": false
+        },
+        {
+          "sent": "x APPEND Junk {249+}\r\nSubject: n\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: message/rfc822\r\nX-Part: partmark\r\n\r\nSubject: innersub\r\nContent-Type: multipart/mixed; boundary=n\r\n\r\n--n\r\nContent-Type: image/png\r\nX-Deep: deepmark\r\n\r\nPNGDATA\r\n--n--\r\n--m--\r\n\r\n",
+          "recv": "x OK [APPENDUID 1773650005 1] Append completed (0.004 + 0.000 + 0.003 secs).\r\n",
+          "ms": 5,
+          "eof": false
+        },
+        {
+          "sent": "b SELECT Junk\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Flags permitted.\r\n* 1 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 1] First unseen.\r\n* OK [UIDVALIDITY 1773650005] UIDs valid\r\n* OK [UIDNEXT 2] Predicted next UID\r\nb OK [READ-WRITE] Select completed (0.001 + 0.000 secs).\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "c SEARCH TEXT partmark\r\n",
+          "recv": "* SEARCH 1\r\nc OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 5,
+          "eof": false
+        },
+        {
+          "sent": "d SEARCH TEXT deepmark\r\n",
+          "recv": "* SEARCH 1\r\nd OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "e SEARCH TEXT PNGDATA\r\n",
+          "recv": "* SEARCH\r\ne OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "f SEARCH BODY partmark\r\n",
+          "recv": "* SEARCH\r\nf OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "g SEARCH TEXT \"X-Part: partmark\"\r\n",
+          "recv": "* SEARCH 1\r\ng OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        }
+      ]
+    }
+  ]
+}

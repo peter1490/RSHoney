@@ -34,6 +34,13 @@ use rsh_proto_mailbox::{
 /// Exchanges (scenario, exchange number with the greeting as 0) that are known to differ.
 const KNOWN_DIFFERENCES: &[(&str, usize, &str)] = &[
     (
+        "r2-names",
+        17,
+        "the reference answers an internal error with its wall-clock time for a name longer \
+         than it can handle; the decoy says the mailbox does not exist",
+    ),
+    ("r3-rename-order", 4, "as r2-names#17, for RENAME"),
+    (
         "imap-literal-limits",
         2,
         "the reference takes an APPEND literal of any size; the decoy refuses above append_max",
@@ -283,6 +290,22 @@ fn difference(id: &str, n: usize, want: &Exchange, got: &Exchange) -> Option<Str
 /// that closing one is noticed.
 const GAPS: &[(&str, &[usize], &str)] = &[
     (
+        "r2-fetch-repeated",
+        &[14],
+        "CONDSTORE first enabled on a selected mailbox, as variant-fetch-more",
+    ),
+    (
+        "r2-exp-cached",
+        &[9],
+        "the reference still serves what its cache holds of an expunged message; the decoy \
+         has nothing of it left",
+    ),
+    (
+        "r2-self-rename-list",
+        &[4],
+        "the reference lists a renamed mailbox in its own place; the decoy lists it last",
+    ),
+    (
         "variant-list-extended",
         &[10, 12, 13, 14, 22],
         "mailboxes the reference has opened carry \\UnMarked; the engine keeps no such state",
@@ -306,14 +329,9 @@ const GAPS: &[(&str, &[usize], &str)] = &[
     ),
     (
         "variant-esearch",
-        &[3, 4, 5, 6, 7, 8, 9, 11],
+        &[3, 4, 5, 6, 7, 9, 11],
         "SEARCH RETURN (CONTEXT|UPDATE|PARTIAL|RELEVANCY), CANCELUPDATE and INTHREAD are not \
          implemented",
-    ),
-    (
-        "variant-preview-snippet",
-        &[9],
-        "a literal inside a HEADER.FIELDS list",
     ),
     (
         "variant-catenate",
@@ -358,24 +376,45 @@ const GAPS: &[(&str, &[usize], &str)] = &[
     ("fix-list-inbox-case", &[14], "LIST order, as above"),
 ];
 
-/// The conversations, what the reference answered and when it was asked (the clock the
-/// replay runs on).
-const SUITES: &[(&str, &str, u64)] = &[
-    ("scenarios.yaml", "transcripts.json", lab::CAPTURE_TIME),
+/// The conversations, what the reference answered, when it was asked (the clock the replay
+/// runs on) and, where the persona's does not fit, the SAVEDATE of the messages the
+/// reference was seeded with.
+const SUITES: &[(&str, &str, u64, Option<&str>)] = &[
+    (
+        "scenarios.yaml",
+        "transcripts.json",
+        lab::CAPTURE_TIME,
+        None,
+    ),
     (
         "corpus-scenarios.yaml",
         "corpus-transcripts.json",
         lab::CAPTURE_TIME,
+        None,
     ),
     (
         "variants-scenarios.yaml",
         "variants-transcripts.json",
         lab::CAPTURE_TIME,
+        None,
     ),
     (
         "fixes-scenarios.yaml",
         "fixes-transcripts.json",
         lab::SECOND_CAPTURE_TIME,
+        None,
+    ),
+    (
+        "round2-scenarios.yaml",
+        "round2-transcripts.json",
+        lab::THIRD_CAPTURE_TIME,
+        Some("24-Dec-2026 11:28:00 +0000"),
+    ),
+    (
+        "round3-scenarios.yaml",
+        "round3-transcripts.json",
+        lab::THIRD_CAPTURE_TIME,
+        Some("24-Dec-2026 11:28:00 +0000"),
     ),
 ];
 
@@ -384,14 +423,20 @@ async fn captured_conversations_replay() {
     let mut scenarios = Vec::new();
     let mut captured = Transcripts::default();
     let extra = std::env::var("PARITY_SUITE").ok();
-    let suites: Vec<(&str, &str, u64)> = match &extra {
+    let suites: Vec<(&str, &str, u64, Option<&str>)> = match &extra {
         Some(pair) => {
             let (asked, answered) = pair.split_once(':').expect("PARITY_SUITE is two paths");
-            vec![(asked, answered, lab::SECOND_CAPTURE_TIME)]
+            vec![(asked, answered, lab::SECOND_CAPTURE_TIME, None)]
         }
         None => SUITES.to_vec(),
     };
-    for (asked, answered, captured_at) in &suites {
+    let imap = imap_persona();
+    for (asked, answered, captured_at, saved) in &suites {
+        let mut seeded = (*imap).clone();
+        if let Some(saved) = saved {
+            seeded.fetch.seeded_save_date = Some((*saved).to_owned());
+        }
+        let seeded = Arc::new(seeded);
         // An absolute path replaces the fixture directory.
         let s: Scenarios = serde_yaml_ng::from_str(&fixture(asked)).expect("scenarios parse");
         let t: Transcripts = serde_json::from_str(&fixture(answered)).expect("transcripts parse");
@@ -400,11 +445,14 @@ async fn captured_conversations_replay() {
             t.transcripts.len(),
             "{asked} and {answered}"
         );
-        scenarios.extend(s.scenarios.into_iter().map(|sc| (sc, *captured_at)));
+        scenarios.extend(
+            s.scenarios
+                .into_iter()
+                .map(|sc| (sc, *captured_at, Arc::clone(&seeded))),
+        );
         captured.transcripts.extend(t.transcripts);
     }
     let seed = lab::seed();
-    let imap = imap_persona();
     let pop3 = pop3_persona();
     let tls: Arc<dyn TlsUpgrader> = Arc::new(common::RustlsTls::new());
     let only = std::env::var("PARITY_ONLY").ok();
@@ -420,14 +468,14 @@ async fn captured_conversations_replay() {
     }
     let mut failures = Vec::new();
     let mut compared = 0usize;
-    for (sc, captured_at) in &scenarios {
+    for (sc, captured_at, imap) in &scenarios {
         if only.as_deref().is_some_and(|o| !sc.id.starts_with(o)) {
             continue;
         }
         let want = captured
             .get(&sc.id)
             .unwrap_or_else(|| panic!("{}: no captured transcript", sc.id));
-        let got = replay_one(sc, &imap, &pop3, &seed, &tls, *captured_at).await;
+        let got = replay_one(sc, imap, &pop3, &seed, &tls, *captured_at).await;
         assert_eq!(got.len(), want.exchanges.len(), "{}: exchange count", sc.id);
         for (n, (w, g)) in want.exchanges.iter().zip(&got).enumerate() {
             compared += 1;
@@ -451,7 +499,7 @@ async fn captured_conversations_replay() {
             known.is_empty(),
             "known differences that name no exchange: {known:?}"
         );
-        assert!(compared > 2800, "only {compared} exchanges compared");
+        assert!(compared > 4000, "only {compared} exchanges compared");
     }
     println!(
         "{compared} exchanges compared, {} listed differences and {gaps} listed gaps",

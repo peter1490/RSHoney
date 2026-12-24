@@ -14,7 +14,8 @@ The server sees every lab client as the gateway address `10.231.21.2`.
 ## Captured on
 
 2026-12-23 (UTC): `scenarios.yaml` and `corpus-scenarios.yaml` between 19:00 and 20:10, `variants-scenarios.yaml` between 21:30 and 22:45.
-2026-12-24 (UTC): `fixes-scenarios.yaml` and `clients.txt`.
+2026-12-24 (UTC): `fixes-scenarios.yaml`, `clients.txt`, `round2-scenarios.yaml` and
+`round3-scenarios.yaml`.
 
 ## Commands
 
@@ -37,6 +38,17 @@ python3 -I tests/fixtures/captured-dovecot-2.4.1/clients.py 127.0.0.1 18210 1821
 `fixes-scenarios.yaml` (45 scenarios, `fixes-transcripts.json`, ids `fix-*`) covers what a review found the first three files had not shown: LOGIN and AUTHENTICATE after CAPABILITY, the order of FETCH items with an implicit `\Seen`, CONDSTORE replies, descriptions of MIME messages uploaded with APPEND (text parts, multiparts, RFC 2231 parameters, header forms, bare LF), changes made by a second and third connection (IDLE, NOOP, SEARCH, CHECK, `\Recent`), CREATE of nested names, subscriptions, mailbox names, PREVIEW and POP3 `LIST`. A step with `open` makes another connection. Most of it was captured before the code was written. Two sets of the MIME conversations (`fix-held-*`) were recorded after their rules had been implemented, from the earlier captures and the reference's source, to test them: the first showed three differences (the order of RFC 2231 parameters, the line break after a closing delimiter inside another multipart, trailing blanks of header texts), the second one (a blank before the colon of a field name). The code was then changed, so their replay is now a regression check.
 
 `variants-scenarios.yaml` (120 scenarios, `variants-transcripts.json`, ids `variant-*`) was recorded after the persona had been written from the first two files, to find what it did not yet answer alike: other spellings and spacing, tags, ID, SELECT and STATUS forms, partial fetches, mailbox names, APPEND heads, IDLE, search, sort and list options, the commands of every advertised extension (REPLACE, SAVEDATE, WITHIN, CATENATE, CONTEXT, PREVIEW, NOTIFY), user names with unusual characters, and POP3 numbers, spaces and AUTH. It was recorded in batches with the same program and merged. The persona values and engine options that came out of it were then written from these transcripts, so their replay is a regression check, not an independent one.
+
+`round2-scenarios.yaml` (120 scenarios, `round2-transcripts.json`, ids `r2-*`) and
+`round3-scenarios.yaml` (11 scenarios, `round3-transcripts.json`, ids `r3-*`) were recorded
+to reproduce what a second review found: repeated FETCH items and their order, COPY and FETCH
+of messages another session expunged, DELETE and RENAME of the selected mailbox, POP3 after
+another session expunged, SEARCH and SORT strings in other charsets and in attached headers,
+keywords (case, repeats, length, registration), mod-sequences, mailbox name lengths, long
+argument lists and COMPRESS algorithms. The persona values, seed options and engine options
+listed below came out of them, so their replay is a regression check. The save date of the
+seeded messages is the time of that run (`24-Dec-2026 11:28:00 +0000`; the test sets it for
+these two files).
 
 ## Where the persona values come from
 
@@ -65,6 +77,13 @@ python3 -I tests/fixtures/captured-dovecot-2.4.1/clients.py 127.0.0.1 18210 1821
 | Order of the unsolicited responses, `\Recent`, what each command reports of other sessions' changes (engine behaviour) | `fix-noop-order`, `fix-unsolicited-commands`, `fix-check-after-copy`, `fix-recent-two-sessions` |
 | Which part PREVIEW is made from and how HTML is reduced (engine behaviour) | `fix-preview` |
 | `maildrop.seen_at_quit`, `errors.noise_keeps_cr` (POP3) | `fix-pop-*` |
+| `flags.keyword_length`, `repeated_keyword_ends_list`, `keywords_known_when_named`, `select.keyword_update_read_only` | `r2-append-keywords`, `r2-search-unkeyword*`, `r3-keyword-length` |
+| `keywords_in_folder_order`, `modseq_per_keyword` in the seed | `r2-modseq`, `r2-store` |
+| `search.charsets_by_label`, `invalid_key`, `dateless_sent_at_epoch` | `r2-search-*`, `r3-charset-koi` |
+| `syntax.fetch_macros_only_alone`, `fetch_item_suffix_ignored`, the further `argument_errors`, `fetch.repeated_items_once`, `nul_sent_as`, `structure.header_ends_at_blank_line` and `leaf_part_one_is_itself` | `r2-fetch-*`, `r2-mime-raw` |
+| `limits` for long lists, `mailboxes.name_lengths`, `rename_under_self` | `r2-limits-*`, `r2-names`, `r3-rename-order` |
+| `fetch.expunged`, `copy.expunged`, `mailboxes.selected_gone`, `special_use_by_name` in the seed, POP3 `maildrop.expunged` | `r2-exp-*`, `r2-gone-*`, `r2-self-rename*`, `r2-pop-gone*` |
+| `compress.unsupported` | `r3-compress-*` |
 
 `fetch.seeded_save_date` is the capture day: the reference gave its seeded messages the time its Maildirs were first read.
 
@@ -74,7 +93,7 @@ Login failure delay: measured separately over POP3S, one login per container res
 
 ## Replay
 
-`tests/dovecot_parity.rs` compares the reply bytes, the end of the connection and the delays of 800 ms and more (tolerance 1.6 s) after replacing Dovecot's command times `(n.nnn + n.nnn secs)`, the time of day in dates of the capture days and the UIDVALIDITY of mailboxes made during a conversation. 2877 exchanges of the four scenario files (341 conversations) are compared.
+`tests/dovecot_parity.rs` compares the reply bytes, the end of the connection and the delays of 800 ms and more (tolerance 1.6 s) after replacing Dovecot's command times `(n.nnn + n.nnn secs)`, the time of day in dates of the capture days and the UIDVALIDITY of mailboxes made during a conversation. 4096 exchanges of the six scenario files (472 conversations) are compared.
 
 Differences chosen or left as quirks (`KNOWN_DIFFERENCES`; each must still differ):
 
@@ -84,7 +103,9 @@ Differences chosen or left as quirks (`KNOWN_DIFFERENCES`; each must still diffe
 
 - `variant-append-errors` #15 to #17 and `variant-append-errors2` #7: after an APPEND the reference cannot read (bad literal size, a literal inside the flag list) it reads the rest differently, and an APPEND before the first SELECT changes which message is recent and the keyword order.
 
-Gaps (`GAPS`, 42 exchanges; each must still differ): `\UnMarked` on mailboxes the reference has opened; mod-sequences when CONDSTORE is first enabled on a selected mailbox; HIGHESTMODSEQ in the SELECT of a session which has not enabled CONDSTORE after another one has; SEARCH in a session which has not yet been told of a change (the reference searches what the session knows); REPLACE in a mailbox opened read-only; `SEARCH RETURN (CONTEXT|UPDATE|PARTIAL|RELEVANCY)`, `CANCELUPDATE`, `INTHREAD`; a literal inside a `HEADER.FIELDS` list; `APPEND CATENATE`; the STATUS lines after a refused `NOTIFY SET`; the order of mailboxes made during a session in `LIST` (the reference returns directory order, which depends on its file system).
+- `r2-names` #17 and `r3-rename-order` #4: for a name longer than it can handle the reference answers an internal error with its wall-clock time; the decoy says the mailbox does not exist.
+
+Gaps (`GAPS`, 45 exchanges; each must still differ): `\UnMarked` on mailboxes the reference has opened; mod-sequences when CONDSTORE is first enabled on a selected mailbox; HIGHESTMODSEQ in the SELECT of a session which has not enabled CONDSTORE after another one has; SEARCH in a session which has not yet been told of a change (the reference searches what the session knows); REPLACE in a mailbox opened read-only; `SEARCH RETURN (CONTEXT|UPDATE|PARTIAL|RELEVANCY)`, `CANCELUPDATE`, `INTHREAD`; `APPEND CATENATE`; what the reference's cache still holds of an expunged message (`r2-exp-cached` #9); the position of a renamed mailbox in `LIST` (`r2-self-rename-list` #4); the STATUS lines after a refused `NOTIFY SET`; the order of mailboxes made during a session in `LIST` (the reference returns directory order, which depends on its file system).
 
 One narrower allowance: the `NOTIFY` status lines sent unasked after the refusal in `imap-notify` #6, and the same directory order in `variant-create-names` #25.
 
@@ -102,6 +123,8 @@ Login replies are printed as they arrive: the sessions of imaplib ask for CAPABI
 - Timeouts while IDLE, inside a literal, during authentication and during the TLS handshake.
 - A foreign authorisation identity over POP3 (captured over IMAP).
 - Which other characters a user name may hold than those tried (the set is Dovecot's `auth_username_chars` default as read from its source).
+- Which charsets the reference's iconv knows beyond those tried (the engine takes the WHATWG labels and the persona's list).
+- The limits above which the reference refuses long argument lists (the persona's are chosen; see the crate README).
 - The save date of a message copied from another mailbox (the decoy keeps the source's), and of one appended before this process started.
 - `POP3` `STLS` with pipelined input: the reference sent the TLS alert for `NOOP`, `USER` and `QUIT` after `STLS` (6 of 6 each) and not for `CAPA` (0 of 6); the decoy always sends it.
 - `PREVIEW` is Dovecot's rule as read from its source (which text part, quoted lines and quoted HTML left out, 200 characters), checked on the seeded messages and the uploaded ones of `fix-preview*`; its reduction of HTML to text is followed for the forms captured there.

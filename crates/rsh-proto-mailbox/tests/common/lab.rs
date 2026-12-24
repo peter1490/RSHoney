@@ -89,6 +89,8 @@ pub struct LabEnv {
 pub const CAPTURE_TIME: u64 = 1_798_052_400;
 /// 2026-12-24T04:00:00Z, the day of the second round of captures.
 pub const SECOND_CAPTURE_TIME: u64 = 1_798_084_800;
+/// 2026-12-24T11:28:00Z, when the third round of captures began.
+pub const THIRD_CAPTURE_TIME: u64 = 1_798_111_680;
 
 impl LabEnv {
     pub fn shared() -> Arc<dyn Env> {

@@ -166,7 +166,7 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `acl` | required with ACL: `rights` (every right, in the order listed), `virtual_rights` (RFC 2086 `c` and `d` with what they stand for), `owner_rights`, `owner_always`, `others_always`, `listrights_optional` (tied groups), `keep_empty_entries`; replies `getacl_ok`, `setacl_ok`, `deleteacl_ok`, `listrights_ok`, `myrights_ok`, `bad_rights`, `bad_identifier`, `denied`, `refused` |
 | `metadata` | required with METADATA or METADATA-SERVER: `server_entries`, `server_writable`, `read_only`, `private`, `absent_as_nil`, `max_value`, `max_entries`; replies `get_ok`, `get_longentries`, `set_ok`, `bad_entry`, `denied`, `too_big`, `too_many`, `no_private`, `refused` |
 | `notify` | required with NOTIFY: `events` (those offered), `poll_secs`, `ok`, `bad_event` (`{arg}`: the events), `bad_arguments`, `too_complex` |
-| `limits` | `line_max`, `command_max`, `literal_max`, `literals_per_command`, `append_max`, `sequence_ranges_max`, `search_keys_max`, `nesting_max`, `fetch_items_max`, `id_fields_max`, `flags_max`, `mime_depth_max`, `mime_parts_max`, `search_scan_bytes_max`, `sort_messages_max` (default 10000), `sort_header_bytes_max` (default 32768), `preview_scan_bytes_max` (default 1 MiB: most bytes of a part decoded for PREVIEW), `acl_entries_max` (default 64), `acl_identifier_max` (default 128), `metadata_entry_max` (default 256), `notify_mailboxes_max` (default 256), `list_results_max`, `auth_line_max`, `auth_legs_max`, `session {max_input_bytes, max_secs, write_timeout_secs, close_grace_ms, close_grace_bytes}` |
+| `limits` | `line_max`, `command_max`, `literal_max`, `literals_per_command`, `append_max`, `sequence_ranges_max`, `search_keys_max`, `nesting_max`, `fetch_items_max`, `id_fields_max`, `flags_max`, `mime_depth_max`, `mime_parts_max`, `search_scan_bytes_max`, `sort_messages_max` (default 10000), `sort_header_bytes_max` (default 32768), `preview_scan_bytes_max` (default 1 MiB: most bytes of a part decoded for PREVIEW), `acl_entries_max` (default 64), `acl_identifier_max` (default 128), `metadata_entry_max` (default 256), `notify_mailboxes_max` (default 256), `list_patterns_max` (default 16: patterns of one LIST), `list_results_max`, `auth_line_max`, `auth_legs_max`, `session {max_input_bytes, max_secs, write_timeout_secs, close_grace_ms, close_grace_bytes}` |
 | `timeouts` | `not_authenticated_secs`, `authenticated_secs`, `idle_secs`, `literal_secs`, `auth_secs`, `tls_handshake_secs`, `autologout` |
 | `commands` | verbs allowed per state: `not_authenticated`, `authenticated`, `selected` |
 | `errors` | `unknown_command`, `syntax_error`, `missing_tag`, `empty_line`, `needs_auth`, `needs_selected`, `already_authenticated`, `no_such_mailbox`, `read_only`, `invalid_sequence`, `server_failure`, `over_long_line {reply, tagged}`, `command_too_large`, `bad_limit`, `bad_limit_reply`, `shutdown` |
@@ -193,6 +193,20 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `replies` | `capa_ok`, `noop_ok`, `rset_ok`, `quit_ok`, `quit_update_ok` |
 | `pipelining` | `flush` (each_reply or when_input_drained) |
 
+**Further options the capture needed** (all optional; also in the tables of `src/persona/`):
+
+| Where | Fields |
+|---|---|
+| `syntax` | `fetch_macros_only_alone`, `fetch_item_suffix_ignored` |
+| `flags` | `order`, `keyword_length` (`max`, `reply`), `repeated_keyword_ends_list`, `keywords_known_when_named` (a SEARCH or SORT key, or a STORE which changes nothing, makes the keyword known for the rest of the session) |
+| `select` | `keyword_update_read_only` |
+| `search` | `charsets_by_label` (every label of the WHATWG Encoding Standard besides `charsets`), `invalid_key` (a string which is not text of its charset), `dateless_sent_at_epoch` |
+| `fetch` | `repeated_items_once`, `nul_sent_as`, `expunged` (FETCH of messages another session removed); in `structure`: `header_ends_at_blank_line`, `message_global_basic`, `leaf_part_one_is_itself` |
+| `copy` | `expunged` |
+| `mailboxes` | `name_lengths` (`level_max`, `level_reply`, `total_max`, `total_reply`), `rename_under_self`, `selected_gone` (the selected mailbox was deleted or renamed) |
+| `compress` | `unsupported` (`algorithms` the product knows and does not offer, `reply`) |
+| POP3 `maildrop` | `expunged` (RETR and TOP of a message another session removed; a QUIT whose deletions are already gone then succeeds) |
+
 **Behaviour options** (all optional; left out, the engine keeps the RFC-style behaviour):
 
 | Area | IMAP fields |
@@ -216,7 +230,12 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 `StoreSeed.wildcard_names` lets a name hold `%` and `*`; `parents_implied` makes CREATE of
 `a.b.c` make that mailbox only, its parents listed as such without existing;
 `subscriptions_by_name` keeps a subscription when its mailbox is deleted or renamed;
-`bare_lf_as_crlf` keeps an uploaded message with CRLF line endings.
+`bare_lf_as_crlf` keeps an uploaded message with CRLF line endings, `cr_as_from_lf_store`
+stores a lone CR as the reference's mbox-style conversion does;
+`keywords_in_folder_order` lists the keywords of a message in the order its folder first saw
+them; `modseq_per_keyword` advances HIGHESTMODSEQ by what a change does, not once a command;
+`special_use_by_name` ties a special use to the mailbox name. Keywords are matched whatever
+their case and keep the spelling the folder first saw.
 
 Offering REPLACE, SAVEDATE, WITHIN, SORT=DISPLAY, THREAD=REFS or a `…=FUZZY` capability
 switches the commands, items and keys of those on.
@@ -233,7 +252,7 @@ switches the commands, items and keys of those on.
 - Each message has `uid`, `flags`, `internal_date` (RFC 3339), `recent`, `guid`, and either
   `raw` (bare LF is converted to CRLF) or `raw_base64`.
 - `StoreLimits` bounds the overlay of each principal: principals, append bytes, folders,
-  messages, keywords, flags and name length.
+  messages, keywords (256 per folder), flags (128 per message) and name length.
 
 ## Verified against a real system, and what is not
 
@@ -259,14 +278,15 @@ switches the commands, items and keys of those on.
 **Compared with a real server** (Dovecot 2.4.1, the lab reference `lab/refs/dovecot-2.4.1`;
 what exactly, and what is left out, is in the fixture's PROVENANCE):
 
-- `tests/dovecot_parity.rs` replays 341 captured conversations, 2877 exchanges, against the
+- `tests/dovecot_parity.rs` replays 472 captured conversations, 4096 exchanges, against the
   captured persona and compares reply bytes, connection ends and imposed delays: greetings
   and capabilities, STARTTLS/STLS, every login path with its delays and growth, the mailbox,
   message and extension commands (IDLE with changes made by other connections, NAMESPACE, ID,
   ENABLE, CONDSTORE, QRESYNC, SORT, THREAD, ESEARCH, NOTIFY, COMPRESS, PREVIEW, SAVEDATE,
   REPLACE, literals), ENVELOPE and BODYSTRUCTURE of well- and ill-formed uploaded messages,
   POP3 in both states, malformed input, limits, timeouts and the disconnect after bad
-  commands. 10 exchanges differ by choice or as quirks and 42 more are gaps (below); both are
+  commands, several sessions on one mailbox, keywords, mod-sequences, charsets, mailbox name
+  limits. 12 exchanges differ by choice or as quirks and 45 more are gaps (below); both are
   listed in the test with the reason, and each must still differ. Many conversations were
   recorded to complete the persona or the engine, so their replay is a regression check; the
   PROVENANCE says which were recorded before the code that answers them.
@@ -274,7 +294,9 @@ what exactly, and what is left out, is in the fixture's PROVENANCE):
   `openssl s_client` (86 steps) and compares what they print with what they printed against
   the reference. Skipped when one of them is missing.
 - `tests/dovecot_hostile.rs`: property tests of both engines with the captured persona,
-  input cut into pieces.
+  input cut into pieces, and search keys nested as deep as the persona takes.
+- `tests/list_bounds.rs`: LIST with the most and longest patterns against a full store is
+  answered in bounded time.
 
 The `illustrative-*` persona pairs are written from memory and marked `UNVERIFIED`.
 
@@ -330,14 +352,25 @@ What the suites cover:
   message the highest mod-sequence, the engine keeps the seeded ones; after one session has
   enabled CONDSTORE the reference adds HIGHESTMODSEQ to the SELECT of all. SEARCH looks at
   the mailbox as it is, the reference at what the session has been told of it (flags changed
-  elsewhere and messages whose EXPUNGE is pending). Folders created in a session are listed
-  in seed order, not directory order; the `\Marked`/`\UnMarked` attributes are not sent.
+  elsewhere and messages whose EXPUNGE is pending). Folders created or renamed in a session
+  are listed last, not in directory order; the `\Marked`/`\UnMarked` attributes are not
+  sent. Of a message another session expunged the reference still serves what its cache
+  holds; the engine has nothing of it left. For a name longer than it can handle the
+  reference answers an internal error with its wall-clock time; the engine says the mailbox
+  does not exist. The mod-sequences the reference gives seeded messages depend on when it
+  first indexed them.
   REPLACE in a read-only mailbox and the reading of a broken APPEND line differ. By reading
   the reference's source, not captured: a line which only begins with a multipart boundary is
   a delimiter there, and not here; RFC 2231 values in charsets other than UTF-8, US-ASCII and
-  ISO-8859-1 are converted there, and stay encoded here. Line limits are exact only for the
+  ISO-8859-1 are converted there, and stay encoded here. UTF-7, which the reference converts,
+  is accepted as a charset but only its ASCII is searched. Line limits are exact only for the
   commands measured; the TLS alerts come from the `TlsUpgrader`, not from this crate. Probing
   new inputs found differences in each round, so others are likely.
+- **Limits chosen differently:** the reference takes longer lists than the engine at some
+  point; the captured persona bounds them at 8192 ranges of a sequence set, 1024 search keys,
+  256 levels of nesting, 128 FETCH items, 512 ID fields and flags of one command, 128 LIST
+  patterns, and the engine at 512 STATUS items, 64 SORT criteria, 256 keywords per folder and
+  128 flags per message. Beyond them the command is refused or the session ends.
 - **User names:** the reference lower-cases them (`LOGIN JSMITH` opens the mailbox of
   `jsmith`). The engine hands the name to the `AuthPolicy` as typed; the policy decides.
 - **Order of replies:** the engine answers pipelined commands in the order received.
@@ -396,9 +429,10 @@ What the suites cover:
     commands that are not UTF-8. APPEND without ENABLE accepts 8-bit header fields (RFC 6855
     says NO), and header fields are not checked for UTF-8 validity. Python 3.12 `imaplib`
     does not send the RFC form of the UTF8 APPEND, so that form is tested by hand only.
-- **MIME:** SEARCH decodes RFC 2047 words in UTF-8, ISO-8859-1 and windows-1252 (treated as
-  Latin-1), quoted-printable and base64 bodies. Its case folding is ASCII only. RFC 2231
-  decoding knows UTF-8, US-ASCII and ISO-8859-1 only.
+- **MIME:** SEARCH decodes RFC 2047 words, quoted-printable and base64 bodies and their
+  charsets (`encoding_rs`, the WHATWG set; other charsets are searched as bytes). A string
+  outside ASCII is compared by lower-case forms, not by the reference's full Unicode
+  casemap. RFC 2231 decoding knows UTF-8, US-ASCII and ISO-8859-1 only.
 - **POP3 locking** goes through `MailStore::lock_maildrop`; a store that keeps the default
   body never refuses, and a lock dies with the process. A cancelled session releases its lock
   from a task spawned on the current tokio runtime.

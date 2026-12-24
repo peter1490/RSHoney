@@ -9,6 +9,7 @@ mod acl;
 mod entities;
 mod fetch;
 mod lexer;
+mod listmatch;
 mod mailbox;
 mod metadata;
 mod notify;
@@ -160,6 +161,8 @@ pub(crate) struct Session {
     modseq_unannounced: bool,
     /// Messages whose PREVIEW has been worked out, by folder and UID.
     previewed: std::collections::HashSet<(String, u32)>,
+    /// Keywords this session named, by folder, which no message need carry.
+    named_keywords: Vec<(String, String)>,
     /// QRESYNC is enabled (RFC 7162 §3.2).
     qresync: bool,
     /// The connection was upgraded with STARTTLS.
@@ -260,6 +263,9 @@ impl Session {
             id: p.syntax.id_arguments,
             open_partials: p.syntax.open_partials,
             empty_select_options: p.syntax.empty_select_options,
+            macros_only_alone: p.syntax.fetch_macros_only_alone,
+            item_suffix_ignored: p.syntax.fetch_item_suffix_ignored,
+            list_patterns: l.list_patterns_max,
             within: advertised("WITHIN"),
             savedate: advertised("SAVEDATE"),
             fuzzy: advertised("SEARCH=FUZZY")
@@ -326,6 +332,7 @@ impl Session {
             utf8_accept: false,
             modseq_unannounced: false,
             previewed: std::collections::HashSet::new(),
+            named_keywords: Vec::new(),
             compressed: false,
             rev2: false,
         }
@@ -474,13 +481,16 @@ impl Session {
             return Ok(());
         };
         let folder = sel.folder.clone();
+        let opened_at = sel.highest_modseq;
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
-        let Ok(status) = handler.mail_store().status(&principal, &folder).await else {
-            return Ok(());
-        };
+        let highest = handler
+            .mail_store()
+            .status(&principal, &folder)
+            .await
+            .map_or(opened_at, |s| s.highest_modseq);
         let text = c.highest_modseq.render(&self.ctx(Values {
-            modseq: Some(status.highest_modseq),
+            modseq: Some(highest),
             ..Values::default()
         }));
         self.queue(format!("* {text}\r\n").as_bytes()).await
@@ -1658,6 +1668,9 @@ impl Session {
                     // Without a text of its own, a reason takes that of the wider one.
                     let wider = match reason {
                         "unclosed_section" => Some("invalid_section"),
+                        "unclosed_header_list" => Some("unclosed_section"),
+                        "invalid_uid_set" => Some("invalid_message_set"),
+                        "unknown_rfc822_item" => Some("unknown_fetch_item"),
                         "no_arguments" | "missing_search_parameters" => Some("incomplete"),
                         "missing_search_argument" => Some("missing_search_value"),
                         _ => None,
@@ -2364,7 +2377,10 @@ impl Session {
                             Some(&ir),
                         );
                         let r = p.auth.bad_base64_initial.as_ref();
-                        return self.send(r.unwrap_or(&p.auth.bad_base64), tag, mv).await;
+                        let r = r.unwrap_or(&p.auth.bad_base64);
+                        return self
+                            .send_argument_error("bad_initial_response", r, tag, mv)
+                            .await;
                     }
                 }
             }
@@ -2444,7 +2460,9 @@ impl Session {
                     mechanism: mech.clone(),
                     username,
                 });
-                self.send(&p.auth.cancelled, tag, mv).await
+                let r = &p.auth.cancelled;
+                self.send_argument_error("authentication_cancelled", r, tag, mv)
+                    .await
             }
             SaslOutcome::BadBase64 => self.send(&p.auth.bad_base64, tag, mv).await,
             SaslOutcome::Failed => {
@@ -2600,9 +2618,14 @@ impl Session {
             return self.send(&c.already_active, tag, Values::default()).await;
         }
         if algorithm != "DEFLATE" {
+            let known = c.unsupported.as_ref().filter(|u| {
+                u.algorithms
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(algorithm))
+            });
             return self
                 .send(
-                    &c.unknown_algorithm,
+                    known.map_or(&c.unknown_algorithm, |u| &u.reply),
                     tag,
                     Values {
                         arg: Some(algorithm),
@@ -2831,6 +2854,10 @@ impl Session {
     /// The look at the selected mailbox of a session in IDLE: a product which reports the
     /// new HIGHESTMODSEQ after removals does so here in a line of its own.
     async fn idle_resync(&mut self) -> R {
+        // A rename by another session is not noticed here, only a removal.
+        if self.selected_is_gone().await && self.selected_was_renamed().await {
+            return Ok(());
+        }
         let before = self.selected_count();
         let new = self.resync_with(true).await?;
         let removed = self.selected_count() < before.saturating_add(new.len());

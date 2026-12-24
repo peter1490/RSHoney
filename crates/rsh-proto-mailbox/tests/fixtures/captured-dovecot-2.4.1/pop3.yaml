@@ -96,6 +96,7 @@ stls:
   already_active: "-ERR TLS is already active."
   pipelined_input: { action: fail_handshake, bytes_hex: "15030300020250" }
 maildrop:
+  expunged: "-ERR Message {msg} expunged."
   stat_ok: "+OK {count} {size}"
   list_all_ok: "+OK {count} messages:"
   list_one_ok: "+OK {msg} {octets}"

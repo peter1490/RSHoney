@@ -157,6 +157,9 @@ pub struct SearchLimits {
     pub mime_depth: usize,
     /// MIME parts parsed per message.
     pub mime_parts: usize,
+    /// A message without a usable `Date` field counts as sent at the epoch for the SENT
+    /// keys; else none of them matches it.
+    pub dateless_sent_at_epoch: bool,
 }
 
 /// Result of a search.
@@ -406,6 +409,19 @@ pub trait MailStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, StoreResult<Option<Vec<u32>>>> {
         let _ = (principal, folder, since);
         Box::pin(async { Ok(None) })
+    }
+
+    /// The flags and mod-sequence a message had when it was removed, where the store
+    /// remembers them: a session which has not been told of the removal may still be shown
+    /// them.
+    fn expunged_state<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        uid: u32,
+    ) -> BoxFuture<'a, Option<(Vec<String>, u64)>> {
+        let _ = (principal, folder, uid);
+        Box::pin(async { None })
     }
 
     /// Storage used by the principal and the limit, in octets (QUOTA, RFC 9208). `None`

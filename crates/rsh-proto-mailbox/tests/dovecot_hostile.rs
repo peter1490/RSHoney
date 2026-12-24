@@ -95,6 +95,54 @@ fn run(pop3: bool, tls_on: bool, input: Vec<u8>, chunk: usize) -> (MailboxSummar
 }
 
 /// Arguments that reach the options of the captured persona.
+/// SEARCH, SORT and THREAD keys nested as deep as the persona takes are served on the stack
+/// of an ordinary thread; each step over them walks the whole key.
+#[tokio::test]
+async fn keys_nested_as_deep_as_the_persona_takes_are_served() {
+    let persona = imap_persona();
+    let deepest = persona.limits.nesting_max - 1;
+    let store = Arc::new(MemoryStore::new(&lab::seed(), StoreLimits::default()).expect("store"));
+    let tls: Arc<dyn TlsUpgrader> = Arc::new(PassThroughTls);
+    let services = Arc::new(
+        MailboxServices::new(store)
+            .with_auth_policy(Arc::new(LabAccounts))
+            .with_tls(tls),
+    );
+    let mut conn = ConnInfo::for_test();
+    conn.tls = Some(tls_summary());
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let env = LabEnv::shared();
+    let task = tokio::spawn(rsh_proto_mailbox::imap::serve_connection(
+        server, conn, persona, services, env,
+    ));
+    let mut c = common::Client::new(client);
+    c.line().await;
+    c.send("a LOGIN jsmith Northwind2026!\r\n").await;
+    assert!(c.until_tag("a").await.contains("a OK"));
+    c.send("b SELECT INBOX\r\n").await;
+    assert!(c.until_tag("b").await.contains("b OK"));
+    let keys = [
+        format!("{}ALL{}", "(".repeat(deepest), ")".repeat(deepest)),
+        format!("{}BODY x", "NOT ".repeat(deepest)),
+        format!("{}KEYWORD x", "OR SEEN ".repeat(deepest)),
+    ];
+    let mut n = 0;
+    for key in &keys {
+        for verb in [
+            "SEARCH",
+            "UID SEARCH CHARSET UTF-8",
+            "SORT (ARRIVAL) UTF-8",
+            "THREAD REFERENCES UTF-8",
+        ] {
+            n += 1;
+            c.send(format!("t{n} {verb} {key}\r\n")).await;
+            let reply = c.until_tag(&format!("t{n}")).await;
+            assert!(reply.contains(&format!("t{n} OK")), "{verb}: {reply:.200}");
+        }
+    }
+    task.abort();
+}
+
 fn token() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("1".to_owned()),

@@ -68,6 +68,12 @@ pub(crate) struct ParseLimits {
     pub changed_since_zero: bool,
     /// `()` is an empty list of SELECT parameters.
     pub empty_select_options: bool,
+    /// ALL, FAST and FULL are items only as the whole FETCH argument, not inside a list.
+    pub macros_only_alone: bool,
+    /// A FETCH item is looked up by the letters, digits and `-` its name starts with.
+    pub item_suffix_ignored: bool,
+    /// LIST patterns one command may give.
+    pub list_patterns: usize,
 }
 
 /// Why a command was not parsed.
@@ -221,6 +227,10 @@ pub(crate) struct NotifyEvent {
 /// Event groups of one NOTIFY, events of one group and mailboxes of one filter.
 const NOTIFY_GROUPS_MAX: usize = 16;
 const NOTIFY_NAMES_MAX: usize = 64;
+/// STATUS items and SELECT parameters, repeats included.
+const LIST_ITEMS_MAX: usize = 512;
+/// Criteria of one SORT, repeats included.
+const SORT_CRITERIA_MAX: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Args {
@@ -971,7 +981,21 @@ impl<'a> P<'a> {
         }
     }
 
+    /// The message set of a command which needs more after it: a single argument which
+    /// is no set leaves the command incomplete.
+    fn first_of_two(&mut self) -> PResult<SeqSet> {
+        let rest = self.b.get(self.pos..).unwrap_or_default();
+        let alone = !rest.contains(&b' ');
+        match self.message_set() {
+            Err(_) if alone => named("incomplete", ""),
+            set => set,
+        }
+    }
+
     fn flag(&mut self) -> PResult<String> {
+        if matches!(self.peek(), Some(b'"' | b'{' | b'(')) {
+            return named("flags_non_atoms", "");
+        }
         if self.eat(b'\\') {
             if self.eat(b'*') {
                 return Ok("\\*".into());
@@ -1046,6 +1070,9 @@ impl<'a> P<'a> {
         loop {
             quoted.push(self.peek() == Some(b'"'));
             out.push(self.astring()?);
+            if self.at_end() {
+                return named("unclosed_header_list", "");
+            }
             if out.len() > self.lim.fetch_items.saturating_mul(4) {
                 return Err(FailKind::Limit("too many header fields".into()));
             }
@@ -1106,7 +1133,7 @@ impl<'a> P<'a> {
         }
         loop {
             let n = self.number()?;
-            if n == 0 {
+            if n == 0 && !self.lim.part_zero {
                 return syn("part numbers start at 1");
             }
             part.push(n);
@@ -1172,9 +1199,58 @@ impl<'a> P<'a> {
         Ok(Section { part, text })
     }
 
-    fn fetch_att(&mut self) -> PResult<Vec<FetchItem>> {
-        let kw = self.take_while(|b| b.is_ascii_alphanumeric() || b == b'.');
-        let kw = self.norm(kw);
+    /// The name of a FETCH item where names are looked up by their first part: what a name
+    /// with something after it stands for.
+    fn looked_up(&self, name: String) -> PResult<String> {
+        let base: String = name
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        match base.as_str() {
+            "ENVELOPE" | "FLAGS" | "INTERNALDATE" | "BODYSTRUCTURE" | "MODSEQ" | "UID"
+            | "SAVEDATE" | "PREVIEW" | "SNIPPET" => Ok(base),
+            "BODY" => {
+                let known = name == "BODY" || name == "BODY.PEEK";
+                if !known || name == "BODY.PEEK" && self.peek() != Some(b'[') {
+                    return named("missing_body_bracket", name);
+                }
+                Ok(name)
+            }
+            "BINARY" if self.lim.binary => {
+                let known = matches!(name.as_str(), "BINARY" | "BINARY.PEEK" | "BINARY.SIZE");
+                if !known || self.peek() != Some(b'[') {
+                    return named("missing_binary_bracket", name);
+                }
+                Ok(name)
+            }
+            "RFC822" => {
+                if matches!(
+                    name.as_str(),
+                    "RFC822" | "RFC822.HEADER" | "RFC822.SIZE" | "RFC822.TEXT"
+                ) {
+                    Ok(name)
+                } else {
+                    named("unknown_rfc822_item", name)
+                }
+            }
+            _ => Ok(name),
+        }
+    }
+
+    fn fetch_att(&mut self, in_list: bool) -> PResult<Vec<FetchItem>> {
+        let suffixed = self.lim.item_suffix_ignored;
+        let kw = if suffixed {
+            self.take_while(|b| is_atom_char(b) && b != b'[')
+        } else {
+            self.take_while(|b| b.is_ascii_alphanumeric() || b == b'.')
+        };
+        let mut kw = self.norm(kw);
+        if suffixed {
+            kw = self.looked_up(kw)?;
+        }
+        if in_list && self.lim.macros_only_alone && matches!(kw.as_str(), "ALL" | "FAST" | "FULL") {
+            return named("unknown_fetch_item", kw);
+        }
         Ok(match kw.as_str() {
             "ALL" => vec![
                 FetchItem::Flags,
@@ -1301,7 +1377,7 @@ impl<'a> P<'a> {
                 return named("empty_fetch_list", "");
             }
             loop {
-                items.extend(self.fetch_att()?);
+                items.extend(self.fetch_att(true)?);
                 if items.len() > self.lim.fetch_items {
                     return Err(FailKind::Limit("too many fetch items".into()));
                 }
@@ -1315,7 +1391,7 @@ impl<'a> P<'a> {
             }
             self.leave();
         } else {
-            items = self.fetch_att()?;
+            items = self.fetch_att(false)?;
         }
         Ok(items)
     }
@@ -1354,13 +1430,43 @@ impl<'a> P<'a> {
             return self.message_set().map(SearchKey::Seq);
         }
         let kw = self.keyword()?;
-        self.search_value(&kw).map_err(|k| {
+        // The keys which hold keys are read apart: the frame of `search_value` is large and
+        // would be on the stack once for every level.
+        let value = match kw.as_str() {
+            "NOT" | "OR" => self.search_nested(&kw),
+            "FUZZY" if self.lim.fuzzy => self.search_nested(&kw),
+            _ => self.search_value(&kw),
+        };
+        value.map_err(|k| {
             if self.at_end() {
                 as_reason(k, "missing_search_value", &kw)
             } else {
                 k
             }
         })
+    }
+
+    /// The keys held by `NOT`, `OR` or `FUZZY`.
+    fn search_nested(&mut self, kw: &str) -> PResult<SearchKey> {
+        if kw != "FUZZY" && self.at_end() {
+            return named("missing_search_argument", kw);
+        }
+        self.sp()?;
+        self.enter()?;
+        let first = self.search_key()?;
+        let key = match kw {
+            "NOT" => SearchKey::Not(Box::new(first)),
+            "OR" => {
+                if self.at_end() {
+                    return named("missing_search_argument", "OR");
+                }
+                self.sp()?;
+                SearchKey::Or(Box::new(first), Box::new(self.search_key()?))
+            }
+            _ => first,
+        };
+        self.leave();
+        Ok(key)
     }
 
     /// The arguments of the search key `kw`.
@@ -1411,13 +1517,6 @@ impl<'a> P<'a> {
                 }
             }
             "SAVEDATESUPPORTED" if self.lim.savedate => SearchKey::All,
-            "FUZZY" if self.lim.fuzzy => {
-                self.sp()?;
-                self.enter()?;
-                let k = self.search_key()?;
-                self.leave();
-                k
-            }
             "KEYWORD" | "UNKEYWORD" => {
                 self.sp()?;
                 // `KEYWORD \Seen` is taken, and is true of no message.
@@ -1471,7 +1570,17 @@ impl<'a> P<'a> {
             }
             "UID" => {
                 self.sp()?;
-                SearchKey::UidSet(self.message_set()?)
+                let set = self.message_set().map_err(|k| match k {
+                    FailKind::Named {
+                        reason: "invalid_message_set",
+                        arg,
+                    } => FailKind::Named {
+                        reason: "invalid_uid_set",
+                        arg,
+                    },
+                    other => other,
+                })?;
+                SearchKey::UidSet(set)
             }
             "MODSEQ" => {
                 self.sp()?;
@@ -1486,31 +1595,6 @@ impl<'a> P<'a> {
                     self.sp()?;
                 }
                 SearchKey::Modseq(self.number64()?)
-            }
-            "NOT" => {
-                if self.at_end() {
-                    return named("missing_search_argument", "NOT");
-                }
-                self.sp()?;
-                self.enter()?;
-                let k = self.search_key()?;
-                self.leave();
-                SearchKey::Not(Box::new(k))
-            }
-            "OR" => {
-                if self.at_end() {
-                    return named("missing_search_argument", "OR");
-                }
-                self.sp()?;
-                self.enter()?;
-                let a = self.search_key()?;
-                if self.at_end() {
-                    return named("missing_search_argument", "OR");
-                }
-                self.sp()?;
-                let b = self.search_key()?;
-                self.leave();
-                SearchKey::Or(Box::new(a), Box::new(b))
             }
             _ => return named("unknown_search_key", kw),
         })
@@ -1780,12 +1864,15 @@ fn return_options(p: &mut P<'_>) -> PResult<Option<Vec<String>>> {
     }
     let mut opts: Vec<String> = Vec::new();
     while !p.eat(b')') {
+        if p.at_end() {
+            return named("missing_paren", "");
+        }
         if !opts.is_empty() {
             p.sp()?;
         }
         let o = String::from_utf8_lossy(p.atom()?).to_ascii_uppercase();
         if !matches!(o.as_str(), "MIN" | "MAX" | "COUNT" | "ALL" | "SAVE") {
-            return syn("unknown RETURN option");
+            return named("unknown_search_return", o);
         }
         if !opts.contains(&o) {
             opts.push(o);
@@ -1946,7 +2033,7 @@ fn status_items(p: &mut P<'_>) -> PResult<Vec<String>> {
             return named("invalid_status_item", k);
         }
         items.push(k);
-        if items.len() > 16 {
+        if items.len() > LIST_ITEMS_MAX {
             return Err(FailKind::Limit("too many STATUS items".into()));
         }
         if p.eat(b')') {
@@ -2111,11 +2198,14 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
             if p.eat(b' ') {
                 let start = p.pos;
                 let any = p.lim.initial_any;
-                let ir = p.take_while(|b| {
+                let mut ir = p.take_while(|b| {
                     b.is_ascii_alphanumeric()
                         || matches!(b, b'+' | b'/' | b'=')
-                        || any && is_astring_char(b)
+                        || any && !matches!(b, b'\r' | b'\n')
                 });
+                while any && p.lim.trailing_space && ir.ends_with(b" ") {
+                    ir = ir.get(..ir.len() - 1).unwrap_or(&[]);
+                }
                 if ir.is_empty() {
                     return syn("bad initial response");
                 }
@@ -2191,7 +2281,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
                 extended = true;
                 loop {
                     patterns.push(p.list_mailbox()?);
-                    if patterns.len() > 16 {
+                    if patterns.len() > p.lim.list_patterns {
                         return Err(FailKind::Limit("too many LIST patterns".into()));
                     }
                     if p.eat(b')') {
@@ -2314,7 +2404,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
                     _ => return named("unknown_sort_key", name),
                 };
                 criteria.push(Criterion { reverse, key });
-                if criteria.len() > 16 {
+                if criteria.len() > SORT_CRITERIA_MAX {
                     return Err(FailKind::Limit("too many sort criteria".into()));
                 }
                 if p.eat(b')') {
@@ -2370,7 +2460,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
         }
         "FETCH" => {
             p.sp()?;
-            let set = p.message_set()?;
+            let set = p.first_of_two()?;
             p.sp()?;
             let items = p.fetch_items()?;
             let mut changed_since = None;
@@ -2413,7 +2503,7 @@ fn parse_args(p: &mut P<'_>, verb: &str, uid: bool) -> PResult<Args> {
         }
         "STORE" => {
             p.sp()?;
-            let set = p.message_set()?;
+            let set = p.first_of_two()?;
             p.sp()?;
             let mut unchanged_since = None;
             if p.eat(b'(') {
@@ -2692,6 +2782,9 @@ mod tests {
         id: IdArguments::Pairs,
         open_partials: false,
         empty_select_options: false,
+        macros_only_alone: false,
+        item_suffix_ignored: false,
+        list_patterns: 16,
     };
 
     fn parse(s: &[u8]) -> Result<Command, ParseFailure> {

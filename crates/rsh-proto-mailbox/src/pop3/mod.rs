@@ -24,7 +24,7 @@ use crate::persona::{
     FlushPolicy, MechanismKind, Pop3Persona, Pop3Reply, StartTlsPipelined, ViolationAction,
 };
 use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
-use crate::store::MessageMeta;
+use crate::store::{MessageMeta, StoreError};
 use crate::stream::{EXCERPT, EarlyLine, Line, Stream, StreamError};
 use crate::template::{RenderContext, Values};
 use crate::{MailboxSummary, Pop3Error, Pop3Summary};
@@ -1268,19 +1268,26 @@ impl Session {
                 Ok(_) => store
                     .expunge(&principal, MAILDROP, Some(&deleted))
                     .await
-                    .unwrap_or_default(),
-                Err(_) => Vec::new(),
+                    .ok(),
+                Err(_) => None,
             };
-            if gone.is_empty() {
+            // Messages which another session removed first are gone all the same.
+            let failed = gone
+                .as_ref()
+                .is_none_or(|g| g.is_empty() && p.maildrop.expunged.is_none());
+            let gone = gone.unwrap_or_default();
+            if failed {
                 self.release_lock().await;
                 self.ok(&p.errors.server_failure, Values::default()).await?;
                 self.flush().await?;
                 return Err(End(EndReason::Logout));
             }
-            self.event(MailboxEventKind::Expunged {
-                folder: MAILDROP.into(),
-                uids: uid_ranges(&gone, 64),
-            });
+            if !gone.is_empty() {
+                self.event(MailboxEventKind::Expunged {
+                    folder: MAILDROP.into(),
+                    uids: uid_ranges(&gone, 64),
+                });
+            }
         }
         let retrieved: Vec<u32> = match &self.state {
             State::Transaction(m) => m
@@ -2156,7 +2163,15 @@ impl Session {
             .await
         {
             Ok(b) => b,
-            Err(_) => return self.err(&p.errors.server_failure, Values::default()).await,
+            Err(e) => {
+                let v = Values {
+                    msg: Some(i as u64 + 1),
+                    ..Values::default()
+                };
+                let gone = matches!(e, StoreError::NoSuchMessage);
+                let r = p.maildrop.expunged.as_ref().filter(|_| gone);
+                return self.err(r.unwrap_or(&p.errors.server_failure), v).await;
+            }
         };
         let v = Values {
             msg: Some(i as u64 + 1),

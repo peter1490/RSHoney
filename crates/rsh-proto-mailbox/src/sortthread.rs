@@ -76,6 +76,7 @@ impl Entry {
         size: u64,
         header: &[u8],
         limits: MimeLimits,
+        missing_mailbox: &str,
     ) -> Self {
         let part = mime::parse(header, limits);
         let field = |name: &str| part.field(header, name);
@@ -83,7 +84,9 @@ impl Entry {
             field(name)
                 .and_then(|v| {
                     mime::parse_addresses(v).into_iter().find_map(|a| match a {
-                        Address::Mailbox { local, .. } => Some(local.unwrap_or_default()),
+                        Address::Mailbox { local, .. } => {
+                            Some(local.unwrap_or_else(|| missing_mailbox.as_bytes().to_vec()))
+                        }
                         Address::GroupStart(n) => Some(n),
                         Address::GroupEnd => None,
                     })
@@ -99,7 +102,8 @@ impl Entry {
                             Some(mime::decode_words(&n))
                         }
                         Address::Mailbox { local, domain, .. } => {
-                            let mut full = local.unwrap_or_default();
+                            let mut full =
+                                local.unwrap_or_else(|| missing_mailbox.as_bytes().to_vec());
                             if let Some(d) = domain {
                                 full.push(b'@');
                                 full.extend(d);
@@ -677,12 +681,14 @@ mod tests {
 
     const LIMITS: MimeLimits = MimeLimits {
         keep_close_break: false,
+        global_is_basic: false,
+        header_ends_at_blank_line: false,
         depth: 4,
         parts: 16,
     };
 
     fn entry(seq: u32, header: &str) -> Entry {
-        Entry::read(seq, seq, i64::from(seq), 0, header.as_bytes(), LIMITS)
+        Entry::read(seq, seq, i64::from(seq), 0, header.as_bytes(), LIMITS, "")
     }
 
     /// A message with an id, a date `day` days into March 2000, references and a subject.
@@ -911,7 +917,7 @@ mod tests {
 
         #[test]
         fn any_header_is_read(header in proptest::collection::vec(any::<u8>(), 0..2000)) {
-            let e = Entry::read(1, 1, 0, 0, &header, LIMITS);
+            let e = Entry::read(1, 1, 0, 0, &header, LIMITS, "");
             prop_assert!(e.references.len() <= MAX_REFERENCES);
             let _ = references(std::slice::from_ref(&e));
         }

@@ -51,6 +51,24 @@ pub struct StoreSeed {
     /// carriage return, so that sizes and contents are those of the CRLF form.
     #[serde(default)]
     pub bare_lf_as_crlf: bool,
+    /// An uploaded message is read back as from a store with LF line endings: of the CRs
+    /// before the LF of a line one is dropped where there are two or more, and a CR at the
+    /// very end of the message is dropped. Used with `bare_lf_as_crlf`.
+    #[serde(default)]
+    pub cr_as_from_lf_store: bool,
+    /// The keywords of a message are listed in the order its folder first saw them. By
+    /// default in the order they were given to the message.
+    #[serde(default)]
+    pub keywords_in_folder_order: bool,
+    /// HIGHESTMODSEQ counts what a change does, not the command: a change of system flags
+    /// once, each keyword it names once, a replacement of the flags twice over and once a
+    /// keyword, a new message once and once a keyword. By default every change counts once.
+    #[serde(default)]
+    pub modseq_per_keyword: bool,
+    /// A special use belongs to the name: a renamed mailbox loses it, and a mailbox which
+    /// gets the name of a seeded one takes its use. By default it follows the mailbox.
+    #[serde(default)]
+    pub special_use_by_name: bool,
 }
 
 /// The past of one account's mailboxes.
@@ -156,6 +174,8 @@ pub(crate) struct MailboxState {
     pub metadata: super::Annotations,
     /// Subscribed mailboxes in subscription order; empty when folder order applies.
     pub subscription_order: Vec<String>,
+    /// The names the account was seeded with which have a special use.
+    pub special_names: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +194,8 @@ pub(crate) struct FolderState {
     pub vanished: Vec<(u32, u64)>,
     /// Modification sequences at or below this one are no longer covered by `vanished`.
     pub vanished_floor: u64,
+    /// The flags and mod-sequence recently removed messages had, oldest first, bounded.
+    pub gone_flags: Vec<(u32, Vec<String>, u64)>,
     /// Access control list, once a client has changed it.
     pub acl: Option<super::Acl>,
     /// Annotations set by clients.
@@ -207,6 +229,7 @@ impl FolderState {
             highest_modseq: 1,
             vanished: Vec::new(),
             vanished_floor: 0,
+            gone_flags: Vec::new(),
             acl: None,
             metadata: Default::default(),
         }
@@ -335,7 +358,11 @@ impl MailboxSeed {
             let uv = folders.first().map(|f| f.uid_validity).unwrap_or(1);
             folders.insert(0, FolderState::empty("INBOX", uv));
         }
+        let special_names = (folders.iter())
+            .filter_map(|f| Some((f.name.clone(), f.special_use.clone()?)))
+            .collect();
         Ok(MailboxState {
+            special_names,
             folders,
             quota_bytes: self.quota_bytes,
             metadata: Default::default(),

@@ -1,0 +1,92 @@
+# Fourth round of conversations with the lab reference `dovecot-2.4.1`: compression
+# mechanisms, keyword lengths, mailbox name lengths, addresses that cannot be read, search
+# charsets and searching the headers of parts. Captured with examples/capture_reference.rs,
+# replayed by tests/dovecot_parity.rs. Every scenario starts from the seeded mailbox.
+scenarios:
+  - id: r3-compress-gz
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b COMPRESS GZ" }
+  - id: r3-compress-bz2
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b COMPRESS BZ2" }
+  - id: r3-compress-zstd
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b COMPRESS ZSTD" }
+  - id: r3-compress-lz77
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b COMPRESS LZ77" }
+  - id: r3-compress-none
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b COMPRESS NONE" }
+  - id: r3-compress-unsupported
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b COMPRESS UNSUPPORTED" }
+  - id: r3-keyword-length
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b SELECT INBOX" }
+      - { send: "c STORE 1 +FLAGS (kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk)" }
+      - { send: "d STORE 1 +FLAGS (KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK)" }
+      - { send: "e STORE 1 +FLAGS (ok1 KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK)" }
+      - { send: "f FETCH 1 FLAGS" }
+      - { send: "g SEARCH KEYWORD KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK" }
+      - { raw: "h APPEND Junk (KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK) {3+}\r\nabc\r\n" }
+      - { send: "i STATUS Junk (MESSAGES)" }
+      - { send: "j NOOP" }
+  - id: r3-rename-order
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { send: "b RENAME nosuch nosuch.sub" }
+      - { send: "c RENAME nosuch ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" }
+      - { send: "d RENAME Archive ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" }
+      - { send: "e CREATE Archive.ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" }
+      - { send: "f CREATE Archive.ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" }
+      - { send: "g RENAME INBOX INBOX.sub" }
+      - { send: "h LIST \"\" *" }
+  - id: r3-envelope-bad
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { raw: "x APPEND Junk {71+}\r\nFrom: \"Unterminated <x@y.example>\r\nCc: <>\r\nTo: bob\r\nSubject: bad\r\n\r\nb\r\n\r\n" }
+      - { send: "b SELECT Junk" }
+      - { send: "c FETCH 1 (ENVELOPE)" }
+  - id: r3-charset-koi
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { raw: "x APPEND Junk {117+}\r\nSubject: =?koi8-r?B?0NLJ18XU?=\r\nContent-Type: text/plain; charset=koi8-r\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\xd0\xd2\xc9\xd7\xc5\xd4\r\n\r\n" }
+      - { send: "b SELECT Junk" }
+      - { raw: "c SEARCH CHARSET KOI8-R BODY {6+}\r\n\xd0\xd2\xc9\xd7\xc5\xd4\r\n" }
+      - { raw: "d SEARCH CHARSET KOI8-R SUBJECT {6+}\r\n\xd0\xd2\xc9\xd7\xc5\xd4\r\n" }
+      - { raw: "e SEARCH CHARSET UTF-8 SUBJECT {12+}\r\n\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\r\n" }
+      - { raw: "f SEARCH CHARSET UTF-8 BODY {12+}\r\n\xd0\x9f\xd0\xa0\xd0\x98\xd0\x92\xd0\x95\xd0\xa2\r\n" }
+      - { raw: "g SEARCH CHARSET UTF-7 BODY {1+}\r\nx\r\n" }
+      - { raw: "h SEARCH CHARSET UTF-16 BODY {1+}\r\nx\r\n" }
+      - { raw: "i SEARCH CHARSET latin1 BODY {1+}\r\nx\r\n" }
+      - { send: "j SEARCH CHARSET \"\" ALL" }
+      - { send: "k NOOP" }
+  - id: r3-search-nested
+    service: imaps
+    steps:
+      - { send: "a LOGIN jsmith Northwind2026!" }
+      - { raw: "x APPEND Junk {249+}\r\nSubject: n\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: message/rfc822\r\nX-Part: partmark\r\n\r\nSubject: innersub\r\nContent-Type: multipart/mixed; boundary=n\r\n\r\n--n\r\nContent-Type: image/png\r\nX-Deep: deepmark\r\n\r\nPNGDATA\r\n--n--\r\n--m--\r\n\r\n" }
+      - { send: "b SELECT Junk" }
+      - { send: "c SEARCH TEXT partmark" }
+      - { send: "d SEARCH TEXT deepmark" }
+      - { send: "e SEARCH TEXT PNGDATA" }
+      - { send: "f SEARCH BODY partmark" }
+      - { send: "g SEARCH TEXT \"X-Part: partmark\"" }

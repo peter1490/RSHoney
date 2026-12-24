@@ -20,7 +20,7 @@ const ENTITY_MAX: usize = 9;
 /// `scan_max` bytes of the chosen part's body are read.
 pub(crate) fn preview(raw: &[u8], top: &Part, scan_max: usize) -> String {
     let mut s = Snippet::new();
-    if let Some(part) = text_part(top) {
+    if let Some(part) = text_part(raw, top) {
         let text = decoded(raw, part, scan_max);
         if part.ctype.is("text", "html") {
             Html::default().run(&text, &mut s);
@@ -39,16 +39,21 @@ pub(crate) fn preview(raw: &[u8], top: &Part, scan_max: usize) -> String {
 /// The part a preview is made from, chosen as the reference chooses it: the message itself
 /// when it is text; of a `multipart/alternative` the first `text/plain` child, else the last
 /// `text/html` one, else the last other text child; of another multipart the first child
-/// which has one. An attached message is not looked into. (The recursion is as deep as the
-/// MIME parser's limit at most.)
-fn text_part(part: &Part) -> Option<&Part> {
+/// which has one. An attached message is not looked into, but a part of a `multipart/digest`
+/// which names no type is read as text, header lines and all. (The recursion is as deep as
+/// the MIME parser's limit at most.)
+fn text_part<'p>(raw: &[u8], part: &'p Part) -> Option<&'p Part> {
+    // Only the default type of a digest makes a message of a part without a Content-Type.
+    if part.message.is_some() && part.field(raw, "Content-Type").is_none() {
+        return Some(part);
+    }
     // Of a type which cannot be read, what could be read decides.
     let is_text = |p: &Part| {
         p.ctype
             .broken
             .as_deref()
             .unwrap_or(&p.ctype.mtype)
-            .eq_ignore_ascii_case("text")
+            .eq_ignore_ascii_case(b"text")
     };
     if is_text(part) {
         return Some(part);
@@ -56,13 +61,13 @@ fn text_part(part: &Part) -> Option<&Part> {
     if !part.ctype.is_multipart() {
         return None;
     }
-    if part.ctype.subtype.eq_ignore_ascii_case("alternative") {
+    if part.ctype.subtype.eq_ignore_ascii_case(b"alternative") {
         let (mut html, mut other) = (None, None);
         for c in part.children.iter().filter(|c| is_text(c)) {
-            if c.ctype.subtype.eq_ignore_ascii_case("plain") {
+            if c.ctype.subtype.eq_ignore_ascii_case(b"plain") {
                 return Some(c);
             }
-            if c.ctype.subtype.eq_ignore_ascii_case("html") {
+            if c.ctype.subtype.eq_ignore_ascii_case(b"html") {
                 html = Some(c);
             } else {
                 other = Some(c);
@@ -70,7 +75,7 @@ fn text_part(part: &Part) -> Option<&Part> {
         }
         return html.or(other);
     }
-    part.children.iter().find_map(text_part)
+    part.children.iter().find_map(|c| text_part(raw, c))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,11 +192,11 @@ fn decoded<'r>(raw: &'r [u8], part: &Part, scan_max: usize) -> Cow<'r, str> {
     let charset = part
         .ctype
         .param("charset")
-        .unwrap_or("")
+        .unwrap_or(b"")
         .to_ascii_lowercase();
     if matches!(
-        charset.as_str(),
-        "iso-8859-1" | "latin1" | "windows-1252" | "iso-8859-15"
+        charset.as_slice(),
+        b"iso-8859-1" | b"latin1" | b"windows-1252" | b"iso-8859-15"
     ) {
         return Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect());
     }
@@ -435,6 +440,8 @@ mod tests {
 
     const LIM: MimeLimits = MimeLimits {
         keep_close_break: false,
+        global_is_basic: false,
+        header_ends_at_blank_line: false,
         depth: 8,
         parts: 64,
     };

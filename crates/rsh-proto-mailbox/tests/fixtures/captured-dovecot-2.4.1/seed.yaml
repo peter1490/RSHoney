@@ -7,6 +7,10 @@ new_folders_unsubscribed: true
 parents_implied: true
 subscriptions_by_name: true
 bare_lf_as_crlf: true
+cr_as_from_lf_store: true
+keywords_in_folder_order: true
+modseq_per_keyword: true
+special_use_by_name: true
 empty_uid_validity: 1773650000
 accounts:
   jsmith:
