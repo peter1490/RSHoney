@@ -76,6 +76,179 @@ fn signed_int(toks: &[Token], i: usize) -> Option<(i64, usize)> {
     Some((if neg { v.checked_neg()? } else { v }, j + 1 - i))
 }
 
+/// `UPDATE t … WHERE CURRENT OF c` or `DELETE FROM t WHERE CURRENT OF c`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CurrentOf {
+    pub delete: bool,
+    /// Table name without its schema.
+    pub table: String,
+    pub cursor: String,
+}
+
+fn without_semicolon(toks: &[Token]) -> &[Token] {
+    match toks.split_last() {
+        Some((last, head)) if last.is_punct(";") => head,
+        _ => toks,
+    }
+}
+
+/// `[schema .] name` at `toks[i..]`: the name and the index after it.
+fn relation(toks: &[Token], i: usize) -> Option<(String, usize)> {
+    let first = name_of(toks.get(i)?)?;
+    if toks.get(i + 1).is_some_and(|t| t.is_punct(".")) {
+        return Some((name_of(toks.get(i + 2)?)?, i + 3));
+    }
+    Some((first, i + 1))
+}
+
+pub(crate) fn current_of(toks: &[Token]) -> Option<CurrentOf> {
+    let toks = without_semicolon(toks);
+    let (cursor, head) = toks.split_last()?;
+    let cursor = name_of(cursor)?;
+    let [.., w, c, o] = head else {
+        return None;
+    };
+    if !(w.is_word("where") && c.is_word("current") && o.is_word("of")) {
+        return None;
+    }
+    let delete = toks.first()?.is_word("delete");
+    let mut i = if delete {
+        if !toks.get(1)?.is_word("from") {
+            return None;
+        }
+        2
+    } else if toks.first()?.is_word("update") {
+        1
+    } else {
+        return None;
+    };
+    if toks.get(i)?.is_word("only") {
+        i += 1;
+    }
+    Some(CurrentOf {
+        delete,
+        table: relation(toks, i)?.0,
+        cursor,
+    })
+}
+
+/// The table a cursor's query reads row by row, and the single column it is sorted by.
+/// `None`: the query is not a plain scan of one table (a join, grouping, a set operation).
+pub(crate) fn scanned_table(toks: &[Token]) -> Option<(String, Option<String>)> {
+    let toks = without_semicolon(toks);
+    if !toks.first()?.is_word("select") {
+        return None;
+    }
+    let plain = !toks.iter().enumerate().any(|(i, t)| {
+        [
+            "join",
+            "group",
+            "distinct",
+            "union",
+            "except",
+            "intersect",
+            "having",
+            "over",
+            "limit",
+        ]
+        .iter()
+        .any(|w| t.is_word(w))
+            || (toks.get(i + 1).is_some_and(|n| n.is_punct("("))
+                && [
+                    "count",
+                    "sum",
+                    "min",
+                    "max",
+                    "avg",
+                    "array_agg",
+                    "string_agg",
+                ]
+                .iter()
+                .any(|w| t.is_word(w)))
+    });
+    let from = toks.iter().position(|t| t.is_word("from"))?;
+    let (table, after) = relation(toks, from + 1)?;
+    if !plain || toks.get(after).is_some_and(|t| t.is_punct(",")) {
+        return None;
+    }
+    let order = toks.iter().position(|t| t.is_word("order"));
+    let sorted = match order {
+        None => None,
+        Some(i) => {
+            let column = name_of(toks.get(i + 2)?)?;
+            let rest = toks.get(i + 3..).unwrap_or_default();
+            if !rest.iter().all(|t| t.is_word("asc") || t.is_word("desc")) {
+                return None;
+            }
+            Some(column)
+        }
+    };
+    Some((table, sorted))
+}
+
+/// A plain `SELECT` from the `pg_cursors` view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewQuery {
+    /// `None`: `count(*)`.
+    pub columns: Option<Vec<String>>,
+    /// Column to sort by, and descending.
+    pub order: Option<(String, bool)>,
+}
+
+/// Parses `SELECT list FROM [pg_catalog.]pg_cursors [ORDER BY column [ASC|DESC]]`; an empty
+/// column list stands for `*`.
+pub(crate) fn view_query(toks: &[Token]) -> Option<ViewQuery> {
+    let toks = without_semicolon(toks);
+    if !toks.first()?.is_word("select") {
+        return None;
+    }
+    let from = toks.iter().position(|t| t.is_word("from"))?;
+    let list = toks.get(1..from)?;
+    let columns = match list {
+        [star] if star.is_punct("*") => Some(Vec::new()),
+        [count, open, star, close]
+            if count.is_word("count")
+                && open.is_punct("(")
+                && star.is_punct("*")
+                && close.is_punct(")") =>
+        {
+            None
+        }
+        _ => {
+            let mut names = Vec::new();
+            for (i, t) in list.iter().enumerate() {
+                if i % 2 == 0 {
+                    names.push(name_of(t)?);
+                } else if !t.is_punct(",") {
+                    return None;
+                }
+            }
+            if list.len() % 2 == 0 {
+                return None;
+            }
+            Some(names)
+        }
+    };
+    let (relation, after) = relation(toks, from + 1)?;
+    if relation != "pg_cursors" {
+        return None;
+    }
+    let order = match toks.get(after..)? {
+        [] => None,
+        [o, b, column, rest @ ..] if o.is_word("order") && b.is_word("by") => {
+            let descending = match rest {
+                [] => false,
+                [d] if d.is_word("asc") => false,
+                [d] if d.is_word("desc") => true,
+                _ => return None,
+            };
+            Some((name_of(column)?, descending))
+        }
+        _ => return None,
+    };
+    Some(ViewQuery { columns, order })
+}
+
 /// Parses a cursor statement; `None` when the tokens are not one.
 pub(crate) fn parse(toks: &[Token]) -> Option<CursorStmt> {
     let first = toks.first()?;

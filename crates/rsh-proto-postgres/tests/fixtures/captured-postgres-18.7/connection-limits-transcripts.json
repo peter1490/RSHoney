@@ -1,0 +1,362 @@
+[
+  {
+    "scenario": "conn-full-superuser",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C53300\\x00Msorry, too many clients already\\x00Fproc.c\\x00L455\\x00RInitProcess\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [],
+        "end": "closed"
+      },
+      {
+        "step": 0,
+        "messages": [],
+        "end": "closed"
+      },
+      {
+        "step": 1,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "conn-full-plain",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C53300\\x00Msorry, too many clients already\\x00Fproc.c\\x00L455\\x00RInitProcess\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [],
+        "end": "closed"
+      },
+      {
+        "step": 0,
+        "messages": [],
+        "end": "closed"
+      },
+      {
+        "step": 1,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "conn-full-unknown",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C53300\\x00Msorry, too many clients already\\x00Fproc.c\\x00L455\\x00RInitProcess\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [],
+        "end": "closed"
+      },
+      {
+        "step": 0,
+        "messages": [],
+        "end": "closed"
+      },
+      {
+        "step": 1,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "conn-reserved-plain",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C53300\\x00Mremaining connection slots are reserved for roles with the SUPERUSER attribute\\x00Fpostinit.c\\x00L942\\x00RInitPostgres\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      },
+      {
+        "step": 1,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "conn-reserved-wrong-password",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C28P01\\x00Mpassword authentication failed for user \"reporting\"\\x00Fauth.c\\x00L317\\x00Rauth_failed\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      },
+      {
+        "step": 1,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "conn-reserved-unknown-database",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C53300\\x00Mremaining connection slots are reserved for roles with the SUPERUSER attribute\\x00Fpostinit.c\\x00L942\\x00RInitPostgres\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      },
+      {
+        "step": 1,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "conn-reserved-superuser",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01max_connections\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x03100"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  }
+]

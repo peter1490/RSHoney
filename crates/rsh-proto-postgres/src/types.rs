@@ -63,6 +63,21 @@ pub fn array_element(oid: u32) -> Option<u32> {
         1022 => 701,
         1028 => 26,
         143 => 142,
+        1008 => 24,
+        2207 => 2202,
+        2208 => 2203,
+        2209 => 2204,
+        2210 => 2205,
+        2211 => 2206,
+        2949 => 2970,
+        3643 => 3614,
+        3645 => 3615,
+        3735 => 3734,
+        3770 => 3769,
+        4090 => 4089,
+        4097 => 4096,
+        4192 => 4191,
+        5039 => 5038,
         199 => 114,
         1115 => 1114,
         1182 => 1082,
@@ -859,8 +874,10 @@ mod tests {
         );
         assert_eq!(text_to_binary(1700, b"1.2.3"), None);
         assert_eq!(text_to_binary(1700, b"-"), None);
-        // A type without a conversion (`xml[]` is one too: see `array_element`).
-        assert_eq!(text_to_binary(3615, b"'a' & 'b'"), None);
+        // A type without a conversion (PostgreSQL itself sends no binary `aclitem`).
+        assert_eq!(text_to_binary(1033, b"postgres=r/postgres"), None);
+        // `xml[]` converts through its element (see `array_element`).
+        assert!(text_to_binary(143, b"{<a/>,NULL}").is_some());
         assert_eq!(param_display(&[0, 0, 0, 7], true, 23), "7");
         assert_eq!(param_display(&[1, 2], true, 17), "\\x0102");
     }

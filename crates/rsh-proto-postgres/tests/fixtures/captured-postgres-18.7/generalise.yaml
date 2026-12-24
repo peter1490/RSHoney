@@ -1,0 +1,318 @@
+# Statement families (HEURISTIC): a statement that matches `pattern` (over its normalised text)
+# and was not captured itself is answered as the captured statement `like` was, with the texts
+# under `names` replaced. Which statements form a family is judgement, not evidence; the answers
+# are those of families-scenarios.yaml. What a family cannot know is in README.md.
+- id: create-role-exists
+  pattern: "(?i)^create (?:role|user|group) (postgres|reporting)(?: (?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)\\b.*)?$"
+  like: "CREATE USER reporting"
+  user: postgres
+  names: {"reporting": "{match.1}"}
+- id: create-role
+  pattern: "(?i)^create (?:role|user|group) (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?: (?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)\\b.*)?$"
+  like: "CREATE ROLE rsh_new_role WITH LOGIN SUPERUSER PASSWORD 'p'"
+  user: postgres
+- id: create-role-denied
+  pattern: "(?i)^create (?:role|user|group) (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?: (?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)\\b.*)?$"
+  like: "CREATE ROLE rsh_new_role WITH LOGIN SUPERUSER PASSWORD 'p'"
+  user: reporting
+- id: alter-role
+  pattern: "(?i)^alter (?:role|user) (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*) (?:(?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)|set|reset|in database)\\b.*$"
+  like: "ALTER ROLE rsh_new_role WITH PASSWORD 'q'"
+  user: postgres
+- id: alter-role-self
+  pattern: "(?i)^alter (?:role|user) reporting (?:with )?(?:encrypted )?password\\b.*$"
+  like: "ALTER ROLE reporting WITH PASSWORD 'reporting-2026'"
+  user: reporting
+- id: alter-role-denied
+  pattern: "(?i)^alter (?:role|user) postgres (?:(?:with|login|nologin|superuser|nosuperuser|password|encrypted|createdb|nocreatedb|createrole|nocreaterole|replication|noreplication|inherit|noinherit|in|role|admin|valid|connection|bypassrls|nobypassrls|sysid)|set|reset|in database)\\b.*$"
+  like: "ALTER ROLE postgres WITH PASSWORD 'q'"
+  user: reporting
+- id: drop-role-self
+  pattern: "(?i)^drop (?:role|user|group) (?:if exists )?postgres$"
+  like: "DROP USER postgres"
+  user: postgres
+- id: drop-role
+  pattern: "(?i)^drop (?:role|user|group) (?:if exists )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*$"
+  like: "DROP ROLE rsh_new_role"
+  user: postgres
+- id: drop-role-denied
+  pattern: "(?i)^drop (?:role|user|group) (?:if exists )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*$"
+  like: "DROP ROLE rsh_new_role"
+  user: reporting
+- id: grant-role
+  pattern: "(?i)^grant (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))* to (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*(?: with .*)?$"
+  like: "GRANT pg_monitor TO rsh_new_role"
+  user: postgres
+- id: revoke-role
+  pattern: "(?i)^revoke (?:admin option for )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))* from (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*(?: cascade| restrict)?$"
+  like: "REVOKE pg_monitor FROM rsh_new_role"
+  user: postgres
+- id: grant-privileges
+  pattern: "(?i)^grant .+ on .+ to .+$"
+  like: "GRANT ALL PRIVILEGES ON DATABASE northwind TO rsh_new_role"
+  user: postgres
+- id: revoke-privileges
+  pattern: "(?i)^revoke .+ on .+ from .+$"
+  like: "REVOKE ALL PRIVILEGES ON DATABASE northwind FROM rsh_new_role"
+  user: postgres
+- id: grant-role-denied
+  pattern: "(?i)^grant (pg_[a-z_]+) to (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*$"
+  like: "GRANT pg_monitor TO reporting"
+  user: reporting
+  names: {"pg_monitor": "{match.1}"}
+- id: revoke-role-denied
+  pattern: "(?i)^revoke (pg_[a-z_]+) from (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*$"
+  like: "REVOKE pg_monitor FROM postgres"
+  user: reporting
+  names: {"pg_monitor": "{match.1}"}
+- id: create-database-exists
+  pattern: "(?i)^create database (postgres|northwind|template0|template1)(?: .*)?$"
+  like: "CREATE DATABASE postgres"
+  user: postgres
+  names: {"postgres": "{match.1}"}
+- id: create-database
+  pattern: "(?i)^create database (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?: (?:with|owner|template|encoding|connection|allow_connections|is_template|tablespace|locale|lc_collate|lc_ctype|strategy)\\b.*)?$"
+  like: "CREATE DATABASE rsh_new_db"
+  user: postgres
+- id: create-database-denied
+  pattern: "(?i)^create database (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?: .*)?$"
+  like: "CREATE DATABASE rsh_new_db"
+  user: reporting
+- id: alter-database
+  pattern: "(?i)^alter database (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*) (?:set|reset|with|owner|connection limit|allow_connections|is_template)\\b.*$"
+  like: "ALTER DATABASE rsh_new_db SET log_statement = 'none'"
+  user: postgres
+- id: drop-database-template
+  pattern: "(?i)^drop database (?:if exists )?template[01](?: .*)?$"
+  like: "DROP DATABASE template1"
+  user: postgres
+- id: drop-database
+  pattern: "(?i)^drop database (?:if exists )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?: (?:with )?\\(force\\))?$"
+  like: "DROP DATABASE rsh_new_db"
+  user: postgres
+- id: drop-database-denied
+  pattern: "(?i)^drop database (?:if exists )?(postgres|northwind)(?: (?:with )?\\(force\\))?$"
+  like: "DROP DATABASE northwind"
+  user: reporting
+  names: {"northwind": "{match.1}"}
+- id: alter-system
+  pattern: "(?i)^alter system (?:set [a-z_][a-z0-9_.]* (?:=|to) .+|reset (?:[a-z_][a-z0-9_.]*|all))$"
+  like: "ALTER SYSTEM SET work_mem = '64MB'"
+  user: postgres
+- id: alter-system-denied
+  pattern: "(?i)^alter system (?:set|reset) ([a-z_][a-z0-9_.]*)(?: .*)?$"
+  like: "ALTER SYSTEM SET work_mem = '64MB'"
+  user: reporting
+  names: {"work_mem": "{match.1}"}
+- id: do-unknown-language
+  pattern: "(?i)^do (?:language (plpythonu) '.*'|'.*' language '?(?:plpythonu)'?)$"
+  like: "DO LANGUAGE plpythonu $$ pass $$"
+  user: postgres
+  names: {"plpythonu": "{match.1}"}
+- id: do
+  pattern: "(?i)^do (?:language plpgsql )?'.*'(?: language '?plpgsql'?)?$"
+  like: "DO $$ BEGIN PERFORM 1; END $$"
+  user: postgres
+- id: do-ordinary
+  pattern: "(?i)^do (?:language plpgsql )?'.*'(?: language '?plpgsql'?)?$"
+  like: "DO $$ BEGIN PERFORM 1; END $$"
+  user: reporting
+- id: create-function-denied
+  pattern: "(?i)^create (?:or replace )?function .+$"
+  like: "CREATE OR REPLACE FUNCTION rsh_c(cstring) RETURNS int AS '/nonexistent/rshprobe.so', 'system' LANGUAGE c STRICT"
+  user: reporting
+- id: create-function-library
+  pattern: "(?i)^create (?:or replace )?function .+ as '(/[^']*)'(?:, '[^']*')?.* language '?c'?(?: .*)?$"
+  like: "CREATE OR REPLACE FUNCTION rsh_c(cstring) RETURNS int AS '/nonexistent/rshprobe.so', 'system' LANGUAGE c STRICT"
+  user: postgres
+  names: {"/nonexistent/rshprobe.so": "{match.1}"}
+- id: create-function-library-language-first
+  pattern: "(?i)^create (?:or replace )?function .+ language '?c'? .*as '(/[^']*)'(?:, '[^']*')?(?: .*)?$"
+  like: "CREATE OR REPLACE FUNCTION rsh_c(cstring) RETURNS int AS '/nonexistent/rshprobe.so', 'system' LANGUAGE c STRICT"
+  user: postgres
+  names: {"/nonexistent/rshprobe.so": "{match.1}"}
+- id: create-function-unknown-language
+  pattern: "(?i)^create (?:or replace )?function .+ language '?(plpythonu)'?(?: .*)?$"
+  like: "CREATE FUNCTION rsh_py(cmd text) RETURNS text AS $$ import os $$ LANGUAGE plpythonu"
+  user: postgres
+  names: {"plpythonu": "{match.1}"}
+- id: create-function-language-missing
+  pattern: "(?i)^create (?:or replace )?function .+ language '?(plpython3u|plperlu|pltclu)'?(?: .*)?$"
+  like: "CREATE FUNCTION rsh_py3(cmd text) RETURNS text AS $$ import os $$ LANGUAGE plpython3u"
+  user: postgres
+  names: {"plpython3u": "{match.1}"}
+- id: create-function
+  pattern: "(?i)^create (?:or replace )?function .+ language '?(?:sql|plpgsql)'?(?: .*)?$"
+  like: "CREATE OR REPLACE FUNCTION rsh_sql() RETURNS int AS $$ select 1 $$ LANGUAGE sql"
+  user: postgres
+- id: drop-function
+  pattern: "(?i)^drop function (?:if exists )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*).*$"
+  like: "DROP FUNCTION rsh_sql()"
+  user: postgres
+- id: create-extension-plpython
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:plpython3u)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION plpython3u"
+  user: postgres
+- id: create-extension-plperl
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:plperl)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION plperl"
+  user: postgres
+- id: create-extension-plperlu
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:plperlu)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION plperlu"
+  user: postgres
+- id: create-extension-pltcl
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:pltcl)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION pltcl"
+  user: postgres
+- id: create-extension-pltclu
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:pltclu)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION pltclu"
+  user: postgres
+- id: create-extension-installed-skip
+  pattern: "(?i)^create extension if not exists \"?plpgsql\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION IF NOT EXISTS plpgsql"
+  user: postgres
+- id: create-extension-installed
+  pattern: "(?i)^create extension \"?plpgsql\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION plpgsql"
+  user: postgres
+- id: create-extension
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:amcheck|autoinc|bloom|btree_gin|btree_gist|citext|cube|dblink|dict_int|dict_xsyn|file_fdw|fuzzystrmatch|hstore|insert_username|intagg|intarray|isn|lo|ltree|moddatetime|pageinspect|pg_buffercache|pg_freespacemap|pg_logicalinspect|pg_prewarm|pg_stat_statements|pg_surgery|pg_trgm|pg_visibility|pg_walinspect|pgcrypto|pgrowlocks|pgstattuple|postgres_fdw|refint|seg|sslinfo|tablefunc|tcn|tsm_system_rows|tsm_system_time|unaccent|uuid-ossp|xml2)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION dblink"
+  user: postgres
+- id: create-extension-installed-skip-ordinary
+  pattern: "(?i)^create extension if not exists \"?plpgsql\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION IF NOT EXISTS plpgsql"
+  user: reporting
+- id: create-extension-installed-ordinary
+  pattern: "(?i)^create extension \"?plpgsql\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION plpgsql"
+  user: reporting
+- id: create-extension-denied
+  pattern: "(?i)^create extension (?:if not exists )?\"?(amcheck|autoinc|bloom|bool_plperlu|dblink|dict_xsyn|earthdistance|file_fdw|hstore_plperl|hstore_plperlu|hstore_plpython3u|insert_username|intagg|jsonb_plperlu|jsonb_plpython3u|ltree_plpython3u|moddatetime|pageinspect|pg_buffercache|pg_freespacemap|pg_logicalinspect|pg_prewarm|pg_stat_statements|pg_surgery|pg_visibility|pg_walinspect|pgrowlocks|pgstattuple|plperlu|plpython3u|pltclu|postgres_fdw|refint|sslinfo|xml2)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION dblink"
+  user: reporting
+  names: {"dblink": "{match.1}"}
+- id: create-extension-denied-trusted
+  pattern: "(?i)^create extension (?:if not exists )?\"?(bool_plperl|btree_gin|btree_gist|citext|cube|dict_int|fuzzystrmatch|hstore|intarray|isn|jsonb_plperl|lo|ltree|pg_trgm|pgcrypto|plperl|pltcl|seg|tablefunc|tcn|tsm_system_rows|tsm_system_time|unaccent|uuid-ossp)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION pgcrypto"
+  user: reporting
+  names: {"pgcrypto": "{match.1}"}
+- id: create-extension-required-earthdistance
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:earthdistance)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION earthdistance"
+  user: postgres
+- id: create-extension-required-bool-plperl
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:bool_plperl)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION bool_plperl"
+  user: postgres
+- id: create-extension-required-bool-plperlu
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:bool_plperlu)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION bool_plperlu"
+  user: postgres
+- id: create-extension-required-hstore-plperl
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:hstore_plperl)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION hstore_plperl"
+  user: postgres
+- id: create-extension-required-hstore-plperlu
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:hstore_plperlu)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION hstore_plperlu"
+  user: postgres
+- id: create-extension-required-hstore-plpython3u
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:hstore_plpython3u)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION hstore_plpython3u"
+  user: postgres
+- id: create-extension-required-jsonb-plperl
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:jsonb_plperl)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION jsonb_plperl"
+  user: postgres
+- id: create-extension-required-jsonb-plperlu
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:jsonb_plperlu)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION jsonb_plperlu"
+  user: postgres
+- id: create-extension-required-jsonb-plpython3u
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:jsonb_plpython3u)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION jsonb_plpython3u"
+  user: postgres
+- id: create-extension-required-ltree-plpython3u
+  pattern: "(?i)^create extension (?:if not exists )?\"?(?:ltree_plpython3u)\"?(?: (?:with|schema|version)\\b.*)?$"
+  like: "CREATE EXTENSION ltree_plpython3u"
+  user: postgres
+- id: create-extension-absent
+  pattern: "(?i)^create extension (?:if not exists )?\"?([a-z][a-z0-9_-]*)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION rshprobe_ext"
+  user: postgres
+  names: {"rshprobe_ext": "{match.1}"}
+- id: create-extension-absent-ordinary
+  pattern: "(?i)^create extension (?:if not exists )?\"?([a-z][a-z0-9_-]*)\"?(?: (?:with|schema|version|cascade)\\b.*)?$"
+  like: "CREATE EXTENSION rshprobe_ext"
+  user: reporting
+  names: {"rshprobe_ext": "{match.1}"}
+- id: drop-extension
+  pattern: "(?i)^drop extension (?:if exists )?(?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*)(?:, (?:\"(?:[^\"]|\"\")*\"|[A-Za-z_][A-Za-z0-9_$]*))*(?: cascade| restrict)?$"
+  like: "DROP EXTENSION dblink"
+  user: postgres
+- id: read-file-root
+  pattern: "(?i)^select pg_read_(?:binary_)?file\\('(/root/[^']*)'(?:, ?\\d+, ?\\d+)?(?:, ?(?:true|false))?\\)$"
+  like: "SELECT pg_read_file('/root/rshprobe')"
+  user: postgres
+  names: {"/root/rshprobe": "{match.1}"}
+- id: list-directory-root
+  pattern: "(?i)^select pg_ls_dir\\('(/root(?:/[^']*)?)'(?:, ?(?:true|false))*\\)$"
+  like: "SELECT pg_ls_dir('/root/rshprobe')"
+  user: postgres
+  names: {"/root/rshprobe": "{match.1}"}
+- id: lo-import-root
+  pattern: "(?i)^select lo_import\\('(/root/[^']*)'(?:, ?\\d+)?\\)$"
+  like: "SELECT lo_import('/root/rshprobe')"
+  user: postgres
+  names: {"/root/rshprobe": "{match.1}"}
+- id: read-file
+  pattern: "(?i)^select pg_read_(?:binary_)?file\\('([^']*)'(?:, ?\\d+, ?\\d+)?(?:, ?(?:true|false))?\\)$"
+  like: "SELECT pg_read_file('/nonexistent/rshprobe')"
+  user: postgres
+  names: {"/nonexistent/rshprobe": "{match.1}"}
+- id: list-directory
+  pattern: "(?i)^select pg_ls_dir\\('([^']*)'(?:, ?(?:true|false))*\\)$"
+  like: "SELECT pg_ls_dir('/nonexistent/rshprobe')"
+  user: postgres
+  names: {"/nonexistent/rshprobe": "{match.1}"}
+- id: read-file-denied
+  pattern: "(?i)^select pg_read_file\\(.*\\)$"
+  like: "SELECT pg_read_file('/etc/passwd')"
+  user: reporting
+- id: read-binary-file-denied
+  pattern: "(?i)^select pg_read_binary_file\\(.*\\)$"
+  like: "SELECT pg_read_binary_file('/nonexistent/rshprobe')"
+  user: reporting
+- id: list-directory-denied
+  pattern: "(?i)^select pg_ls_dir\\(.*\\)$"
+  like: "SELECT pg_ls_dir('/nonexistent/rshprobe')"
+  user: reporting
+- id: lo-create
+  pattern: "(?i)^select lo_create\\((\\d+)\\)$"
+  like: "SELECT lo_create(4242)"
+  user: postgres
+  names: {"4242": "{match.1}"}
+- id: lo-unlink
+  pattern: "(?i)^select lo_unlink\\(\\d+\\)$"
+  like: "SELECT lo_unlink(4242)"
+  user: postgres
+- id: lo-import
+  pattern: "(?i)^select lo_import\\('([^']*)'(?:, ?\\d+)?\\)$"
+  like: "SELECT lo_import('/nonexistent/rshprobe')"
+  user: postgres
+  names: {"/nonexistent/rshprobe": "{match.1}"}
+- id: lo-import-denied
+  pattern: "(?i)^select lo_import\\(.*\\)$"
+  like: "SELECT lo_import('/nonexistent/rshprobe')"
+  user: reporting
+- id: sleep
+  pattern: "(?i)^select pg_sleep\\(\\d+(?:\\.\\d+)?\\)$"
+  like: "SELECT pg_sleep(1)"
+  user: postgres
+- id: sleep-ordinary
+  pattern: "(?i)^select pg_sleep\\(\\d+(?:\\.\\d+)?\\)$"
+  like: "SELECT pg_sleep(1)"
+  user: reporting

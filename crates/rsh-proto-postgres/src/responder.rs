@@ -57,6 +57,7 @@ use crate::matcher::{MatchIndex, MatchRule, StatementForms};
 use crate::persona::ErrorSpec;
 use crate::sqltok::{Dialect, Token, TokenKind};
 use crate::template::{Template, render_time};
+use crate::txmodes;
 
 /// Transaction status as reported in `ReadyForQuery`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -359,6 +360,23 @@ pub enum Effect {
         /// `SET LOCAL`: undone at the end of the transaction block.
         local: bool,
     },
+    /// Send the result's notices after its row description instead of before it.
+    NoticesAfterDescription,
+    /// Transaction characteristics: the modes of `BEGIN` or `SET TRANSACTION` (of the
+    /// current transaction), or of `SET SESSION CHARACTERISTICS` (`session`: the `default_`
+    /// settings). The engine applies them when the persona has the settings.
+    TransactionModes {
+        /// Isolation level, as the setting shows it.
+        isolation: Option<String>,
+        /// `READ ONLY` (`true`) or `READ WRITE`.
+        read_only: Option<bool>,
+        /// `[NOT] DEFERRABLE`.
+        deferrable: Option<bool>,
+        /// `SET SESSION CHARACTERISTICS`.
+        session: bool,
+    },
+    /// `AND CHAIN`: a new block with the characteristics of the one that ended.
+    Chain,
     /// `SET SESSION AUTHORIZATION` (`None`: `DEFAULT` or `RESET`); also resets the role.
     SetSessionAuthorization {
         /// The session user.
@@ -651,6 +669,10 @@ pub struct ResultSpec {
     /// Notices sent before the result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<ErrorSpec>,
+    /// The notices follow the row description (a warning raised while the rows are being
+    /// produced, as `pg_terminate_backend` raises one).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notices_after_description: bool,
     /// Row description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<FieldDesc>>,
@@ -1252,6 +1274,30 @@ fn simple_result(source: &str) -> StatementResult {
     }
 }
 
+fn mode_effect(m: txmodes::Modes, session: bool) -> Effect {
+    Effect::TransactionModes {
+        isolation: m.isolation.map(str::to_owned),
+        read_only: m.read_only,
+        deferrable: m.deferrable,
+        session,
+    }
+}
+
+/// The persona's syntax error at a token of the statement.
+fn syntax_error(req: &QueryRequest<'_>, at: txmodes::ModeError) -> StatementResult {
+    let mut r = simple_result("session:syntax_error");
+    let st = req.statement;
+    r.error = Some(ErrorOut::Persona {
+        key: match at {
+            txmodes::ModeError::At(_) => "syntax_error",
+            txmodes::ModeError::End => "syntax_error_end",
+        }
+        .into(),
+        vars: txmodes::syntax_vars(&st.raw, &st.tokens, at),
+    });
+    r
+}
+
 /// Value of a `SET` statement from its tokens after `TO`/`=`.
 fn set_value(toks: &[Token]) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1346,6 +1392,9 @@ impl RecordedResponder {
                 })
             };
             let mut effects = Vec::new();
+            if r.notices_after_description {
+                effects.push(Effect::NoticesAfterDescription);
+            }
             for e in &r.effects {
                 match e {
                     EffectSpec::Begin => effects.push(Effect::Begin),
@@ -1381,6 +1430,36 @@ impl RecordedResponder {
         out
     }
 
+    /// `SET TRANSACTION …` and `SET SESSION CHARACTERISTICS AS TRANSACTION …`.
+    fn set_modes(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
+        let toks = &req.statement.tokens;
+        let word = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is_word(w));
+        let (from, session) = if word(1, "transaction") {
+            // `SET TRANSACTION SNAPSHOT` is not modelled.
+            if word(2, "snapshot") {
+                return None;
+            }
+            (2, false)
+        } else if word(1, "session")
+            && word(2, "characteristics")
+            && word(3, "as")
+            && word(4, "transaction")
+        {
+            (5, true)
+        } else {
+            return None;
+        };
+        match txmodes::parse_modes(toks, from, true) {
+            Ok(m) => {
+                let mut r = simple_result("session:set");
+                r.effects.push(mode_effect(m, session));
+                r.completion = Completion::Tag(self.descriptor.session.set_tag.clone());
+                Some(r)
+            }
+            Err(at) => Some(syntax_error(req, at)),
+        }
+    }
+
     /// Generic session statements: transaction verbs, SET, RESET, SHOW.
     fn session_statement(&self, req: &QueryRequest<'_>) -> Option<StatementResult> {
         let toks = &req.statement.tokens;
@@ -1408,6 +1487,21 @@ impl RecordedResponder {
                 return None;
             }
             let mut r = simple_result(&format!("session:{}", tr.words.join(" ")));
+            let mut from = tr.words.len();
+            let option = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is_word(w));
+            if option(from, "work") || option(from, "transaction") {
+                from += 1;
+            }
+            let mut modes = None;
+            let mut chain = false;
+            if tr.kind == TxKind::Begin {
+                match txmodes::parse_modes(toks, from, false) {
+                    Ok(m) => modes = Some(m),
+                    Err(at) => return Some(syntax_error(req, at)),
+                }
+            } else {
+                chain = option(from, "and") && option(from + 1, "chain");
+            }
             match (tr.kind, state) {
                 (TxKind::Begin, TxStatus::Idle) => {
                     r.effects.push(Effect::Begin);
@@ -1440,6 +1534,14 @@ impl RecordedResponder {
                     r.completion = Completion::Tag(tr.tag.clone());
                 }
             }
+            if let Some(m) = modes
+                && m != txmodes::Modes::default()
+            {
+                r.effects.push(mode_effect(m, false));
+            }
+            if chain && state != TxStatus::Idle {
+                r.effects.push(Effect::Chain);
+            }
             return Some(r);
         }
         if state == TxStatus::Failed {
@@ -1447,16 +1549,26 @@ impl RecordedResponder {
         }
         let first = toks.first()?;
         if first.is_word("set") {
+            if let Some(r) = self.set_modes(req) {
+                return Some(r);
+            }
             let mut i = 1;
             let local = toks.get(i).is_some_and(|t| t.is_word("local"));
             if local || toks.get(i).is_some_and(|t| t.is_word("session")) {
                 i += 1;
             }
-            // SET TIME ZONE x
+            // SET TIME ZONE x, SET NAMES x, SET SCHEMA x
+            let next_is_value = toks
+                .get(i + 1)
+                .is_some_and(|t| t.kind == TokenKind::String || t.is_word("default"));
             let (name, value_from) = if toks.get(i).is_some_and(|t| t.is_word("time"))
                 && toks.get(i + 1).is_some_and(|t| t.is_word("zone"))
             {
                 ("timezone".to_owned(), i + 2)
+            } else if toks.get(i).is_some_and(|t| t.is_word("names")) && next_is_value {
+                ("client_encoding".to_owned(), i + 1)
+            } else if toks.get(i).is_some_and(|t| t.is_word("schema")) && next_is_value {
+                ("search_path".to_owned(), i + 1)
             } else {
                 let mut name = String::new();
                 let mut j = i;

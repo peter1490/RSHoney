@@ -31,16 +31,21 @@ pub mod codec;
 mod copycount;
 mod cursor;
 mod events;
+mod guc;
 mod handler;
 mod io;
 pub mod matcher;
 mod persona;
 pub mod responder;
+mod scan;
 pub mod scram;
 pub mod secrets;
 mod session;
+mod slots;
 pub mod sqltok;
 pub mod template;
+mod textsearch;
+mod txmodes;
 pub mod types;
 mod types_more;
 mod upload;
@@ -55,6 +60,7 @@ pub use events::{
     AnomalyKind, EncryptionRequest, EndReason, ParamValue, PgEvent, PgEventKind, StartupParam,
     StatementOutcome, TlsOutcome,
 };
+pub use guc::{ValueCheck, ValueKind};
 pub use handler::{
     Admission, CancelRegistry, DEFAULT_HEURISTICS, EventLog, NullObserver, PgHandler, PgObserver,
     PgServices, default_classifier,
@@ -62,18 +68,20 @@ pub use handler::{
 pub use io::PrefixedIo;
 pub use persona::OauthConfig;
 pub use persona::{
-    AuthConfig, AuthRule, BackendKeyRule, Clock, ConnType, CursorConfig, EarlyData, ErrorSpec,
-    GssAuthConfig, GssEncAnswer, GssEncConfig, KeywordError, KeywordSlot, KeywordValue,
-    LimitAction, Limits, MAX_SCRAM_ITERATIONS, Method, OPTIONAL_ERRORS, Pacing, PersonaError,
-    PgPersona, ProtocolConfig, REQUIRED_ERRORS, ReplicationConfig, ResumedPortalTag, RoleConfig,
-    RoleSwitching, ScramConfig, Setting, StartupConfig, StatusEntry, Timeout, Timeouts, TlsAnswer,
-    TlsConfig, UnverifiableBinding,
+    AuthConfig, AuthRule, BackendKeyRule, Clock, ConnType, ConnectionSlots, CurrentOfConfig,
+    CursorConfig, CursorView, EarlyData, ErrorSpec, GssAuthConfig, GssEncAnswer, GssEncConfig,
+    KeywordError, KeywordSlot, KeywordValue, LimitAction, Limits, MAX_SCRAM_ITERATIONS, Method,
+    OPTIONAL_ERRORS, Pacing, PersonaError, PgPersona, ProtocolConfig, REQUIRED_ERRORS,
+    ReplicationConfig, ResumedPortalTag, RoleConfig, RoleSwitching, ScramConfig, Setting,
+    StartupConfig, StatusEntry, Timeout, Timeouts, TlsAnswer, TlsConfig, UnverifiableBinding,
+    ViewColumn,
 };
 pub use responder::{
     Answer, BoundParams, ConnectionKind, CursorInfo, DescriptorError, Exchanges, FallbackResponder,
     FunctionAnswer, FunctionRequest, MissResponder, QueryPath, QueryRequest, QueryResponder,
     RecordedResponder, SessionState, ShowColumnName, Statement, StatementResult, TxStatus,
 };
+pub use txmodes::{ColumnType, StatementRule, TransactionConfig};
 pub use upload::{
     MemoryUploadSink, NullUploadSink, SinkError, StoredUpload, UploadMeta, UploadOrigin,
     UploadOutcome, UploadSink, UploadWriter,

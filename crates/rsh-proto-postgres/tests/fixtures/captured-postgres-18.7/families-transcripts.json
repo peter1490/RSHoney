@@ -1,0 +1,1442 @@
+[
+  {
+    "scenario": "gen-families-superuser",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "CREATE ROLE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42710\\x00Mrole \"reporting\" already exists\\x00Fuser.c\\x00L375\\x00RCreateRole\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ALTER ROLE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "GRANT ROLE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "REVOKE ROLE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "GRANT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "REVOKE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "GRANT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "REVOKE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP ROLE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C55006\\x00Mcurrent user cannot be dropped\\x00Fuser.c\\x00L1151\\x00RDropRole\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "CREATE DATABASE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42P04\\x00Mdatabase \"postgres\" already exists\\x00Fdbcommands.c\\x00L1393\\x00Rcreatedb\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ALTER DATABASE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP DATABASE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ALTER SYSTEM\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ALTER SYSTEM\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 36,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DO\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 38,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not access file \"/nonexistent/rshprobe.so\": No such file or directory\\x00Fdfmgr.c\\x00L212\\x00Rinternal_load_library\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 40,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mlanguage \"plpythonu\" does not exist\\x00Ffunctioncmds.c\\x00L1125\\x00RCreateFunction\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 42,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "CREATE FUNCTION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 44,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP FUNCTION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 46,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "CREATE EXTENSION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 48,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP EXTENSION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 50,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mextension \"rshprobe_ext\" is not available\\x00HThe extension must first be installed on the system where PostgreSQL is running.\\x00Fextension.c\\x00L672\\x00Rparse_extension_control_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 52,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"cube\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 54,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"plperl\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 56,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"plperlu\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 58,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"hstore\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 60,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"hstore\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 62,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"hstore\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 64,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"plperl\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 66,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"plperlu\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 68,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"plpython3u\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 70,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mrequired extension \"ltree\" is not installed\\x00HUse CREATE EXTENSION ... CASCADE to install required extensions too.\\x00Fextension.c\\x00L2209\\x00Rget_required_extension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 72,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not load library \"/usr/local/lib/postgresql/plpython3.so\": Error loading shared library libpython3.14.so.1.0: No such file or directory (needed by /usr/local/lib/postgresql/plpython3.so)\\x00WSQL statement \"CREATE FUNCTION plpython3_call_handler() RETURNS language_handler\\x0a  LANGUAGE c AS '$libdir/plpython3'\"\\x0aextension script file \"plpython3u--1.0.sql\", near line 3\\x00Fdfmgr.c\\x00L250\\x00Rinternal_load_library\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 74,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not load library \"/usr/local/lib/postgresql/plperl.so\": Error loading shared library libperl.so: No such file or directory (needed by /usr/local/lib/postgresql/plperl.so)\\x00WSQL statement \"CREATE FUNCTION plperlu_call_handler() RETURNS language_handler\\x0a  LANGUAGE c AS '$libdir/plperl'\"\\x0aextension script file \"plperlu--1.0.sql\", near line 3\\x00Fdfmgr.c\\x00L250\\x00Rinternal_load_library\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 76,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mextension \"plperlu\" does not exist\\x00Fextension.c\\x00L198\\x00Rget_extension_oid\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 78,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "CREATE EXTENSION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 80,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP EXTENSION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 82,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not load library \"/usr/local/lib/postgresql/pltcl.so\": Error loading shared library libtcl8.6.so: No such file or directory (needed by /usr/local/lib/postgresql/pltcl.so)\\x00WSQL statement \"CREATE FUNCTION pltclu_call_handler() RETURNS language_handler\\x0a  LANGUAGE c AS '$libdir/pltcl'\"\\x0aextension script file \"pltclu--1.0.sql\", near line 3\\x00Fdfmgr.c\\x00L250\\x00Rinternal_load_library\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 84,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not load library \"/usr/local/lib/postgresql/pltcl.so\": Error loading shared library libtcl8.6.so: No such file or directory (needed by /usr/local/lib/postgresql/pltcl.so)\\x00WSQL statement \"CREATE FUNCTION pltcl_call_handler() RETURNS language_handler\\x0a  LANGUAGE c AS '$libdir/pltcl'\"\\x0aextension script file \"pltcl--1.0.sql\", near line 3\\x00Fdfmgr.c\\x00L250\\x00Rinternal_load_library\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 86,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not load library \"/usr/local/lib/postgresql/plperl.so\": Error loading shared library libperl.so: No such file or directory (needed by /usr/local/lib/postgresql/plperl.so)\\x00WSQL statement \"CREATE FUNCTION plperl_call_handler() RETURNS language_handler\\x0a  LANGUAGE c AS '$libdir/plperl'\"\\x0aextension script file \"plperl--1.0.sql\", near line 3\\x00Fdfmgr.c\\x00L250\\x00Rinternal_load_library\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 88,
+        "messages": [
+          {
+            "tag": "N",
+            "body": "SNOTICE\\x00VNOTICE\\x00C42710\\x00Mextension \"plpgsql\" already exists, skipping\\x00Fextension.c\\x00L2247\\x00RCreateExtension\\x00\\x00"
+          },
+          {
+            "tag": "C",
+            "body": "CREATE EXTENSION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 90,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42809\\x00Mcannot drop a template database\\x00Fdbcommands.c\\x00L1733\\x00Rdropdb\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 92,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mlanguage \"plpythonu\" does not exist\\x00Ffunctioncmds.c\\x00L2145\\x00RExecuteDoStmt\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 94,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mlanguage \"plpython3u\" does not exist\\x00HUse CREATE EXTENSION to load the language into the database.\\x00Ffunctioncmds.c\\x00L1125\\x00RCreateFunction\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 96,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42710\\x00Mextension \"plpgsql\" already exists\\x00Fextension.c\\x00L2254\\x00RCreateExtension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 98,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not open file \"/nonexistent/rshprobe\" for reading: No such file or directory\\x00Fgenfile.c\\x00L121\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 100,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_binary_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x11\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not open file \"/nonexistent/rshprobe\" for reading: No such file or directory\\x00Fgenfile.c\\x00L121\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 102,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_ls_dir\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not open directory \"/nonexistent/rshprobe\": No such file or directory\\x00Ffd.c\\x00L2998\\x00RReadDirExtended\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 104,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01lo_create\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x1a\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x044242"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 106,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01lo_unlink\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x17\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x011"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 108,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01lo_import\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x1a\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not open server file \"/nonexistent/rshprobe\": No such file or directory\\x00Fbe-fsstubs.c\\x00L442\\x00Rlo_import_internal\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 110,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mcould not open file \"/root/rshprobe\" for reading: Permission denied\\x00Fgenfile.c\\x00L121\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 112,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_ls_dir\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mcould not open directory \"/root/rshprobe\": Permission denied\\x00Ffd.c\\x00L2998\\x00RReadDirExtended\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 114,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01lo_import\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x1a\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mcould not open server file \"/root/rshprobe\": Permission denied\\x00Fbe-fsstubs.c\\x00L442\\x00Rlo_import_internal\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 116,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_sleep\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x08\\xe6\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 118,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "gen-families-ordinary",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00reporting\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ALTER ROLE\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mmust be owner of database postgres\\x00Faclchk.c\\x00L2931\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to create extension \"pgcrypto\"\\x00HMust have CREATE privilege on current database to create this extension.\\x00Fextension.c\\x00L1323\\x00Rexecute_extension_script\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42710\\x00Mextension \"plpgsql\" already exists\\x00Fextension.c\\x00L2254\\x00RCreateExtension\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "N",
+            "body": "SNOTICE\\x00VNOTICE\\x00C42710\\x00Mextension \"plpgsql\" already exists, skipping\\x00Fextension.c\\x00L2247\\x00RCreateExtension\\x00\\x00"
+          },
+          {
+            "tag": "C",
+            "body": "CREATE EXTENSION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to create role\\x00DOnly roles with the CREATEROLE attribute may create roles.\\x00Fuser.c\\x00L316\\x00RCreateRole\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to create role\\x00DOnly roles with the CREATEROLE attribute may create roles.\\x00Fuser.c\\x00L316\\x00RCreateRole\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to alter role\\x00DOnly roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.\\x00Fuser.c\\x00L757\\x00RAlterRole\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to grant role \"pg_monitor\"\\x00DOnly roles with the ADMIN option on role \"pg_monitor\" may grant this role.\\x00Fuser.c\\x00L2152\\x00Rcheck_role_membership_authorization\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to revoke role \"pg_monitor\"\\x00DOnly roles with the ADMIN option on role \"pg_monitor\" may revoke this role.\\x00Fuser.c\\x00L2159\\x00Rcheck_role_membership_authorization\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to drop role\\x00DOnly roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.\\x00Fuser.c\\x00L1098\\x00RDropRole\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to create database\\x00Fdbcommands.c\\x00L977\\x00Rcreatedb\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mmust be owner of database northwind\\x00Faclchk.c\\x00L2931\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to set parameter \"work_mem\"\\x00Fguc.c\\x00L4666\\x00RAlterSystemSetConfigFile\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DO\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied for schema public\\x00Faclchk.c\\x00L2793\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied for schema public\\x00Faclchk.c\\x00L2793\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 36,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied to create extension \"dblink\"\\x00HMust be superuser to create this extension.\\x00Fextension.c\\x00L1323\\x00Rexecute_extension_script\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 38,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mextension \"rshprobe_ext\" is not available\\x00HThe extension must first be installed on the system where PostgreSQL is running.\\x00Fextension.c\\x00L672\\x00Rparse_extension_control_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 40,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied for function pg_read_file\\x00Faclchk.c\\x00L2793\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 42,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied for function pg_read_binary_file\\x00Faclchk.c\\x00L2793\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 44,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied for function pg_ls_dir\\x00Faclchk.c\\x00L2793\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 46,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42501\\x00Mpermission denied for function lo_import\\x00Faclchk.c\\x00L2793\\x00Raclcheck_error\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 48,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_sleep\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x08\\xe6\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 50,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  }
+]

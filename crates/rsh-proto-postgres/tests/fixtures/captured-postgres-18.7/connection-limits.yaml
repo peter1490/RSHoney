@@ -1,0 +1,51 @@
+# Connection-limit refusals of the reference (max_connections = 100,
+# superuser_reserved_connections = 3). Before each `conn-full-*` scenario the reference held 100
+# other connections, before each `conn-reserved-*` scenario 97 (PROVENANCE.md). Replayed by
+# `connection_limits_are_refused_like_the_reference`, which holds as many.
+format: rsh-pg-scenarios/1
+scenarios:
+  - id: conn-full-superuser
+    description: "all slots taken, superuser"
+    tags: [connections]
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: conn-full-plain
+    description: "all slots taken, plain role"
+    tags: [connections]
+    steps:
+      - login: { user: reporting, database: northwind, password: "reporting-2026" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: conn-full-unknown
+    description: "all slots taken, unknown role"
+    tags: [connections]
+    steps:
+      - login: { user: nobody_here, database: northwind, password: "x" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: conn-reserved-plain
+    description: "only reserved slots left, plain role"
+    tags: [connections]
+    steps:
+      - login: { user: reporting, database: northwind, password: "reporting-2026" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: conn-reserved-wrong-password
+    description: "only reserved slots left, wrong password"
+    tags: [connections]
+    steps:
+      - login: { user: reporting, database: northwind, password: "wrong-password" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: conn-reserved-unknown-database
+    description: "only reserved slots left, unknown database"
+    tags: [connections]
+    steps:
+      - login: { user: reporting, database: nosuch_db, password: "reporting-2026" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: conn-reserved-superuser
+    description: "only reserved slots left, superuser"
+    tags: [connections]
+    steps:
+      - login: { user: postgres, database: northwind, password: "LabPg-2026" }
+      - query: "SHOW max_connections"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 5000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }

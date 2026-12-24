@@ -37,6 +37,18 @@ fn read(name: &str) -> String {
     std::fs::read_to_string(format!("{DIR}/{name}")).expect("fixture readable")
 }
 
+/// The captured persona with the line `replication-scenarios.yaml` was captured with added to
+/// the reference's `pg_hba.conf`.
+fn replication_persona() -> PgPersona {
+    let mut p = persona();
+    let rule =
+        serde_yaml_ng::from_str("{ connection: any, replication: true, method: scram-sha-256 }")
+            .expect("rule parses");
+    p.auth.rules.insert(0, rule);
+    p.validate().expect("persona validates");
+    p
+}
+
 fn persona() -> PgPersona {
     let p: PgPersona = serde_yaml_ng::from_str(&read("persona.yaml")).expect("persona parses");
     p.validate().expect("persona validates");
@@ -68,8 +80,11 @@ fn services() -> Arc<PgServices> {
 }
 
 fn reference() -> BTreeMap<String, Transcript> {
-    let list: Vec<Transcript> =
-        serde_json::from_str(&read("reference-transcripts.json")).expect("transcripts parse");
+    transcripts("reference-transcripts.json")
+}
+
+fn transcripts(name: &str) -> BTreeMap<String, Transcript> {
+    let list: Vec<Transcript> = serde_json::from_str(&read(name)).expect("transcripts parse");
     list.into_iter().map(|t| (t.scenario.clone(), t)).collect()
 }
 
@@ -94,13 +109,25 @@ async fn run_engine(
 #[tokio::test(start_paused = true)]
 async fn engine_answers_like_the_reference() {
     let file = scenario::load(&read("scenarios.yaml")).expect("scenarios load");
-    let expected = reference();
+    let replication = scenario::load(&read("replication-scenarios.yaml")).expect("scenarios load");
+    let families = scenario::load(&read("families-scenarios.yaml")).expect("scenarios load");
+    // Names no exchange was derived from: these exercise the patterns of `generalise.yaml`.
+    let held_out = scenario::load(&read("families-probe.yaml")).expect("scenarios load");
+    let mut expected = reference();
+    expected.extend(transcripts("replication-transcripts.json"));
+    expected.extend(transcripts("families-transcripts.json"));
+    expected.extend(transcripts("families-probe-transcripts.json"));
+    let with_hba = Arc::new(replication_persona());
     let persona = Arc::new(persona());
     let services = services();
     let known: BTreeMap<&str, &str> = KNOWN_DIFFERENCES.iter().copied().collect();
     let mut failures = Vec::new();
     let mut matched = 0usize;
-    for sc in &file.scenarios {
+    let all = (file.scenarios.iter().map(|s| (s, &persona)))
+        .chain(replication.scenarios.iter().map(|s| (s, &with_hba)))
+        .chain(families.scenarios.iter().map(|s| (s, &persona)))
+        .chain(held_out.scenarios.iter().map(|s| (s, &persona)));
+    for (sc, persona) in all {
         let Some(exp) = expected.get(&sc.id) else {
             failures.push(format!("{}: no reference transcript", sc.id));
             continue;
@@ -119,14 +146,17 @@ async fn engine_answers_like_the_reference() {
             (Some(_), Some(_)) => {}
         }
     }
+    let total = file.scenarios.len()
+        + replication.scenarios.len()
+        + families.scenarios.len()
+        + held_out.scenarios.len();
     assert!(
         failures.is_empty(),
-        "{} of {} scenarios differ from the reference:\n\n{}",
+        "{} of {total} scenarios differ from the reference:\n\n{}",
         failures.len(),
-        file.scenarios.len(),
         failures.join("\n\n")
     );
-    assert_eq!(matched + known.len(), file.scenarios.len());
+    assert_eq!(matched + known.len(), total);
 }
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -148,11 +178,89 @@ fn reference_running() -> bool {
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
+/// A connection that sent its startup packet and no password: it holds a slot.
+async fn hold(persona: Arc<PgPersona>, services: Arc<PgServices>) -> tokio::io::DuplexStream {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let conn = ConnInfo {
+        peer: LAB_PEER.parse().expect("address"),
+        ..ConnInfo::for_test()
+    };
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(1_767_225_600, 11));
+    tokio::spawn(serve_connection(server, conn, persona, services, env));
+    common::send(
+        &mut client,
+        &common::startup(&[("user", "postgres"), ("database", "postgres")]),
+    )
+    .await;
+    let first = common::read_msg(&mut client).await.expect("an answer");
+    assert_eq!(
+        first.tag, b'R',
+        "a held connection is asked for its password"
+    );
+    client
+}
+
+/// `max_connections` and `superuser_reserved_connections`: the refusals of
+/// `connection-limits.yaml`, with as many connections held as the reference held.
+#[tokio::test(start_paused = true)]
+async fn connection_limits_are_refused_like_the_reference() {
+    let file = scenario::load(&read("connection-limits.yaml")).expect("scenarios load");
+    let expected: BTreeMap<String, Transcript> =
+        serde_json::from_str::<Vec<Transcript>>(&read("connection-limits-transcripts.json"))
+            .expect("transcripts parse")
+            .into_iter()
+            .map(|t| (t.scenario.clone(), t))
+            .collect();
+    assert_eq!(file.scenarios.len(), expected.len());
+    let services = services();
+    let mut failures = Vec::new();
+    for (prefix, held) in [("conn-full-", 100), ("conn-reserved-", 97)] {
+        // One persona: its connections share the slots.
+        let persona = Arc::new(persona());
+        let mut holders = Vec::new();
+        for _ in 0..held {
+            holders.push(hold(persona.clone(), services.clone()).await);
+        }
+        for sc in file.scenarios.iter().filter(|s| s.id.starts_with(prefix)) {
+            let actual = run_engine(sc, persona.clone(), services.clone()).await;
+            if let Some(d) = scenario::first_difference(&expected[&sc.id], &actual) {
+                failures.push(format!("{}: {d}", sc.id));
+            }
+        }
+        // Connections that end give their slots back.
+        drop(holders);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        for _ in 0..100 {
+            std::mem::forget(hold(persona.clone(), services.clone()).await);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The transcript without the SCRAM verifiers that `pg_authid` shows: their salts are drawn
+/// at each installation of the reference.
+fn without_verifiers(t: &Transcript) -> Transcript {
+    let verifier = regex::Regex::new(r"SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=$:]+").expect("regex");
+    let mut t = t.clone();
+    for r in &mut t.replies {
+        for m in &mut r.messages {
+            m.body = verifier.replace_all(&m.body, "[verifier]").into_owned();
+        }
+    }
+    t
+}
+
 /// Opt-in (`RSH_PG_LIVE=1`, after `lab/up.sh postgres-18.7`): the running reference still
 /// answers every scenario as `reference-transcripts.json` says, and psql and nmap
 /// (`lab-tools.yaml`, through `rsh-lab tools`) see the same server in the reference and in the
 /// engine served on a local port. `RSH_PG_LIVE_TARGET` (default `127.0.0.1:18160`) and
 /// `RSH_LAB_BIN` (default `lab/out/bin/rsh-lab`) override the defaults.
+///
+/// The sessions tagged `tools` create and drop objects and databases, so their answers depend
+/// on what ran before them: they are compared alone, on a fresh reference, with
+/// `RSH_PG_LIVE_TOOLS=1`; the others (in file order, on a fresh reference) without it.
+/// `replication-scenarios.yaml` needs a `pg_hba.conf` line the reference does not have and is
+/// compared by hand (`PROVENANCE.md`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_reference_still_matches_fixture() {
     if std::env::var("RSH_PG_LIVE").as_deref() != Ok("1") {
@@ -173,14 +281,20 @@ async fn live_reference_still_matches_fixture() {
     // 1. The reference still answers as recorded.
     let file = scenario::load(&read("scenarios.yaml")).expect("scenarios load");
     let expected = reference();
-    for sc in &file.scenarios {
+    let tools = std::env::var("RSH_PG_LIVE_TOOLS").as_deref() == Ok("1");
+    let chosen = file
+        .scenarios
+        .iter()
+        .filter(|s| s.tags.iter().any(|t| t == "tools") == tools);
+    for sc in chosen {
         let Ok(mut io) = tokio::net::TcpStream::connect(&target).await else {
             failures.push(format!("{}: cannot connect to {target}", sc.id));
             continue;
         };
         let t = scenario::normalize(sc, &scenario::run(&mut io, sc).await);
         if let Some(exp) = expected.get(&sc.id)
-            && let Some(d) = scenario::first_difference(exp, &t)
+            && let Some(d) =
+                scenario::first_difference(&without_verifiers(exp), &without_verifiers(&t))
         {
             failures.push(format!("reference drift, {}: {d}", sc.id));
         }

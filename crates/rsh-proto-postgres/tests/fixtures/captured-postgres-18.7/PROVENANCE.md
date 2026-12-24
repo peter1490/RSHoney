@@ -63,6 +63,59 @@ depends on it). Fresh installs; nothing added to the reference survives `lab/dow
 Raw captures stay under `lab/out/rsh-proto-postgres/` (not committed). The checked-in
 `reference-transcripts.json` holds the normalised transcripts only.
 
+### 2026-12-23: tool sessions, settings, transactions, lexer, cursors, replication, limits, families
+
+Same image on an x86_64 Linux host. Every capture ran on a fresh install (`lab/down.sh`,
+`lab/up.sh`), so nothing below depends on what an earlier session left. `lab_probe run` (3
+repetitions unless said) and `lab_probe fixture` (no unstable repetition) wrote the
+transcripts. Raw captures were not committed.
+
+- `tool-*` in `scenarios.yaml` (1 repetition: the sessions create and drop objects): the
+  statements `psql` 18 sends for the `\d` family and `\l`, `\du`, `\dn`, `\df`, `\dx`, those
+  of `pg_dump` and `pg_dumpall` 18 and of `sqlmap --direct` (each tool run in a container
+  against the reference with `log_statement = all`, the statements read from the server log),
+  the statements of Metasploit's PostgreSQL modules as written in their source, and a list of
+  post-login statements (reconnaissance, `COPY … FROM PROGRAM`, large objects, server files,
+  `CREATE FUNCTION`, `DO`, roles, databases, `ALTER SYSTEM`, ransom statements).
+- `tx-*`, `guc-*`, `lex-*`, `cur-*` in `scenarios.yaml`: transaction options and what they
+  refuse, `SET` / `SHOW` of values of every type and startup-packet values, unterminated and
+  truncated statements, `pg_cursors` and `WHERE CURRENT OF`.
+- `pg_settings_types.txt`: `name|vartype|unit|min|max|enumvals|context|boot_val` of
+  `pg_settings` in `northwind`.
+- `setting_values.yaml`: what `pg_settings` does not list, probed with `DO` blocks that `SET` a
+  candidate and `RAISE` what `current_setting` shows (hidden enum spellings), and `SELECT`s of
+  `pg_timezone_names`, `pg_ts_config`, `pg_am` and `pg_tablespace`; client encoding names from
+  the same probe.
+- `replication-scenarios.yaml` / `replication-transcripts.json`: with `host replication all all
+  scram-sha-256` added to `pg_hba.conf` (and reloaded). Masked: the system identifier and the
+  WAL position, which differ per install and over time.
+- `connection-limits.yaml` / `connection-limits-transcripts.json`: with 100 `psql` sessions
+  held in `pg_sleep` inside the container, then with 97 (one more slot for the probe makes 98).
+- `binary-types.json`: `tsvector`, `tsquery`, `xml[]`, `reg*` and snapshot values added, the
+  same command as before. A `tsquery` whose text form loses its nesting (`a | (b | c)` prints
+  as `'a' | 'b' | 'c'`) is left out: no converter from the text can give its bytes.
+- `families-scenarios.yaml`: one statement of each family of `generalise.yaml`, as `postgres`
+  and as `reporting`. `families-probe.yaml`: the same families with other names, not used by
+  `derive`. Its first two comparisons with the engine showed differences (paths under `/root`,
+  an untrusted language extension and its trusted twin), and the families were changed for them:
+  the set is a regression check, not an independent measure of the families.
+
+`derive` for this directory (the last two pairs add nothing but their own exchanges):
+
+```sh
+lab_probe derive --scenarios $F/scenarios.yaml --in $F/reference-transcripts.json \
+    --scenarios $F/replication-scenarios.yaml --in $F/replication-transcripts.json \
+    --scenarios $F/families-scenarios.yaml --in $F/families-transcripts.json \
+    --families $F/generalise.yaml --contexts $F/pg_settings.txt \
+    --types $F/pg_settings_types.txt --values $F/setting_values.yaml \
+    --persona $F/persona.yaml --exchanges $F/exchanges.yaml
+```
+
+Differences from the earlier captures that come from the host, not the server: `version()`
+names x86_64 (masked in the new sessions, `observed` keeps the arm64 text the persona
+serves). The SCRAM verifiers that `pg_authid` shows are salted at each install; the
+`tool-*` transcripts keep those of their capture.
+
 ## Commands
 
 From the repository root, the reference up (`lab/up.sh postgres-18.7`):
@@ -83,8 +136,7 @@ lab/out/bin/rsh-lab analyze <capture 1> <capture 2> \
 F=crates/rsh-proto-postgres/tests/fixtures/captured-postgres-18.7
 lab_probe run --target 127.0.0.1:18160 --scenarios $F/scenarios.yaml --out ref.json --reps 3 [--only ID ...]
 lab_probe fixture --scenarios $F/scenarios.yaml --in ref.json --out ref-fixture.json  # normalise; reports unstable repetitions
-lab_probe derive --scenarios $F/scenarios.yaml --in $F/reference-transcripts.json \
-    --contexts $F/pg_settings.txt --persona $F/persona.yaml --exchanges $F/exchanges.yaml
+lab_probe derive …   # see "2026-12-23" above for the full argument list
 
 # pg_settings.txt (name|context|vartype|setting|unit)
 docker exec -u postgres rshlab-postgres-18-7-db-1 psql -At -F'|' \
@@ -168,6 +220,8 @@ bytes after it and a `Sync` with a body (`invalid_message_format`), an `Execute`
 - `default_param_type` (25): an untyped `$n` in an unrecorded statement is a miss anyway.
 - `pid_min`/`pid_max`: the reference's pids are small and sequential (4xx to 9xx were
   observed); the range is a heuristic.
+- `generalise.yaml`: which statements a captured answer stands for is judgement; the answers
+  are captured, the families are not evidence.
 - `miss`: the syntax-error answer is the reference's answer to an unknown leading word
   (`SELEC 1`). Any other unrecorded statement gets it too, which is wrong for valid SQL: those
   belong to a database twin.
@@ -182,8 +236,8 @@ bytes after it and a `Sync` with a body (`invalid_message_format`), an `Execute`
 - Role switching: memberships of roles other than the two lab accounts and `pg_monitor`,
   `SET ROLE` to a predefined role (`pg_database_owner` in particular) and the settings of a
   role other than `is_superuser` were not probed.
-- Cursors: `WITH HOLD` across `ROLLBACK` of the declaring block, `FETCH` on a cursor whose
-  query failed, and `pg_cursors` were not probed.
+- Cursors: `WITH HOLD` across `ROLLBACK` of the declaring block and `FETCH` on a cursor whose
+  query failed were not probed. `cursors.current_of.indexed` holds for a table never analysed.
 - `SHOW` of a superuser-only setting through the extended protocol, and settings that
   `SHOW ALL` never lists (other than `is_superuser`, `session_authorization`, `role`): not
   probed.

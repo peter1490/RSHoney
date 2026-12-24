@@ -23,6 +23,7 @@ use crate::events::{
     AnomalyKind, EncryptionRequest, EndReason, ParamValue, PgEvent, PgEventKind, StartupParam,
     StatementOutcome, TlsOutcome,
 };
+use crate::guc::{self, Flattened, boolean};
 use crate::handler::{Admission, PgHandler};
 use crate::io::PrefixedIo;
 use crate::persona::{
@@ -34,6 +35,7 @@ use crate::responder::{
     ErrorOut, FunctionAnswer, FunctionRequest, QueryPath, QueryRequest, SessionState, Statement,
     StatementResult, TxStatus,
 };
+use crate::scan;
 use crate::scram::{self, Cbind, ScramError};
 use crate::secrets::{self, Reports as _};
 use crate::sqltok::{Dialect, normalize, split_statements, tokenize};
@@ -95,6 +97,9 @@ struct Cursor {
     query: String,
     /// Tag of the declared query (`SELECT 3`).
     tag: Option<String>,
+    /// The `DECLARE` as sent, and when (nanoseconds since 1970): `pg_cursors` shows both.
+    statement: String,
+    created: i128,
 }
 
 /// Roles before a `SET LOCAL` changed them: (current user, session user, role).
@@ -145,6 +150,8 @@ pub(crate) struct Session {
     out: Out,
     conn: ConnInfo,
     persona: Arc<PgPersona>,
+    /// The connection slot held, when the persona limits connections.
+    slot: Option<crate::slots::Slot>,
     handler: Arc<dyn PgHandler>,
     env: Arc<dyn Env>,
     start_mono: Duration,
@@ -185,12 +192,16 @@ pub(crate) struct Session {
     copy_csv: bool,
     /// SQL cursors by name.
     cursors: HashMap<String, Cursor>,
+    /// The text of the `DECLARE` being answered.
+    declaring: Option<String>,
     /// The next simple-path result is sent in binary format (a `BINARY` cursor's rows).
     binary_result: bool,
     /// A cancel request arrived while the current statement waited.
     cancel_pending: bool,
     /// Settings and roles the end of the transaction puts back.
     tx: TxChanges,
+    /// A query ran in the current block: the isolation level and read-write mode are fixed.
+    queried: bool,
     /// The values the client was last told (`ParameterStatus`), by setting name.
     reported: HashMap<String, String>,
     /// The query string being run has several statements: they share an implicit block.
@@ -245,15 +256,18 @@ impl Session {
             gss_done: false,
             minor: 0,
             replication_physical: false,
+            slot: None,
             copy_table: String::new(),
             copy_csv: false,
             cursors: HashMap::new(),
+            declaring: None,
             gone: None,
             responded: false,
             unserved_copy: Vec::new(),
             binary_result: false,
             cancel_pending: false,
             tx: TxChanges::default(),
+            queried: false,
             reported: HashMap::new(),
             multi_statement: false,
             auth_oversize_error: None,
@@ -604,6 +618,97 @@ impl Session {
             k
         } else {
             key.to_owned()
+        }
+    }
+
+    /// The value `SHOW` prints for `v` given to `s`, or the error key and variables that
+    /// reject it.
+    #[allow(clippy::type_complexity)]
+    fn checked_value(
+        &self,
+        s: &Setting,
+        v: &str,
+    ) -> Result<String, (String, Vec<(String, String)>)> {
+        if let Some(kw) = &s.keywords {
+            let cur = self.state.setting(&s.name).unwrap_or_default();
+            return kw
+                .canonical(v, cur)
+                .map_err(|e| Self::keyword_error(kw, e, &s.name, v));
+        }
+        let Some(check) = &s.check else {
+            return Ok(v.to_owned());
+        };
+        check.canonical(v).map_err(|r| {
+            let mut vars = r.vars;
+            vars.push(("name".to_owned(), s.name.clone()));
+            if !vars.iter().any(|(n, _)| n == "value") {
+                vars.push(("value".to_owned(), v.to_owned()));
+            }
+            (r.key, vars)
+        })
+    }
+
+    /// The value of a `SET` statement as the parameter's type reads its tokens (quoting of
+    /// lists, signs, `DEFAULT`), in place of the responder's plain reading.
+    fn flatten_set(&self, answer: &mut Answer, st: &Statement) {
+        let Answer::Results(results) = answer else {
+            return;
+        };
+        let Some(r) = results.first_mut() else {
+            return;
+        };
+        if r.source != "session:set" {
+            return;
+        }
+        let Some(Effect::Set { name, value } | Effect::SetLocal { name, value }) =
+            r.effects.first_mut()
+        else {
+            return;
+        };
+        let Some(s) = self.persona.setting(name) else {
+            return;
+        };
+        let Some(check) = &s.check else {
+            return;
+        };
+        let toks = &st.tokens;
+        // `SET [SESSION | LOCAL] TIME ZONE x`, `… NAMES x`, `… SCHEMA x`, else what
+        // follows `TO` or `=`.
+        let word = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is_word(w));
+        let keyword_form = (1..=2).find_map(|i| {
+            if word(i, "time") && word(i + 1, "zone") {
+                Some(i + 2)
+            } else if (word(i, "names") || word(i, "schema"))
+                && !word(i + 1, "to")
+                && !toks.get(i + 1).is_some_and(|t| t.is_punct("="))
+            {
+                Some(i + 1)
+            } else {
+                None
+            }
+        });
+        let from = match keyword_form {
+            Some(i) => Some(i),
+            None => toks
+                .iter()
+                .position(|t| t.is_word("to") || t.is_punct("="))
+                .map(|i| i + 1),
+        };
+        let Some(rest) = from.and_then(|i| toks.get(i..)) else {
+            return;
+        };
+        match guc::flatten(rest, check.kind) {
+            Some(Flattened::Default) => *value = None,
+            Some(Flattened::Value(v)) => *value = Some(v),
+            Some(Flattened::TooMany) => {
+                r.error = Some(ErrorOut::Persona {
+                    key: guc::ONE_ARGUMENT.into(),
+                    vars: vec![("name".into(), name.clone())],
+                });
+                r.effects.clear();
+                r.completion = Completion::None;
+            }
+            None => {}
         }
     }
 
@@ -1097,19 +1202,12 @@ impl Session {
                         startup_fail = Some((key, vec![("name".to_owned(), s.name.clone())]));
                         continue;
                     }
-                    let v = match &s.keywords {
-                        Some(kw) => {
-                            let cur = self.state.setting(&s.name).unwrap_or_default().to_owned();
-                            match kw.canonical(&v, &cur) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    let (key, vars) = Self::keyword_error(kw, e, &s.name, &v);
-                                    startup_fail = Some((self.startup_key(&key), vars));
-                                    continue;
-                                }
-                            }
+                    let v = match self.checked_value(s, &v) {
+                        Ok(v) => v,
+                        Err((key, vars)) => {
+                            startup_fail = Some((self.startup_key(&key), vars));
+                            continue;
                         }
-                        None => v,
                     };
                     self.state
                         .settings
@@ -1130,6 +1228,15 @@ impl Session {
         self.initial_settings.clone_from(&self.state.settings);
         if self.handler.admit(&self.conn) == Admission::TooManyConnections {
             return Err(self.fail("too_many_connections", &[]).await);
+        }
+        if let Some(c) = &persona.connection_slots
+            && self.state.connection == ConnectionKind::Normal
+            && let Some(max) = self.numeric_setting("max_connections")
+        {
+            self.slot = persona.slots.take(max);
+            if self.slot.is_none() {
+                return Err(self.fail(&c.full_error, &[]).await);
+            }
         }
         // Authentication rule.
         let tls = self.conn.tls.is_some();
@@ -1192,6 +1299,16 @@ impl Session {
         };
         Self::sleep_ms(persona.pacing.auth_ok_ms).await;
         self.out.auth(0, &[]);
+        // The last slots are kept for superusers.
+        if self.slot.is_some()
+            && let Some(c) = &persona.connection_slots
+            && !persona.superusers.contains(&self.state.user)
+            && let Some(max) = self.numeric_setting("max_connections")
+            && let Some(reserved) = self.numeric_setting("superuser_reserved_connections")
+            && max.saturating_sub(persona.slots.held()) < reserved
+        {
+            return Err(self.fail(&c.reserved_error, &[]).await);
+        }
         // Only superusers and replication roles may start a WAL sender.
         if self.state.connection != ConnectionKind::Normal
             && let Some(r) = &persona.startup.replication
@@ -1244,6 +1361,12 @@ impl Session {
         Ok(())
     }
 
+    /// The value of a setting that counts something.
+    fn numeric_setting(&self, name: &str) -> Option<u32> {
+        let (_, value) = self.state.settings.get(name)?;
+        value.parse().ok()
+    }
+
     fn init_settings(&mut self) {
         let persona = self.persona.clone();
         let mut m = BTreeMap::new();
@@ -1252,8 +1375,116 @@ impl Session {
             let v = tpl.render(&|n, a| self.var(n, a, &[]));
             m.insert(s.name.to_ascii_lowercase(), (s.name.clone(), v));
         }
+        if self.replication_physical
+            && let Some(r) = &persona.startup.replication
+        {
+            for (name, value) in &r.physical_settings {
+                if let Some((_, v)) = m.get_mut(&name.to_ascii_lowercase()) {
+                    v.clone_from(value);
+                }
+            }
+        }
         self.state.settings = m.clone();
         self.initial_settings = m;
+        self.sync_transaction_settings();
+    }
+
+    /// Outside a block, `transaction_*` follows `default_transaction_*`.
+    fn sync_transaction_settings(&mut self) {
+        if self.persona.transactions.is_none() || self.state.transaction != TxStatus::Idle {
+            return;
+        }
+        for suffix in TX_CHARACTERISTICS {
+            let default = format!("default_transaction_{suffix}");
+            let Some(v) = self.state.setting(&default).map(str::to_owned) else {
+                continue;
+            };
+            if let Some((_, value)) = self
+                .state
+                .settings
+                .get_mut(&format!("transaction_{suffix}"))
+            {
+                *value = v;
+            }
+        }
+    }
+
+    /// The error for changing a characteristic of a transaction that already ran a query.
+    fn characteristic_error(&self, name: &str, value: &str) -> Option<String> {
+        let t = self.persona.transactions.as_ref()?;
+        if !self.queried || self.state.transaction != TxStatus::InBlock {
+            return None;
+        }
+        let current = self.state.setting(name).unwrap_or_default();
+        match name.to_ascii_lowercase().as_str() {
+            "transaction_isolation" if !current.eq_ignore_ascii_case(value) => {
+                Some(t.isolation_after_query.clone())
+            }
+            "transaction_read_only" if current == "on" && boolean(value) == Some(false) => {
+                Some(t.read_write_after_query.clone())
+            }
+            "transaction_deferrable" => Some(t.deferrable_after_query.clone()),
+            _ => None,
+        }
+    }
+
+    /// The persona's refusal of a write in a read-only transaction, or of a statement that
+    /// may not run in a block.
+    fn transaction_refusal(&self, st: &Statement) -> Option<Answer> {
+        let t = self.persona.transactions.as_ref()?;
+        let rule = |key: &Option<String>, rules: &[crate::txmodes::StatementRule]| {
+            let key = key.clone()?;
+            let r = rules.iter().find(|r| r.matches(&st.tokens))?;
+            Some((key, r.clone()))
+        };
+        let read_only = self.state.setting("transaction_read_only") == Some("on");
+        let (key, refused) = read_only
+            .then(|| rule(&t.read_only_error, &t.writes))
+            .flatten()
+            .or_else(|| {
+                (!self.outside_block())
+                    .then(|| rule(&t.in_block_error, &t.not_in_block))
+                    .flatten()
+            })?;
+        let mut r = cursor_result("session:transaction_refusal");
+        r.error = Some(ErrorOut::Persona {
+            key,
+            vars: vec![("command".into(), refused.command)],
+        });
+        // `SELECT f(…)`: the row is described before the function raises.
+        let t = &st.tokens;
+        if let (Some(column), Some(call)) = (refused.column, refused.call)
+            && t.first().is_some_and(|w| w.is_word("select"))
+            && t.get(1).is_some_and(|w| w.is_word(&call))
+        {
+            r.columns = Some(vec![FieldDesc {
+                name: call,
+                table_oid: 0,
+                column: 0,
+                type_oid: column.type_oid,
+                type_size: column.type_size,
+                type_modifier: -1,
+                format: 0,
+            }]);
+        }
+        Some(Answer::Results(vec![r]))
+    }
+
+    /// The warning of `SET TRANSACTION` outside a block.
+    fn set_transaction_notice(&self, st: &Statement) -> Option<Vec<(u8, String)>> {
+        let t = &st.tokens;
+        if !(t.first()?.is_word("set") && t.get(1)?.is_word("transaction") && self.outside_block())
+        {
+            return None;
+        }
+        let key = self
+            .persona
+            .transactions
+            .as_ref()?
+            .no_block_notice
+            .as_ref()?;
+        let spec = self.persona.errors.get(key)?;
+        Some(self.render_spec(spec, &[]))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1887,6 +2118,7 @@ impl Session {
         // commits, and takes the cursors declared without WITH HOLD along.
         if self.state.transaction == TxStatus::Idle {
             self.commit_changes();
+            self.sync_transaction_settings();
             if !self.cursors.is_empty() {
                 self.end_block_cursors(true);
             }
@@ -2497,6 +2729,29 @@ impl Session {
         {
             return Answer::Miss;
         }
+        // The replication grammar is case-sensitive: `identify_system` is SQL.
+        if self.state.connection != ConnectionKind::Normal
+            && let Some(r) = &self.persona.startup.replication
+        {
+            let word: String = st
+                .raw
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if r.commands.iter().any(|c| c.eq_ignore_ascii_case(&word))
+                && word.bytes().any(|b| b.is_ascii_lowercase())
+            {
+                return Answer::Miss;
+            }
+        }
+        if !whole
+            && !physical
+            && path != QueryPath::Parse
+            && self.state.transaction != TxStatus::Failed
+            && let Some(a) = self.transaction_refusal(st)
+        {
+            return a;
+        }
         if !whole && !physical {
             if let Some(a) = self.role_answer(path, st) {
                 return self.with_set_local_notice(a, st);
@@ -2527,7 +2782,18 @@ impl Session {
             r.effects.push(effect);
         }
         if !whole && path != QueryPath::Parse {
+            self.flatten_set(&mut answer, st);
             answer = self.with_set_local_notice(answer, st);
+            if let Answer::Results(rs) = &mut answer
+                && let Some(notice) = self.set_transaction_notice(st)
+                && let Some(r) = rs.first_mut()
+                && r.error.is_none()
+            {
+                r.notices.push(notice);
+            }
+            if self.state.transaction == TxStatus::InBlock && takes_snapshot(st) {
+                self.queried = true;
+            }
         }
         answer
     }
@@ -2580,6 +2846,157 @@ impl Session {
     // -----------------------------------------------------------------------------------------
 
     /// Answers `DECLARE`, `FETCH`, `MOVE` and `CLOSE` when the persona keeps cursors.
+    /// `UPDATE` / `DELETE … WHERE CURRENT OF` by a superuser, from the engine's cursor.
+    fn positioned(&self, path: QueryPath, st: &Statement) -> Option<Answer> {
+        let cfg = self.persona.cursors.as_ref()?.current_of.as_ref()?;
+        let c = cursor::current_of(&st.tokens)?;
+        if path == QueryPath::Parse || !self.is_superuser() {
+            return None;
+        }
+        let mut r = cursor_result("session:current_of");
+        let failed = |key: &String| ErrorOut::Persona {
+            key: key.clone(),
+            vars: vec![
+                ("name".into(), c.cursor.clone()),
+                ("table".into(), c.table.clone()),
+            ],
+        };
+        let Some(open) = self.cursors.get(&c.cursor) else {
+            r.error = Some(failed(&cfg.missing_error));
+            return Some(Answer::Results(vec![r]));
+        };
+        let query = tokenize(open.query.as_bytes(), &D, self.persona.limits.max_tokens);
+        match cursor::scanned_table(&query.tokens) {
+            // Another table: whether it exists at all is the responder's knowledge.
+            Some((table, _)) if table != c.table => return None,
+            Some((table, sorted))
+                if sorted.as_ref().is_none_or(|column| {
+                    cfg.indexed
+                        .get(&table)
+                        .is_some_and(|columns| columns.contains(column))
+                }) =>
+            {
+                if open.pos == 0 || open.pos > open.rows.len() {
+                    r.error = Some(failed(&cfg.not_positioned_error));
+                } else {
+                    let tag = if c.delete {
+                        &cfg.delete_tag
+                    } else {
+                        &cfg.update_tag
+                    };
+                    r.completion = Completion::Tag(tag.clone());
+                }
+            }
+            _ => r.error = Some(failed(&cfg.not_updatable_error)),
+        }
+        Some(Answer::Results(vec![r]))
+    }
+
+    /// A plain query of `pg_cursors`, from the engine's cursors.
+    fn cursor_view(&self, path: QueryPath, st: &Statement) -> Option<Answer> {
+        let view = self.persona.cursors.as_ref()?.view.as_ref()?;
+        let q = cursor::view_query(&st.tokens)?;
+        // (name, statement, holdable, binary, scrollable, created)
+        let mut rows: Vec<(String, String, bool, bool, bool, i128)> = self
+            .cursors
+            .iter()
+            .map(|(n, c)| {
+                (
+                    n.clone(),
+                    c.statement.clone(),
+                    c.hold,
+                    c.binary,
+                    c.scroll,
+                    c.created,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.5.cmp(&b.5).then_with(|| a.0.cmp(&b.0)));
+        // The extended protocol's own unnamed portal is a cursor of the view.
+        if path != QueryPath::Simple {
+            let now = self
+                .env
+                .now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(0));
+            rows.push((String::new(), st.raw.clone(), false, false, false, now));
+        }
+        let time = |nanos: i128| {
+            crate::template::render_time(
+                nanos,
+                &view.time_format,
+                self.persona.clock.utc_offset_minutes,
+            )
+            .unwrap_or_default()
+        };
+        let cell = |row: &(String, String, bool, bool, bool, i128), column: &str| {
+            let flag = |b: bool| if b { "t" } else { "f" }.to_owned();
+            match column {
+                "name" => row.0.clone(),
+                "statement" => row.1.clone(),
+                "is_holdable" => flag(row.2),
+                "is_binary" => flag(row.3),
+                "is_scrollable" => flag(row.4),
+                _ => time(row.5),
+            }
+        };
+        let mut r = cursor_result("session:pg_cursors");
+        let value = |text: String| Cell::Value {
+            text: text.into_bytes(),
+            binary: None,
+        };
+        let described =
+            |name: &str, table_oid: u32, column: i16, type_oid: u32, size: i16| FieldDesc {
+                name: name.to_owned(),
+                table_oid,
+                column,
+                type_oid,
+                type_size: size,
+                type_modifier: -1,
+                format: 0,
+            };
+        match &q.columns {
+            None => {
+                // `count(*)` is an int8.
+                r.columns = Some(vec![described("count", 0, 0, 20, 8)]);
+                r.rows = vec![vec![value(rows.len().to_string())]];
+            }
+            Some(names) => {
+                let all: Vec<String> = view.columns.iter().map(|c| c.name.clone()).collect();
+                let names = if names.is_empty() { &all } else { names };
+                let mut columns = Vec::new();
+                for name in names {
+                    let (i, c) = view
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name == *name)?;
+                    let number = i16::try_from(i + 1).unwrap_or(0);
+                    columns.push(described(
+                        &c.name,
+                        view.table_oid,
+                        number,
+                        c.type_oid,
+                        c.type_size,
+                    ));
+                }
+                if let Some((by, descending)) = &q.order {
+                    rows.sort_by_key(|row| cell(row, by));
+                    if *descending {
+                        rows.reverse();
+                    }
+                }
+                r.rows = rows
+                    .iter()
+                    .map(|row| names.iter().map(|n| value(cell(row, n))).collect())
+                    .collect();
+                r.columns = Some(columns);
+            }
+        }
+        r.completion = Completion::Tag(format!("SELECT {}", r.rows.len()));
+        Some(Answer::Results(vec![r]))
+    }
+
     async fn cursor_answer(
         &mut self,
         path: QueryPath,
@@ -2591,6 +3008,12 @@ impl Session {
         // gives that answer.
         if self.state.transaction == TxStatus::Failed {
             return None;
+        }
+        if let Some(answer) = self.positioned(path, st) {
+            return Some(answer);
+        }
+        if let Some(answer) = self.cursor_view(path, st) {
+            return Some(answer);
         }
         let first = st.tokens.first()?;
         if !["declare", "fetch", "move", "close"]
@@ -2683,6 +3106,10 @@ impl Session {
                     Completion::Tag(t) => Some(t),
                     _ => None,
                 };
+                self.declaring = Some(
+                    crate::classify::truncate_str(&st.raw, self.persona.limits.max_event_bytes)
+                        .to_owned(),
+                );
                 ok.effects.push(Effect::DeclareCursor {
                     name: d.name,
                     query: crate::classify::truncate_str(
@@ -3031,9 +3458,82 @@ impl Session {
             .collect()
     }
 
+    /// The persona's error for a query the product's parser refuses before running
+    /// anything: key and variables.
+    fn syntax_problem(&self, query: &[u8]) -> Option<(String, Vec<(&'static str, String)>)> {
+        let standard = self.state.setting("standard_conforming_strings") != Some("off");
+        let found = scan::check(query, standard)?;
+        self.problem_error(found, query)
+    }
+
+    /// The persona's error for a statement that nothing answers and that stops short: the
+    /// statement ends at `end` of `query`.
+    fn short_statement(
+        &self,
+        query: &[u8],
+        end: usize,
+        st: &Statement,
+    ) -> Option<(String, Vec<(&'static str, String)>)> {
+        if !scan::stops_short(&st.tokens) {
+            return None;
+        }
+        // What follows the statement is where the parser gives up: a `;`, or the end.
+        let rest = query.get(end..).unwrap_or_default();
+        let found = match rest.iter().position(|b| !b.is_ascii_whitespace()) {
+            Some(i) if rest.get(i) == Some(&b';') => scan::Found {
+                problem: scan::Problem::Syntax,
+                start: end + i,
+                end: end + i + 1,
+            },
+            _ => scan::Found {
+                problem: scan::Problem::EndOfInput,
+                start: query.len(),
+                end: query.len(),
+            },
+        };
+        self.problem_error(found, query)
+    }
+
+    fn problem_error(
+        &self,
+        found: scan::Found,
+        query: &[u8],
+    ) -> Option<(String, Vec<(&'static str, String)>)> {
+        let key = found.problem.key();
+        if !self.persona.errors.contains_key(key) {
+            return None;
+        }
+        let mut vars = found.vars(query, self.persona.limits.max_event_bytes);
+        let position = vars.pop()?.1;
+        let token = vars.pop()?.1;
+        Some((
+            key.to_owned(),
+            vec![("token", token), ("position", position)],
+        ))
+    }
+
     async fn simple_query(&mut self, q: Vec<u8>) -> Flow {
         // Before anything is answered: statements after a failing one are never reached.
         self.report_secrets(&q);
+        // The whole text is parsed before its first statement runs.
+        if let Some((key, vars)) = self.syntax_problem(&q) {
+            let (st, _) = self.statement(&q);
+            let c = self.classify(&st);
+            self.embedded_uploads(&st).await;
+            let outcome = if self.gone.is_some() {
+                StatementOutcome::NotRun
+            } else {
+                self.pace().await;
+                self.put_error(&key, &vars);
+                self.on_error();
+                StatementOutcome::Answered {
+                    source: "syntax".into(),
+                    error: true,
+                }
+            };
+            self.record_statement(QueryPath::Simple, &st, c, outcome);
+            return Ok(());
+        }
         let toks = tokenize(&q, &D, self.persona.limits.max_tokens);
         let spans = split_statements(&q, &toks, &D);
         if spans.is_empty() {
@@ -3083,7 +3583,13 @@ impl Session {
                 Answer::Miss => {
                     self.record_miss(QueryPath::Simple, &st, Vec::new());
                     self.record_statement(QueryPath::Simple, &st, c, StatementOutcome::Miss);
-                    self.miss_error(Some(&st));
+                    match self.short_statement(&q, span.text.end, &st) {
+                        Some((key, vars)) => {
+                            self.put_error(&key, &vars);
+                            self.on_error();
+                        }
+                        None => self.miss_error(Some(&st)),
+                    }
                     stopped = true;
                 }
                 Answer::Results(rs) => {
@@ -3232,7 +3738,38 @@ impl Session {
     /// Checks effects; returns the error to send instead of the result, if any.
     fn check_effects(&self, effects: &[Effect]) -> Option<ErrorOut> {
         for e in effects {
+            if let Effect::TransactionModes {
+                isolation,
+                read_only,
+                deferrable,
+                session: false,
+            } = e
+            {
+                let named = [
+                    ("transaction_isolation", isolation.clone()),
+                    ("transaction_read_only", read_only.map(on_off)),
+                    ("transaction_deferrable", deferrable.map(on_off)),
+                ];
+                for (name, value) in named {
+                    if let Some(v) = value
+                        && let Some(key) = self.characteristic_error(name, &v)
+                    {
+                        return Some(ErrorOut::Persona {
+                            key,
+                            vars: vec![("name".into(), name.into())],
+                        });
+                    }
+                }
+            }
             if let Effect::Set { name, value } | Effect::SetLocal { name, value } = e {
+                if let Some(v) = value
+                    && let Some(key) = self.characteristic_error(name, v)
+                {
+                    return Some(ErrorOut::Persona {
+                        key,
+                        vars: vec![("name".into(), name.clone())],
+                    });
+                }
                 match self.persona.setting(name) {
                     None if self.persona.custom_settings && name.contains('.') => {}
                     None => {
@@ -3248,12 +3785,10 @@ impl Session {
                                 vars: vec![("name".into(), s.name.clone())],
                             });
                         }
-                        if let (Some(kw), Some(v)) = (&s.keywords, value) {
-                            let cur = self.state.setting(&s.name).unwrap_or_default();
-                            if let Err(e) = kw.canonical(v, cur) {
-                                let (key, vars) = Self::keyword_error(kw, e, &s.name, v);
-                                return Some(ErrorOut::Persona { key, vars });
-                            }
+                        if let Some(v) = value
+                            && let Err((key, vars)) = self.checked_value(s, v)
+                        {
+                            return Some(ErrorOut::Persona { key, vars });
                         }
                     }
                 }
@@ -3263,10 +3798,66 @@ impl Session {
     }
 
     fn apply_effects(&mut self, effects: &[Effect]) {
+        // What `AND CHAIN` carries over, read before the block ends.
+        let chained: Vec<(String, String)> = if effects.contains(&Effect::Chain) {
+            TX_CHARACTERISTICS
+                .iter()
+                .filter_map(|s| {
+                    let name = format!("transaction_{s}");
+                    let v = self.state.setting(&name)?.to_owned();
+                    Some((name, v))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for e in effects {
             match e {
-                Effect::Begin => self.state.transaction = TxStatus::InBlock,
+                Effect::Begin => {
+                    self.state.transaction = TxStatus::InBlock;
+                    self.queried = false;
+                }
+                Effect::Chain => {
+                    self.state.transaction = TxStatus::InBlock;
+                    self.queried = false;
+                    for (name, v) in &chained {
+                        if let Some(s) = self.persona.setting(name).cloned() {
+                            self.remember_setting(name, true);
+                            self.set_setting(&s.name, s.report, v.clone());
+                        }
+                    }
+                }
+                Effect::TransactionModes {
+                    isolation,
+                    read_only,
+                    deferrable,
+                    session,
+                } => {
+                    if !*session && self.state.transaction == TxStatus::Idle {
+                        continue;
+                    }
+                    let prefix = if *session {
+                        "default_transaction_"
+                    } else {
+                        "transaction_"
+                    };
+                    let values = [
+                        isolation.clone(),
+                        read_only.map(on_off),
+                        deferrable.map(on_off),
+                    ];
+                    for (suffix, value) in TX_CHARACTERISTICS.iter().zip(values) {
+                        let name = format!("{prefix}{suffix}");
+                        if let Some(v) = value
+                            && let Some(s) = self.persona.setting(&name).cloned()
+                        {
+                            self.remember_setting(&name, !*session);
+                            self.set_setting(&s.name, s.report, v);
+                        }
+                    }
+                }
                 Effect::Commit | Effect::Rollback => {
+                    self.queried = false;
                     self.state.transaction = TxStatus::Idle;
                     if matches!(e, Effect::Commit) {
                         self.commit_changes();
@@ -3286,6 +3877,15 @@ impl Session {
                     hold,
                 } => {
                     let in_block = self.state.transaction != TxStatus::Idle;
+                    let statement = self
+                        .declaring
+                        .take()
+                        .unwrap_or_else(|| format!("DECLARE {name} CURSOR FOR {query}"));
+                    let created = self
+                        .env
+                        .now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(0));
                     self.cursors.insert(
                         name.clone(),
                         Cursor {
@@ -3296,6 +3896,8 @@ impl Session {
                             scroll: *scroll,
                             hold: *hold,
                             in_block,
+                            statement,
+                            created,
                             query: query.clone(),
                             tag: tag.clone(),
                         },
@@ -3338,13 +3940,7 @@ impl Session {
                     };
                     let key = s.name.to_ascii_lowercase();
                     let v = match value {
-                        Some(v) => match &s.keywords {
-                            Some(kw) => {
-                                let cur = self.state.setting(&s.name).unwrap_or_default();
-                                kw.canonical(v, cur).unwrap_or_else(|_| v.clone())
-                            }
-                            None => v.clone(),
-                        },
+                        Some(v) => self.checked_value(&s, v).unwrap_or_else(|_| v.clone()),
                         None => self
                             .initial_settings
                             .get(&key)
@@ -3354,6 +3950,7 @@ impl Session {
                     self.remember_setting(&key, local);
                     self.set_setting(&s.name, s.report, v);
                 }
+                Effect::NoticesAfterDescription => {}
                 Effect::ResetAll => {
                     let roles = self.persona.roles.clone();
                     let follows_role = |n: &str| {
@@ -3381,6 +3978,7 @@ impl Session {
                 }
             }
         }
+        self.sync_transaction_settings();
     }
 
     fn set_setting(&mut self, name: &str, report: bool, value: String) {
@@ -3458,8 +4056,9 @@ impl Session {
         ext: Option<(&[i16], i32, &[u8])>,
     ) -> Flow<bool> {
         let binary = std::mem::take(&mut self.binary_result);
-        for n in &r.notices {
-            self.out.fields(b'N', n);
+        let late_notices = r.effects.contains(&Effect::NoticesAfterDescription);
+        if !late_notices {
+            self.send_notices(&r);
         }
         if let Some(e) = self.check_effects(&r.effects) {
             let fatal = self.put_error_out(&e);
@@ -3488,8 +4087,16 @@ impl Session {
             };
             let fmt: Vec<i16> = (0..cols.len()).map(|i| format_at(&formats, i)).collect();
             match ext {
-                None => self.out.row_description(cols, &fmt),
+                None => {
+                    self.out.row_description(cols, &fmt);
+                    if late_notices {
+                        self.send_notices(&r);
+                    }
+                }
                 Some((_, max_rows, portal)) => {
+                    if late_notices {
+                        self.send_notices(&r);
+                    }
                     if max_rows > 0 && rows.len() > max_rows as usize {
                         let (now, later) = split_rows(rows, max_rows as usize);
                         for row in &now {
@@ -3508,6 +4115,12 @@ impl Session {
             }
         }
         self.finish_result(&r).await
+    }
+
+    fn send_notices(&mut self, r: &StatementResult) {
+        for n in &r.notices {
+            self.out.fields(b'N', n);
+        }
     }
 
     async fn finish_result(&mut self, r: &StatementResult) -> Flow<bool> {
@@ -3726,6 +4339,21 @@ impl Session {
             let key = self.pick(&["too_many_prepared", "protocol_violation"]);
             return self.ext_error(key, &[("name", sname)]).await;
         }
+        if let Some((key, vars)) = self.syntax_problem(&query) {
+            let (st, _) = self.statement(&query);
+            let c = self.classify(&st);
+            self.embedded_uploads(&st).await;
+            self.record_statement(
+                QueryPath::Parse,
+                &st,
+                c,
+                StatementOutcome::Answered {
+                    source: "syntax".into(),
+                    error: true,
+                },
+            );
+            return self.ext_error(&key, &vars).await;
+        }
         let toks = tokenize(&query, &D, self.persona.limits.max_tokens);
         let spans = split_statements(&query, &toks, &D);
         if spans.len() > 1 {
@@ -3766,6 +4394,10 @@ impl Session {
             Answer::Miss => {
                 self.record_miss(QueryPath::Parse, &st, Vec::new());
                 self.record_statement(QueryPath::Parse, &st, c, StatementOutcome::Miss);
+                let end = spans.first().map_or(query.len(), |s| s.text.end);
+                if let Some((key, vars)) = self.short_statement(&query, end, &st) {
+                    return self.ext_error(&key, &vars).await;
+                }
                 let vars = self.miss_vars(Some(&st));
                 return self.ext_error("miss", &vars).await;
             }
@@ -4264,6 +4896,25 @@ fn copy_is_csv(tokens: &[crate::sqltok::Token]) -> bool {
 }
 
 /// Result skeleton of a cursor statement.
+/// The characteristics a transaction has, as the suffixes of their setting names.
+const TX_CHARACTERISTICS: [&str; 3] = ["isolation", "read_only", "deferrable"];
+
+/// Whether a statement of a block fixes the block's isolation level (anything that reads
+/// the database; not transaction control, `SET`, `SHOW` or `RESET`).
+fn takes_snapshot(st: &Statement) -> bool {
+    st.tokens.first().is_some_and(|t| {
+        ![
+            "set", "show", "reset", "begin", "start", "commit", "end", "rollback", "abort",
+        ]
+        .iter()
+        .any(|w| t.is_word(w))
+    })
+}
+
+fn on_off(b: bool) -> String {
+    if b { "on" } else { "off" }.to_owned()
+}
+
 fn cursor_result(source: &str) -> StatementResult {
     StatementResult {
         source: source.to_owned(),

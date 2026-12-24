@@ -8,6 +8,8 @@
 //! cargo run --example lab_probe -- fixture --scenarios S.yaml --in ref.json --out reference-transcripts.json
 //! cargo run --example lab_probe -- timing --in ref.json [--in cand.json]
 //! cargo run --example lab_probe -- derive --scenarios S.yaml --in reference-transcripts.json \
+//!     [--scenarios R.yaml --in replication-transcripts.json] \
+//!     [--families generalise.yaml] \
 //!     --contexts pg_settings.txt --persona persona.yaml --exchanges exchanges.yaml
 //! ```
 //!
@@ -197,10 +199,24 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             Ok(ExitCode::SUCCESS)
         }
         "derive" => {
-            let file = load(&std::fs::read_to_string(
-                arg(&args, "--scenarios").ok_or("--scenarios")?,
-            )?)?;
-            let input = read_transcripts(&arg(&args, "--in").ok_or("--in")?)?;
+            // One or more `--scenarios` with their `--in`, in the same order.
+            let each = |flag: &str| -> Vec<String> {
+                args.windows(2)
+                    .filter(|w| w[0] == flag)
+                    .map(|w| w[1].clone())
+                    .collect()
+            };
+            let (files, inputs) = (each("--scenarios"), each("--in"));
+            if files.is_empty() || files.len() != inputs.len() {
+                return Err("--scenarios and --in in pairs".into());
+            }
+            let mut pairs = Vec::new();
+            for (file, input) in files.iter().zip(&inputs) {
+                pairs.push((
+                    load(&std::fs::read_to_string(file)?)?,
+                    read_transcripts(input)?,
+                ));
+            }
             let contexts = std::fs::read_to_string(arg(&args, "--contexts").ok_or("--contexts")?)?;
             let persona_path = arg(&args, "--persona").ok_or("--persona")?;
             let exchanges_path = arg(&args, "--exchanges").ok_or("--exchanges")?;
@@ -214,16 +230,27 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .and_then(|r| r.get("switching"))
                 .is_some();
             d.engine_cursors = persona.get("cursors").is_some();
-            for sc in &file.scenarios {
-                if let Some(t) = input.iter().find(|t| t.scenario == sc.id) {
-                    d.add(sc, &derive::unmask(sc, &normalize(sc, t)));
+            for (file, input) in &pairs {
+                for sc in &file.scenarios {
+                    if let Some(t) = input.iter().find(|t| t.scenario == sc.id) {
+                        d.add(sc, &derive::unmask(sc, &normalize(sc, t)));
+                    }
                 }
             }
-            let x = d.exchanges();
+            let mut x = d.exchanges();
+            if let Some(path) = arg(&args, "--families") {
+                let families: Vec<derive::Family> =
+                    serde_yaml_ng::from_str(&std::fs::read_to_string(path)?)?;
+                for f in &families {
+                    x.exchanges.push(d.family(f)?);
+                }
+            }
             let n = x.exchanges.len();
             rsh_proto_postgres::RecordedResponder::new(x.clone())?;
             let header = "# Recorded exchanges of PostgreSQL 18.7 (lab reference postgres-18.7), written by\n\
-                          # `lab_probe derive` from reference-transcripts.json in this directory.\n\
+                          # `lab_probe derive` from reference-transcripts.json and\n\
+                          # replication-transcripts.json and families-transcripts.json in this\n\
+                          # directory, the families from generalise.yaml.\n\
                           # Do not edit by hand: change scenarios.yaml, capture again and derive\n\
                           # (PROVENANCE.md).\n";
             // Enums as single-key maps (`{ template: … }`), the form the descriptor parser reads.
@@ -254,7 +281,15 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .flatten()
                 .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(str::to_owned))
                 .collect();
-            let lines = d.settings_yaml(&superuser, &contexts, &defaults, &skip);
+            // Value checks: types and ranges from `pg_settings`, names from the captured list.
+            let checks = match (arg(&args, "--types"), arg(&args, "--values")) {
+                (Some(types), Some(values)) => Some(derive::value_checks(
+                    &std::fs::read_to_string(types)?,
+                    &serde_yaml_ng::from_str(&std::fs::read_to_string(values)?)?,
+                )?),
+                _ => None,
+            };
+            let lines = d.settings_yaml(&superuser, &contexts, &defaults, &skip, checks.as_ref());
             let count = lines.len();
             let new = format!(
                 "{}{}{}\n{}",

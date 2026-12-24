@@ -1,5 +1,6 @@
 //! Binary forms of the remaining built-in types: geometric, network, `money`, bit strings,
-//! ranges and multiranges, `pg_lsn`, `tid`, `xid8` and `jsonpath`.
+//! ranges and multiranges, `pg_lsn`, `tid`, `xid8`, `jsonpath`, snapshots and the object
+//! identifier types (`tsvector` and `tsquery` are in [`crate::textsearch`]).
 //!
 //! As in [`crate::types`], the binary form is a function of the text form. The values are
 //! checked against pairs captured from a reference server
@@ -15,6 +16,18 @@ const MAX_ITEMS: usize = 1 << 16;
 /// Converts `s`, the text form of a value of type `oid`, to its binary send format.
 pub(crate) fn to_binary(oid: u32, s: &str) -> Option<Vec<u8>> {
     match oid {
+        // regproc, regprocedure, regoper, regoperator, regclass, regtype, regconfig,
+        // regdictionary, regnamespace, regrole, regcollation: the object identifier. Only
+        // the texts that carry it convert (`-` is zero, a number is itself): a name needs
+        // the catalog, so a persona records its binary form.
+        24 | 2202..=2206 | 3734 | 3769 | 4089 | 4096 | 4191 => {
+            let oid = if s == "-" { 0 } else { s.parse::<u32>().ok()? };
+            Some(oid.to_be_bytes().to_vec())
+        }
+        // txid_snapshot, pg_snapshot
+        2970 | 5038 => snapshot(s),
+        3614 => crate::textsearch::vector(s),
+        3615 => crate::textsearch::query(s),
         // tid: block, offset
         27 => {
             let (block, offset) = s.strip_prefix('(')?.strip_suffix(')')?.split_once(',')?;
@@ -79,6 +92,27 @@ pub(crate) fn to_binary(oid: u32, s: &str) -> Option<Vec<u8>> {
         5069 => s.parse::<u64>().ok().map(|v| v.to_be_bytes().to_vec()),
         _ => None,
     }
+}
+
+/// `xmin:xmax:xip,...`: the number of transactions in progress, the bounds, the list.
+fn snapshot(s: &str) -> Option<Vec<u8>> {
+    let (xmin, rest) = s.split_once(':')?;
+    let (xmax, list) = rest.split_once(':')?;
+    let id = |t: &str| t.parse::<u64>().ok().map(u64::to_be_bytes);
+    let mut body = Vec::new();
+    body.extend_from_slice(&id(xmin)?);
+    body.extend_from_slice(&id(xmax)?);
+    let mut count = 0usize;
+    for xip in list.split(',').filter(|x| !x.is_empty()) {
+        body.extend_from_slice(&id(xip)?);
+        count += 1;
+        if count > MAX_ITEMS {
+            return None;
+        }
+    }
+    let mut v = i32::try_from(count).ok()?.to_be_bytes().to_vec();
+    v.append(&mut body);
+    Some(v)
 }
 
 /// The numbers of a geometric value, without its punctuation.

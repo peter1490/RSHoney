@@ -797,10 +797,14 @@ pub fn normalize(sc: &Scenario, t: &Transcript) -> Transcript {
         Step::Login(x) => Some(x.nonce.clone()),
         _ => None,
     });
-    let masks: Vec<(String, regex::Regex)> = sc
+    let masks: Vec<(String, regex::Regex, String)> = sc
         .masks
         .iter()
-        .filter_map(|m| regex::Regex::new(&m.regex).ok().map(|r| (m.tag.clone(), r)))
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let r = regex::Regex::new(&m.regex).ok()?;
+            Some((m.tag.clone(), r, marker(i)))
+        })
         .collect();
     let mut out = t.clone();
     for r in &mut out.replies {
@@ -814,7 +818,7 @@ pub fn normalize(sc: &Scenario, t: &Transcript) -> Transcript {
                 _ => body,
             };
             let mut text = escape(&body);
-            for (tag, re) in &masks {
+            for (tag, re, marker) in &masks {
                 if *tag != m.tag {
                     continue;
                 }
@@ -824,10 +828,10 @@ pub fn normalize(sc: &Scenario, t: &Transcript) -> Transcript {
                 for c in re.captures_iter(&text) {
                     // Already masked (normalising twice changes nothing).
                     if let Some(g) = c.get(1)
-                        && !text[g.start()..].starts_with("[masked]")
+                        && !text[g.start()..].starts_with("[masked")
                     {
                         s.push_str(&text[last..g.start()]);
-                        s.push_str("[masked]");
+                        s.push_str(marker);
                         last = g.end();
                     }
                 }
@@ -839,6 +843,14 @@ pub fn normalize(sc: &Scenario, t: &Transcript) -> Transcript {
     }
     out.note = None;
     out
+}
+
+/// What the scenario's mask number `i` leaves in place of a value.
+pub fn marker(i: usize) -> String {
+    match i {
+        0 => "[masked]".into(),
+        _ => format!("[masked{i}]"),
+    }
 }
 
 /// First difference between two normalised transcripts, as text.

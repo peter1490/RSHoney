@@ -41,6 +41,7 @@ startup:
     function_call_error: replication_function_call
     role_denied_error: replication_role_denied
     roles: []                  # no role but the superuser has the REPLICATION attribute
+    physical_settings: { client_encoding: SQL_ASCII, server_encoding: SQL_ASCII }   # repl-physical-commands
   parameter_status:            # login-postgres, login-reporting, login-default-db (order as sent)
     - { name: in_hot_standby, value: "{setting.in_hot_standby}" }
     - { name: integer_datetimes, value: "{setting.integer_datetimes}" }
@@ -134,6 +135,80 @@ cursors:                       # cursor-* scenarios
   no_scroll_error: cursor_no_scroll
   rewind_error: cursor_no_rewind
   not_query_error: cursor_not_query
+  current_of:                  # cur-current-of
+    update_tag: "UPDATE 1"
+    delete_tag: "DELETE 1"
+    missing_error: current_of_missing
+    not_positioned_error: current_of_not_positioned
+    not_updatable_error: current_of_not_updatable
+    indexed: { shipments: [id] }   # ORDER BY id stays updatable, ORDER BY carrier does not
+  view:                        # cur-pg-cursors: pg_catalog.pg_cursors and pg_attribute
+    table_oid: 12077
+    time_format: "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:6]+00"
+    columns:
+      - { name: name, type_oid: 25, type_size: -1 }
+      - { name: statement, type_oid: 25, type_size: -1 }
+      - { name: is_holdable, type_oid: 16, type_size: 1 }
+      - { name: is_binary, type_oid: 16, type_size: 1 }
+      - { name: is_scrollable, type_oid: 16, type_size: 1 }
+      - { name: creation_time, type_oid: 1184, type_size: 8 }
+# conn-full-*, conn-reserved-* (connection-limits.yaml)
+connection_slots: { full_error: too_many_connections, reserved_error: reserved_connections }
+transactions:                  # tx-* scenarios
+  isolation_after_query: tx_isolation_after_query
+  read_write_after_query: tx_read_write_after_query
+  deferrable_after_query: tx_deferrable_after_query
+  no_block_notice: set_transaction_no_block
+  read_only_error: read_only_transaction
+  writes:                      # tx-read-only-writes, tx-block-refusals; the first match names the command
+    - { start: [insert], command: "INSERT" }
+    - { start: [update], command: "UPDATE" }
+    - { start: [delete], command: "DELETE" }
+    - { start: [truncate], command: "TRUNCATE TABLE" }
+    - { start: [drop, table], command: "DROP TABLE" }
+    - { start: [alter, table], command: "ALTER TABLE" }
+    - { start: [create, table], command: "CREATE TABLE" }
+    - { start: [create, temp, table], command: "CREATE TABLE" }
+    - { start: [create, temporary, table], command: "CREATE TABLE" }
+    - { start: [create, unlogged, table], command: "CREATE TABLE" }
+    - { start: [create, index], command: "CREATE INDEX" }
+    - { start: [create, unique, index], command: "CREATE INDEX" }
+    - { start: [create, schema], command: "CREATE SCHEMA" }
+    - { start: [create, view], command: "CREATE VIEW" }
+    - { start: [create, or, replace, view], command: "CREATE VIEW" }
+    - { start: [create, sequence], command: "CREATE SEQUENCE" }
+    - { start: [create, role], command: "CREATE ROLE" }
+    - { start: [create, user], command: "CREATE ROLE" }
+    - { start: [alter, role], command: "ALTER ROLE" }
+    - { start: [alter, user], command: "ALTER ROLE" }
+    - { start: [drop, role], command: "DROP ROLE" }
+    - { start: [drop, user], command: "DROP ROLE" }
+    - { start: [grant], has: [on], command: "GRANT" }
+    - { start: [grant], command: "GRANT ROLE" }
+    - { start: [revoke], has: [on], command: "REVOKE" }
+    - { start: [revoke], command: "REVOKE ROLE" }
+    - { start: [comment, on], command: "COMMENT" }
+    - { start: [create, function], command: "CREATE FUNCTION" }
+    - { start: [create, or, replace, function], command: "CREATE FUNCTION" }
+    - { start: [create, extension], command: "CREATE EXTENSION" }
+    - { start: [copy], has: [from], command: "COPY FROM" }
+    - { start: [create, database], command: "CREATE DATABASE" }
+    - { start: [drop, database], command: "DROP DATABASE" }
+    - { start: [select], has: [for, update], command: "SELECT FOR UPDATE" }
+    - { call: nextval, command: "nextval()", column: { type_oid: 20, type_size: 8 } }
+    - { call: setval, command: "setval()", column: { type_oid: 20, type_size: 8 } }
+    - { call: lo_create, command: "lo_create()", column: { type_oid: 26, type_size: 4 } }
+    - { call: lo_creat, command: "lo_creat()", column: { type_oid: 26, type_size: 4 } }
+    - { call: lo_unlink, command: "lo_unlink()", column: { type_oid: 23, type_size: 4 } }
+    - { call: lo_import, command: "lo_import()", column: { type_oid: 26, type_size: 4 } }
+    - { call: lo_from_bytea, command: "lo_from_bytea()", column: { type_oid: 26, type_size: 4 } }
+    - { call: lo_put, command: "lo_put()", column: { type_oid: 2278, type_size: 4 } }
+  in_block_error: not_in_block
+  not_in_block:
+    - { start: [vacuum], command: "VACUUM" }
+    - { start: [alter, system], command: "ALTER SYSTEM" }
+    - { start: [create, database], command: "CREATE DATABASE" }
+    - { start: [drop, database], command: "DROP DATABASE" }
 custom_settings: true          # SET rshlab.custom, startup-custom-param
 databases: [postgres, northwind, template1, template0]   # SELECT datname FROM pg_database
 database_errors:
@@ -154,6 +229,7 @@ settings:
   - name: application_name     # login-default-db: empty when the startup packet has none
     value: ""
     report: true
+    check: { kind: ascii }
   - name: DateStyle            # datestyle-keywords, login-guc-param, startup-bad-value
     value: "ISO, MDY"
     report: true
@@ -200,14 +276,14 @@ settings:
         panic: { slot: 0, text: panic }
   # BEGIN GENERATED SETTINGS
   - { name: "allow_alter_system", value: "on", set_error: setting_sighup }
-  - { name: "allow_in_place_tablespaces", value: "off", non_superuser_error: setting_permission }
-  - { name: "allow_system_table_mods", value: "off", non_superuser_error: setting_permission }
+  - { name: "allow_in_place_tablespaces", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "allow_system_table_mods", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "archive_cleanup_command", value: "", set_error: setting_sighup }
   - { name: "archive_command", value: "(disabled)", set_error: setting_sighup }
   - { name: "archive_library", value: "", set_error: setting_sighup }
   - { name: "archive_mode", value: "off", set_error: setting_restart }
   - { name: "archive_timeout", value: "0", set_error: setting_sighup }
-  - { name: "array_nulls", value: "on" }
+  - { name: "array_nulls", value: "on", check: {"kind":"bool"} }
   - { name: "authentication_timeout", value: "1min", set_error: setting_sighup }
   - { name: "autovacuum", value: "on", set_error: setting_sighup }
   - { name: "autovacuum_analyze_scale_factor", value: "0.1", set_error: setting_sighup }
@@ -225,9 +301,9 @@ settings:
   - { name: "autovacuum_vacuum_threshold", value: "50", set_error: setting_sighup }
   - { name: "autovacuum_work_mem", value: "-1", set_error: setting_sighup }
   - { name: "autovacuum_worker_slots", value: "16", set_error: setting_restart }
-  - { name: "backend_flush_after", value: "0" }
-  - { name: "backslash_quote", value: "safe_encoding" }
-  - { name: "backtrace_functions", value: "", non_superuser_error: setting_permission }
+  - { name: "backend_flush_after", value: "0", check: {"kind":"integer","max":"256","min":"0","unit":"8kB"} }
+  - { name: "backslash_quote", value: "safe_encoding", check: {"aliases":{"0":"off","1":"on","false":"off","no":"off","true":"on","yes":"on"},"kind":"enum","values":["safe_encoding","on","off"]} }
+  - { name: "backtrace_functions", value: "", non_superuser_error: setting_permission, check: {"kind":"string"} }
   - { name: "bgwriter_delay", value: "200ms", set_error: setting_sighup }
   - { name: "bgwriter_flush_after", value: "512kB", set_error: setting_sighup }
   - { name: "bgwriter_lru_maxpages", value: "100", set_error: setting_sighup }
@@ -235,182 +311,182 @@ settings:
   - { name: "block_size", value: "8192", read_only: true }
   - { name: "bonjour", value: "off", set_error: setting_restart }
   - { name: "bonjour_name", value: "", set_error: setting_restart }
-  - { name: "bytea_output", value: "hex" }
-  - { name: "check_function_bodies", value: "on" }
+  - { name: "bytea_output", value: "hex", check: {"kind":"enum","values":["escape","hex"]} }
+  - { name: "check_function_bodies", value: "on", check: {"kind":"bool"} }
   - { name: "checkpoint_completion_target", value: "0.9", set_error: setting_sighup }
   - { name: "checkpoint_flush_after", value: "256kB", set_error: setting_sighup }
   - { name: "checkpoint_timeout", value: "5min", set_error: setting_sighup }
   - { name: "checkpoint_warning", value: "30s", set_error: setting_sighup }
-  - { name: "client_connection_check_interval", value: "0" }
-  - { name: "client_encoding", value: "UTF8", report: true }
-  - { name: "client_min_messages", value: "notice" }
+  - { name: "client_connection_check_interval", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
+  - { name: "client_encoding", value: "UTF8", report: true, check: {"aliases":{"abc":"WIN1258","alt":"WIN866","big5":"BIG5","euccn":"EUC_CN","eucjis2004":"EUC_JIS_2004","eucjp":"EUC_JP","euckr":"EUC_KR","euctw":"EUC_TW","gb18030":"GB18030","gbk":"GBK","iso88591":"LATIN1","iso885910":"LATIN6","iso885913":"LATIN7","iso885914":"LATIN8","iso885915":"LATIN9","iso885916":"LATIN10","iso88592":"LATIN2","iso88593":"LATIN3","iso88594":"LATIN4","iso88595":"ISO_8859_5","iso88596":"ISO_8859_6","iso88597":"ISO_8859_7","iso88598":"ISO_8859_8","iso88599":"LATIN5","johab":"JOHAB","koi8":"KOI8R","koi8r":"KOI8R","koi8u":"KOI8U","latin1":"LATIN1","latin10":"LATIN10","latin2":"LATIN2","latin3":"LATIN3","latin4":"LATIN4","latin5":"LATIN5","latin6":"LATIN6","latin7":"LATIN7","latin8":"LATIN8","latin9":"LATIN9","mskanji":"SJIS","shiftjis":"SJIS","shiftjis2004":"SHIFT_JIS_2004","sjis":"SJIS","sqlascii":"SQL_ASCII","tcvn":"WIN1258","tcvn5712":"WIN1258","uhc":"UHC","unicode":"UTF8","utf8":"UTF8","vscii":"WIN1258","win":"WIN1251","win1250":"WIN1250","win1251":"WIN1251","win1252":"WIN1252","win1253":"WIN1253","win1254":"WIN1254","win1255":"WIN1255","win1256":"WIN1256","win1257":"WIN1257","win1258":"WIN1258","win866":"WIN866","win874":"WIN874","windows1250":"WIN1250","windows1251":"WIN1251","windows1252":"WIN1252","windows1253":"WIN1253","windows1254":"WIN1254","windows1255":"WIN1255","windows1256":"WIN1256","windows1257":"WIN1257","windows1258":"WIN1258","windows866":"WIN866","windows874":"WIN874","windows932":"SJIS","windows936":"GBK","windows949":"UHC","windows950":"BIG5"},"keep":["UNICODE"],"kind":"encoding"} }
+  - { name: "client_min_messages", value: "notice", check: {"aliases":{"debug":"debug2","info":"info"},"kind":"enum","values":["debug5","debug4","debug3","debug2","debug1","log","notice","warning","error"]} }
   - { name: "cluster_name", value: "", set_error: setting_restart }
-  - { name: "commit_delay", value: "0", non_superuser_error: setting_permission }
-  - { name: "commit_siblings", value: "5" }
+  - { name: "commit_delay", value: "0", non_superuser_error: setting_permission, check: {"kind":"integer","max":"100000","min":"0"} }
+  - { name: "commit_siblings", value: "5", check: {"kind":"integer","max":"1000","min":"0"} }
   - { name: "commit_timestamp_buffers", value: "256kB", set_error: setting_restart }
-  - { name: "composite_type_mismatch", value: "error", non_superuser_error: setting_permission }
-  - { name: "compute_query_id", value: "auto", non_superuser_error: setting_permission }
+  - { name: "composite_type_mismatch", value: "error", non_superuser_error: setting_permission, check: {"kind":"enum","values":["error","warn","disabled"]} }
+  - { name: "compute_query_id", value: "auto", non_superuser_error: setting_permission, check: {"aliases":{"0":"off","1":"on","false":"off","no":"off","true":"on","yes":"on"},"kind":"enum","values":["auto","regress","on","off"]} }
   - { name: "config_file", value: "/var/lib/postgresql/18/docker/postgresql.conf", show_error: setting_show_permission, set_error: setting_restart }
-  - { name: "constraint_exclusion", value: "partition" }
-  - { name: "cpu_index_tuple_cost", value: "0.005" }
-  - { name: "cpu_operator_cost", value: "0.0025" }
-  - { name: "cpu_tuple_cost", value: "0.01" }
-  - { name: "createrole_self_grant", value: "" }
-  - { name: "cursor_tuple_fraction", value: "0.1" }
+  - { name: "constraint_exclusion", value: "partition", check: {"aliases":{"0":"off","1":"on","false":"off","no":"off","true":"on","yes":"on"},"kind":"enum","values":["partition","on","off"]} }
+  - { name: "cpu_index_tuple_cost", value: "0.005", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
+  - { name: "cpu_operator_cost", value: "0.0025", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
+  - { name: "cpu_tuple_cost", value: "0.01", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
+  - { name: "createrole_self_grant", value: "", check: {"kind":"string"} }
+  - { name: "cursor_tuple_fraction", value: "0.1", check: {"kind":"real","max":"1","min":"0"} }
   - { name: "data_checksums", value: "on", read_only: true }
   - { name: "data_directory", value: "/var/lib/postgresql/18/docker", show_error: setting_show_permission, set_error: setting_restart }
   - { name: "data_directory_mode", value: "0700", read_only: true }
   - { name: "data_sync_retry", value: "off", set_error: setting_restart }
-  - { name: "deadlock_timeout", value: "1s", non_superuser_error: setting_permission }
+  - { name: "deadlock_timeout", value: "1s", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"1","unit":"ms"} }
   - { name: "debug_assertions", value: "off", read_only: true }
-  - { name: "debug_discard_caches", value: "0", non_superuser_error: setting_permission }
+  - { name: "debug_discard_caches", value: "0", non_superuser_error: setting_permission, check: {"kind":"integer","max":"0","min":"0"} }
   - { name: "debug_io_direct", value: "", set_error: setting_restart }
-  - { name: "debug_logical_replication_streaming", value: "buffered" }
-  - { name: "debug_parallel_query", value: "off" }
-  - { name: "debug_pretty_print", value: "on" }
-  - { name: "debug_print_parse", value: "off" }
-  - { name: "debug_print_plan", value: "off" }
-  - { name: "debug_print_rewritten", value: "off" }
-  - { name: "default_statistics_target", value: "100" }
-  - { name: "default_table_access_method", value: "heap" }
-  - { name: "default_tablespace", value: "" }
-  - { name: "default_text_search_config", value: "pg_catalog.english" }
-  - { name: "default_toast_compression", value: "pglz" }
-  - { name: "default_transaction_deferrable", value: "off" }
-  - { name: "default_transaction_isolation", value: "read committed" }
-  - { name: "default_transaction_read_only", value: "off", report: true }
-  - { name: "dynamic_library_path", value: "$libdir", show_error: setting_show_permission, non_superuser_error: setting_permission }
+  - { name: "debug_logical_replication_streaming", value: "buffered", check: {"kind":"enum","values":["buffered","immediate"]} }
+  - { name: "debug_parallel_query", value: "off", check: {"aliases":{"0":"off","1":"on","false":"off","no":"off","true":"on","yes":"on"},"kind":"enum","values":["off","on","regress"]} }
+  - { name: "debug_pretty_print", value: "on", check: {"kind":"bool"} }
+  - { name: "debug_print_parse", value: "off", check: {"kind":"bool"} }
+  - { name: "debug_print_plan", value: "off", check: {"kind":"bool"} }
+  - { name: "debug_print_rewritten", value: "off", check: {"kind":"bool"} }
+  - { name: "default_statistics_target", value: "100", check: {"kind":"integer","max":"10000","min":"1"} }
+  - { name: "default_table_access_method", value: "heap", check: {"error":"setting_no_access_method","kind":"names","values":["heap"]} }
+  - { name: "default_tablespace", value: "", check: {"aliases":{"":""},"error":"setting_no_tablespace","kind":"names","values":["pg_default","pg_global"]} }
+  - { name: "default_text_search_config", value: "pg_catalog.english", check: {"aliases":{"arabic":"pg_catalog.arabic","armenian":"pg_catalog.armenian","basque":"pg_catalog.basque","catalan":"pg_catalog.catalan","danish":"pg_catalog.danish","dutch":"pg_catalog.dutch","english":"pg_catalog.english","estonian":"pg_catalog.estonian","finnish":"pg_catalog.finnish","french":"pg_catalog.french","german":"pg_catalog.german","greek":"pg_catalog.greek","hindi":"pg_catalog.hindi","hungarian":"pg_catalog.hungarian","indonesian":"pg_catalog.indonesian","irish":"pg_catalog.irish","italian":"pg_catalog.italian","lithuanian":"pg_catalog.lithuanian","nepali":"pg_catalog.nepali","norwegian":"pg_catalog.norwegian","portuguese":"pg_catalog.portuguese","romanian":"pg_catalog.romanian","russian":"pg_catalog.russian","serbian":"pg_catalog.serbian","simple":"pg_catalog.simple","spanish":"pg_catalog.spanish","swedish":"pg_catalog.swedish","tamil":"pg_catalog.tamil","turkish":"pg_catalog.turkish","yiddish":"pg_catalog.yiddish"},"kind":"names","values":["pg_catalog.simple","pg_catalog.arabic","pg_catalog.armenian","pg_catalog.basque","pg_catalog.catalan","pg_catalog.danish","pg_catalog.dutch","pg_catalog.english","pg_catalog.estonian","pg_catalog.finnish","pg_catalog.french","pg_catalog.german","pg_catalog.greek","pg_catalog.hindi","pg_catalog.hungarian","pg_catalog.indonesian","pg_catalog.irish","pg_catalog.italian","pg_catalog.lithuanian","pg_catalog.nepali","pg_catalog.norwegian","pg_catalog.portuguese","pg_catalog.romanian","pg_catalog.russian","pg_catalog.serbian","pg_catalog.spanish","pg_catalog.swedish","pg_catalog.tamil","pg_catalog.turkish","pg_catalog.yiddish"]} }
+  - { name: "default_toast_compression", value: "pglz", check: {"kind":"enum","values":["pglz","lz4"]} }
+  - { name: "default_transaction_deferrable", value: "off", check: {"kind":"bool"} }
+  - { name: "default_transaction_isolation", value: "read committed", check: {"kind":"enum","values":["serializable","repeatable read","read committed","read uncommitted"]} }
+  - { name: "default_transaction_read_only", value: "off", report: true, check: {"kind":"bool"} }
+  - { name: "dynamic_library_path", value: "$libdir", show_error: setting_show_permission, non_superuser_error: setting_permission, check: {"kind":"string"} }
   - { name: "dynamic_shared_memory_type", value: "posix", set_error: setting_restart }
-  - { name: "effective_cache_size", value: "4GB" }
-  - { name: "effective_io_concurrency", value: "16" }
-  - { name: "enable_async_append", value: "on" }
-  - { name: "enable_bitmapscan", value: "on" }
-  - { name: "enable_distinct_reordering", value: "on" }
-  - { name: "enable_gathermerge", value: "on" }
-  - { name: "enable_group_by_reordering", value: "on" }
-  - { name: "enable_hashagg", value: "on" }
-  - { name: "enable_hashjoin", value: "on" }
-  - { name: "enable_incremental_sort", value: "on" }
-  - { name: "enable_indexonlyscan", value: "on" }
-  - { name: "enable_indexscan", value: "on" }
-  - { name: "enable_material", value: "on" }
-  - { name: "enable_memoize", value: "on" }
-  - { name: "enable_mergejoin", value: "on" }
-  - { name: "enable_nestloop", value: "on" }
-  - { name: "enable_parallel_append", value: "on" }
-  - { name: "enable_parallel_hash", value: "on" }
-  - { name: "enable_partition_pruning", value: "on" }
-  - { name: "enable_partitionwise_aggregate", value: "off" }
-  - { name: "enable_partitionwise_join", value: "off" }
-  - { name: "enable_presorted_aggregate", value: "on" }
-  - { name: "enable_self_join_elimination", value: "on" }
-  - { name: "enable_seqscan", value: "on" }
-  - { name: "enable_sort", value: "on" }
-  - { name: "enable_tidscan", value: "on" }
-  - { name: "escape_string_warning", value: "on" }
+  - { name: "effective_cache_size", value: "4GB", check: {"kind":"integer","max":"2147483647","min":"1","unit":"8kB"} }
+  - { name: "effective_io_concurrency", value: "16", check: {"kind":"integer","max":"1000","min":"0"} }
+  - { name: "enable_async_append", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_bitmapscan", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_distinct_reordering", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_gathermerge", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_group_by_reordering", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_hashagg", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_hashjoin", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_incremental_sort", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_indexonlyscan", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_indexscan", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_material", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_memoize", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_mergejoin", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_nestloop", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_parallel_append", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_parallel_hash", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_partition_pruning", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_partitionwise_aggregate", value: "off", check: {"kind":"bool"} }
+  - { name: "enable_partitionwise_join", value: "off", check: {"kind":"bool"} }
+  - { name: "enable_presorted_aggregate", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_self_join_elimination", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_seqscan", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_sort", value: "on", check: {"kind":"bool"} }
+  - { name: "enable_tidscan", value: "on", check: {"kind":"bool"} }
+  - { name: "escape_string_warning", value: "on", check: {"kind":"bool"} }
   - { name: "event_source", value: "PostgreSQL", set_error: setting_restart }
-  - { name: "event_triggers", value: "on", non_superuser_error: setting_permission }
-  - { name: "exit_on_error", value: "off" }
-  - { name: "extension_control_path", value: "$system", show_error: setting_show_permission, non_superuser_error: setting_permission }
+  - { name: "event_triggers", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "exit_on_error", value: "off", check: {"kind":"bool"} }
+  - { name: "extension_control_path", value: "$system", show_error: setting_show_permission, non_superuser_error: setting_permission, check: {"kind":"string"} }
   - { name: "external_pid_file", value: "", show_error: setting_show_permission, set_error: setting_restart }
-  - { name: "extra_float_digits", value: "1" }
-  - { name: "file_copy_method", value: "copy" }
+  - { name: "extra_float_digits", value: "1", check: {"kind":"integer","max":"3","min":"-15"} }
+  - { name: "file_copy_method", value: "copy", check: {"kind":"enum","values":["copy","clone"]} }
   - { name: "file_extend_method", value: "posix_fallocate", set_error: setting_sighup }
-  - { name: "from_collapse_limit", value: "8" }
+  - { name: "from_collapse_limit", value: "8", check: {"kind":"integer","max":"2147483647","min":"1"} }
   - { name: "fsync", value: "on", set_error: setting_sighup }
   - { name: "full_page_writes", value: "on", set_error: setting_sighup }
-  - { name: "geqo", value: "on" }
-  - { name: "geqo_effort", value: "5" }
-  - { name: "geqo_generations", value: "0" }
-  - { name: "geqo_pool_size", value: "0" }
-  - { name: "geqo_seed", value: "0" }
-  - { name: "geqo_selection_bias", value: "2" }
-  - { name: "geqo_threshold", value: "12" }
-  - { name: "gin_fuzzy_search_limit", value: "0" }
-  - { name: "gin_pending_list_limit", value: "4MB" }
+  - { name: "geqo", value: "on", check: {"kind":"bool"} }
+  - { name: "geqo_effort", value: "5", check: {"kind":"integer","max":"10","min":"1"} }
+  - { name: "geqo_generations", value: "0", check: {"kind":"integer","max":"2147483647","min":"0"} }
+  - { name: "geqo_pool_size", value: "0", check: {"kind":"integer","max":"2147483647","min":"0"} }
+  - { name: "geqo_seed", value: "0", check: {"kind":"real","max":"1","min":"0"} }
+  - { name: "geqo_selection_bias", value: "2", check: {"kind":"real","max":"2","min":"1.5"} }
+  - { name: "geqo_threshold", value: "12", check: {"kind":"integer","max":"2147483647","min":"2"} }
+  - { name: "gin_fuzzy_search_limit", value: "0", check: {"kind":"integer","max":"2147483647","min":"0"} }
+  - { name: "gin_pending_list_limit", value: "4MB", check: {"kind":"integer","max":"2147483647","min":"64","unit":"kB"} }
   - { name: "gss_accept_delegation", value: "off", set_error: setting_sighup }
-  - { name: "hash_mem_multiplier", value: "2" }
+  - { name: "hash_mem_multiplier", value: "2", check: {"kind":"real","max":"1000","min":"1"} }
   - { name: "hba_file", value: "/var/lib/postgresql/18/docker/pg_hba.conf", show_error: setting_show_permission, set_error: setting_restart }
   - { name: "hot_standby", value: "on", set_error: setting_restart }
   - { name: "hot_standby_feedback", value: "off", set_error: setting_sighup }
   - { name: "huge_page_size", value: "0", set_error: setting_restart }
   - { name: "huge_pages", value: "try", set_error: setting_restart }
   - { name: "huge_pages_status", value: "off", read_only: true }
-  - { name: "icu_validation_level", value: "warning" }
+  - { name: "icu_validation_level", value: "warning", check: {"aliases":{"debug":"debug2","info":"info"},"kind":"enum","values":["disabled","debug5","debug4","debug3","debug2","debug1","log","notice","warning","error"]} }
   - { name: "ident_file", value: "/var/lib/postgresql/18/docker/pg_ident.conf", show_error: setting_show_permission, set_error: setting_restart }
-  - { name: "idle_in_transaction_session_timeout", value: "0" }
+  - { name: "idle_in_transaction_session_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
   - { name: "idle_replication_slot_timeout", value: "0", set_error: setting_sighup }
-  - { name: "idle_session_timeout", value: "0" }
-  - { name: "ignore_checksum_failure", value: "off", non_superuser_error: setting_permission }
+  - { name: "idle_session_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
+  - { name: "ignore_checksum_failure", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "ignore_invalid_pages", value: "off", set_error: setting_restart }
-  - { name: "ignore_system_indexes", value: "off", set_error: setting_after_start, startup_allowed: true }
+  - { name: "ignore_system_indexes", value: "off", set_error: setting_after_start, startup_allowed: true, check: {"kind":"bool"} }
   - { name: "in_hot_standby", value: "off", report: true, read_only: true }
   - { name: "integer_datetimes", value: "on", report: true, read_only: true }
-  - { name: "IntervalStyle", value: "postgres", report: true }
-  - { name: "io_combine_limit", value: "128kB" }
+  - { name: "IntervalStyle", value: "postgres", report: true, check: {"kind":"enum","values":["postgres","postgres_verbose","sql_standard","iso_8601"]} }
+  - { name: "io_combine_limit", value: "128kB", check: {"kind":"integer","max":"128","min":"1","unit":"8kB"} }
   - { name: "io_max_combine_limit", value: "128kB", set_error: setting_restart }
   - { name: "io_max_concurrency", value: "64", set_error: setting_restart }
   - { name: "io_method", value: "worker", set_error: setting_restart }
   - { name: "io_workers", value: "3", set_error: setting_sighup }
-  - { name: "jit", value: "on" }
-  - { name: "jit_above_cost", value: "100000" }
-  - { name: "jit_debugging_support", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
-  - { name: "jit_dump_bitcode", value: "off", non_superuser_error: setting_permission }
-  - { name: "jit_expressions", value: "on" }
-  - { name: "jit_inline_above_cost", value: "500000" }
-  - { name: "jit_optimize_above_cost", value: "500000" }
-  - { name: "jit_profiling_support", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
+  - { name: "jit", value: "on", check: {"kind":"bool"} }
+  - { name: "jit_above_cost", value: "100000", check: {"kind":"real","max":"1.79769e+308","min":"-1"} }
+  - { name: "jit_debugging_support", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend, check: {"kind":"bool"} }
+  - { name: "jit_dump_bitcode", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "jit_expressions", value: "on", check: {"kind":"bool"} }
+  - { name: "jit_inline_above_cost", value: "500000", check: {"kind":"real","max":"1.79769e+308","min":"-1"} }
+  - { name: "jit_optimize_above_cost", value: "500000", check: {"kind":"real","max":"1.79769e+308","min":"-1"} }
+  - { name: "jit_profiling_support", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend, check: {"kind":"bool"} }
   - { name: "jit_provider", value: "llvmjit", show_error: setting_show_permission, set_error: setting_restart }
-  - { name: "jit_tuple_deforming", value: "on" }
-  - { name: "join_collapse_limit", value: "8" }
+  - { name: "jit_tuple_deforming", value: "on", check: {"kind":"bool"} }
+  - { name: "join_collapse_limit", value: "8", check: {"kind":"integer","max":"2147483647","min":"1"} }
   - { name: "krb_caseins_users", value: "off", set_error: setting_sighup }
   - { name: "krb_server_keyfile", value: "FILE:/usr/local/etc/postgresql/krb5.keytab", show_error: setting_show_permission, set_error: setting_sighup }
-  - { name: "lc_messages", value: "en_US.utf8", non_superuser_error: setting_permission }
-  - { name: "lc_monetary", value: "en_US.utf8" }
-  - { name: "lc_numeric", value: "en_US.utf8" }
-  - { name: "lc_time", value: "en_US.utf8" }
+  - { name: "lc_messages", value: "en_US.utf8", non_superuser_error: setting_permission, check: {"kind":"string"} }
+  - { name: "lc_monetary", value: "en_US.utf8", check: {"kind":"string"} }
+  - { name: "lc_numeric", value: "en_US.utf8", check: {"kind":"string"} }
+  - { name: "lc_time", value: "en_US.utf8", check: {"kind":"string"} }
   - { name: "listen_addresses", value: "*", set_error: setting_restart }
-  - { name: "lo_compat_privileges", value: "off", non_superuser_error: setting_permission }
-  - { name: "local_preload_libraries", value: "" }
-  - { name: "lock_timeout", value: "0" }
+  - { name: "lo_compat_privileges", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "local_preload_libraries", value: "", check: {"kind":"list"} }
+  - { name: "lock_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
   - { name: "log_autovacuum_min_duration", value: "10min", set_error: setting_sighup }
   - { name: "log_checkpoints", value: "on", set_error: setting_sighup }
-  - { name: "log_connections", value: "", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
+  - { name: "log_connections", value: "", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend, check: {"kind":"string"} }
   - { name: "log_destination", value: "stderr", set_error: setting_sighup }
   - { name: "log_directory", value: "log", show_error: setting_show_permission, set_error: setting_sighup }
-  - { name: "log_disconnections", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend }
-  - { name: "log_duration", value: "off", non_superuser_error: setting_permission }
-  - { name: "log_error_verbosity", value: "default", non_superuser_error: setting_permission }
-  - { name: "log_executor_stats", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_disconnections", value: "off", set_error: setting_after_start, startup_allowed: true, non_superuser_error: setting_permission_backend, check: {"kind":"bool"} }
+  - { name: "log_duration", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "log_error_verbosity", value: "default", non_superuser_error: setting_permission, check: {"kind":"enum","values":["terse","default","verbose"]} }
+  - { name: "log_executor_stats", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "log_file_mode", value: "0600", set_error: setting_sighup }
   - { name: "log_filename", value: "postgresql-%Y-%m-%d_%H%M%S.log", show_error: setting_show_permission, set_error: setting_sighup }
   - { name: "log_hostname", value: "off", set_error: setting_sighup }
   - { name: "log_line_prefix", value: "%m [%p] ", set_error: setting_sighup }
-  - { name: "log_lock_failures", value: "off", non_superuser_error: setting_permission }
-  - { name: "log_lock_waits", value: "off", non_superuser_error: setting_permission }
-  - { name: "log_min_duration_sample", value: "-1", non_superuser_error: setting_permission }
-  - { name: "log_min_duration_statement", value: "-1", non_superuser_error: setting_permission }
-  - { name: "log_min_error_statement", value: "error", non_superuser_error: setting_permission }
-  - { name: "log_parameter_max_length", value: "-1", non_superuser_error: setting_permission }
-  - { name: "log_parameter_max_length_on_error", value: "0" }
-  - { name: "log_parser_stats", value: "off", non_superuser_error: setting_permission }
-  - { name: "log_planner_stats", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_lock_failures", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "log_lock_waits", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "log_min_duration_sample", value: "-1", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"-1","unit":"ms"} }
+  - { name: "log_min_duration_statement", value: "-1", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"-1","unit":"ms"} }
+  - { name: "log_min_error_statement", value: "error", non_superuser_error: setting_permission, check: {"aliases":{"debug":"debug2"},"kind":"enum","values":["debug5","debug4","debug3","debug2","debug1","info","notice","warning","error","log","fatal","panic"]} }
+  - { name: "log_parameter_max_length", value: "-1", non_superuser_error: setting_permission, check: {"kind":"integer","max":"1073741823","min":"-1","unit":"B"} }
+  - { name: "log_parameter_max_length_on_error", value: "0", check: {"kind":"integer","max":"1073741823","min":"-1","unit":"B"} }
+  - { name: "log_parser_stats", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "log_planner_stats", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "log_recovery_conflict_waits", value: "off", set_error: setting_sighup }
-  - { name: "log_replication_commands", value: "off", non_superuser_error: setting_permission }
+  - { name: "log_replication_commands", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "log_rotation_age", value: "1d", set_error: setting_sighup }
   - { name: "log_rotation_size", value: "10MB", set_error: setting_sighup }
   - { name: "log_startup_progress_interval", value: "10s", set_error: setting_sighup }
-  - { name: "log_statement", value: "none", non_superuser_error: setting_permission }
-  - { name: "log_statement_sample_rate", value: "1", non_superuser_error: setting_permission }
-  - { name: "log_statement_stats", value: "off", non_superuser_error: setting_permission }
-  - { name: "log_temp_files", value: "-1", non_superuser_error: setting_permission }
+  - { name: "log_statement", value: "none", non_superuser_error: setting_permission, check: {"kind":"enum","values":["none","ddl","mod","all"]} }
+  - { name: "log_statement_sample_rate", value: "1", non_superuser_error: setting_permission, check: {"kind":"real","max":"1","min":"0"} }
+  - { name: "log_statement_stats", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "log_temp_files", value: "-1", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"-1","unit":"kB"} }
   - { name: "log_timezone", value: "UTC", set_error: setting_sighup }
-  - { name: "log_transaction_sample_rate", value: "0", non_superuser_error: setting_permission }
+  - { name: "log_transaction_sample_rate", value: "0", non_superuser_error: setting_permission, check: {"kind":"real","max":"1","min":"0"} }
   - { name: "log_truncate_on_rotation", value: "off", set_error: setting_sighup }
   - { name: "logging_collector", value: "off", set_error: setting_restart }
-  - { name: "logical_decoding_work_mem", value: "64MB" }
-  - { name: "maintenance_io_concurrency", value: "16" }
-  - { name: "maintenance_work_mem", value: "64MB" }
+  - { name: "logical_decoding_work_mem", value: "64MB", check: {"kind":"integer","max":"2147483647","min":"64","unit":"kB"} }
+  - { name: "maintenance_io_concurrency", value: "16", check: {"kind":"integer","max":"1000","min":"0"} }
+  - { name: "maintenance_work_mem", value: "64MB", check: {"kind":"integer","max":"2147483647","min":"64","unit":"kB"} }
   - { name: "max_active_replication_origins", value: "10", set_error: setting_restart }
   - { name: "max_connections", value: "100", set_error: setting_restart }
   - { name: "max_files_per_process", value: "1000", set_error: setting_restart }
@@ -421,45 +497,45 @@ settings:
   - { name: "max_logical_replication_workers", value: "4", set_error: setting_restart }
   - { name: "max_notify_queue_pages", value: "1048576", set_error: setting_restart }
   - { name: "max_parallel_apply_workers_per_subscription", value: "2", set_error: setting_sighup }
-  - { name: "max_parallel_maintenance_workers", value: "2" }
-  - { name: "max_parallel_workers", value: "8" }
-  - { name: "max_parallel_workers_per_gather", value: "2" }
+  - { name: "max_parallel_maintenance_workers", value: "2", check: {"kind":"integer","max":"1024","min":"0"} }
+  - { name: "max_parallel_workers", value: "8", check: {"kind":"integer","max":"1024","min":"0"} }
+  - { name: "max_parallel_workers_per_gather", value: "2", check: {"kind":"integer","max":"1024","min":"0"} }
   - { name: "max_pred_locks_per_page", value: "2", set_error: setting_sighup }
   - { name: "max_pred_locks_per_relation", value: "-2", set_error: setting_sighup }
   - { name: "max_pred_locks_per_transaction", value: "64", set_error: setting_restart }
   - { name: "max_prepared_transactions", value: "0", set_error: setting_restart }
   - { name: "max_replication_slots", value: "10", set_error: setting_restart }
   - { name: "max_slot_wal_keep_size", value: "-1", set_error: setting_sighup }
-  - { name: "max_stack_depth", value: "2MB", non_superuser_error: setting_permission }
+  - { name: "max_stack_depth", value: "2MB", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"100","unit":"kB"} }
   - { name: "max_standby_archive_delay", value: "30s", set_error: setting_sighup }
   - { name: "max_standby_streaming_delay", value: "30s", set_error: setting_sighup }
   - { name: "max_sync_workers_per_subscription", value: "2", set_error: setting_sighup }
   - { name: "max_wal_senders", value: "10", set_error: setting_restart }
   - { name: "max_wal_size", value: "1GB", set_error: setting_sighup }
   - { name: "max_worker_processes", value: "8", set_error: setting_restart }
-  - { name: "md5_password_warnings", value: "on" }
+  - { name: "md5_password_warnings", value: "on", check: {"kind":"bool"} }
   - { name: "min_dynamic_shared_memory", value: "0", set_error: setting_restart }
-  - { name: "min_parallel_index_scan_size", value: "512kB" }
-  - { name: "min_parallel_table_scan_size", value: "8MB" }
+  - { name: "min_parallel_index_scan_size", value: "512kB", check: {"kind":"integer","max":"715827882","min":"0","unit":"8kB"} }
+  - { name: "min_parallel_table_scan_size", value: "8MB", check: {"kind":"integer","max":"715827882","min":"0","unit":"8kB"} }
   - { name: "min_wal_size", value: "80MB", set_error: setting_sighup }
   - { name: "multixact_member_buffers", value: "256kB", set_error: setting_restart }
   - { name: "multixact_offset_buffers", value: "128kB", set_error: setting_restart }
   - { name: "notify_buffers", value: "128kB", set_error: setting_restart }
   - { name: "num_os_semaphores", value: "174", read_only: true }
   - { name: "oauth_validator_libraries", value: "", show_error: setting_show_permission, set_error: setting_sighup }
-  - { name: "output_plugin_libraries", value: "pgoutput, test_decoding", show_error: setting_show_permission, non_superuser_error: setting_permission }
-  - { name: "parallel_leader_participation", value: "on" }
-  - { name: "parallel_setup_cost", value: "1000" }
-  - { name: "parallel_tuple_cost", value: "0.1" }
-  - { name: "password_encryption", value: "scram-sha-256" }
-  - { name: "plan_cache_mode", value: "auto" }
+  - { name: "output_plugin_libraries", value: "pgoutput, test_decoding", show_error: setting_show_permission, non_superuser_error: setting_permission, check: {"kind":"string"} }
+  - { name: "parallel_leader_participation", value: "on", check: {"kind":"bool"} }
+  - { name: "parallel_setup_cost", value: "1000", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
+  - { name: "parallel_tuple_cost", value: "0.1", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
+  - { name: "password_encryption", value: "scram-sha-256", check: {"kind":"enum","values":["md5","scram-sha-256"]} }
+  - { name: "plan_cache_mode", value: "auto", check: {"kind":"enum","values":["auto","force_generic_plan","force_custom_plan"]} }
   - { name: "port", value: "5432", set_error: setting_restart }
-  - { name: "post_auth_delay", value: "0", set_error: setting_after_start, startup_allowed: true }
+  - { name: "post_auth_delay", value: "0", set_error: setting_after_start, startup_allowed: true, check: {"kind":"integer","max":"2147","min":"0","unit":"s"} }
   - { name: "pre_auth_delay", value: "0", set_error: setting_sighup }
   - { name: "primary_conninfo", value: "", show_error: setting_show_permission, set_error: setting_sighup }
   - { name: "primary_slot_name", value: "", set_error: setting_sighup }
-  - { name: "quote_all_identifiers", value: "off" }
-  - { name: "random_page_cost", value: "4" }
+  - { name: "quote_all_identifiers", value: "off", check: {"kind":"bool"} }
+  - { name: "random_page_cost", value: "4", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
   - { name: "recovery_end_command", value: "", set_error: setting_sighup }
   - { name: "recovery_init_sync_method", value: "fsync", set_error: setting_sighup }
   - { name: "recovery_min_apply_delay", value: "0", set_error: setting_sighup }
@@ -472,25 +548,25 @@ settings:
   - { name: "recovery_target_time", value: "", set_error: setting_restart }
   - { name: "recovery_target_timeline", value: "latest", set_error: setting_restart }
   - { name: "recovery_target_xid", value: "", set_error: setting_restart }
-  - { name: "recursive_worktable_factor", value: "10" }
+  - { name: "recursive_worktable_factor", value: "10", check: {"kind":"real","max":"1e+06","min":"0.001"} }
   - { name: "remove_temp_files_after_crash", value: "on", set_error: setting_sighup }
   - { name: "reserved_connections", value: "0", set_error: setting_restart }
   - { name: "restart_after_crash", value: "on", set_error: setting_sighup }
   - { name: "restore_command", value: "", set_error: setting_sighup }
-  - { name: "restrict_nonsystem_relation_kind", value: "" }
-  - { name: "row_security", value: "on" }
-  - { name: "scram_iterations", value: "4096", report: true }
-  - { name: "search_path", value: "\"$user\", public", report: true }
+  - { name: "restrict_nonsystem_relation_kind", value: "", check: {"kind":"string"} }
+  - { name: "row_security", value: "on", check: {"kind":"bool"} }
+  - { name: "scram_iterations", value: "4096", report: true, check: {"kind":"integer","max":"2147483647","min":"1"} }
+  - { name: "search_path", value: "\"$user\", public", report: true, check: {"kind":"list"} }
   - { name: "segment_size", value: "1GB", read_only: true }
   - { name: "send_abort_for_crash", value: "off", set_error: setting_sighup }
   - { name: "send_abort_for_kill", value: "off", set_error: setting_sighup }
-  - { name: "seq_page_cost", value: "1" }
+  - { name: "seq_page_cost", value: "1", check: {"kind":"real","max":"1.79769e+308","min":"0"} }
   - { name: "serializable_buffers", value: "256kB", set_error: setting_restart }
   - { name: "server_encoding", value: "UTF8", report: true, read_only: true }
   - { name: "server_version", value: "18.7", report: true, read_only: true }
   - { name: "server_version_num", value: "180007", read_only: true }
-  - { name: "session_preload_libraries", value: "", show_error: setting_show_permission, non_superuser_error: setting_permission }
-  - { name: "session_replication_role", value: "origin", non_superuser_error: setting_permission }
+  - { name: "session_preload_libraries", value: "", show_error: setting_show_permission, non_superuser_error: setting_permission, check: {"kind":"list"} }
+  - { name: "session_replication_role", value: "origin", non_superuser_error: setting_permission, check: {"kind":"enum","values":["origin","replica","local"]} }
   - { name: "shared_buffers", value: "128MB", set_error: setting_restart }
   - { name: "shared_memory_size", value: "150MB", read_only: true }
   - { name: "shared_memory_size_in_huge_pages", value: "75", read_only: true }
@@ -512,90 +588,90 @@ settings:
   - { name: "ssl_passphrase_command_supports_reload", value: "off", set_error: setting_sighup }
   - { name: "ssl_prefer_server_ciphers", value: "on", set_error: setting_sighup }
   - { name: "ssl_tls13_ciphers", value: "", show_error: setting_show_permission, set_error: setting_sighup }
-  - { name: "standard_conforming_strings", value: "on", report: true }
-  - { name: "statement_timeout", value: "0" }
-  - { name: "stats_fetch_consistency", value: "cache" }
+  - { name: "standard_conforming_strings", value: "on", report: true, check: {"kind":"bool"} }
+  - { name: "statement_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
+  - { name: "stats_fetch_consistency", value: "cache", check: {"kind":"enum","values":["none","cache","snapshot"]} }
   - { name: "subtransaction_buffers", value: "256kB", set_error: setting_restart }
   - { name: "summarize_wal", value: "off", set_error: setting_sighup }
   - { name: "superuser_reserved_connections", value: "3", set_error: setting_restart }
   - { name: "sync_replication_slots", value: "off", set_error: setting_sighup }
-  - { name: "synchronize_seqscans", value: "on" }
+  - { name: "synchronize_seqscans", value: "on", check: {"kind":"bool"} }
   - { name: "synchronized_standby_slots", value: "", set_error: setting_sighup }
-  - { name: "synchronous_commit", value: "on" }
+  - { name: "synchronous_commit", value: "on", check: {"aliases":{"0":"off","1":"on","false":"off","no":"off","true":"on","yes":"on"},"kind":"enum","values":["local","remote_write","remote_apply","on","off"]} }
   - { name: "synchronous_standby_names", value: "", set_error: setting_sighup }
   - { name: "syslog_facility", value: "local0", set_error: setting_sighup }
   - { name: "syslog_ident", value: "postgres", set_error: setting_sighup }
   - { name: "syslog_sequence_numbers", value: "on", set_error: setting_sighup }
   - { name: "syslog_split_messages", value: "on", set_error: setting_sighup }
-  - { name: "tcp_keepalives_count", value: "9" }
-  - { name: "tcp_keepalives_idle", value: "7200" }
-  - { name: "tcp_keepalives_interval", value: "75" }
-  - { name: "tcp_user_timeout", value: "0" }
-  - { name: "temp_buffers", value: "8MB" }
-  - { name: "temp_file_limit", value: "-1", non_superuser_error: setting_permission }
-  - { name: "temp_tablespaces", value: "" }
-  - { name: "TimeZone", value: "UTC", report: true }
-  - { name: "timezone_abbreviations", value: "Default" }
+  - { name: "tcp_keepalives_count", value: "9", check: {"kind":"integer","max":"2147483647","min":"0"} }
+  - { name: "tcp_keepalives_idle", value: "7200", check: {"kind":"integer","max":"2147483647","min":"0","unit":"s"} }
+  - { name: "tcp_keepalives_interval", value: "75", check: {"kind":"integer","max":"2147483647","min":"0","unit":"s"} }
+  - { name: "tcp_user_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
+  - { name: "temp_buffers", value: "8MB", check: {"kind":"integer","max":"1073741823","min":"100","unit":"8kB"} }
+  - { name: "temp_file_limit", value: "-1", non_superuser_error: setting_permission, check: {"kind":"integer","max":"2147483647","min":"-1","unit":"kB"} }
+  - { name: "temp_tablespaces", value: "", check: {"kind":"list"} }
+  - { name: "TimeZone", value: "UTC", report: true, check: {"kind":"timezone","values":["Africa/Abidjan","Africa/Accra","Africa/Addis_Ababa","Africa/Algiers","Africa/Asmara","Africa/Asmera","Africa/Bamako","Africa/Bangui","Africa/Banjul","Africa/Bissau","Africa/Blantyre","Africa/Brazzaville","Africa/Bujumbura","Africa/Cairo","Africa/Casablanca","Africa/Ceuta","Africa/Conakry","Africa/Dakar","Africa/Dar_es_Salaam","Africa/Djibouti","Africa/Douala","Africa/El_Aaiun","Africa/Freetown","Africa/Gaborone","Africa/Harare","Africa/Johannesburg","Africa/Juba","Africa/Kampala","Africa/Khartoum","Africa/Kigali","Africa/Kinshasa","Africa/Lagos","Africa/Libreville","Africa/Lome","Africa/Luanda","Africa/Lubumbashi","Africa/Lusaka","Africa/Malabo","Africa/Maputo","Africa/Maseru","Africa/Mbabane","Africa/Mogadishu","Africa/Monrovia","Africa/Nairobi","Africa/Ndjamena","Africa/Niamey","Africa/Nouakchott","Africa/Ouagadougou","Africa/Porto-Novo","Africa/Sao_Tome","Africa/Timbuktu","Africa/Tripoli","Africa/Tunis","Africa/Windhoek","America/Adak","America/Anchorage","America/Anguilla","America/Antigua","America/Araguaina","America/Argentina/Buenos_Aires","America/Argentina/Catamarca","America/Argentina/ComodRivadavia","America/Argentina/Cordoba","America/Argentina/Jujuy","America/Argentina/La_Rioja","America/Argentina/Mendoza","America/Argentina/Rio_Gallegos","America/Argentina/Salta","America/Argentina/San_Juan","America/Argentina/San_Luis","America/Argentina/Tucuman","America/Argentina/Ushuaia","America/Aruba","America/Asuncion","America/Atikokan","America/Atka","America/Bahia","America/Bahia_Banderas","America/Barbados","America/Belem","America/Belize","America/Blanc-Sablon","America/Boa_Vista","America/Bogota","America/Boise","America/Buenos_Aires","America/Cambridge_Bay","America/Campo_Grande","America/Cancun","America/Caracas","America/Catamarca","America/Cayenne","America/Cayman","America/Chicago","America/Chihuahua","America/Ciudad_Juarez","America/Coral_Harbour","America/Cordoba","America/Costa_Rica","America/Coyhaique","America/Creston","America/Cuiaba","America/Curacao","America/Danmarkshavn","America/Dawson","America/Dawson_Creek","America/Denver","America/Detroit","America/Dominica","America/Edmonton","America/Eirunepe","America/El_Salvador","America/Ensenada","America/Fort_Nelson","America/Fort_Wayne","America/Fortaleza","America/Glace_Bay","America/Godthab","America/Goose_Bay","America/Grand_Turk","America/Grenada","America/Guadeloupe","America/Guatemala","America/Guayaquil","America/Guyana","America/Halifax","America/Havana","America/Hermosillo","America/Indiana/Indianapolis","America/Indiana/Knox","America/Indiana/Marengo","America/Indiana/Petersburg","America/Indiana/Tell_City","America/Indiana/Vevay","America/Indiana/Vincennes","America/Indiana/Winamac","America/Indianapolis","America/Inuvik","America/Iqaluit","America/Jamaica","America/Jujuy","America/Juneau","America/Kentucky/Louisville","America/Kentucky/Monticello","America/Knox_IN","America/Kralendijk","America/La_Paz","America/Lima","America/Los_Angeles","America/Louisville","America/Lower_Princes","America/Maceio","America/Managua","America/Manaus","America/Marigot","America/Martinique","America/Matamoros","America/Mazatlan","America/Mendoza","America/Menominee","America/Merida","America/Metlakatla","America/Mexico_City","America/Miquelon","America/Moncton","America/Monterrey","America/Montevideo","America/Montreal","America/Montserrat","America/Nassau","America/New_York","America/Nipigon","America/Nome","America/Noronha","America/North_Dakota/Beulah","America/North_Dakota/Center","America/North_Dakota/New_Salem","America/Nuuk","America/Ojinaga","America/Panama","America/Pangnirtung","America/Paramaribo","America/Phoenix","America/Port-au-Prince","America/Port_of_Spain","America/Porto_Acre","America/Porto_Velho","America/Puerto_Rico","America/Punta_Arenas","America/Rainy_River","America/Rankin_Inlet","America/Recife","America/Regina","America/Resolute","America/Rio_Branco","America/Rosario","America/Santa_Isabel","America/Santarem","America/Santiago","America/Santo_Domingo","America/Sao_Paulo","America/Scoresbysund","America/Shiprock","America/Sitka","America/St_Barthelemy","America/St_Johns","America/St_Kitts","America/St_Lucia","America/St_Thomas","America/St_Vincent","America/Swift_Current","America/Tegucigalpa","America/Thule","America/Thunder_Bay","America/Tijuana","America/Toronto","America/Tortola","America/Vancouver","America/Virgin","America/Whitehorse","America/Winnipeg","America/Yakutat","America/Yellowknife","Antarctica/Casey","Antarctica/Davis","Antarctica/DumontDUrville","Antarctica/Macquarie","Antarctica/Mawson","Antarctica/McMurdo","Antarctica/Palmer","Antarctica/Rothera","Antarctica/South_Pole","Antarctica/Syowa","Antarctica/Troll","Antarctica/Vostok","Arctic/Longyearbyen","Asia/Aden","Asia/Almaty","Asia/Amman","Asia/Anadyr","Asia/Aqtau","Asia/Aqtobe","Asia/Ashgabat","Asia/Ashkhabad","Asia/Atyrau","Asia/Baghdad","Asia/Bahrain","Asia/Baku","Asia/Bangkok","Asia/Barnaul","Asia/Beirut","Asia/Bishkek","Asia/Brunei","Asia/Calcutta","Asia/Chita","Asia/Choibalsan","Asia/Chongqing","Asia/Chungking","Asia/Colombo","Asia/Dacca","Asia/Damascus","Asia/Dhaka","Asia/Dili","Asia/Dubai","Asia/Dushanbe","Asia/Famagusta","Asia/Gaza","Asia/Harbin","Asia/Hebron","Asia/Ho_Chi_Minh","Asia/Hong_Kong","Asia/Hovd","Asia/Irkutsk","Asia/Istanbul","Asia/Jakarta","Asia/Jayapura","Asia/Jerusalem","Asia/Kabul","Asia/Kamchatka","Asia/Karachi","Asia/Kashgar","Asia/Kathmandu","Asia/Katmandu","Asia/Khandyga","Asia/Kolkata","Asia/Krasnoyarsk","Asia/Kuala_Lumpur","Asia/Kuching","Asia/Kuwait","Asia/Macao","Asia/Macau","Asia/Magadan","Asia/Makassar","Asia/Manila","Asia/Muscat","Asia/Nicosia","Asia/Novokuznetsk","Asia/Novosibirsk","Asia/Omsk","Asia/Oral","Asia/Phnom_Penh","Asia/Pontianak","Asia/Pyongyang","Asia/Qatar","Asia/Qostanay","Asia/Qyzylorda","Asia/Rangoon","Asia/Riyadh","Asia/Saigon","Asia/Sakhalin","Asia/Samarkand","Asia/Seoul","Asia/Shanghai","Asia/Singapore","Asia/Srednekolymsk","Asia/Taipei","Asia/Tashkent","Asia/Tbilisi","Asia/Tehran","Asia/Tel_Aviv","Asia/Thimbu","Asia/Thimphu","Asia/Tokyo","Asia/Tomsk","Asia/Ujung_Pandang","Asia/Ulaanbaatar","Asia/Ulan_Bator","Asia/Urumqi","Asia/Ust-Nera","Asia/Vientiane","Asia/Vladivostok","Asia/Yakutsk","Asia/Yangon","Asia/Yekaterinburg","Asia/Yerevan","Atlantic/Azores","Atlantic/Bermuda","Atlantic/Canary","Atlantic/Cape_Verde","Atlantic/Faeroe","Atlantic/Faroe","Atlantic/Jan_Mayen","Atlantic/Madeira","Atlantic/Reykjavik","Atlantic/South_Georgia","Atlantic/St_Helena","Atlantic/Stanley","Australia/ACT","Australia/Adelaide","Australia/Brisbane","Australia/Broken_Hill","Australia/Canberra","Australia/Currie","Australia/Darwin","Australia/Eucla","Australia/Hobart","Australia/LHI","Australia/Lindeman","Australia/Lord_Howe","Australia/Melbourne","Australia/NSW","Australia/North","Australia/Perth","Australia/Queensland","Australia/South","Australia/Sydney","Australia/Tasmania","Australia/Victoria","Australia/West","Australia/Yancowinna","Brazil/Acre","Brazil/DeNoronha","Brazil/East","Brazil/West","CET","CST6CDT","Canada/Atlantic","Canada/Central","Canada/Eastern","Canada/Mountain","Canada/Newfoundland","Canada/Pacific","Canada/Saskatchewan","Canada/Yukon","Chile/Continental","Chile/EasterIsland","Cuba","EET","EST","EST5EDT","Egypt","Eire","Etc/GMT","Etc/GMT+0","Etc/GMT+1","Etc/GMT+10","Etc/GMT+11","Etc/GMT+12","Etc/GMT+2","Etc/GMT+3","Etc/GMT+4","Etc/GMT+5","Etc/GMT+6","Etc/GMT+7","Etc/GMT+8","Etc/GMT+9","Etc/GMT-0","Etc/GMT-1","Etc/GMT-10","Etc/GMT-11","Etc/GMT-12","Etc/GMT-13","Etc/GMT-14","Etc/GMT-2","Etc/GMT-3","Etc/GMT-4","Etc/GMT-5","Etc/GMT-6","Etc/GMT-7","Etc/GMT-8","Etc/GMT-9","Etc/GMT0","Etc/Greenwich","Etc/UCT","Etc/UTC","Etc/Universal","Etc/Zulu","Europe/Amsterdam","Europe/Andorra","Europe/Astrakhan","Europe/Athens","Europe/Belfast","Europe/Belgrade","Europe/Berlin","Europe/Bratislava","Europe/Brussels","Europe/Bucharest","Europe/Budapest","Europe/Busingen","Europe/Chisinau","Europe/Copenhagen","Europe/Dublin","Europe/Gibraltar","Europe/Guernsey","Europe/Helsinki","Europe/Isle_of_Man","Europe/Istanbul","Europe/Jersey","Europe/Kaliningrad","Europe/Kiev","Europe/Kirov","Europe/Kyiv","Europe/Lisbon","Europe/Ljubljana","Europe/London","Europe/Luxembourg","Europe/Madrid","Europe/Malta","Europe/Mariehamn","Europe/Minsk","Europe/Monaco","Europe/Moscow","Europe/Nicosia","Europe/Oslo","Europe/Paris","Europe/Podgorica","Europe/Prague","Europe/Riga","Europe/Rome","Europe/Samara","Europe/San_Marino","Europe/Sarajevo","Europe/Saratov","Europe/Simferopol","Europe/Skopje","Europe/Sofia","Europe/Stockholm","Europe/Tallinn","Europe/Tirane","Europe/Tiraspol","Europe/Ulyanovsk","Europe/Uzhgorod","Europe/Vaduz","Europe/Vatican","Europe/Vienna","Europe/Vilnius","Europe/Volgograd","Europe/Warsaw","Europe/Zagreb","Europe/Zaporozhye","Europe/Zurich","Factory","GB","GB-Eire","GMT","GMT+0","GMT-0","GMT0","Greenwich","HST","Hongkong","Iceland","Indian/Antananarivo","Indian/Chagos","Indian/Christmas","Indian/Cocos","Indian/Comoro","Indian/Kerguelen","Indian/Mahe","Indian/Maldives","Indian/Mauritius","Indian/Mayotte","Indian/Reunion","Iran","Israel","Jamaica","Japan","Kwajalein","Libya","MET","MST","MST7MDT","Mexico/BajaNorte","Mexico/BajaSur","Mexico/General","NZ","NZ-CHAT","Navajo","PRC","PST8PDT","Pacific/Apia","Pacific/Auckland","Pacific/Bougainville","Pacific/Chatham","Pacific/Chuuk","Pacific/Easter","Pacific/Efate","Pacific/Enderbury","Pacific/Fakaofo","Pacific/Fiji","Pacific/Funafuti","Pacific/Galapagos","Pacific/Gambier","Pacific/Guadalcanal","Pacific/Guam","Pacific/Honolulu","Pacific/Johnston","Pacific/Kanton","Pacific/Kiritimati","Pacific/Kosrae","Pacific/Kwajalein","Pacific/Majuro","Pacific/Marquesas","Pacific/Midway","Pacific/Nauru","Pacific/Niue","Pacific/Norfolk","Pacific/Noumea","Pacific/Pago_Pago","Pacific/Palau","Pacific/Pitcairn","Pacific/Pohnpei","Pacific/Ponape","Pacific/Port_Moresby","Pacific/Rarotonga","Pacific/Saipan","Pacific/Samoa","Pacific/Tahiti","Pacific/Tarawa","Pacific/Tongatapu","Pacific/Truk","Pacific/Wake","Pacific/Wallis","Pacific/Yap","Poland","Portugal","ROC","ROK","Singapore","Turkey","UCT","US/Alaska","US/Aleutian","US/Arizona","US/Central","US/East-Indiana","US/Eastern","US/Hawaii","US/Indiana-Starke","US/Michigan","US/Mountain","US/Pacific","US/Samoa","UTC","Universal","W-SU","WET","Zulu","posixrules"]} }
+  - { name: "timezone_abbreviations", value: "Default", check: {"kind":"string"} }
   - { name: "trace_connection_negotiation", value: "off", set_error: setting_restart }
-  - { name: "trace_notify", value: "off" }
-  - { name: "trace_sort", value: "off" }
-  - { name: "track_activities", value: "on", non_superuser_error: setting_permission }
+  - { name: "trace_notify", value: "off", check: {"kind":"bool"} }
+  - { name: "trace_sort", value: "off", check: {"kind":"bool"} }
+  - { name: "track_activities", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "track_activity_query_size", value: "1kB", set_error: setting_restart }
   - { name: "track_commit_timestamp", value: "off", set_error: setting_restart }
-  - { name: "track_cost_delay_timing", value: "off", non_superuser_error: setting_permission }
-  - { name: "track_counts", value: "on", non_superuser_error: setting_permission }
-  - { name: "track_functions", value: "none", non_superuser_error: setting_permission }
-  - { name: "track_io_timing", value: "off", non_superuser_error: setting_permission }
-  - { name: "track_wal_io_timing", value: "off", non_superuser_error: setting_permission }
+  - { name: "track_cost_delay_timing", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "track_counts", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "track_functions", value: "none", non_superuser_error: setting_permission, check: {"kind":"enum","values":["none","pl","all"]} }
+  - { name: "track_io_timing", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "track_wal_io_timing", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "transaction_buffers", value: "256kB", set_error: setting_restart }
-  - { name: "transaction_deferrable", value: "off" }
-  - { name: "transaction_isolation", value: "read committed" }
-  - { name: "transaction_read_only", value: "off" }
-  - { name: "transaction_timeout", value: "0" }
-  - { name: "transform_null_equals", value: "off" }
+  - { name: "transaction_deferrable", value: "off", check: {"kind":"bool"} }
+  - { name: "transaction_isolation", value: "read committed", check: {"kind":"enum","values":["serializable","repeatable read","read committed","read uncommitted"]} }
+  - { name: "transaction_read_only", value: "off", check: {"kind":"bool"} }
+  - { name: "transaction_timeout", value: "0", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
+  - { name: "transform_null_equals", value: "off", check: {"kind":"bool"} }
   - { name: "unix_socket_directories", value: "/run/postgresql", show_error: setting_show_permission, set_error: setting_restart }
   - { name: "unix_socket_group", value: "", set_error: setting_restart }
   - { name: "unix_socket_permissions", value: "0777", set_error: setting_restart }
-  - { name: "update_process_title", value: "on", non_superuser_error: setting_permission }
-  - { name: "vacuum_buffer_usage_limit", value: "2MB" }
-  - { name: "vacuum_cost_delay", value: "0" }
-  - { name: "vacuum_cost_limit", value: "200" }
-  - { name: "vacuum_cost_page_dirty", value: "20" }
-  - { name: "vacuum_cost_page_hit", value: "1" }
-  - { name: "vacuum_cost_page_miss", value: "2" }
-  - { name: "vacuum_failsafe_age", value: "1600000000" }
-  - { name: "vacuum_freeze_min_age", value: "50000000" }
-  - { name: "vacuum_freeze_table_age", value: "150000000" }
-  - { name: "vacuum_max_eager_freeze_failure_rate", value: "0.03" }
-  - { name: "vacuum_multixact_failsafe_age", value: "1600000000" }
-  - { name: "vacuum_multixact_freeze_min_age", value: "5000000" }
-  - { name: "vacuum_multixact_freeze_table_age", value: "150000000" }
-  - { name: "vacuum_truncate", value: "on" }
+  - { name: "update_process_title", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
+  - { name: "vacuum_buffer_usage_limit", value: "2MB", check: {"kind":"integer","max":"16777216","min":"0","unit":"kB"} }
+  - { name: "vacuum_cost_delay", value: "0", check: {"kind":"real","max":"100","min":"0","unit":"ms"} }
+  - { name: "vacuum_cost_limit", value: "200", check: {"kind":"integer","max":"10000","min":"1"} }
+  - { name: "vacuum_cost_page_dirty", value: "20", check: {"kind":"integer","max":"10000","min":"0"} }
+  - { name: "vacuum_cost_page_hit", value: "1", check: {"kind":"integer","max":"10000","min":"0"} }
+  - { name: "vacuum_cost_page_miss", value: "2", check: {"kind":"integer","max":"10000","min":"0"} }
+  - { name: "vacuum_failsafe_age", value: "1600000000", check: {"kind":"integer","max":"2100000000","min":"0"} }
+  - { name: "vacuum_freeze_min_age", value: "50000000", check: {"kind":"integer","max":"1000000000","min":"0"} }
+  - { name: "vacuum_freeze_table_age", value: "150000000", check: {"kind":"integer","max":"2000000000","min":"0"} }
+  - { name: "vacuum_max_eager_freeze_failure_rate", value: "0.03", check: {"kind":"real","max":"1","min":"0"} }
+  - { name: "vacuum_multixact_failsafe_age", value: "1600000000", check: {"kind":"integer","max":"2100000000","min":"0"} }
+  - { name: "vacuum_multixact_freeze_min_age", value: "5000000", check: {"kind":"integer","max":"1000000000","min":"0"} }
+  - { name: "vacuum_multixact_freeze_table_age", value: "150000000", check: {"kind":"integer","max":"2000000000","min":"0"} }
+  - { name: "vacuum_truncate", value: "on", check: {"kind":"bool"} }
   - { name: "wal_block_size", value: "8192", read_only: true }
   - { name: "wal_buffers", value: "4MB", set_error: setting_restart }
-  - { name: "wal_compression", value: "off", non_superuser_error: setting_permission }
-  - { name: "wal_consistency_checking", value: "", non_superuser_error: setting_permission }
+  - { name: "wal_compression", value: "off", non_superuser_error: setting_permission, check: {"aliases":{"0":"off","1":"pglz","false":"off","no":"off","on":"pglz","true":"pglz","yes":"pglz"},"kind":"enum","values":["pglz","lz4","zstd","on","off"]} }
+  - { name: "wal_consistency_checking", value: "", non_superuser_error: setting_permission, check: {"kind":"string"} }
   - { name: "wal_decode_buffer_size", value: "512kB", set_error: setting_restart }
-  - { name: "wal_init_zero", value: "on", non_superuser_error: setting_permission }
+  - { name: "wal_init_zero", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "wal_keep_size", value: "0", set_error: setting_sighup }
   - { name: "wal_level", value: "replica", set_error: setting_restart }
   - { name: "wal_log_hints", value: "off", set_error: setting_restart }
   - { name: "wal_receiver_create_temp_slot", value: "off", set_error: setting_sighup }
   - { name: "wal_receiver_status_interval", value: "10s", set_error: setting_sighup }
   - { name: "wal_receiver_timeout", value: "1min", set_error: setting_sighup }
-  - { name: "wal_recycle", value: "on", non_superuser_error: setting_permission }
+  - { name: "wal_recycle", value: "on", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   - { name: "wal_retrieve_retry_interval", value: "5s", set_error: setting_sighup }
   - { name: "wal_segment_size", value: "16MB", read_only: true }
-  - { name: "wal_sender_timeout", value: "1min" }
-  - { name: "wal_skip_threshold", value: "2MB" }
+  - { name: "wal_sender_timeout", value: "1min", check: {"kind":"integer","max":"2147483647","min":"0","unit":"ms"} }
+  - { name: "wal_skip_threshold", value: "2MB", check: {"kind":"integer","max":"2147483647","min":"0","unit":"kB"} }
   - { name: "wal_summary_keep_time", value: "10d", set_error: setting_sighup }
   - { name: "wal_sync_method", value: "fdatasync", set_error: setting_sighup }
   - { name: "wal_writer_delay", value: "200ms", set_error: setting_sighup }
   - { name: "wal_writer_flush_after", value: "1MB", set_error: setting_sighup }
-  - { name: "work_mem", value: "4MB" }
-  - { name: "xmlbinary", value: "base64" }
-  - { name: "xmloption", value: "content" }
-  - { name: "zero_damaged_pages", value: "off", non_superuser_error: setting_permission }
+  - { name: "work_mem", value: "4MB", check: {"kind":"integer","max":"2147483647","min":"64","unit":"kB"} }
+  - { name: "xmlbinary", value: "base64", check: {"kind":"enum","values":["base64","hex"]} }
+  - { name: "xmloption", value: "content", check: {"kind":"enum","values":["content","document"]} }
+  - { name: "zero_damaged_pages", value: "off", non_superuser_error: setting_permission, check: {"kind":"bool"} }
   # END GENERATED SETTINGS
 
 limits:
@@ -627,6 +703,120 @@ pacing:                        # corpus timings (PROVENANCE.md, "Timing")
   query_ms: [0, 0]
 
 errors:
+  # Transaction characteristics (scenarios tx-*) and malformed statements.
+  tx_isolation_after_query:    # tx-set-transaction
+    fields: [[S, ERROR], [V, ERROR], [C, "25001"], [M, "SET TRANSACTION ISOLATION LEVEL must be called before any query"], [F, guc.c], [L, "6977"], [R, call_enum_check_hook]]
+  tx_read_write_after_query:   # tx-set-transaction
+    fields: [[S, ERROR], [V, ERROR], [C, "25001"], [M, "transaction read-write mode must be set before any query"], [F, guc.c], [L, "6825"], [R, call_bool_check_hook]]
+  tx_deferrable_after_query:   # tx-set-transaction
+    fields: [[S, ERROR], [V, ERROR], [C, "25001"], [M, "SET TRANSACTION [NOT] DEFERRABLE must be called before any query"], [F, guc.c], [L, "6825"], [R, call_bool_check_hook]]
+  set_transaction_no_block:    # tx-set-transaction
+    fields: [[S, WARNING], [V, WARNING], [C, "25P01"], [M, "SET TRANSACTION can only be used in transaction blocks"], [F, xact.c], [L, "3764"], [R, CheckTransactionBlock]]
+  read_only_transaction:       # tx-read-only-writes
+    fields: [[S, ERROR], [V, ERROR], [C, "25006"], [M, "cannot execute {command} in a read-only transaction"], [F, utility.c], [L, "407"], [R, PreventCommandIfReadOnly]]
+  not_in_block:                # tx-block-refusals
+    fields: [[S, ERROR], [V, ERROR], [C, "25001"], [M, "{command} cannot run inside a transaction block"], [F, xact.c], [L, "3673"], [R, PreventInTransactionBlock]]
+  syntax_error:                # tx-syntax
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "syntax error at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  syntax_error_end:            # tx-syntax
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "syntax error at end of input"], [P, "{position}"], [F, scan.l], [L, "1228"], [R, scanner_yyerror]]
+  # Lexical errors (scenarios lex-*); syntax_error and syntax_error_end are above.
+  lex_unterminated_string:    # lex-unterminated
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "unterminated quoted string at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_unterminated_identifier:    # lex-unterminated
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "unterminated quoted identifier at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_unterminated_comment:    # lex-unterminated
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "unterminated /* comment at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_unterminated_dollar:    # lex-unterminated
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "unterminated dollar-quoted string at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_unterminated_hex:    # lex-unterminated
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "unterminated hexadecimal string literal at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_unterminated_bit:    # lex-unterminated
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "unterminated bit string literal at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_zero_length_identifier:    # lex-literals
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "zero-length delimited identifier at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_trailing_junk:    # lex-literals
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "trailing junk after numeric literal at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_trailing_junk_parameter:    # lex-literals-2
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "trailing junk after parameter at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_invalid_hex:    # lex-literals
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "invalid hexadecimal integer at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_invalid_octal:    # lex-literals-2
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "invalid octal integer at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  lex_invalid_binary:    # lex-literals-2
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "invalid binary integer at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  # Parameter values (scenarios guc-*).
+  setting_value:    # guc-numbers
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+  startup_setting_value:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_value_real:    # guc-types
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [F, guc.c], [L, "3203"], [R, parse_and_validate_value]]
+  startup_setting_value_real:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [F, guc.c], [L, "3203"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_value_check:    # guc-timezone-encoding
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  startup_setting_value_check:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+    fatal: true
+  setting_value_bool:    # guc-types
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "parameter \"{name}\" requires a Boolean value"], [F, guc.c], [L, "3142"], [R, parse_and_validate_value]]
+  startup_setting_value_bool:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "parameter \"{name}\" requires a Boolean value"], [F, guc.c], [L, "3142"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_value_enum:    # guc-types
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Available values: {hint}."], [F, guc.c], [L, "3278"], [R, parse_and_validate_value]]
+  startup_setting_value_enum:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Available values: {hint}."], [F, guc.c], [L, "3278"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_value_memory_unit:    # guc-numbers
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\"."], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+  startup_setting_value_memory_unit:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\"."], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_value_time_unit:    # guc-numbers
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\"."], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+  startup_setting_value_time_unit:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\"."], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_value_overflow:    # guc-numbers
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Value exceeds integer range."], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+  startup_setting_value_overflow:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [H, "Value exceeds integer range."], [F, guc.c], [L, "3162"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_range:    # guc-numbers
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "{value} is outside the valid range for parameter \"{name}\" ({min} .. {max})"], [F, guc.c], [L, "3180"], [R, parse_and_validate_value]]
+  startup_setting_range:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "{value} is outside the valid range for parameter \"{name}\" ({min} .. {max})"], [F, guc.c], [L, "3180"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_range_real:    # guc-types
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "{value} is outside the valid range for parameter \"{name}\" ({min} .. {max})"], [F, guc.c], [L, "3221"], [R, parse_and_validate_value]]
+  startup_setting_range_real:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "{value} is outside the valid range for parameter \"{name}\" ({min} .. {max})"], [F, guc.c], [L, "3221"], [R, parse_and_validate_value]]
+    fatal: true
+  setting_one_argument:    # guc-numbers
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "SET {name} takes only one argument"], [F, guc_funcs.c], [L, "216"], [R, flatten_set_variable_args]]
+  setting_no_access_method:    # guc-strings
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Table access method \"{value}\" does not exist."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  startup_setting_no_access_method:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Table access method \"{value}\" does not exist."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+    fatal: true
+  setting_no_tablespace:    # guc-strings
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Tablespace \"{value}\" does not exist."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  startup_setting_no_tablespace:
+    fields: [[S, FATAL], [V, FATAL], [C, "22023"], [M, "invalid value for parameter \"{name}\": \"{value}\""], [D, "Tablespace \"{value}\" does not exist."], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+    fatal: true
+  # Positioned updates and deletes (scenario cur-current-of).
+  current_of_missing:    # cur-current-of
+    fields: [[S, ERROR], [V, ERROR], [C, "34000"], [M, "cursor \"{name}\" does not exist"], [F, execCurrent.c], [L, "68"], [R, execCurrentOf]]
+  current_of_not_positioned:    # cur-current-of
+    fields: [[S, ERROR], [V, ERROR], [C, "24000"], [M, "cursor \"{name}\" is not positioned on a row"], [F, execCurrent.c], [L, "180"], [R, execCurrentOf]]
+  current_of_not_updatable:    # cur-current-of
+    fields: [[S, ERROR], [V, ERROR], [C, "24000"], [M, "cursor \"{name}\" is not a simply updatable scan of table \"{table}\""], [F, execCurrent.c], [L, "167"], [R, execCurrentOf]]
+  reserved_connections:      # conn-reserved-plain
+    fields: [[S, FATAL], [V, FATAL], [C, "53300"], [M, remaining connection slots are reserved for roles with the SUPERUSER attribute], [F, postinit.c], [L, "942"], [R, InitPostgres]]
   # Cursors, roles, cancel, SET LOCAL, replication and GSSAPI (PROVENANCE.md).
   cursor_missing:              # cursor-errors
     fields: [[S, ERROR], [V, ERROR], [C, "34000"], [M, "cursor \"{name}\" does not exist"], [F, portalcmds.c], [L, "197"], [R, PerformPortalFetch]]

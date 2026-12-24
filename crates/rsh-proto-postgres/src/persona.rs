@@ -77,6 +77,29 @@ pub struct PgPersona {
     /// Settings that follow `SET ROLE` and `SET SESSION AUTHORIZATION`.
     #[serde(default)]
     pub roles: RoleConfig,
+    /// Transaction characteristics, and what a read-only transaction or a block refuses.
+    #[serde(default)]
+    pub transactions: Option<crate::txmodes::TransactionConfig>,
+    /// The server's connection limit, enforced by the engine over every connection served
+    /// with this persona. `None`: admission is the handler's alone.
+    #[serde(default)]
+    pub connection_slots: Option<ConnectionSlots>,
+    #[serde(skip)]
+    pub(crate) slots: crate::slots::SlotCounter,
+}
+
+/// Connection slots. The numbers are the persona's own `max_connections` and
+/// `superuser_reserved_connections` settings, so `SHOW` and the refusals agree. A slot is
+/// taken by the startup packet of a connection that is not a replication one (those have
+/// their own pool) and held until the connection ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionSlots {
+    /// Error key sent before authentication when every slot is held.
+    pub full_error: String,
+    /// Error key sent after authentication to a role that is not a superuser when only the
+    /// reserved slots are free.
+    pub reserved_error: String,
 }
 
 /// SQL cursors. The engine asks the responder for the cursor's query at `DECLARE`, keeps the
@@ -120,6 +143,57 @@ pub struct CursorConfig {
     /// Most cursors open at once (further `DECLARE`s fail with `too_many_prepared`).
     #[serde(default = "default_max_cursors")]
     pub max_cursors: usize,
+    /// `UPDATE` / `DELETE … WHERE CURRENT OF`, answered for superusers (`None`: from the
+    /// responder, like any statement).
+    #[serde(default)]
+    pub current_of: Option<CurrentOfConfig>,
+    /// The `pg_cursors` view (`None`: from the responder).
+    #[serde(default)]
+    pub view: Option<CursorView>,
+}
+
+/// Positioned updates and deletes. Error variables: `name` (cursor), `table`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentOfConfig {
+    /// Tag of an `UPDATE` of the current row.
+    pub update_tag: String,
+    /// Tag of a `DELETE` of the current row.
+    pub delete_tag: String,
+    /// Error key: no cursor of that name.
+    pub missing_error: String,
+    /// Error key: the cursor is before the first or after the last row.
+    pub not_positioned_error: String,
+    /// Error key: the cursor's query is not a plain scan of the table.
+    pub not_updatable_error: String,
+    /// Columns a query may be sorted by and stay updatable (indexed ones), by table.
+    #[serde(default)]
+    pub indexed: BTreeMap<String, Vec<String>>,
+}
+
+/// The columns of the `pg_cursors` view: `name`, `statement`, `is_holdable`, `is_binary`,
+/// `is_scrollable` and `creation_time`, as the product describes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorView {
+    /// OID of the view.
+    pub table_oid: u32,
+    /// Columns in attribute order.
+    pub columns: Vec<ViewColumn>,
+    /// `creation_time` as text (a `time` format description).
+    pub time_format: String,
+}
+
+/// One column of a view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewColumn {
+    /// Column name.
+    pub name: String,
+    /// Type OID.
+    pub type_oid: u32,
+    /// Type size.
+    pub type_size: i16,
 }
 
 fn default_max_cursors() -> usize {
@@ -303,6 +377,10 @@ pub struct ReplicationConfig {
     /// have it).
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Values settings start with on a physical connection, which has no database
+    /// (name → value).
+    #[serde(default)]
+    pub physical_settings: BTreeMap<String, String>,
 }
 
 /// One `ParameterStatus` entry.
@@ -614,6 +692,9 @@ pub struct Setting {
     /// Keyword grammar of the value: canonical spelling and invalid values.
     #[serde(default)]
     pub keywords: Option<KeywordValue>,
+    /// Type, range and accepted names of the value (checked when `keywords` is `None`).
+    #[serde(default)]
+    pub check: Option<crate::guc::ValueCheck>,
 }
 
 /// A value made of keywords, each filling one slot (`DateStyle`: style, order), or a single
@@ -923,6 +1004,30 @@ pub const REQUIRED_ERRORS: &[&str] = &[
 /// Error keys the engine uses when the persona defines them, with the key it falls back to
 /// otherwise (`None`: nothing is sent, or the behaviour described).
 pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
+    ("setting_value", "miss"),
+    ("setting_value_real", "miss"),
+    ("setting_value_check", "miss"),
+    ("setting_value_bool", "miss"),
+    ("setting_value_enum", "miss (`hint`)"),
+    ("setting_value_memory_unit", "miss"),
+    ("setting_value_time_unit", "miss"),
+    ("setting_value_overflow", "miss"),
+    ("setting_range", "miss (`value`, `min`, `max`)"),
+    ("setting_range_real", "miss (`value`, `min`, `max`)"),
+    ("setting_one_argument", "miss"),
+    // What the parser refuses before anything runs (absent: not reported).
+    ("lex_unterminated_string", "not reported"),
+    ("lex_unterminated_identifier", "not reported"),
+    ("lex_unterminated_comment", "not reported"),
+    ("lex_unterminated_dollar", "not reported"),
+    ("lex_unterminated_hex", "not reported"),
+    ("lex_unterminated_bit", "not reported"),
+    ("lex_zero_length_identifier", "not reported"),
+    ("lex_trailing_junk", "not reported"),
+    ("lex_trailing_junk_parameter", "not reported"),
+    ("lex_invalid_hex", "not reported"),
+    ("lex_invalid_octal", "not reported"),
+    ("lex_invalid_binary", "not reported"),
     ("oauth_auth_failed", "auth_failed"),
     (
         "unsupported_protocol_legacy",
@@ -948,6 +1053,8 @@ pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
     ),
     ("portal_missing_execute", "portal_missing (`Execute`)"),
     ("multiple_commands_in_prepared", "miss"),
+    ("syntax_error", "miss"),
+    ("syntax_error_end", "miss"),
     ("copy_protocol_violation", "copy_fail"),
     ("invalid_startup_layout", "protocol_violation"),
     ("invalid_startup_packet", "protocol_violation"),
@@ -1000,6 +1107,10 @@ const PERSONA_PLACEHOLDERS: &[&str] = &[
     "current_user",
     "session_user",
     "position",
+    "command",
+    "min",
+    "max",
+    "hint",
 ];
 const PERSONA_PREFIXES: &[&str] = &["fact.", "startup.", "setting."];
 
@@ -1119,6 +1230,48 @@ impl PgPersona {
             }
             if c.max_cursors == 0 {
                 return Err(perr("cursors.max_cursors", "must be positive"));
+            }
+            if let Some(u) = &c.current_of {
+                for (field, k) in [
+                    ("missing_error", &u.missing_error),
+                    ("not_positioned_error", &u.not_positioned_error),
+                    ("not_updatable_error", &u.not_updatable_error),
+                ] {
+                    need(&format!("cursors.current_of.{field}"), k)?;
+                }
+            }
+            if let Some(v) = &c.view {
+                check_time_format(&v.time_format)
+                    .map_err(|r| perr("cursors.view.time_format", r))?;
+            }
+        }
+        if let Some(t) = &self.transactions {
+            for (field, k) in [
+                ("isolation_after_query", Some(&t.isolation_after_query)),
+                ("read_write_after_query", Some(&t.read_write_after_query)),
+                ("deferrable_after_query", Some(&t.deferrable_after_query)),
+                ("no_block_notice", t.no_block_notice.as_ref()),
+                ("read_only_error", t.read_only_error.as_ref()),
+                ("in_block_error", t.in_block_error.as_ref()),
+            ] {
+                if let Some(k) = k {
+                    need(&format!("transactions.{field}"), k)?;
+                }
+            }
+        }
+        if let Some(c) = &self.connection_slots {
+            need("connection_slots.full_error", &c.full_error)?;
+            need("connection_slots.reserved_error", &c.reserved_error)?;
+            if self.setting("max_connections").is_none() {
+                return Err(perr(
+                    "connection_slots",
+                    "setting `max_connections` is not defined",
+                ));
+            }
+        }
+        for s in &self.settings {
+            if let Some(k) = s.check.as_ref().and_then(|c| c.error.as_ref()) {
+                need(&format!("settings.{}.check.error", s.name), k)?;
             }
         }
         for (path, name) in [

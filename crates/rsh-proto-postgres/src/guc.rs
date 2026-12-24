@@ -1,0 +1,669 @@
+//! Values of run-time parameters as the product reads and shows them.
+//!
+//! The parsing and printing rules (number syntax, unit arithmetic, list quoting, offsets as
+//! time zones) are the product's grammar and live here. What a parameter accepts (its type,
+//! unit, range, names and spellings) is persona data ([`ValueCheck`]), and every error text is
+//! a persona error.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::sqltok::{Token, TokenKind};
+
+/// How `SET` reads a parameter's value, and how `SHOW` prints it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueCheck {
+    /// The parameter's type.
+    pub kind: ValueKind,
+    /// Base unit of a number (`B`, `kB`, `8kB`, `MB`, `us`, `ms`, `s`, `min`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Smallest value, as the product prints it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<String>,
+    /// Largest value, as the product prints it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
+    /// Canonical values: of an enumeration (in the order its hint lists them), or names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// Other accepted spellings, lower case (for encodings: letters and digits only), with
+    /// the value each one stands for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
+    /// Values kept exactly as written, although they are aliases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<String>,
+    /// Error key of a rejected value, in place of the one of the type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Type of a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ValueKind {
+    /// A Boolean.
+    Bool,
+    /// An integer, with an optional unit.
+    Integer,
+    /// A real number, with an optional unit.
+    Real,
+    /// One of `values` (or `aliases`), ignoring case.
+    Enum,
+    /// A name from `values` (or `aliases`), ignoring case.
+    Names,
+    /// A character set: `aliases` are compared by letters and digits only.
+    Encoding,
+    /// A time zone: a name from `values`, an offset in hours, or a POSIX specification.
+    TimeZone,
+    /// A comma-separated list of identifiers, quoted as needed.
+    List,
+    /// Free text; characters outside printable ASCII are shown escaped.
+    Ascii,
+    /// Free text.
+    String,
+}
+
+/// Why a value is rejected: the persona error key and its variables (besides `name` and
+/// `value`, which the caller adds unless given here).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rejected {
+    pub key: String,
+    pub vars: Vec<(String, String)>,
+}
+
+impl Rejected {
+    fn new(key: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            vars: Vec::new(),
+        }
+    }
+
+    fn with(mut self, name: &str, value: String) -> Self {
+        self.vars.push((name.to_owned(), value));
+        self
+    }
+}
+
+/// The error keys values can be rejected with (besides [`ValueCheck::error`]).
+pub(crate) const ONE_ARGUMENT: &str = "setting_one_argument";
+
+/// A boolean as PostgreSQL's `parse_bool` reads one: a case-insensitive unique prefix of
+/// `true`, `false`, `yes`, `no`, `on` or `off`, or `1` / `0`.
+pub(crate) fn boolean(v: &str) -> Option<bool> {
+    let v = v.to_ascii_lowercase();
+    let prefix_of = |word: &str, min: usize| v.len() >= min && word.starts_with(&v);
+    if prefix_of("true", 1) || prefix_of("yes", 1) || v == "1" || v == "on" {
+        Some(true)
+    } else if prefix_of("false", 1) || prefix_of("no", 1) || v == "0" || prefix_of("off", 2) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Size of a unit: bytes for memory, microseconds for time.
+fn unit_size(unit: &str) -> Option<(bool, f64)> {
+    let memory = |n: i32| Some((true, 1024f64.powi(n)));
+    let time = |n: f64| Some((false, n));
+    match unit {
+        "B" => memory(0),
+        "kB" => memory(1),
+        "8kB" => Some((true, 8192.0)),
+        "MB" => memory(2),
+        "GB" => memory(3),
+        "TB" => memory(4),
+        "us" => time(1.0),
+        "ms" => time(1e3),
+        "s" => time(1e6),
+        "min" => time(6e7),
+        "h" => time(3.6e9),
+        "d" => time(8.64e10),
+        _ => None,
+    }
+}
+
+/// The units a value can be written in, largest first.
+const MEMORY_UNITS: [&str; 5] = ["TB", "GB", "MB", "kB", "B"];
+const TIME_UNITS: [&str; 6] = ["d", "h", "min", "s", "ms", "us"];
+
+fn units_of(memory: bool) -> &'static [&'static str] {
+    if memory { &MEMORY_UNITS } else { &TIME_UNITS }
+}
+
+fn is_c_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+/// The number at the start of `s` as C's `strtod` (decimal) reads it, and the rest.
+fn float_prefix(s: &str) -> Option<(f64, &str)> {
+    let b = s.as_bytes();
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let mut i = 0;
+    if matches!(at(i), b'+' | b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while at(i).is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if at(i) == b'.' {
+        i += 1;
+        while at(i).is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(at(i), b'e' | b'E') {
+        let mut j = i + 1;
+        if matches!(at(j), b'+' | b'-') {
+            j += 1;
+        }
+        if at(j).is_ascii_digit() {
+            while at(j).is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    let n = s.get(..i)?.parse::<f64>().ok()?;
+    Some((n, s.get(i..)?))
+}
+
+/// The number at the start of `s` as `parse_int` reads it: C integer syntax (decimal,
+/// `0x…`, leading-zero octal), or a decimal fraction or exponent.
+fn int_prefix(s: &str) -> Option<(f64, &str)> {
+    let (negative, body) = match s.as_bytes().first() {
+        Some(b'-') => (true, s.get(1..)?),
+        Some(b'+') => (false, s.get(1..)?),
+        _ => (false, s),
+    };
+    let (radix, digits) = if body.starts_with("0x") || body.starts_with("0X") {
+        (16, body.get(2..)?)
+    } else if body.starts_with('0') {
+        (8, body)
+    } else {
+        (10, body)
+    };
+    let end = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    let (number, rest) = (digits.get(..end)?, digits.get(end..)?);
+    if rest.starts_with(['.', 'e', 'E']) || number.is_empty() {
+        return float_prefix(s);
+    }
+    let n = number.chars().fold(0f64, |n, c| {
+        n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0))
+    });
+    Some((if negative { -n } else { n }, rest))
+}
+
+/// `%g` of C's `printf`.
+pub(crate) fn format_g(v: f64) -> String {
+    if v == 0.0 {
+        return "0".into();
+    }
+    if !v.is_finite() {
+        return if v > 0.0 { "inf" } else { "-inf" }.into();
+    }
+    let e = format!("{v:.5e}");
+    let Some((mantissa, exponent)) = e.split_once('e') else {
+        return e;
+    };
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trim = |s: &str| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    if !(-4..6).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), exponent.unsigned_abs())
+    } else {
+        let decimals = usize::try_from(5 - exponent).unwrap_or(0);
+        trim(&format!("{v:.decimals$}"))
+    }
+}
+
+/// A time zone name for a fixed offset of `hours` east of Greenwich (`<+05:30>-05:30`).
+pub(crate) fn offset_zone(hours: f64) -> Option<String> {
+    if !hours.is_finite() || hours.abs() > 167.0 {
+        return None;
+    }
+    // Whole seconds, within a week either way.
+    let seconds = (hours.abs() * 3600.0) as u32;
+    let mut text = format!("{:02}", seconds / 3600);
+    if !seconds.is_multiple_of(3600) {
+        text.push_str(&format!(":{:02}", (seconds % 3600) / 60));
+        if !seconds.is_multiple_of(60) {
+            text.push_str(&format!(":{:02}", seconds % 60));
+        }
+    }
+    Some(if hours < 0.0 && seconds != 0 {
+        format!("<-{text}>+{text}")
+    } else {
+        format!("<+{text}>-{text}")
+    })
+}
+
+/// A POSIX time zone specification: an abbreviation of three letters or more and an offset,
+/// optionally followed by a daylight-saving abbreviation.
+fn posix_zone(v: &str) -> bool {
+    fn name(s: &str) -> Option<&str> {
+        let end = s
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(s.len());
+        (end >= 3).then(|| s.get(end..))?
+    }
+    fn offset(s: &str) -> Option<&str> {
+        let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+        let end = s
+            .find(|c: char| !c.is_ascii_digit() && c != ':')
+            .unwrap_or(s.len());
+        let ok = s.get(..end)?.split(':').all(|p| (1..=2).contains(&p.len()));
+        (end > 0 && ok).then(|| s.get(end..))?
+    }
+    let Some(rest) = name(v).and_then(offset) else {
+        return false;
+    };
+    rest.is_empty()
+        || name(rest).is_some_and(|r| r.is_empty() || offset(r).is_some_and(str::is_empty))
+}
+
+impl ValueCheck {
+    /// The value as `SHOW` prints it, or why it is rejected.
+    pub(crate) fn canonical(&self, value: &str) -> Result<String, Rejected> {
+        match self.kind {
+            ValueKind::Bool => boolean(value)
+                .map(|b| if b { "on" } else { "off" }.to_owned())
+                .ok_or_else(|| self.rejected("setting_value_bool")),
+            ValueKind::Integer => self.number(value, true),
+            ValueKind::Real => self.number(value, false),
+            ValueKind::Enum => self.named(value).ok_or_else(|| {
+                self.rejected("setting_value_enum")
+                    .with("hint", self.values.join(", "))
+            }),
+            ValueKind::Names => self
+                .named(value)
+                .ok_or_else(|| self.rejected("setting_value_check")),
+            ValueKind::Encoding => {
+                if self.keep.iter().any(|k| k == value) {
+                    return Ok(value.to_owned());
+                }
+                let clean: String = value
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                self.aliases
+                    .get(&clean)
+                    .cloned()
+                    .ok_or_else(|| self.rejected("setting_value_check"))
+            }
+            ValueKind::TimeZone => {
+                let offset = float_prefix(value)
+                    .filter(|(_, rest)| rest.is_empty())
+                    .and_then(|(hours, _)| offset_zone(hours));
+                offset
+                    .or_else(|| self.named(value))
+                    .or_else(|| posix_zone(value).then(|| value.to_ascii_uppercase()))
+                    .ok_or_else(|| self.rejected("setting_value_check"))
+            }
+            ValueKind::Ascii => Ok(value
+                .bytes()
+                .map(|b| match b {
+                    32..=126 => char::from(b).to_string(),
+                    _ => format!("\\x{b:02x}"),
+                })
+                .collect()),
+            ValueKind::List | ValueKind::String => Ok(value.to_owned()),
+        }
+    }
+
+    fn rejected(&self, key: &str) -> Rejected {
+        Rejected::new(self.error.as_deref().unwrap_or(key))
+    }
+
+    /// An alias stands before a value of the same spelling: a listed value can be shown
+    /// under another name.
+    fn named(&self, value: &str) -> Option<String> {
+        self.aliases
+            .get(&value.to_ascii_lowercase())
+            .cloned()
+            .or_else(|| {
+                self.values
+                    .iter()
+                    .find(|v| v.eq_ignore_ascii_case(value))
+                    .cloned()
+            })
+    }
+
+    /// `parse_int` / `parse_real`, the range check and the printing with units.
+    fn number(&self, value: &str, integer: bool) -> Result<String, Rejected> {
+        let invalid = || {
+            self.rejected(if integer {
+                "setting_value"
+            } else {
+                "setting_value_real"
+            })
+        };
+        let start = value.trim_start_matches(is_c_space);
+        let prefix = if integer {
+            int_prefix(start)
+        } else {
+            float_prefix(start)
+        };
+        let (mut n, rest) = prefix.ok_or_else(invalid)?;
+        let base = self.unit.as_deref().filter(|u| !u.is_empty());
+        let base_size = base.and_then(unit_size);
+        let rest = rest.trim_start_matches(is_c_space);
+        if !rest.is_empty() {
+            let Some((memory, base_size)) = base_size else {
+                return Err(invalid());
+            };
+            let units = units_of(memory);
+            let name = rest.trim_end_matches(is_c_space);
+            let Some(i) = units.iter().position(|u| *u == name) else {
+                return Err(self.rejected(if memory {
+                    "setting_value_memory_unit"
+                } else {
+                    "setting_value_time_unit"
+                }));
+            };
+            let size = |i: usize| units.get(i).and_then(|u| unit_size(u)).map(|(_, s)| s);
+            n *= size(i).unwrap_or(1.0) / base_size;
+            // A fraction is rounded to a multiple of the next smaller unit.
+            if let Some(next) = size(i + 1) {
+                let next = next / base_size;
+                n = (n / next).round_ties_even() * next;
+            }
+        }
+        if integer {
+            n = n.round_ties_even();
+            if n > f64::from(i32::MAX) || n < f64::from(i32::MIN) {
+                return Err(self.rejected("setting_value_overflow"));
+            }
+        }
+        if n.is_nan() {
+            return Err(invalid());
+        }
+        let print = |v: f64| {
+            if integer {
+                format!("{}", v as i64)
+            } else {
+                format_g(v)
+            }
+        };
+        let limit = |s: &Option<String>| s.as_deref().and_then(|s| s.parse::<f64>().ok());
+        let (min, max) = (limit(&self.min), limit(&self.max));
+        if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
+            let with_unit = |v: String| match base {
+                Some(u) => format!("{v} {u}"),
+                None => v,
+            };
+            return Err(self
+                .rejected(if integer {
+                    "setting_range"
+                } else {
+                    "setting_range_real"
+                })
+                .with("value", with_unit(print(n)))
+                .with("min", with_unit(min.map(&print).unwrap_or_default()))
+                .with("max", with_unit(max.map(&print).unwrap_or_default())));
+        }
+        let Some((memory, base_size)) = base_size.filter(|_| n > 0.0) else {
+            return Ok(print(n));
+        };
+        // The largest unit that holds the value without a fraction.
+        let mut shown = print(n);
+        for u in units_of(memory) {
+            let Some((_, size)) = unit_size(u) else {
+                continue;
+            };
+            let v = n / (size / base_size);
+            let fits = if integer {
+                size <= base_size || n % (size / base_size) == 0.0
+            } else {
+                v > 0.0 && (v.round_ties_even() / v - 1.0).abs() <= 1e-8
+            };
+            shown = format!(
+                "{}{u}",
+                print(if integer { v.round_ties_even() } else { v })
+            );
+            if fits {
+                break;
+            }
+        }
+        Ok(shown)
+    }
+}
+
+/// What the tokens after `SET name TO` give.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Flattened {
+    /// `DEFAULT` (and, for a time zone, `LOCAL`).
+    Default,
+    /// The value as the product hands it to the parameter.
+    Value(String),
+    /// More than one argument for a parameter that takes one.
+    TooMany,
+}
+
+/// `quote_identifier` of a list element: quoted unless it reads back as the same identifier.
+fn quote_identifier(s: &str) -> String {
+    let plain = s
+        .bytes()
+        .enumerate()
+        .all(|(i, b)| b.is_ascii_lowercase() || b == b'_' || (i > 0 && b.is_ascii_digit()));
+    if plain && !s.is_empty() {
+        s.to_owned()
+    } else {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+}
+
+/// The argument of a `SET` statement as the product flattens it. `None`: not a plain list of
+/// values (the caller keeps what it had).
+pub(crate) fn flatten(toks: &[Token], kind: ValueKind) -> Option<Flattened> {
+    let toks = match toks.split_last() {
+        Some((last, head)) if last.is_punct(";") => head,
+        _ => toks,
+    };
+    if let [only] = toks
+        && (only.is_word("default") || (kind == ValueKind::TimeZone && only.is_word("local")))
+    {
+        return Some(Flattened::Default);
+    }
+    // `SET TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE`.
+    if kind == ValueKind::TimeZone
+        && let [first, text, ..] = toks
+        && first.is_word("interval")
+        && text.kind == TokenKind::String
+    {
+        let (sign, t) = match text.value.strip_prefix('-') {
+            Some(t) => (-1.0, t),
+            None => (1.0, text.value.strip_prefix('+').unwrap_or(&text.value)),
+        };
+        let (h, m) = t.split_once(':').unwrap_or((t, "0"));
+        let hours = h.parse::<u32>().ok()?;
+        let minutes = m.parse::<u32>().ok()?;
+        let value = sign * (f64::from(hours) + f64::from(minutes) / 60.0);
+        // The parameter reads it as an offset in hours.
+        return Some(Flattened::Value(format!("{value}")));
+    }
+    let mut values = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut t = toks.get(i)?;
+        let mut sign = "";
+        if t.is_punct("-") || t.is_punct("+") {
+            if t.is_punct("-") {
+                sign = "-";
+            }
+            i += 1;
+            t = toks.get(i)?;
+            if t.kind != TokenKind::Number {
+                return None;
+            }
+        }
+        match t.kind {
+            TokenKind::Number => values.push(format!("{sign}{}", t.value)),
+            TokenKind::String | TokenKind::QuotedIdent | TokenKind::Word => {
+                values.push(if kind == ValueKind::List {
+                    quote_identifier(&t.value)
+                } else {
+                    t.value.clone()
+                });
+            }
+            _ => return None,
+        }
+        i += 1;
+        match toks.get(i) {
+            None => break,
+            Some(c) if c.is_punct(",") => i += 1,
+            Some(_) => return None,
+        }
+    }
+    if values.len() > 1 && kind != ValueKind::List {
+        return Some(Flattened::TooMany);
+    }
+    Some(Flattened::Value(values.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqltok::{Dialect, tokenize};
+
+    fn check(kind: ValueKind) -> ValueCheck {
+        ValueCheck {
+            kind,
+            unit: None,
+            min: None,
+            max: None,
+            values: Vec::new(),
+            aliases: BTreeMap::new(),
+            keep: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn booleans() {
+        for t in ["on", "ON", "t", "tru", "yes", "y", "1"] {
+            assert_eq!(boolean(t), Some(true), "{t}");
+        }
+        for f in ["off", "of", "f", "fals", "no", "n", "0"] {
+            assert_eq!(boolean(f), Some(false), "{f}");
+        }
+        for bad in ["", "o", "2", "truex", "onn"] {
+            assert_eq!(boolean(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn numbers_with_units() {
+        let mem = ValueCheck {
+            unit: Some("kB".into()),
+            min: Some("64".into()),
+            max: Some("2147483647".into()),
+            ..check(ValueKind::Integer)
+        };
+        for (given, shown) in [
+            ("1000", "1000kB"),
+            ("1024", "1MB"),
+            ("1.5MB", "1536kB"),
+            ("0x100", "256kB"),
+            ("0100", "64kB"),
+            (" 4 MB ", "4MB"),
+        ] {
+            assert_eq!(mem.canonical(given).as_deref(), Ok(shown), "{given}");
+        }
+        for (given, key) in [
+            ("4mb", "setting_value_memory_unit"),
+            ("abc", "setting_value"),
+            ("1", "setting_range"),
+            ("99999999999", "setting_value_overflow"),
+        ] {
+            assert_eq!(mem.canonical(given).unwrap_err().key, key, "{given}");
+        }
+        let time = ValueCheck {
+            unit: Some("ms".into()),
+            ..check(ValueKind::Integer)
+        };
+        for (given, shown) in [
+            ("90s", "90s"),
+            ("1.5min", "90s"),
+            ("1500us", "2ms"),
+            ("0", "0"),
+        ] {
+            assert_eq!(time.canonical(given).as_deref(), Ok(shown), "{given}");
+        }
+    }
+
+    #[test]
+    fn general_format() {
+        for (v, s) in [
+            (0.0, "0"),
+            (1.5, "1.5"),
+            (2.5, "2.5"),
+            (1e10, "1e+10"),
+            (-1.0, "-1"),
+            (1.79769e308, "1.79769e+308"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (100000.0, "100000"),
+            (1000000.0, "1e+06"),
+        ] {
+            assert_eq!(format_g(v), s);
+        }
+    }
+
+    #[test]
+    fn zones() {
+        assert_eq!(offset_zone(3.0).as_deref(), Some("<+03>-03"));
+        assert_eq!(offset_zone(-7.0).as_deref(), Some("<-07>+07"));
+        assert_eq!(offset_zone(5.5).as_deref(), Some("<+05:30>-05:30"));
+        assert_eq!(offset_zone(0.0).as_deref(), Some("<+00>-00"));
+        assert!(posix_zone("UTC+3") && posix_zone("EST5EDT"));
+        assert!(!posix_zone("Mars/Olympus") && !posix_zone("") && !posix_zone("UTC"));
+    }
+
+    #[test]
+    fn flattening() {
+        let flat = |s: &str, kind| {
+            flatten(
+                &tokenize(s.as_bytes(), &Dialect::POSTGRES, 100).tokens,
+                kind,
+            )
+        };
+        let value = |s: &str| Some(Flattened::Value(s.to_owned()));
+        assert_eq!(
+            flat(r#"public, "Foo", 'bar baz', Mixed"#, ValueKind::List),
+            value(r#"public, "Foo", "bar baz", mixed"#)
+        );
+        assert_eq!(
+            flat(r#""$user", public"#, ValueKind::List),
+            value(r#""$user", public"#)
+        );
+        assert_eq!(flat("MyApp", ValueKind::String), value("myapp"));
+        assert_eq!(flat("-5", ValueKind::Integer), value("-5"));
+        assert_eq!(flat("1,2", ValueKind::Integer), Some(Flattened::TooMany));
+        assert_eq!(flat("default", ValueKind::String), Some(Flattened::Default));
+        assert_eq!(
+            flat("interval '-08:30' hour to minute", ValueKind::TimeZone),
+            value("-8.5")
+        );
+        assert_eq!(flat("1 + 2", ValueKind::Integer), None);
+    }
+}
