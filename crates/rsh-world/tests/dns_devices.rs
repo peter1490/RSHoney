@@ -89,6 +89,7 @@ fn off_by_default_nothing_changes() {
     assert!(w.content.dns_zones.is_empty());
     for d in &w.content.device_configs {
         assert!(d.vlans.is_empty() && d.addresses6.is_empty() && d.policies6.is_empty());
+        assert!(d.routes6.is_empty());
     }
     let text = String::from_utf8(canonical_bytes(w).unwrap_or_else(|e| panic!("{e}")))
         .unwrap_or_else(|e| panic!("{e}"));
@@ -118,6 +119,7 @@ fn the_switches_change_nothing_else() {
         d.addresses6.clear();
         d.address_groups6.clear();
         d.policies6.clear();
+        d.routes6.clear();
     }
     assert_eq!(a.content.device_configs, b.content.device_configs);
 }
@@ -462,6 +464,127 @@ proptest! {
             canonical_bytes(&b).unwrap_or_default()
         );
     }
+}
+
+#[test]
+fn zones_name_their_server_services_and_mail_policy() {
+    let w = with();
+    let internal = w.domains.internal.as_str();
+    let dc = w
+        .hosts
+        .iter()
+        .find(|h| h.role == HostRole::DomainController)
+        .expect("a domain controller");
+    let ns = DnsData::Ns(dc.fqdn.clone());
+    for z in &w.content.dns_zones {
+        if z.view == DnsView::Internal {
+            assert!(records(z, "@").contains(&&ns), "{} names no server", z.name);
+        }
+    }
+    let inside = zone(w, DnsView::Internal, internal);
+    for (name, port) in [
+        ("_ldap._tcp", 389),
+        ("_kerberos._tcp", 88),
+        ("_kerberos._udp", 88),
+        ("_kpasswd._tcp", 464),
+        ("_gc._tcp", 3268),
+    ] {
+        let want = DnsData::Srv {
+            priority: 0,
+            weight: 100,
+            port,
+            target: dc.fqdn.clone(),
+        };
+        assert!(records(inside, name).contains(&&want), "{name}");
+    }
+    let mail = w.domains.mail.as_str();
+    for view in [DnsView::Internal, DnsView::Public] {
+        let z = zone(w, view, mail);
+        assert!(records(z, "@").contains(&&DnsData::Txt("v=spf1 mx -all".into())));
+        let dmarc = DnsData::Txt(format!(
+            "v=DMARC1; p=quarantine; rua=mailto:postmaster@{mail}"
+        ));
+        assert!(records(z, "_dmarc").contains(&&dmarc));
+    }
+    let smtp = w
+        .hosts
+        .iter()
+        .find(|h| h.role == HostRole::MailServer)
+        .expect("a mail server");
+    let mail_zone = zone(w, DnsView::Internal, mail);
+    assert!(records(mail_zone, "_imaps._tcp").iter().any(|d| matches!(
+        d,
+        DnsData::Srv { port: 993, target, .. } if target == &smtp.fqdn
+    )));
+}
+
+#[test]
+fn service_records_pointing_nowhere_are_found() {
+    let internal = with().domains.internal.clone();
+    for data in [
+        DnsData::Ns("nowhere.invalid".into()),
+        DnsData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 389,
+            target: "nowhere.invalid".into(),
+        },
+        DnsData::Txt("a\u{7}b".into()),
+    ] {
+        let mut w = with().clone();
+        let z = w
+            .content
+            .dns_zones
+            .iter_mut()
+            .find(|z| z.view == DnsView::Internal && z.name == internal)
+            .expect("the internal zone");
+        z.records.push(DnsRecord {
+            name: "broken".into(),
+            data: data.clone(),
+        });
+        assert!(dns_findings(&w) > 0, "{data:?}");
+    }
+}
+
+#[test]
+fn ipv6_routes_mirror_the_ipv4_ones() {
+    let w = with();
+    let networks6: BTreeSet<String> = w
+        .address_plan
+        .subnets
+        .iter()
+        .filter_map(|s| s.network6.map(|n| n.to_string()))
+        .collect();
+    let mut seen = 0;
+    for d in &w.content.device_configs {
+        assert!(d.routes6.len() <= d.routes.len());
+        for r in &d.routes6 {
+            seen += 1;
+            assert!(
+                r.destination.prefix() == 0 || networks6.contains(&r.destination.to_string()),
+                "{}",
+                r.destination
+            );
+            // The same interface, distance and comment as a route of the IPv4 table.
+            assert!(d.routes.iter().any(|v4| v4.interface == r.interface
+                && v4.distance == r.distance
+                && v4.comment == r.comment));
+            assert!(
+                w.address_plan
+                    .subnets
+                    .iter()
+                    .filter_map(|s| s.network6)
+                    .any(|n| n.contains(r.gateway))
+                    || w.hosts.iter().any(|h| h.public_ip6 == Some(r.gateway)),
+                "gateway {}",
+                r.gateway
+            );
+        }
+        if d.routes.iter().any(|r| r.destination.prefix() == 0) {
+            assert!(d.routes6.iter().any(|r| r.destination.prefix() == 0));
+        }
+    }
+    assert!(seen > 0);
 }
 
 #[track_caller]

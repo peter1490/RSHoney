@@ -1,0 +1,462 @@
+# Notices
+
+`catalog.yaml` holds metadata of Debian packages (names, versions, sizes,
+maintainers, descriptions), file listings, and the text of configuration files of the
+installed system. Those configuration files are part of the packages below and keep
+their licences; the licence notes inside the files are kept. Licences as the packages'
+machine-readable copyright files name them (a package without one says where to
+read it):
+
+- `adduser`: GPL-2+
+- `apache2`: Apache-2.0, Apache-2.0 and BSD-3-clause-Cambridge, PCRE, GPL-3+ or Custom, BSD-3-clause-Smrgrav, Apache-2.0 and Cisco
+- `apache2-bin`: Apache-2.0, Apache-2.0 and BSD-3-clause-Cambridge, PCRE, GPL-3+ or Custom, BSD-3-clause-Smrgrav, Apache-2.0 and Cisco
+- `apache2-data`: Apache-2.0, Apache-2.0 and BSD-3-clause-Cambridge, PCRE, GPL-3+ or Custom, BSD-3-clause-Smrgrav, Apache-2.0 and Cisco
+- `apache2-utils`: Apache-2.0, Apache-2.0 and BSD-3-clause-Cambridge, PCRE, GPL-3+ or Custom, BSD-3-clause-Smrgrav, Apache-2.0 and Cisco
+- `apt`: GPL-2+, GPL-2+ and curl, BSD-3-clause, Expat, GPL-2, curl
+- `apt-listchanges`: GPL-2+
+- `apt-utils`: GPL-2+, GPL-2+ and curl, BSD-3-clause, Expat, GPL-2, curl
+- `attr`: GPL-2+, LGPL-2+
+- `base-files`: GPL-2+, verbatim
+- `base-passwd`: GPL-2, public-domain
+- `bash`: GPL-3+, GPL-3+ with Bison exception, GPL-2+, GFDL-NIV-1.3, Latex2e, BSD-4-clause-UC and MIT-like
+- `bash-completion`: GPL-2+
+- `bind9-dnsutils`: MPL-2.0 and ISC and BSD-2-clause and BSD-3-clause, MPL-2.0 and ISC, MPL-2.0 and public-domain, FSFAP, ISC or MPL-2.0, MPL-2.0
+- `bind9-host`: MPL-2.0 and ISC and BSD-2-clause and BSD-3-clause, MPL-2.0 and ISC, MPL-2.0 and public-domain, FSFAP, ISC or MPL-2.0, MPL-2.0
+- `bind9-libs`: MPL-2.0 and ISC and BSD-2-clause and BSD-3-clause, MPL-2.0 and ISC, MPL-2.0 and public-domain, FSFAP, ISC or MPL-2.0, MPL-2.0
+- `bsd-mailx`: BSD-3-Clause
+- `bsdextrautils`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `bsdutils`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `bzip2`: BSD-variant, GPL-2
+- `ca-certificates`: GPL-2+, MPL-2.0
+- `coreutils`: GPL-3+, GPL-3+ and BSD-4-clause-UC, BSD-4-clause-UC, GPL-3+ and ISC, ISC, FSFULLR
+- `cpio`: GPL-3+, LGPL-3+
+- `cron`: Paul-Vixie's-license, Paul-Vixie's-license and GPL-2+ and ISC, GPL-2+, GPL-1+ or Artistic, GPL-1+, Artistic
+- `cron-daemon-common`: Paul-Vixie's-license, Paul-Vixie's-license and GPL-2+ and ISC, GPL-2+, GPL-1+ or Artistic, GPL-1+, Artistic
+- `curl`: curl, OLDAP-2.8, ISC, GPL-2+ with Autoconf-data exception, GPL-3+ with Autoconf-data exception, GPL-2+ with Libtool exception
+- `dash`: BSD-3-Clause, public-domain, GPL-2+, BSD-3-clause
+- `dbus`: GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish, GPL-2+, BSD-3-clause and BSD-3-clause-generic, LGPL-2.1+, g10-permissive, Expat
+- `dbus-bin`: GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish, GPL-2+, BSD-3-clause and BSD-3-clause-generic, LGPL-2.1+, g10-permissive, Expat
+- `dbus-daemon`: GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish, GPL-2+, BSD-3-clause and BSD-3-clause-generic, LGPL-2.1+, g10-permissive, Expat
+- `dbus-session-bus-common`: GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish, GPL-2+, BSD-3-clause and BSD-3-clause-generic, LGPL-2.1+, g10-permissive, Expat
+- `dbus-system-bus-common`: GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish, GPL-2+, BSD-3-clause and BSD-3-clause-generic, LGPL-2.1+, g10-permissive, Expat
+- `dbus-user-session`: GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish, GPL-2+, BSD-3-clause and BSD-3-clause-generic, LGPL-2.1+, g10-permissive, Expat
+- `debconf`: BSD-2-clause
+- `debconf-i18n`: see /usr/share/doc/debconf-i18n/copyright
+- `debian-archive-keyring`: see /usr/share/doc/debian-archive-keyring/copyright
+- `debian-faq`: see /usr/share/doc/debian-faq/copyright
+- `debianutils`: GPL-2+, public-domain, SMAIL-GPL
+- `dhcpcd-base`: BSD-2-clause, BSD-2-Clause-NetBSD, BSD-3-clause, ISC, public-domain, Expat
+- `diffutils`: GPL-3+, FSFULLR, GPL-3+ and FSFULLR, LGPL-2.1+, GPL-3+ with autoconf exception, GPL-3+ with texinfo exception
+- `dirmngr`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `distro-info-data`: ISC
+- `dmidecode`: GPL-2+
+- `dmsetup`: GPL-2.0, LGPL-2.1, BSD-2-Clause, GPL-2.0+
+- `doc-debian`: see /usr/share/doc/doc-debian/copyright
+- `dpkg`: GPL-2+, public-domain-s-s-d
+- `e2fsprogs`: GPL-2, GPL-2+, 0BSD, Expat, BSD-3-Clause-Variant, BSD-3-Clause
+- `e2fsprogs-l10n`: GPL-2, GPL-2+, 0BSD, Expat, BSD-3-Clause-Variant, BSD-3-Clause
+- `exim4-base`: see /usr/share/doc/exim4-base/copyright
+- `exim4-config`: see /usr/share/doc/exim4-config/copyright
+- `exim4-daemon-light`: see /usr/share/doc/exim4-daemon-light/copyright
+- `fdisk`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `file`: BSD-2-Clause-alike, public-domain, BSD-2-Clause-netbsd, BSD-2-Clause-regents, MIT-Old-Style-with-legal-disclaimer-2
+- `findutils`: GFDL-NIV-1.3+ or GFDL-NIV-1.3+, GPL-3+, FSFAP, GFDL-NIV-1.3+, GPL-2+ with Autoconf-data exception, GPL-3+ with Autoconf-data exception
+- `galera-4`: GPL-2, other, GFDL-1.1+ or CC-BY-SA-3.0, GFDL-1.1+, CC-BY-SA-3.0
+- `gawk`: GPL-3+
+- `gcc-14-base`: see /usr/share/doc/gcc-14-base/copyright
+- `gettext-base`: GPL-3+, LGPL-2.1+, FDL-1.2+ or GPL-2+, GPL-2+, FDL-1.2+
+- `gnupg`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gnupg-l10n`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gnupg-utils`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gpg`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gpg-agent`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gpg-wks-client`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gpgconf`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gpgsm`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `gpgv`: GPL-3+, permissive, LGPL-2.1+, LGPL-3+ or GPL-2+, Expat, GPL-3+ or BSD-3-clause
+- `grep`: GPL-3+
+- `groff-base`: see /usr/share/doc/groff-base/copyright
+- `gzip`: GPL-3+, GFDL-1.3+-no-invariant, FSF-manpages
+- `hostname`: GPL-2
+- `ifupdown`: GPL-2+
+- `inetutils-telnet`: GPL-3+, GFDL-1.3+, GPL-3+ and Wietse, GPL-3+ and MIT and BSD-3-clause, GPL-3+ and BSD-3-clause, Wietse
+- `init`: BSD-3-clause, GPL-2+
+- `init-system-helpers`: BSD-3-clause, GPL-2+
+- `iproute2`: GPL-2
+- `iputils-ping`: BSD-3-clause, GPL-2+, public-domain
+- `iso-codes`: LGPL-2.1+
+- `kmod`: see /usr/share/doc/kmod/copyright
+- `krb5-locales`: see /usr/share/doc/krb5-locales/copyright
+- `ldap-utils`: OpenLDAP-2.8, FSF-unlimited and GPL-2+ with Autoconf exception, GPL-3+ with Autoconf exception, FSF-unlimited, GPL-2+ with Libtool exception and GPL-3+ with Libtool exception and GPL-3+, GPL-2+ with Autoconf exception
+- `less`: GPL-3+ or Less, GPL-3+, Less, GPL-3+ or Less, and X11, X11, Spencer-86
+- `libacl1`: GPL-2+, LGPL-2+
+- `libaio1t64`: LGPL-2.1+
+- `libapparmor1`: GPL-2+, BSD-3-clause or GPL-2+, LGPL-2.1+, GPL-2, BSD-3-clause
+- `libapr1t64`: see /usr/share/doc/libapr1t64/copyright
+- `libaprutil1-dbd-sqlite3`: see /usr/share/doc/libaprutil1-dbd-sqlite3/copyright
+- `libaprutil1-ldap`: see /usr/share/doc/libaprutil1-ldap/copyright
+- `libaprutil1t64`: see /usr/share/doc/libaprutil1t64/copyright
+- `libapt-pkg7.0`: GPL-2+, GPL-2+ and curl, BSD-3-clause, Expat, GPL-2, curl
+- `libargon2-1`: CC0 or Apache-2.0, CC0, Apache-2.0
+- `libassuan9`: LGPL-2.1+, FSFULLR, FSFULLRWD, GPL-2+ with Autoconf-data exception, GPL-3+ with Autoconf-data exception, X11
+- `libatomic1`: see /usr/share/doc/libatomic1/copyright
+- `libattr1`: GPL-2+, LGPL-2+
+- `libaudit-common`: GPL-2, LGPL-2.1
+- `libaudit1`: GPL-2, LGPL-2.1
+- `libavahi-client3`: see /usr/share/doc/libavahi-client3/copyright
+- `libavahi-common-data`: see /usr/share/doc/libavahi-common-data/copyright
+- `libavahi-common3`: see /usr/share/doc/libavahi-common3/copyright
+- `libblkid1`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `libbpf1`: LGPL-2.1 or BSD-2-Clause, GPL-2.0, GPL-2 with Linux-syscall-note exception, GPL-2 with Linux-syscall-note exception OR BSD-3-Clause, GPL-2+, LGPL-2.1
+- `libbrotli1`: MIT
+- `libbsd0`: BSD-3-clause, BSD-3-clause-Regents, BSD-3-clause-Regents and BSD-2-clause-NetBSD, BSD-3-clause-author, BSD-3-clause-John-Birrell, BSD-5-clause-Peter-Wemm
+- `libbz2-1.0`: BSD-variant, GPL-2
+- `libc-bin`: LGPL-2.1+, LGPL-2+, LGPL-2.1+-with-link-exception, LGPL-3+, GPL-2+, GPL-2+-with-link-exception
+- `libc-l10n`: LGPL-2.1+, LGPL-2+, LGPL-2.1+-with-link-exception, LGPL-3+, GPL-2+, GPL-2+-with-link-exception
+- `libc6`: LGPL-2.1+, LGPL-2+, LGPL-2.1+-with-link-exception, LGPL-3+, GPL-2+, GPL-2+-with-link-exception
+- `libcap-ng0`: LGPL-2.1+, GPL-2+, GPL-3
+- `libcap2`: BSD-3-clause or GPL-2, BSD-3-clause or GPL-2+, BSD-3-clause, GPL-2, GPL-2+
+- `libcap2-bin`: BSD-3-clause or GPL-2, BSD-3-clause or GPL-2+, BSD-3-clause, GPL-2, GPL-2+
+- `libcbor0.10`: Expat
+- `libcgi-fast-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libcgi-pm-perl`: Artistic-2.0, Artistic or GPL-1+, Artistic-2.0 or Artistic or GPL-1+, Artistic, GPL-1+
+- `libclone-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libcom-err2`: GPL-2, GPL-2+, 0BSD, Expat, BSD-3-Clause-Variant, BSD-3-Clause
+- `libcommon-sense-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libconfig-inifiles-perl`: Artistic or GPL-1+, Expat, GPL-3+, Artistic, GPL-1+
+- `libcrypt1`: see /usr/share/doc/libcrypt1/copyright
+- `libcryptsetup12`: GPL-2+ with OpenSSL exception, GPL-2+, GPL-3+, LGPL-2.1+, LGPL-2.1+ with OpenSSL exception, CC0 or Apache-2.0
+- `libcups2t64`: Apache-2.0-with-GPL2-LGPL2-Exception, FSFUL, Zlib, Apache-2.0, Apache-2.0-with-GPL2-LGPL2-Exception or BSD-2-clause, BSD-2-Clause
+- `libcurl4t64`: curl, OLDAP-2.8, ISC, GPL-2+ with Autoconf-data exception, GPL-3+ with Autoconf-data exception, GPL-2+ with Libtool exception
+- `libdb5.3t64`: Sleepycat and BSD-3-clause, Sleepycat, BSD-3-clause, Ms-PL, GPL or Artistic, X11
+- `libdbd-mariadb-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libdbi-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libdbus-1-3`: GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish, GPL-2+, BSD-3-clause and BSD-3-clause-generic, LGPL-2.1+, g10-permissive, Expat
+- `libdebconfclient0`: BSD-2-Clause, GPL-2+, BSD-2-clause
+- `libdevmapper1.02.1`: GPL-2.0, LGPL-2.1, BSD-2-Clause, GPL-2.0+
+- `libedit2`: BSD-3-clause
+- `libelf1t64`: GPL-3+, LGPL-3+ or GPL-2+, BSD-2-clause, GFDL-NIV-1.3, LGPL-2.1+, GPL-3+ with Bison exception
+- `libencode-locale-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libestr0`: LGPL-2.1+
+- `libevent-2.1-7t64`: BSD-3-clause, FSFULLR, FSFULLR-No-Warranty, Expat, BSD-2-clause, BSL
+- `libexpat1`: MIT
+- `libext2fs2t64`: GPL-2, GPL-2+, 0BSD, Expat, BSD-3-Clause-Variant, BSD-3-Clause
+- `libfastjson4`: Expat, Apache-2.0
+- `libfcgi-bin`: FASTCGI, No-charge-or-royalty-with-recognition, BSD-3-clause, BSD-4-clause-UC
+- `libfcgi-perl`: other
+- `libfcgi0t64`: FASTCGI, No-charge-or-royalty-with-recognition, BSD-3-clause, BSD-4-clause-UC
+- `libfdisk1`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `libffi8`: Expat, X11, GPL-2+, GPL-3+, MPL-1.1 or GPL-2+ or LGPL-2.1+, public-domain
+- `libfido2-1`: BSD-2-clause, ISC, public-domain, ISC and BSD-2-clause
+- `libfile-fcntllock-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libfribidi0`: LGPL-2.1+
+- `libfstrm0`: MIT, Gray-Watson
+- `libgcc-s1`: see /usr/share/doc/libgcc-s1/copyright
+- `libgcrypt20`: see /usr/share/doc/libgcrypt20/copyright
+- `libgdbm-compat4t64`: GPL-3+, GPL-2+, GFDL-NIV-1.3+
+- `libgdbm6t64`: GPL-3+, GPL-2+, GFDL-NIV-1.3+
+- `libgmp10`: GPL-2+ or LGPL-3+, GPL-3+, GPL-3+ with Bison exception, GPL-2+, LGPL-3+
+- `libgnutls-dane0t64`: The main library is licensed under GNU Lesser, CC0 license, Expat, Apache-2.0, LGPLv3+_or_GPLv2+, LGPLv2.1+
+- `libgnutls30t64`: The main library is licensed under GNU Lesser, CC0 license, Expat, Apache-2.0, LGPLv3+_or_GPLv2+, LGPLv2.1+
+- `libgpg-error-l10n`: LGPL-2.1+, LGPL-2.1+ or BSD-3-clause, g10-permissive, GPL-3+, BSD-3-clause
+- `libgpg-error0`: LGPL-2.1+, LGPL-2.1+ or BSD-3-clause, g10-permissive, GPL-3+, BSD-3-clause
+- `libgpgme11t64`: LGPL-2.1+, LGPL-3+ or GPL-2+, GPL-3+, GPL-2+, LGPL-2+, LGPL-3+
+- `libgpm2`: GPL-2.0+, GPL-3.0+
+- `libgssapi-krb5-2`: see /usr/share/doc/libgssapi-krb5-2/copyright
+- `libhogweed6t64`: LGPL-3+ or GPL-2+, LGPL-2+, Expat, GPL-2+, GPL-3+ with Autoconf exception, public-domain
+- `libhtml-parser-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libhtml-tagset-perl`: Artistic-2.0, Artistic or GPL-1+, Artistic, GPL-1+
+- `libhtml-template-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libhttp-date-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libhttp-message-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libicu76`: MIT, GPL-3
+- `libidn12`: GPL-3+, LGPL-3+ or GPL-2+, GFDL-NIV-1.3+, FSFAP, Expat, FSFAP-no-warranty
+- `libidn2-0`: GPL-3+, LGPL-3+ or GPL-2+, Expat, Unicode, GPL-2+, LGPL-3+
+- `libio-compress-brotli-perl`: Artistic or GPL-1+, Expat, public-domain, Artistic, GPL-1+
+- `libio-html-perl`: Artistic or GPL-1+, GPL-3+, Artistic, GPL-1+
+- `libio-pty-perl`: Artistic or GPL-1+, Artistic or GPL-1+ or BSD-2-Clause, Artistic, BSD-2-Clause, GPL-1+
+- `libipc-run-perl`: Artistic or GPL-1+, Artistic or GPL-2, Artistic, GPL-1+, GPL-2
+- `libjansson4`: Expat
+- `libjemalloc2`: BSD-2-Clause, BSD-2-Clause-Chemeris, BSD-3-Clause-Google, Expat, BSD-3-Clause-Hiroshima-University, BSD-3-Clause
+- `libjson-c5`: Expat
+- `libjson-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libjson-xs-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libk5crypto3`: see /usr/share/doc/libk5crypto3/copyright
+- `libkeyutils1`: GPL-2+, LGPL-2+
+- `libkmod2`: LGPL-2.1+, GPL-2+
+- `libkrb5-3`: see /usr/share/doc/libkrb5-3/copyright
+- `libkrb5support0`: see /usr/share/doc/libkrb5support0/copyright
+- `libksba8`: FSFUL, LGPL-2.1-or-later
+- `liblastlog2-2`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `libldap-common`: OpenLDAP-2.8, FSF-unlimited and GPL-2+ with Autoconf exception, GPL-3+ with Autoconf exception, FSF-unlimited, GPL-2+ with Libtool exception and GPL-3+ with Libtool exception and GPL-3+, GPL-2+ with Autoconf exception
+- `libldap2`: OpenLDAP-2.8, FSF-unlimited and GPL-2+ with Autoconf exception, GPL-3+ with Autoconf exception, FSF-unlimited, GPL-2+ with Libtool exception and GPL-3+ with Libtool exception and GPL-3+, GPL-2+ with Autoconf exception
+- `libldb2`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `libllvm19`: APACHE-2-LLVM-EXCEPTIONS, MIT, BSD-3-clause, solar-public-domain, Python, BSD-3-Clause
+- `liblmdb0`: OpenLDAP-2.8
+- `liblocale-gettext-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `liblockfile-bin`: LGPL-2+, GPL-2+
+- `liblockfile1`: LGPL-2+, GPL-2+
+- `liblognorm5`: LGPL-2.1+, Apache-2.0
+- `liblsof0`: Purdue, BSD-4-clause, FSFAP, PD, GPL-2+
+- `libltdl7`: GPL-2+, GFDL-NIV-1.3+
+- `liblua5.4-0`: Expat
+- `liblwp-mediatypes-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `liblz4-1`: GPL-2+, BSD-2-clause, BSD-2-clause or GPL-2+
+- `liblzf1`: BSD-2-clause, BSD-3-clause or GPL-2, MIT/X11, FSFUL, BSD-3-clause, GPL-2
+- `liblzma5`: 0BSD, GPL-2+, LGPL-2.1+, FSFULLR, GPL-3.0-or-later-WITH-Autoconf-exception-macro, none
+- `liblzo2-2`: GPL-2+
+- `libmagic-mgc`: BSD-2-Clause-alike, public-domain, BSD-2-Clause-netbsd, BSD-2-Clause-regents, MIT-Old-Style-with-legal-disclaimer-2
+- `libmagic1t64`: BSD-2-Clause-alike, public-domain, BSD-2-Clause-netbsd, BSD-2-Clause-regents, MIT-Old-Style-with-legal-disclaimer-2
+- `libmariadb3`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `libmaxminddb0`: Apache-2.0, Apache-2.0 or Expat, LGPL-3.0+, BSD-2-clause and BSD-3-clause, Expat
+- `libmd0`: BSD-3-clause, BSD-3-clause-Aaron-D-Gifford, BSD-2-clause, BSD-2-clause-NetBSD, ISC, Beerware
+- `libmnl0`: LGPL-2.1, GPL-2+
+- `libmount1`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `libmpfr6`: see /usr/share/doc/libmpfr6/copyright
+- `libncurses6`: see /usr/share/doc/libncurses6/copyright
+- `libncursesw6`: see /usr/share/doc/libncursesw6/copyright
+- `libnettle8t64`: LGPL-3+ or GPL-2+, LGPL-2+, Expat, GPL-2+, GPL-3+ with Autoconf exception, public-domain
+- `libnewt0.52`: LGPL-2, GPL-2+
+- `libnftables1`: GPL-2, GPL-2+, CC-BY-SA-4.0
+- `libnftnl11`: GPL-2+, GPL-2
+- `libnghttp2-14`: Expat, all-permissive, GPL-3+ with autoconf exception, MIT, BSD-2-clause
+- `libnghttp3-9`: MIT, FSFULLR, GPL-3+ with Autoconf generic exception, FSFUL, GPL-2+ with Autoconf generic exception, FSFULLR and MIT
+- `libnpth0t64`: LGPL-2.1+
+- `libnsl2`: LGPL-2.1+, LGPL-2.1, BSD-3-clause, permissive-fsf, permissive-makefile-in, permissive-autoconf-m4-no-warranty
+- `libnss-systemd`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `libnss-winbind`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `libnuma1`: see /usr/share/doc/libnuma1/copyright
+- `libodbc2`: LGPL-2.1+, GPL-2+, LGPL-2+, ppowell
+- `libodbccr2`: LGPL-2.1+, GPL-2+, LGPL-2+, ppowell
+- `libp11-kit0`: BSD-3-clause, FSFULLR, GPL-2+ with Autoconf-data exception, GPL-3+ with Autoconf-data exception, X11, ISC
+- `libpam-cap`: BSD-3-clause or GPL-2, BSD-3-clause or GPL-2+, BSD-3-clause, GPL-2, GPL-2+
+- `libpam-modules`: BSD-3-clause or GPL, GPL-2, GPL-2+, GPL-3, GPL-3+ with Bison exception, BSD-tcp_wrappers
+- `libpam-modules-bin`: BSD-3-clause or GPL, GPL-2, GPL-2+, GPL-3, GPL-3+ with Bison exception, BSD-tcp_wrappers
+- `libpam-runtime`: BSD-3-clause or GPL, GPL-2, GPL-2+, GPL-3, GPL-3+ with Bison exception, BSD-tcp_wrappers
+- `libpam-systemd`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `libpam-winbind`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `libpam-wtmpdb`: BSD-2-Clause, GPL-2+
+- `libpam0g`: BSD-3-clause or GPL, GPL-2, GPL-2+, GPL-3, GPL-3+ with Bison exception, BSD-tcp_wrappers
+- `libpci3`: GPL-2+
+- `libpcre2-8-0`: BSD-3-clause-Cambridge with BINARY LIBRARY-LIKE PACKAGES exception, BSD-3-clause, X11, BSD-2-clause, public-domain
+- `libpcre2-posix3`: BSD-3-clause-Cambridge with BINARY LIBRARY-LIKE PACKAGES exception, BSD-3-clause, X11, BSD-2-clause, public-domain
+- `libperl5.40`: GPL-1+ or Artistic, Expat, REGCOMP, and GPL-1+ or Artistic, GPL-3+-WITH-BISON-EXCEPTION, Unicode, GPL-1+ or Artistic, and Unicode
+- `libpipeline1`: GPL-2+, GPL-3+
+- `libpopt0`: expat, public-domain, GPL-2+
+- `libpq5`: PostgreSQL, PostgreSQL and Custom-regex and Tcl, Custom-pg_dump, BSD-3-Clause, Custom-Unicode, double-metaphone
+- `libproc2-0`: LGPL-2.1+, LGPL-2.0+, GPL-2.0+
+- `libprotobuf-c1`: BSD-2-Clause, BSD-3-Clause, permissive
+- `libpsl5t64`: MIT, gnulib, Chromium
+- `libpython3-stdlib`: see /usr/share/doc/libpython3-stdlib/copyright
+- `libpython3.13`: see /usr/share/doc/libpython3.13/copyright
+- `libpython3.13-minimal`: Redistribution and use in source and binary forms, with or without, By obtaining, using, and/or copying this software and/or its, Permission to use, copy, modify, and distribute this software and, This software is provided 'as-is', without any express or implied, Permission  is  hereby granted,  free  of charge,  to  any person, Permission is hereby granted, free of charge, to any person obtaining
+- `libpython3.13-stdlib`: see /usr/share/doc/libpython3.13-stdlib/copyright
+- `libreadline8t64`: GPL-3+, GPL-2+, GFDL-NIV-1.3+, ISC-no-attribution, GPL-3
+- `librtmp1`: see /usr/share/doc/librtmp1/copyright
+- `libsasl2-2`: BSD-3-Clause-Attribution, BSD-3-clause, BSD-2-clause, GPL-3+, GPL-3, BSD-4-clause-UC
+- `libsasl2-modules`: BSD-3-Clause-Attribution, BSD-3-clause, BSD-2-clause, GPL-3+, GPL-3, BSD-4-clause-UC
+- `libsasl2-modules-db`: BSD-3-Clause-Attribution, BSD-3-clause, BSD-2-clause, GPL-3+, GPL-3, BSD-4-clause-UC
+- `libseccomp2`: LGPL-2.1
+- `libselinux1`: public-domain, GPL-2
+- `libsemanage-common`: LGPL-2.1+, GPL-2
+- `libsemanage2`: LGPL-2.1+, GPL-2
+- `libsensors-config`: GPL-2+, LGPL-2.1+, GPL-2, Linux-man-pages-copyleft
+- `libsensors5`: GPL-2+, LGPL-2.1+, GPL-2, Linux-man-pages-copyleft
+- `libsepol2`: LGPL-2.1+, Zlib, GPL-2, GPL-2+
+- `libsigsegv2`: GPL-2+, GPL-3+ with Autoconf exception, Expat, GPL-2+ with Autoconf exception, FSFULL, permissive
+- `libslang2`: GPL-2+
+- `libsmartcols1`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `libsnappy1v5`: BSD-3-Clause, CC-BY-3.0, MIT, CC-BY-4.0, public-domain
+- `libsqlite3-0`: public-domain, GPL-2+
+- `libss2`: GPL-2, GPL-2+, 0BSD, Expat, BSD-3-Clause-Variant, BSD-3-Clause
+- `libssh2-1t64`: BSD3, ISC
+- `libssl3t64`: Apache-2.0, Artistic or GPL-1+, Artistic, GPL-1+
+- `libstdc++6`: see /usr/share/doc/libstdc++6/copyright
+- `libsystemd-shared`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `libsystemd0`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `libtalloc2`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `libtasn1-6`: see /usr/share/doc/libtasn1-6/copyright
+- `libtdb1`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `libterm-readkey-perl`: termreadkey or Artistic or GPL-1+, Artistic or GPL-1+, termreadkey, Artistic, GPL-1+
+- `libtevent0t64`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `libtext-charwidth-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libtext-iconv-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libtext-wrapi18n-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libtimedate-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libtinfo6`: MIT/X11, X11, BSD-3-clause
+- `libtirpc-common`: BSD-3-Clause, GPL-2, __AUTO_PERMISSIVE__, BSD-2-Clause, BSD-4-Clause, LGPL-2.1+
+- `libtirpc3t64`: BSD-3-Clause, GPL-2, __AUTO_PERMISSIVE__, BSD-2-Clause, BSD-4-Clause, LGPL-2.1+
+- `libtlsrpt0`: LGPL-3+
+- `libtypes-serialiser-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `libuchardet0`: MPL-1.1 or GPL-2+ or LGPL-2.1+, GPL-2+, LGPL-2.1+, MPL-1.1
+- `libudev1`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `libunbound8`: BSD-3-NLnetLabs, GPL-3, ISC, BSD-3-WIDE, BSD-3-Regents-DEC, BSD-3-ADG
+- `libunistring5`: GPL-3+, LGPL-3+, LGPL-2+, GFDL-1.3+, GFDL-1.2+ or GPL-3+ or LGPL-3, LGPL-2.1+
+- `liburcu8t64`: CC-BY-4.0 or Expat or GPL-2 or LGPL-2.1, CC-BY-4.0, Expat, GPL-3+, LGPL-2.1+, CC0-1.0
+- `liburi-perl`: Artistic or GPL-1+, Artistic, GPL-1+
+- `liburing2`: MIT, LGPL-2.1+ or MIT, GPL-2 with Linux-syscall-note exception or MIT, GPL-2 with Linux-syscall-note exception, LGPL-2.1+
+- `libuuid1`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `libuv1t64`: Expat, ISC, CC-BY-4.0, Apache-2.0, BSD-2-clause, GPL3+ with autoconf exception
+- `libwbclient0`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `libwrap0`: TCP-wrappers, BSD-3-clause, SSH
+- `libwtmpdb0`: BSD-2-Clause, GPL-2+
+- `libx11-6`: see /usr/share/doc/libx11-6/copyright
+- `libx11-data`: see /usr/share/doc/libx11-data/copyright
+- `libxau6`: see /usr/share/doc/libxau6/copyright
+- `libxcb1`: see /usr/share/doc/libxcb1/copyright
+- `libxdmcp6`: see /usr/share/doc/libxdmcp6/copyright
+- `libxext6`: see /usr/share/doc/libxext6/copyright
+- `libxml2`: MIT-1, ISC
+- `libxmuu1`: see /usr/share/doc/libxmuu1/copyright
+- `libxslt1.1`: see /usr/share/doc/libxslt1.1/copyright
+- `libxtables12`: GPL-2, Artistic, GPL-2+, custom
+- `libxxhash0`: BSD-2-clause, GPL-2+, BSD-2-clause or GPL-2+
+- `libyaml-0-2`: Expat, permissive
+- `libz3-4`: Expat, GPL-2+
+- `libzstd1`: BSD-3-clause or GPL-2, zlib, Expat, GPL-2, BSD-3-clause
+- `linux-image-6.12.118+deb13-amd64`: GPL-2 (Linux kernel)
+- `linux-sysctl-defaults`: GPL-2, LGPL-2.1+
+- `locales`: LGPL-2.1+, LGPL-2+, LGPL-2.1+-with-link-exception, LGPL-3+, GPL-2+, GPL-2+-with-link-exception
+- `login`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `login.defs`: BSD-3-clause, GPL-1, GPL-2+
+- `logrotate`: GPL-2, GPL-3+, BSD-3-Clause
+- `logsave`: GPL-2, GPL-2+, 0BSD, Expat, BSD-3-Clause-Variant, BSD-3-Clause
+- `lsb-release`: ISC, 0BSD
+- `lsof`: Purdue, BSD-4-clause, FSFAP, PD, GPL-2+
+- `man-db`: GPL-2+, GPL-3+
+- `manpages`: GPL-2+, may be freely modified and distributed, BSD-2-clause, BSD-3-clause, BSD-4-clause, BSD-4-clause and Linux-man-pages-copyleft
+- `mariadb-client`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-client-core`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-common`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-plugin-provider-bzip2`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-plugin-provider-lz4`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-plugin-provider-lzma`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-plugin-provider-lzo`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-plugin-provider-snappy`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-server`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mariadb-server-core`: GPL-2, GPL-2+, public-domain, BSD-3-clause, LGPL-2.1+, BSD-2-clause
+- `mawk`: GPL-2.0-only, X11, CC-BY-3.0
+- `media-types`: ad-hoc
+- `mount`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `mysql-common`: GPL-2+
+- `nano`: GPL-3+, GFDL-NIV+ or GPL-3+, GFDL-NIV+
+- `ncurses-base`: MIT/X11, X11, BSD-3-clause
+- `ncurses-bin`: MIT/X11, X11, BSD-3-clause
+- `ncurses-term`: MIT/X11, X11, BSD-3-clause
+- `netbase`: GPL-2
+- `netcat-traditional`: see /usr/share/doc/netcat-traditional/copyright
+- `nftables`: GPL-2, GPL-2+, CC-BY-SA-4.0
+- `nginx`: BSD-2-clause, Expat, GPL-2+, public-domain
+- `nginx-common`: BSD-2-clause, Expat, GPL-2+, public-domain
+- `openssh-client`: OpenSSH, Mazieres-BSD-style, public-domain, BSD-3-clause, Powell-BSD-style, Expat-with-advertising-restriction
+- `openssh-server`: see /usr/share/doc/openssh-server/copyright
+- `openssh-sftp-server`: see /usr/share/doc/openssh-sftp-server/copyright
+- `openssl`: Apache-2.0, Artistic or GPL-1+, Artistic, GPL-1+
+- `openssl-provider-legacy`: Apache-2.0, Artistic or GPL-1+, Artistic, GPL-1+
+- `passwd`: BSD-3-clause, GPL-1, GPL-2+
+- `pci.ids`: GPL-2+ or BSD-3-clause, GPL-2+, BSD-3-clause
+- `pciutils`: GPL-2+
+- `perl`: GPL-1+ or Artistic, Expat, REGCOMP, and GPL-1+ or Artistic, GPL-3+-WITH-BISON-EXCEPTION, Unicode, GPL-1+ or Artistic, and Unicode
+- `perl-base`: GPL-1+ or Artistic, Expat, REGCOMP, and GPL-1+ or Artistic, GPL-3+-WITH-BISON-EXCEPTION, Unicode, GPL-1+ or Artistic, and Unicode
+- `perl-modules-5.40`: GPL-1+ or Artistic, Expat, REGCOMP, and GPL-1+ or Artistic, GPL-3+-WITH-BISON-EXCEPTION, Unicode, GPL-1+ or Artistic, and Unicode
+- `pinentry-curses`: GPL-2+, GPL-2, X11, LGPL-3+ or GPL-2+, LGPL-3+
+- `postfix`: see /usr/share/doc/postfix/copyright
+- `postgresql`: GPL-2+
+- `postgresql-17`: PostgreSQL, PostgreSQL and Custom-regex and Tcl, Custom-pg_dump, BSD-3-Clause, Custom-Unicode, double-metaphone
+- `postgresql-client-17`: PostgreSQL, PostgreSQL and Custom-regex and Tcl, Custom-pg_dump, BSD-3-Clause, Custom-Unicode, double-metaphone
+- `postgresql-client-common`: GPL-2+
+- `postgresql-common`: GPL-2+
+- `postgresql-common-dev`: GPL-2+
+- `procps`: LGPL-2.1+, LGPL-2.0+, GPL-2.0+
+- `psmisc`: GPL-2+
+- `publicsuffix`: MPL-2.0, CC0
+- `pv`: GPL-3, GPL-2+
+- `python-apt-common`: GPL-2+, Permissive
+- `python3`: see /usr/share/doc/python3/copyright
+- `python3-anyio`: Expat
+- `python3-apt`: GPL-2+, Permissive
+- `python3-bcrypt`: Apache-2.0, GPL-3+
+- `python3-certifi`: MPL-2, GPL-2
+- `python3-cffi-backend`: Expat
+- `python3-chardet`: LGPL-2.1+, non-given-in-english
+- `python3-charset-normalizer`: Expat, CC-BY-SA-3.0 or PUBLIC-DOMAIN, CC-BY-SA-3.0, PUBLIC-DOMAIN
+- `python3-click`: BSD-3-clause
+- `python3-cryptography`: Apache, Expat
+- `python3-debconf`: see /usr/share/doc/python3-debconf/copyright
+- `python3-debian`: GPL-2+, GPL-3+
+- `python3-debianbts`: see /usr/share/doc/python3-debianbts/copyright
+- `python3-dnspython`: see /usr/share/doc/python3-dnspython/copyright
+- `python3-gpg`: LGPL-2.1+, LGPL-3+ or GPL-2+, GPL-3+, GPL-2+, LGPL-2+, LGPL-3+
+- `python3-h11`: Expat, BSD-3-clause
+- `python3-h2`: MIT
+- `python3-hpack`: MIT
+- `python3-httpcore`: BSD
+- `python3-httpx`: BSD
+- `python3-hyperframe`: MIT
+- `python3-idna`: BSD-3-clause, BSD-3-clause and PSF-2, BSD-3-clause and PSF-2 and Unicode, PSF-2, Unicode
+- `python3-ldb`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `python3-linkify-it`: MIT
+- `python3-markdown`: BSD-3-clause, etree13
+- `python3-markdown-it`: expat
+- `python3-mdurl`: expat
+- `python3-minimal`: see /usr/share/doc/python3-minimal/copyright
+- `python3-pygments`: BSD-2-clause, Apache-2.0 and BSD-2-clause, ISO-1986, Apache-2.0
+- `python3-reportbug`: other, GPL-1+, GPL-2
+- `python3-requests`: Apache, other
+- `python3-rich`: MIT
+- `python3-samba`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `python3-sniffio`: Apache-2.0 or Expat, Expat, Apache-2.0
+- `python3-talloc`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `python3-tdb`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `python3-uc-micro`: MIT
+- `python3-urllib3`: Expat
+- `python3-yaml`: see /usr/share/doc/python3-yaml/copyright
+- `python3.13`: Redistribution and use in source and binary forms, with or without, By obtaining, using, and/or copying this software and/or its, Permission to use, copy, modify, and distribute this software and, This software is provided 'as-is', without any express or implied, Permission  is  hereby granted,  free  of charge,  to  any person, Permission is hereby granted, free of charge, to any person obtaining
+- `python3.13-minimal`: Redistribution and use in source and binary forms, with or without, By obtaining, using, and/or copying this software and/or its, Permission to use, copy, modify, and distribute this software and, This software is provided 'as-is', without any express or implied, Permission  is  hereby granted,  free  of charge,  to  any person, Permission is hereby granted, free of charge, to any person obtaining
+- `readline-common`: GPL-3+, GPL-2+, GFDL-NIV-1.3+, ISC-no-attribution, GPL-3
+- `redis-server`: BSD-3-clause, BSD-2-clause, MIT
+- `redis-tools`: BSD-3-clause, BSD-2-clause, MIT
+- `reportbug`: other, GPL-1+, GPL-2
+- `rsync`: GPL-3+, GPL-3+ and public-domain, GPL-3+ with OpenSSL-xxhash exception, GPL-3, GPL-3 with OpenSSL-xxhash exception, GPL-3 with Autoconf-data exception
+- `rsyslog`: GPL-3.0+ and Apache-2.0, LGPL-3.0+ and Apache-2.0, BSD-3-clause, GPL-3.0+, Apache-2.0, LGPL-3.0+
+- `runit-helper`: GPL-3+
+- `samba`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `samba-ad-dc`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `samba-ad-provision`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `samba-common`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `samba-common-bin`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `samba-dsdb-modules`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `samba-libs`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `sed`: GPL-3+, X11, GFDL-NIV-1.3+, GPL-3+ and ISC, ISC, BSD-4-clause-UC
+- `sensible-utils`: GPL-2+, All-permissive, configure, installsh
+- `slapd`: OpenLDAP-2.8, FSF-unlimited and GPL-2+ with Autoconf exception, GPL-3+ with Autoconf exception, FSF-unlimited, GPL-2+ with Libtool exception and GPL-3+ with Libtool exception and GPL-3+, GPL-2+ with Autoconf exception
+- `socat`: GPL-2 with OpenSSL exception, MIT, LGPL-2.1+, GPL-3
+- `sqv`: LGPL-2.0-or-later
+- `ssl-cert`: BSD-3-clause
+- `sudo`: ISC, BSD-2-Clause, BSD-3-Clause, Zlib, other, public-domain
+- `sysstat`: GPL-2+
+- `systemd`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `systemd-cryptsetup`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `systemd-sysv`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `systemd-timesyncd`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `sysvinit-utils`: GPL-2.0+, LGPL-2.1+, GPL-3.0, GPL-2.0
+- `tar`: GPL-3+, GPL-3+ with Bison exception, LGPL-2.1+, LGPL-3+, GPL-2+
+- `tdb-tools`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `traceroute`: GPL-2+, LGPL-2.1+
+- `tzdata`: public-domain
+- `ucf`: GPL-2
+- `udev`: LGPL-2.1+, CC0-1.0, GPL-2 with Linux-syscall-note exception, Expat, public-domain, GPL-2+
+- `util-linux`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `util-linux-extra`: GPL-2+, GPL-2, GPL-3+, LGPL-2.1+, public-domain, BSD-4-clause
+- `vim-common`: Vim, OPL-1+, BSD-3-clause, Expat, BSD-2-clause, Apache or Expat
+- `vim-tiny`: Vim, OPL-1+, BSD-3-clause, Expat, BSD-2-clause, Apache or Expat
+- `vsftpd`: GPL-2 with SSL exception
+- `wamerican`: see /usr/share/doc/wamerican/copyright
+- `wget`: see /usr/share/doc/wget/copyright
+- `whiptail`: LGPL-2, GPL-2+
+- `winbind`: GPL-3.0+, BSD-3, MS-ADSL, GPL-3, LGPL-3.0+, PostgreSQL
+- `wtmpdb`: BSD-2-Clause, GPL-2+
+- `xauth`: see /usr/share/doc/xauth/copyright
+- `xxd`: Vim, OPL-1+, BSD-3-clause, Expat, BSD-2-clause, Apache or Expat
+- `xz-utils`: 0BSD, GPL-2+, LGPL-2.1+, FSFULLR, GPL-3.0-or-later-WITH-Autoconf-exception-macro, none
+- `zlib1g`: Zlib

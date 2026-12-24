@@ -23,6 +23,11 @@ pub fn reference() -> Timestamp {
     Timestamp::from_unix_seconds(1_795_253_400).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
+/// 2026-12-28T10:00:00Z, after the captures of the real catalogues.
+pub fn reference_after_capture() -> Timestamp {
+    Timestamp::from_unix_seconds(1_798_452_000).unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
 /// A spec with decoy products.
 pub fn spec(id: &str, sector: &str, country: &str, people: u32) -> WorldSpec {
     let mut s = WorldSpec::new(id, sector, country, people, reference());

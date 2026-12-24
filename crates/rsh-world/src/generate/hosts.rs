@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::calendar::{DAY, Date, HOUR, MINUTE};
-use crate::catalog::{CertPractice, PracticeIssuer, ProductDescriptor, ProductKind};
+use crate::catalog::{
+    CertPractice, PatchRelease, PracticeIssuer, ProductDescriptor, ProductKind, Release,
+};
 use crate::error::WorldError;
 use crate::model::{
     AdminId, AdminLevel, AdminRelation, CertId, Certificate, Flow, FlowId, FlowSource, Host,
@@ -122,7 +124,23 @@ pub(crate) fn software(
         build: release.build.clone(),
         released: release.released,
         installed: ts(installed),
+        first_installed: None,
     }
+}
+
+/// The level an upgrade done on `date` leaves: on a captured system it installs what is
+/// published that day, which can be newer than the point release that made it due.
+pub(super) fn level_on<'r>(
+    release: &'r Release,
+    due: &'r PatchRelease,
+    date: Date,
+) -> &'r PatchRelease {
+    release
+        .patches
+        .iter()
+        .rev()
+        .find(|p| p.released <= date && p.released > due.released)
+        .unwrap_or(due)
 }
 
 pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
@@ -286,7 +304,23 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                     .catalog
                     .product(id)
                     .ok_or_else(|| WorldError::Catalog(format!("unknown product `{id}`")))?;
-                (p, None)
+                // One application for the role, among those that run on the system. Nothing
+                // is drawn when the catalogue names none, so that such worlds do not change.
+                let candidates: Vec<&ProductDescriptor> = ctx
+                    .catalog
+                    .role_applications
+                    .get(&planned.role)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| ctx.catalog.product(a))
+                    .filter(|a| a.runs_on.contains(&p.id))
+                    .collect();
+                let app = if candidates.is_empty() {
+                    None
+                } else {
+                    hrng.pick(&candidates).copied()
+                };
+                (p, app)
             }
         };
         // Installation date: within the role's age range, after the site opened, and after a
@@ -338,6 +372,11 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
             let at =
                 cal.maintenance_after(&mut hrng, (released + lag).max(installed + 2 * HOUR), 0);
             if at <= now - HOUR && at > installed {
+                let p = if os.image.is_some() {
+                    level_on(release, p, cal.zone.local_date(at))
+                } else {
+                    p
+                };
                 patch = Some(PatchState {
                     level: p.level.clone(),
                     build: p.build.clone(),
@@ -366,11 +405,27 @@ pub(super) fn hosts(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         let applications = match app {
             Some(a) => {
                 let app_at = installed + hrng.range_i64(1, 48) * HOUR;
+                // On a captured system the package manager upgrades applications together
+                // with the system, so the upgrade moves their version too.
+                let upgraded = patch
+                    .as_ref()
+                    .filter(|_| os.image.is_some())
+                    .map(|p| secs(p.installed))
+                    .filter(|t| *t > app_at);
                 let r = a
-                    .release_at(cal.zone.local_date(app_at))
+                    .release_at(cal.zone.local_date(upgraded.unwrap_or(app_at)))
                     .or_else(|| a.releases.first())
                     .ok_or_else(|| WorldError::Catalog(format!("`{}` has no release", a.id)))?;
-                vec![software(a, r, app_at.min(now - HOUR))]
+                let at = match upgraded {
+                    Some(t) if r.released > cal.zone.local_date(app_at) => t,
+                    _ => app_at,
+                };
+                let at = at.min(now - HOUR);
+                let mut installed_app = software(a, r, at);
+                if os.image.is_some() && at > app_at {
+                    installed_app.first_installed = Some(ts(app_at.min(now - HOUR)));
+                }
+                vec![installed_app]
             }
             None => Vec::new(),
         };

@@ -128,6 +128,24 @@ pub(super) fn check(w: &World, sink: &mut Sink) {
                         );
                     }
                 }
+                DnsData::Ns(target) | DnsData::Srv { target, .. } => {
+                    if addresses_of(&names, z.view, target).is_empty() {
+                        sink.error(
+                            Rule::Dns,
+                            at.clone(),
+                            format!("{full} points at {target}, which has no address"),
+                        );
+                    }
+                }
+                DnsData::Txt(value) => {
+                    if value.len() > 255 || value.chars().any(char::is_control) {
+                        sink.error(
+                            Rule::Dns,
+                            at.clone(),
+                            format!("{full} has a text no record can carry"),
+                        );
+                    }
+                }
                 DnsData::Ptr(target) => {
                     let back = addresses_of(&names, z.view, target).iter().any(|ip| {
                         let (zone, name) = match ip {

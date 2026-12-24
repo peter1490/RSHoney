@@ -5,16 +5,18 @@
 //! and catalogue give a byte-identical world.
 
 mod cms;
-mod device;
+pub(crate) mod device;
 pub(crate) mod directory;
 pub(crate) mod dns;
 pub(crate) mod evolve;
 pub(crate) mod files;
 pub(crate) mod hosts;
+mod loglines;
 pub(crate) mod mail;
 mod org;
 pub(crate) mod people;
 pub(crate) mod shell;
+pub(crate) mod system;
 
 use std::collections::BTreeSet;
 
@@ -79,6 +81,7 @@ pub fn generate_with_report(
         device::network_configs(&mut ctx)?;
     }
     shell::shells(&mut ctx)?;
+    system::systems(&mut ctx)?;
     shell::logs(&mut ctx)?;
     if spec.content.directory {
         directory::directory(&mut ctx)?;

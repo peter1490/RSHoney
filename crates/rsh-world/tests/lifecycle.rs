@@ -594,3 +594,49 @@ fn refresh_rotates_old_logs_instead_of_stopping() {
     cut.content.log_segments.retain(|s| s.id != of_stream[1]);
     assert!(rsh_world::verify_refresh(&w, &cut).is_err());
 }
+
+#[test]
+fn homes_and_the_it_notes_grow_with_time() {
+    let (packs, catalog) = (common::packs(), common::catalog());
+    let old = generated();
+    let (new, _) = refresh(old, days_later(old, 240), &packs, &catalog)
+        .unwrap_or_else(|e| panic!("refresh: {e}"));
+    rsh_world::verify_refresh(old, &new).unwrap_or_else(|e| panic!("verify: {e}"));
+    let by_id: std::collections::BTreeMap<_, _> =
+        new.content.file_trees.iter().map(|t| (&t.id, t)).collect();
+    let then = old.meta.reference_time;
+    let it = old.departments.iter().find(|d| d.it).map(|d| d.id.clone());
+    let (mut homes, mut grown, mut notes) = (0, 0, 0);
+    for t in &old.content.file_trees {
+        // Entries are kept in path order, so new ones are found by path.
+        let had: std::collections::BTreeSet<&str> =
+            t.entries.iter().map(|e| e.path.as_str()).collect();
+        let now = by_id[&t.id];
+        let still = now
+            .entries
+            .iter()
+            .filter(|e| had.contains(e.path.as_str()))
+            .count();
+        assert_eq!(still, had.len(), "{}: something was removed", t.id);
+        let added: Vec<_> = now
+            .entries
+            .iter()
+            .filter(|e| !had.contains(e.path.as_str()))
+            .collect();
+        for e in &added {
+            assert!(e.created > then, "{}: {} is backdated", t.id, e.path);
+        }
+        if t.kind == TreeKind::Home {
+            homes += 1;
+            grown += usize::from(!added.is_empty());
+        }
+        if t.kind == TreeKind::Share && t.department == it {
+            notes += added.iter().filter(|e| e.text.is_some()).count();
+        }
+    }
+    assert!(
+        homes > 0 && grown * 2 > homes,
+        "{grown} of {homes} homes grew"
+    );
+    assert!(notes > 0, "no new note in eight months");
+}

@@ -330,6 +330,14 @@ pub fn derive_persona(world: &World, host: &HostId) -> Result<Persona, WorldErro
             mount: Some(l.path.clone()),
         });
     }
+    let system = world.content.host_systems.iter().find(|s| &s.host == host);
+    if let Some(system) = system {
+        content_roots.push(ContentRoot {
+            name: "system".into(),
+            source: source("host_systems", system.id.as_str()),
+            mount: Some("/".into()),
+        });
+    }
 
     let mut facts = Map::new();
     let site = world.sites.iter().find(|s| s.id == h.site);
@@ -370,6 +378,12 @@ pub fn derive_persona(world: &World, host: &HostId) -> Result<Persona, WorldErro
             ),
         );
     }
+    if let Some(system) = system {
+        let banners = captured_banners(world, system, &h.fqdn);
+        if !banners.is_empty() {
+            facts.insert("banners".into(), Value::Object(banners));
+        }
+    }
     if h.role == HostRole::DomainController {
         facts.insert(
             "domain".into(),
@@ -401,6 +415,35 @@ pub fn derive_persona(world: &World, host: &HostId) -> Result<Persona, WorldErro
         content_roots,
         facts,
     })
+}
+
+/// The first lines the host's services send, as captured, for those whose package the host
+/// has in the captured version (another version may greet differently).
+fn captured_banners(
+    world: &World,
+    system: &crate::system::HostSystem,
+    fqdn: &str,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(image) = world
+        .content
+        .system_images
+        .iter()
+        .find(|i| i.id == system.image)
+    else {
+        return out;
+    };
+    for banner in &image.image.banners {
+        if system.version_of(image, &banner.package, world.meta.reference_time)
+            == Some(banner.version.as_str())
+        {
+            out.insert(
+                banner.service.clone(),
+                json!(banner.text.replace("@HOST@", fqdn)),
+            );
+        }
+    }
+    out
 }
 
 /// The persona of `host` as YAML (the exported fact sheet).

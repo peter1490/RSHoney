@@ -403,3 +403,11 @@ policy_comments:
   - "[Temporary|Temp] – review after migration"
   - "Annual review {year}"
   - ""
+system_mail:
+  welcome_subject: "Your account on {host.fqdn}"
+  welcome_body: |
+    Hello,
+
+    The account {account} has been created for you on {host.fqdn}.
+    Sign in with: ssh {account}@{host.fqdn}
+    Please change the initial password at your first login.

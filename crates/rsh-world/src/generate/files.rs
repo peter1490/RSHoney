@@ -47,6 +47,8 @@ struct TreeBuilder {
     files: BTreeMap<String, FileEntry>,
     dirs: BTreeMap<String, (i64, i64, Option<crate::model::PersonId>)>,
     created: i64,
+    /// Paths the tree already has, which a new note must not take.
+    reserved: BTreeSet<String>,
 }
 
 impl TreeBuilder {
@@ -55,6 +57,7 @@ impl TreeBuilder {
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
             created,
+            reserved: BTreeSet::new(),
         }
     }
 
@@ -503,11 +506,25 @@ fn plant_note(
             .map(|f| clean_folder(f))
             .unwrap_or_default(),
     };
-    let entity_path = if folder.is_empty() {
-        format!("{stem}.{ext}")
-    } else {
-        format!("{folder}/{stem}.{ext}")
+    let path_of = |stem: &str| {
+        if folder.is_empty() {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{folder}/{stem}.{ext}")
+        }
     };
+    // A second note of a kind gets the name a desktop would give it.
+    let mut stem = stem;
+    if tb.reserved.contains(&path_of(&stem)) {
+        let Some(free) = (2..100)
+            .map(|k| format!("{stem} ({k})"))
+            .find(|s| !tb.reserved.contains(&path_of(s)))
+        else {
+            return Ok(());
+        };
+        stem = free;
+    }
+    let entity_path = path_of(&stem);
     let location = SlotLocation {
         collection: "file_trees".into(),
         entity: tree.to_string(),
@@ -779,60 +796,17 @@ pub(crate) fn add_documents(
             }
             let name =
                 clean_component(&ctx.render("document_name", &tpl.name, &slots, &mut rng)?);
-            let mut entry = file_entry(ctx, &mut rng, &tpl.ext, created, modified, owner);
-            // A free path: renamed like a desktop does on collision.
-            let mut k = 1;
-            let path = loop {
-                let file = if k == 1 {
-                    format!("{name}.{}", tpl.ext)
-                } else {
-                    format!("{name} ({k}).{}", tpl.ext)
-                };
-                let path = if folder.is_empty() {
-                    file
-                } else {
-                    format!("{folder}/{file}")
-                };
-                if !paths.contains(&path) {
-                    break path;
-                }
-                k += 1;
-            };
-            // Folders on the way: new ones are created now, existing ones are modified now.
-            let mut prefix = String::new();
-            for comp in folder.split('/').filter(|c| !c.is_empty()) {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(comp);
-                match entries.iter_mut().find(|e| e.path == prefix) {
-                    Some(e) if e.kind == EntryKind::Dir => {
-                        if secs(e.modified) < created {
-                            e.modified = ts(created);
-                        }
-                    }
-                    Some(_) => {}
-                    None => {
-                        paths.insert(prefix.clone());
-                        entries.push(FileEntry {
-                            path: prefix.clone(),
-                            kind: EntryKind::Dir,
-                            size: 0,
-                            mime: None,
-                            created: ts(created),
-                            modified: ts(created),
-                            owner: owner.map(|p| p.id.clone()),
-                            text: None,
-                            origin: None,
-                        });
-                        total += 1;
-                    }
-                }
-            }
-            entry.path = path.clone();
-            paths.insert(path);
-            entries.push(entry);
-            total += 1;
+            let entry = file_entry(ctx, &mut rng, &tpl.ext, created, modified, owner);
+            total += append_entry(
+                &mut entries,
+                &mut paths,
+                &folder,
+                &name,
+                &tpl.ext,
+                entry,
+                created,
+                owner,
+            );
             added += 1;
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -844,5 +818,230 @@ pub(crate) fn add_documents(
             t.entries = entries;
         }
     }
+    Ok(added)
+}
+
+/// Adds a file to the entries of an existing tree under a free name, with the folders on its
+/// way; returns the number of entries added.
+#[allow(clippy::too_many_arguments)]
+fn append_entry(
+    entries: &mut Vec<FileEntry>,
+    paths: &mut BTreeSet<String>,
+    folder: &str,
+    name: &str,
+    ext: &str,
+    mut entry: FileEntry,
+    created: i64,
+    owner: Option<&Person>,
+) -> usize {
+    // A free path: renamed like a desktop does on collision.
+    let mut k = 1;
+    let path = loop {
+        let file = if k == 1 {
+            format!("{name}.{ext}")
+        } else {
+            format!("{name} ({k}).{ext}")
+        };
+        let path = if folder.is_empty() {
+            file
+        } else {
+            format!("{folder}/{file}")
+        };
+        if !paths.contains(&path) {
+            break path;
+        }
+        k += 1;
+    };
+    // Folders on the way: new ones are created now, existing ones are modified now.
+    let mut added = 0;
+    let mut prefix = String::new();
+    for comp in folder.split('/').filter(|c| !c.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(comp);
+        match entries.iter_mut().find(|e| e.path == prefix) {
+            Some(e) if e.kind == EntryKind::Dir => {
+                if secs(e.modified) < created {
+                    e.modified = ts(created);
+                }
+            }
+            Some(_) => {}
+            None => {
+                paths.insert(prefix.clone());
+                entries.push(FileEntry {
+                    path: prefix.clone(),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                    mime: None,
+                    created: ts(created),
+                    modified: ts(created),
+                    owner: owner.map(|p| p.id.clone()),
+                    text: None,
+                    origin: None,
+                });
+                added += 1;
+            }
+        }
+    }
+    entry.path = path.clone();
+    paths.insert(path);
+    entries.push(entry);
+    added + 1
+}
+
+/// Home directories keep filling at the rate they were filled, and the IT team keeps writing
+/// notes on its share. Returns the number of files added.
+pub(crate) fn grow_homes(
+    ctx: &mut Ctx<'_>,
+    from: i64,
+    to: i64,
+    label: &str,
+) -> Result<usize, WorldError> {
+    let w = ctx.w()?;
+    let max_files = usize::try_from(ctx.spec.limits.max_files).unwrap_or(usize::MAX);
+    let mut total: usize = w.content.file_trees.iter().map(|t| t.entries.len()).sum();
+    let docs = &ctx.lang.documents;
+    let lo = from + MINUTE;
+    let hi = to - HOUR;
+    if hi <= lo || ctx.spec.content.files_per_share == 0 {
+        return Ok(0);
+    }
+    let it_dept = w.departments.iter().find(|d| d.it).map(|d| d.id.clone());
+    let mut tokens = w.tokens.clone();
+    let mut updates: Vec<(usize, Vec<FileEntry>)> = Vec::new();
+    let mut added = 0usize;
+    for (t_index, tree) in w.content.file_trees.iter().enumerate() {
+        let it_share =
+            tree.kind == TreeKind::Share && tree.department.is_some() && tree.department == it_dept;
+        let owner = match tree.kind {
+            TreeKind::Home => tree
+                .owner
+                .as_ref()
+                .and_then(|id| w.people.iter().find(|p| &p.id == id)),
+            _ => None,
+        };
+        let active_owner = owner.filter(|p| !p.disabled && p.left.is_none());
+        if active_owner.is_none() && !it_share {
+            continue;
+        }
+        let mut rng = ctx.stream(&format!("{label}:growth:{}", tree.id));
+        let mut entries = tree.entries.clone();
+        let mut paths: BTreeSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+        let before = entries.len();
+        if let Some(person) = active_owner {
+            let started = tree
+                .entries
+                .iter()
+                .map(|e| secs(e.created))
+                .min()
+                .unwrap_or(from);
+            let lifetime = (from - started).max(30 * DAY);
+            let files = tree
+                .entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::File)
+                .count();
+            let files = i128::try_from(files).unwrap_or(0).max(1);
+            let expected = files * 1000 * i128::from(hi - lo) / i128::from(lifetime);
+            let expected = i64::try_from(expected.clamp(0, 8_000)).unwrap_or(0);
+            let mut count = expected / 1000;
+            if rng.chance(u32::try_from(expected % 1000).unwrap_or(0)) {
+                count += 1;
+            }
+            let city = w
+                .sites
+                .iter()
+                .find(|s| s.id == person.site)
+                .map(|s| s.city.clone())
+                .unwrap_or_default();
+            let Some(dept) = w.departments.iter().find(|d| d.id == person.department) else {
+                continue;
+            };
+            for _ in 0..count {
+                if total >= max_files {
+                    break;
+                }
+                let Some(tpl): Option<&FileTemplate> = rng.pick(&docs.home_files) else {
+                    break;
+                };
+                let Some((created, modified)) = doc_times(w, &mut rng, lo, hi) else {
+                    continue;
+                };
+                let slots = name_slots(ctx, w, &mut rng, created, &city, dept);
+                let folder = rng
+                    .pick(&docs.home_folders)
+                    .map(|f| clean_folder(f))
+                    .unwrap_or_default();
+                let name =
+                    clean_component(&ctx.render("home_file", &tpl.name, &slots, &mut rng)?);
+                let entry = file_entry(ctx, &mut rng, &tpl.ext, created, modified, Some(person));
+                total += append_entry(
+                    &mut entries,
+                    &mut paths,
+                    &folder,
+                    &name,
+                    &tpl.ext,
+                    entry,
+                    created,
+                    Some(person),
+                );
+                added += 1;
+            }
+        }
+        // A new note about one time in two months.
+        let permille = u32::try_from(((hi - lo) * 500 / (60 * DAY)).clamp(0, 900)).unwrap_or(0);
+        if it_share
+            && rng.chance(permille)
+            && total < max_files
+            && let Some(host) = w.hosts.iter().find(|h| h.id == tree.host)
+        {
+            let notes: Vec<&NoteTemplate> = docs
+                .notes
+                .iter()
+                .filter(|n| n.place == "it_share")
+                .collect();
+            if let Some(note) = rng.pick(&notes).copied() {
+                let mut tb = TreeBuilder::new(lo);
+                tb.reserved = paths.clone();
+                plant_note(
+                    ctx,
+                    w,
+                    &mut rng,
+                    &mut tokens,
+                    &mut tb,
+                    &tree.id,
+                    host,
+                    note,
+                    None,
+                    lo,
+                )?;
+                for new in tb.finish() {
+                    // The folder of the note is there already.
+                    if paths.contains(&new.path) {
+                        continue;
+                    }
+                    if new.kind == EntryKind::File {
+                        added += 1;
+                    }
+                    paths.insert(new.path.clone());
+                    total += 1;
+                    entries.push(new);
+                }
+            }
+        }
+        if entries.len() == before {
+            continue;
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        updates.push((t_index, entries));
+    }
+    let wm = ctx.wm()?;
+    for (i, entries) in updates {
+        if let Some(t) = wm.content.file_trees.get_mut(i) {
+            t.entries = entries;
+        }
+    }
+    wm.tokens = tokens;
     Ok(added)
 }

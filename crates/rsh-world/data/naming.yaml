@@ -68,6 +68,21 @@ dns:
   mx_preference: 10
   apex_roles: [domain_controller]
   public_apex: [www, web]
+  # Inside zones name their server (the first domain controller).
+  name_servers: true
+  # Service location records (RFC 2782 names, IANA ports), present when the role has a server.
+  services:
+    - { name: "_ldap._tcp", role: domain_controller, port: 389 }
+    - { name: "_kerberos._tcp", role: domain_controller, port: 88 }
+    - { name: "_kerberos._udp", role: domain_controller, port: 88 }
+    - { name: "_kpasswd._tcp", role: domain_controller, port: 464 }
+    - { name: "_gc._tcp", role: domain_controller, port: 3268 }
+    - { name: "_submission._tcp", domain: mail, role: mail_server, port: 587 }
+    - { name: "_imaps._tcp", domain: mail, role: mail_server, port: 993 }
+  # Who may send the organisation's mail (RFC 7208) and what to do otherwise (RFC 7489).
+  texts:
+    - { name: "@", value: "v=spf1 mx -all" }
+    - { name: "_dmarc", value: "v=DMARC1; p=quarantine; rua=mailto:postmaster@{domain}" }
   aliases:
     file_server: [files]
     database: [db]

@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 
 use crate::calendar::Date;
 use crate::error::WorldError;
+use crate::image::{FileKind, ImageDescriptor, Layer, check_layer};
+use crate::logfmt::LineLayout;
 use crate::model::HostRole;
 
 /// Largest catalogue document accepted, in bytes.
@@ -178,6 +180,65 @@ pub struct LogEventDescriptor {
     /// Only during working hours (user activity) rather than around the clock.
     #[serde(default)]
     pub working_hours: bool,
+    /// Which accounts `{user}` names.
+    #[serde(default, skip_serializing_if = "AccountClass::is_person")]
+    pub account: AccountClass,
+    /// Lines of the same session that follow this one, sharing its values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow: Vec<FollowUp>,
+}
+
+/// Which accounts the `{user}` slot of an event names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountClass {
+    /// A person employed at the time of the event.
+    #[default]
+    Person,
+    /// An account that can log in to the host the log is on (`{uid}` is set too); the event
+    /// is left out on hosts without one.
+    Login,
+}
+
+impl AccountClass {
+    fn is_person(&self) -> bool {
+        matches!(self, AccountClass::Person)
+    }
+}
+
+/// A line that follows an event of a log stream (a session opened, then closed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUp {
+    /// Event kind.
+    pub event: String,
+    /// Delay after the line before, seconds: minimum and maximum.
+    pub after_seconds: [u32; 2],
+    /// Share of the events it follows, per mille.
+    #[serde(default = "always")]
+    pub permille: u32,
+    /// Field templates, with the slots of the event.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+}
+
+/// An event written at fixed times of the day (a cron job).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledEvent {
+    /// Minutes of the hour.
+    pub minutes: Vec<u32>,
+    /// Hours of the day in local time; empty means every hour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hours: Vec<u32>,
+    /// Event kind.
+    pub event: String,
+    /// Field templates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    /// Lines of the same job that follow it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow: Vec<FollowUp>,
 }
 
 /// A log stream of a product.
@@ -196,6 +257,23 @@ pub struct LogDescriptor {
     pub rate_per_hour: u32,
     /// Event kinds.
     pub events: Vec<LogEventDescriptor>,
+    /// Line format; a consumer that has its own for the product may ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LineLayout>,
+    /// Lines written, in order, each time the host boots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot: Vec<LogEventDescriptor>,
+    /// Lines written at fixed times of the day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<ScheduledEvent>,
+    /// Names of other streams of the product whose lines this file holds too, as a syslog
+    /// daemon writes one line to several files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub includes: Vec<String>,
+    /// Format of the `{clock}` slot of this stream's fields, for a daemon that writes its own
+    /// time inside the message (`LineLayout::time` directives, in the host's local time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<String>,
 }
 
 /// A CMS plugin.
@@ -311,6 +389,12 @@ pub struct ProductDescriptor {
     /// Log streams.
     #[serde(default)]
     pub logs: Vec<LogDescriptor>,
+    /// The captured filesystem, packages and accounts of an operating system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageDescriptor>,
+    /// What installing an application adds to its operating system's image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<Layer>,
     /// CMS material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cms: Option<CmsMaterial>,
@@ -329,6 +413,10 @@ pub struct Catalog {
     /// entry is not generated.
     #[serde(default)]
     pub role_defaults: BTreeMap<HostRole, Vec<String>>,
+    /// Applications installed on the hosts of a role: each host without a product of its own
+    /// gets one of those that run on its operating system.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_applications: BTreeMap<HostRole, Vec<String>>,
     /// MAC prefixes for hosts whose product lists none (the virtualisation platform's).
     #[serde(default)]
     pub default_mac_ouis: Vec<String>,
@@ -447,6 +535,21 @@ impl Catalog {
                 }
             }
         }
+        for (role, ids) in &self.role_applications {
+            for id in ids {
+                match self.product(id) {
+                    Some(p) if p.kind == ProductKind::Application && !p.runs_on.is_empty() => {}
+                    _ => {
+                        return Err(WorldError::Catalog(format!(
+                            "role `{role}` application `{id}` is not an application with \
+                             `runs_on`"
+                        )));
+                    }
+                }
+            }
+        }
+        self.validate_images()?;
+        self.validate_logs()?;
         for (role, ids) in &self.role_defaults {
             for id in ids {
                 match self.product(id) {
@@ -462,6 +565,141 @@ impl Catalog {
         for oui in &self.default_mac_ouis {
             if crate::net::Mac::parse_oui(oui).is_none() {
                 return Err(WorldError::Catalog(format!("bad OUI `{oui}`")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Images and overlays: bounded, well-formed, on the right kind of product.
+    fn validate_images(&self) -> Result<(), WorldError> {
+        let mut problems = Vec::new();
+        for p in &self.products {
+            if let Some(image) = &p.image {
+                if p.kind == ProductKind::Application {
+                    problems.push(format!("`{}`: only an operating system has an image", p.id));
+                }
+                check_layer(&format!("`{}` image", p.id), &image.base, &mut problems);
+                // A version is looked up as the last row of its package published by a
+                // date, so the rows of one package are in date order.
+                let mut latest = std::collections::BTreeMap::new();
+                for (name, _, released) in &image.history {
+                    if latest
+                        .insert(name.as_str(), *released)
+                        .is_some_and(|before| before > *released)
+                    {
+                        problems.push(format!(
+                            "`{}`: the history of `{name}` is not in date order",
+                            p.id
+                        ));
+                    }
+                }
+                if image.base.files.is_empty() {
+                    problems.push(format!("`{}`: an image with no file", p.id));
+                }
+                if !image
+                    .base
+                    .files
+                    .iter()
+                    .any(|f| f.path == "/" && f.kind == FileKind::Dir)
+                {
+                    problems.push(format!("`{}`: the image has no root directory", p.id));
+                }
+            }
+            if let Some(overlay) = &p.overlay {
+                if p.kind != ProductKind::Application {
+                    problems.push(format!("`{}`: only an application has an overlay", p.id));
+                }
+                check_layer(&format!("`{}` overlay", p.id), overlay, &mut problems);
+                if let Some(v) = &overlay.version_package
+                    && !overlay.packages.iter().any(|x| &x.name == v)
+                {
+                    problems.push(format!(
+                        "`{}`: the overlay does not install its version package `{v}`",
+                        p.id
+                    ));
+                }
+                if !p
+                    .runs_on
+                    .iter()
+                    .any(|os| self.product(os).is_some_and(|o| o.image.is_some()))
+                {
+                    problems.push(format!(
+                        "`{}`: an overlay needs an operating system with an image in `runs_on`",
+                        p.id
+                    ));
+                }
+            }
+        }
+        match problems.first() {
+            None => Ok(()),
+            Some(first) => Err(WorldError::Catalog(format!(
+                "{first} ({} problem(s))",
+                problems.len()
+            ))),
+        }
+    }
+
+    /// Log descriptors: bounded delays and times, one-line templates, known includes.
+    fn validate_logs(&self) -> Result<(), WorldError> {
+        let control = |s: &str| s.chars().any(char::is_control);
+        // A stream that a log includes may belong to another product: the host's system log
+        // carries the mail lines of the mail server installed on it.
+        let names: std::collections::BTreeSet<&str> = self
+            .products
+            .iter()
+            .flat_map(|p| p.logs.iter().map(|l| l.name.as_str()))
+            .collect();
+        for p in &self.products {
+            for log in &p.logs {
+                let bad = |why: &str| {
+                    Err(WorldError::Catalog(format!(
+                        "`{}` log `{}`: {why}",
+                        p.id, log.name
+                    )))
+                };
+                if let Some(layout) = &log.layout
+                    && std::iter::once(layout.line.as_str())
+                        .chain(layout.events.values().map(String::as_str))
+                        .chain([layout.time.as_str(), layout.field.as_str()])
+                        .any(control)
+                {
+                    return bad("a line template holds a control character");
+                }
+                let follow_ups = log
+                    .events
+                    .iter()
+                    .chain(&log.boot)
+                    .flat_map(|e| &e.follow)
+                    .chain(log.schedule.iter().flat_map(|s| &s.follow));
+                for f in follow_ups {
+                    if f.after_seconds[0] > f.after_seconds[1]
+                        || f.after_seconds[1] > 86_400
+                        || f.permille > 1000
+                    {
+                        return bad("follow-ups need min <= max <= 86400 s and permille <= 1000");
+                    }
+                }
+                for s in &log.schedule {
+                    if s.minutes.is_empty()
+                        || s.minutes.iter().any(|m| *m > 59)
+                        || s.hours.iter().any(|h| *h > 23)
+                    {
+                        return bad("a schedule needs minutes 0-59 and hours 0-23");
+                    }
+                }
+                if log
+                    .clock
+                    .as_deref()
+                    .is_some_and(|c| c.len() > 64 || control(c))
+                {
+                    return bad("the clock needs at most 64 characters on one line");
+                }
+                if log.boot.len() > 256 || log.schedule.len() > 64 {
+                    return bad("over 256 boot lines or 64 schedules");
+                }
+                if log.includes.iter().any(|i| !names.contains(i.as_str())) {
+                    return bad("includes an unknown stream");
+                }
             }
         }
         Ok(())

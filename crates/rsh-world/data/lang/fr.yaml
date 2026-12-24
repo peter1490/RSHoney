@@ -403,3 +403,11 @@ policy_comments:
   - "[Temporaire|Provisoire] – à revoir après migration"
   - "Revue annuelle {year}"
   - ""
+system_mail:
+  welcome_subject: "Votre compte sur {host.fqdn}"
+  welcome_body: |
+    Bonjour,
+
+    Le compte {account} a été créé pour vous sur {host.fqdn}.
+    Connexion : ssh {account}@{host.fqdn}
+    Merci de changer le mot de passe initial à la première connexion.
