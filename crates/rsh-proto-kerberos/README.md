@@ -153,7 +153,7 @@ Crackable lines use the hashcat-style families `$krb5pa$`, `$krb5asrep$` and `$k
 - The crackable line formats are believed to match hashcat and john. No cracker was run against them.
 - These engine choices are fixed in code: postdating is `bad_option`; pre-authentication with an etype the principal lacks is `preauth_failed`; renewal issues a fresh session key; the TGS-REP enc-part kvno is the TGS principal's; a `till` of 0 or less means infinite; an end time at or before now is `never_valid` unless `tickets.past_endtime` or `tgs_exchange.issue_from_ended_ticket` allows it.
 - The TGS refuses a ticket past its end time plus the clock skew as `ticket_expired`, a renewal included, whatever its renew-till (RFC 4120; captured from MIT only).
-- Faults of a TGS request are answered in an order fixed in code, the one captured from MIT: a missing flag for forwarding, then for proxying, postdating, validation and renewal, then the server name, then the refusal of user-to-user or S4U.
+- Faults of a TGS request are answered in an order fixed in code, the one captured from MIT: a missing flag for forwarding, then for proxying, postdating, validation and renewal, then the server name, then the refusal of user-to-user or S4U. The place of the S4U refusal is the engine's own: MIT looks the server up first.
 
 ## Known gaps
 
@@ -162,6 +162,8 @@ Crackable lines use the hashcat-style families `$krb5pa$`, `$krb5asrep$` and `$k
 - The PAC has no claims buffers built by the engine (claims can be planted as `raw`).
 - No persona is captured from Active Directory, a Samba AD DC or Heimdal; no Samba AD DC KDC reference is built for this crate. The MIT one does not make the decoy look like a Windows domain controller.
 - Differences from the captured MIT KDC that the captured scenarios showed: no per-account lockout policy (only the persona-wide `lockout`), no postdated tickets, S4U2self and user-to-user refused (MIT serves them), no password ever changed, no SPAKE (MIT offers it only with `spake_preauth_groups` set), and a stream record of length zero followed by exactly one octet ends in order rather than with a reset (the engine has to read the octet to learn that it arrived). The list is not a claim about requests no scenario sends.
+- S4U2proxy is refused too. A request whose only fault is S4U gets the engine's S4U error (36 or 13) also where MIT names an unknown server (7), a refused delegation (12), a ticket that does not match (26) or a wrong checksum (41).
+- A renewable ticket issued with an end time already past can be renewed at MIT within the clock skew; the engine answers 11.
 - Persistence needs a durable `TicketStore` from the caller; the shipped `MemoryTicketStore` keeps nothing across restarts.
 
 ## Tests
