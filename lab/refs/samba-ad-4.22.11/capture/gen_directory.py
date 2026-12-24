@@ -308,10 +308,11 @@ def main(dumps, out_path):
         f.write("naming_contexts:\n")
         for nc in NAMING_CONTEXTS:
             f.write(f"  - {json.dumps(nc)}\n")
-        f.write("indexes: [objectClass, objectCategory, sAMAccountName, cn, objectSid]\n")
+        f.write("indexes: [objectClass, objectCategory, sAMAccountName, userPrincipalName, servicePrincipalName, cn, objectSid]\n")
         f.write("any_order: true\n")
         f.write(f"# Ambiguous name resolution covers: {', '.join(ambiguous)}\n")
-        f.write("schema:\n  default_syntax: case_ignore\n  matching_rules:\n")
+        # ldb reads a DN only in its plain form (no space before "=", no "+" or ";").
+        f.write("schema:\n  default_syntax: case_ignore\n  basic_dn_syntax: true\n  matching_rules:\n")
         for r in rules:
             f.write(f"    - {json.dumps(r)}\n")
         f.write("  attributes:\n")

@@ -1,0 +1,756 @@
+scenarios:
+  - id: "ctl/sdflags"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-sdflagsm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-sdflagsr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-sdflagsd,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-sdflagsm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-sdflagsm,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-sdflagsa,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-sdflagsa,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-sdflagsr,DC=northwind-trading,DC=example", "new_rdn": "OU=c-sdflagsr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-sdflagsd,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-sdflags*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-sdflagsh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/extdn"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-extdnm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-extdnr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-extdnd,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-extdnm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-extdnm,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-extdna,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-extdna,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-extdnr,DC=northwind-trading,DC=example", "new_rdn": "OU=c-extdnr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-extdnd,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-extdn*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-extdnh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/showdel"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-showdelm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-showdelr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-showdeld,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-showdelm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.417", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-showdelm,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-showdela,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.417", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-showdela,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-showdelr,DC=northwind-trading,DC=example", "new_rdn": "OU=c-showdelr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.417", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-showdeld,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.417", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-showdel*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-showdelh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/permissive"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-permissivem,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-permissiver,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-permissived,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-permissivem,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.1413", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-permissivem,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-permissivea,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.1413", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-permissivea,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-permissiver,DC=northwind-trading,DC=example", "new_rdn": "OU=c-permissiver2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.1413", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-permissived,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.1413", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-permissive*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-permissiveh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/treedel"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-treedelm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-treedelr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-treedeld,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-treedelm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.805", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-treedelm,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-treedela,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.805", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-treedela,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-treedelr,DC=northwind-trading,DC=example", "new_rdn": "OU=c-treedelr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.805", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-treedeld,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.805", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-treedel*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-treedelh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/domscope"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-domscopem,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-domscoper,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-domscoped,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-domscopem,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-domscopem,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-domscopea,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-domscopea,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-domscoper,DC=northwind-trading,DC=example", "new_rdn": "OU=c-domscoper2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-domscoped,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-domscope*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-domscopeh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/unreg2065"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-unreg2065m,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-unreg2065r,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-unreg2065d,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-unreg2065m,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.2065", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-unreg2065m,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-unreg2065a,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.2065", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-unreg2065a,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-unreg2065r,DC=northwind-trading,DC=example", "new_rdn": "OU=c-unreg2065r2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.2065", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-unreg2065d,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.2065", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-unreg2065*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-unreg2065h,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/ign2064"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-ign2064m,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-ign2064r,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-ign2064d,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-ign2064m,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.2064", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-ign2064m,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-ign2064a,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.2064", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-ign2064a,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-ign2064r,DC=northwind-trading,DC=example", "new_rdn": "OU=c-ign2064r2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.2064", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-ign2064d,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.2064", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-ign2064*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-ign2064h,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/ign1341"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-ign1341m,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-ign1341r,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-ign1341d,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-ign1341m,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.1341", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-ign1341m,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-ign1341a,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.1341", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-ign1341a,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-ign1341r,DC=northwind-trading,DC=example", "new_rdn": "OU=c-ign1341r2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.1341", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-ign1341d,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.1341", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-ign1341*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-ign1341h,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/manage"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-managem,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-manager,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-managed,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-managem,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "2.16.840.1.113730.3.4.2", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-managem,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-managea,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "2.16.840.1.113730.3.4.2", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-managea,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-manager,DC=northwind-trading,DC=example", "new_rdn": "OU=c-manager2", "delete_old": true, "controls": [{"oid": "2.16.840.1.113730.3.4.2", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-managed,DC=northwind-trading,DC=example", "controls": [{"oid": "2.16.840.1.113730.3.4.2", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-manage*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-manageh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctl/sopts"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=c-soptsm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=c-soptsr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=c-soptsd,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "modify", "dn": "OU=c-soptsm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "OU=c-soptsm,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "add", "dn": "OU=c-soptsa,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 8, "op": "search", "base": "OU=c-soptsa,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["ou"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 9, "op": "mod_dn", "dn": "OU=c-soptsr,DC=northwind-trading,DC=example", "new_rdn": "OU=c-soptsr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 10, "op": "delete", "dn": "OU=c-soptsd,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 11, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=c-sopts*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 12, "op": "add", "dn": "OU=c-soptsh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctlw/paged"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=w-pagedm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "modify", "dn": "OU=w-pagedm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201050400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=w-pageda,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201050400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "add", "dn": "OU=w-pagedh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=w-paged*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctlw/sort"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=w-sortm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "modify", "dn": "OU=w-sortm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.473", "critical": true, "value_hex": "3008300604046e616d65"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=w-sorta,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.473", "critical": true, "value_hex": "3008300604046e616d65"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "add", "dn": "OU=w-sorth,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=w-sort*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctlw/vlv"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=w-vlvm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "modify", "dn": "OU=w-vlvm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "2.16.840.1.113730.3.4.9", "critical": true, "value_hex": "300e020100020101a006020101020100"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=w-vlva,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "2.16.840.1.113730.3.4.9", "critical": true, "value_hex": "300e020100020101a006020101020100"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "add", "dn": "OU=w-vlvh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=w-vlv*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctlw/asq"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=w-asqm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "modify", "dn": "OU=w-asqm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.1504", "critical": true, "value_hex": "300804066d656d626572"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=w-asqa,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.1504", "critical": true, "value_hex": "300804066d656d626572"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "add", "dn": "OU=w-asqh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=w-asq*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctlw/dirsync"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=w-dirsyncm,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "modify", "dn": "OU=w-dirsyncm,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.841", "critical": true, "value_hex": "300a02010002030100000400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=w-dirsynca,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.841", "critical": true, "value_hex": "300a02010002030100000400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "add", "dn": "OU=w-dirsynch,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=w-dirsync*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctlw/notify"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=w-notifym,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "modify", "dn": "OU=w-notifym,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=w-notifya,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "add", "dn": "OU=w-notifyh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=w-notify*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctlw/verify"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=w-verifym,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "modify", "dn": "OU=w-verifym,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "300702010004027800"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "add", "dn": "OU=w-verifya,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}, "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "300702010004027800"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "add", "dn": "OU=w-verifyh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=w-verify*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctld/paged"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=d-pagedr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=d-pagedd,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "delete", "dn": "OU=d-pagedd,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201050400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "mod_dn", "dn": "OU=d-pagedr,DC=northwind-trading,DC=example", "new_rdn": "OU=d-pagedr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201050400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "add", "dn": "OU=d-pagedh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=d-paged*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctld/asq"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=d-asqr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=d-asqd,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "delete", "dn": "OU=d-asqd,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.1504", "critical": true, "value_hex": "300804066d656d626572"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "mod_dn", "dn": "OU=d-asqr,DC=northwind-trading,DC=example", "new_rdn": "OU=d-asqr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.1504", "critical": true, "value_hex": "300804066d656d626572"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "add", "dn": "OU=d-asqh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=d-asq*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "ctld/notify"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "OU=d-notifyr,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "add", "dn": "OU=d-notifyd,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "delete", "dn": "OU=d-notifyd,DC=northwind-trading,DC=example", "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 5, "op": "mod_dn", "dn": "OU=d-notifyr,DC=northwind-trading,DC=example", "new_rdn": "OU=d-notifyr2", "delete_old": true, "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 6, "op": "add", "dn": "OU=d-notifyh,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["organizationalUnit"]}}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 7, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(ou=d-notify*)", "attrs": ["description"]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/sdflags"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/domscope"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/extdn"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/showdel"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.417", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.417", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.417", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/treedel"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.805", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.805", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.805", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/permissive"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.1413", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.1413", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.1413", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/sopts"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/ign2064"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.2064", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.2064", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.2064", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/ign1341"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.1341", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.1341", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.1341", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp/verify"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "300702010004027800"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "300702010004027800"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "300702010004027800"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "verify/full"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "300702010004027800"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "verify/full-nc"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": false, "value_hex": "300702010004027800"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "verify/none-nc"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": false}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "verify/junk"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "ffff"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "verify/junk-nc"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": false, "value_hex": "ffff"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "verify/seq-empty"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": "3000"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "verify/empty"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1338", "critical": true, "value_hex": ""}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "paged/neg1"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201ff0400"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "paged/neg1-nc"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": false, "value_hex": "30050201ff0400"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "paged/neg128"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201800400"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "paged/bad"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "ffff"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "paged/zero"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201000400"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "paged/neg-sub"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Computers,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201ff0400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "search", "base": "CN=Computers,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "3006020200010400"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/paged"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201050400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201050400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "30050201050400"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/sort"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.473", "critical": true, "value_hex": "3008300604046e616d65"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.473", "critical": true, "value_hex": "3008300604046e616d65"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.473", "critical": true, "value_hex": "3008300604046e616d65"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/vlv"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "2.16.840.1.113730.3.4.9", "critical": true, "value_hex": "300e020100020101a006020101020100"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "2.16.840.1.113730.3.4.9", "critical": true, "value_hex": "300e020100020101a006020101020100"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "2.16.840.1.113730.3.4.9", "critical": true, "value_hex": "300e020100020101a006020101020100"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/asq"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.1504", "critical": true, "value_hex": "300804066d656d626572"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.1504", "critical": true, "value_hex": "300804066d656d626572"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.1504", "critical": true, "value_hex": "300804066d656d626572"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/dirsync"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.841", "critical": true, "value_hex": "300a02010002030100000400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.841", "critical": true, "value_hex": "300a02010002030100000400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.841", "critical": true, "value_hex": "300a02010002030100000400"}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/notify"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/unknown"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "1.2.3.4.5", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "1.2.3.4.5", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "1.2.3.4.5", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "cmp2/manage"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "givenName", "value": "John", "controls": [{"oid": "2.16.840.1.113730.3.4.2", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "controls": [{"oid": "2.16.840.1.113730.3.4.2", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123", "controls": [{"oid": "2.16.840.1.113730.3.4.2", "critical": true}]}
+      - recv: {"timeout_ms": 20000}
+  - id: "pg2/twice"
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Computers,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "3006020201000400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 3, "op": "search", "base": "CN=Computers,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "3006020201000400"}]}
+      - recv: {"timeout_ms": 20000}
+      - send: {"id": 4, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "3006020201000400"}]}
+      - recv: {"timeout_ms": 20000}

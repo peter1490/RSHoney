@@ -9,6 +9,7 @@ use crate::filter::{Filter, FilterLimits, decode_filter};
 use crate::msg::Control;
 use crate::persona::{ControlKind, ControlOp, ControlSpec, Diagnostic, Outcome, Situation, is_oid};
 
+use super::bind::Account;
 use super::{Conn, Identity, Tpl, lossy};
 
 /// What the controls of the request being served change about it.
@@ -25,6 +26,8 @@ pub(crate) struct Operation {
     pub deletes_missing: bool,
     /// A delete takes the entries below with it.
     pub tree_delete: bool,
+    /// The parts of a security descriptor the SD flags control names.
+    pub sd_flags: Option<u32>,
     pub relax: bool,
     /// No continuation references are sent.
     pub no_references: bool,
@@ -197,7 +200,10 @@ impl Conn {
         if !applies {
             if c.critical() {
                 tpl.oid = oid;
-                tpl.situation = Some(Situation::ControlNotApplicable);
+                match &spec.faults.not_applicable {
+                    Some(fault) => tpl.fault = Some(Box::new(fault.clone())),
+                    None => tpl.situation = Some(Situation::ControlNotApplicable),
+                }
                 return Gate::Fail(Outcome::UnavailableCriticalExtension);
             }
             return Gate::Skip;
@@ -323,6 +329,10 @@ impl Conn {
                 self.operation.tree_delete = true;
                 None
             }
+            ControlKind::SdFlags { .. } => {
+                self.operation.sd_flags = super::search::parse_sd_flags(value, &ctx);
+                None
+            }
             ControlKind::RelaxRules => {
                 self.operation.relax = true;
                 None
@@ -337,11 +347,16 @@ impl Conn {
             None => Identity::Anonymous,
             Some(ndn) => {
                 let h = std::sync::Arc::clone(&self.h);
-                let entry = h.directory().lookup(ndn);
+                let view = self.bind_view();
+                let account =
+                    Self::lookup_view(h.directory(), view.as_ref(), ndn).map(|(e, id)| Account {
+                        entry: e.into_owned(),
+                        id,
+                    });
                 Identity::Bound {
                     principal: ndn.clone(),
                     dn: Some(ndn.clone()),
-                    class: self.class_for(ndn, entry),
+                    class: self.class_for(ndn, account.as_ref(), view.as_ref()),
                 }
             }
         };

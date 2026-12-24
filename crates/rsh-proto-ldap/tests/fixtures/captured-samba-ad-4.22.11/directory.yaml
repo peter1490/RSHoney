@@ -8,11 +8,12 @@ naming_contexts:
   - "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example"
   - "DC=DomainDnsZones,DC=northwind-trading,DC=example"
   - "DC=ForestDnsZones,DC=northwind-trading,DC=example"
-indexes: [objectClass, objectCategory, sAMAccountName, cn, objectSid]
+indexes: [objectClass, objectCategory, sAMAccountName, userPrincipalName, servicePrincipalName, cn, objectSid]
 any_order: true
 # Ambiguous name resolution covers: displayName, givenName, legacyExchangeDN, msDS-AdditionalSamAccountName, msDS-PhoneticCompanyName, msDS-PhoneticDepartment, msDS-PhoneticDisplayName, msDS-PhoneticFirstName, msDS-PhoneticLastName, name, physicalDeliveryOfficeName, proxyAddresses, sAMAccountName, sn
 schema:
   default_syntax: case_ignore
+  basic_dn_syntax: true
   matching_rules:
     - {"oid": "1.2.840.113556.1.4.803", "kind": "bit_and"}
     - {"oid": "1.2.840.113556.1.4.804", "kind": "bit_or"}

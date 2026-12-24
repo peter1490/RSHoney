@@ -520,6 +520,11 @@ writes:
   anonymous: stronger_auth_required
   checks_before_refusal: true
   schema_checks: true
+  # chk-*: what needs no entry is judged before the bind; an add's schema before access.
+  request_checks_first: true
+  schema_checks_before_access: true
+  # bd-12: the configuration database is there, and nobody sees into it.
+  hidden_contexts: ["cn=config"]
   canonical_forms: true
   replaced_attribute_last: true
   rename_subtrees: true
@@ -687,7 +692,7 @@ matching:
   max_chain_depth: 16
   max_chain_nodes: 5000
 search:
-  selectors: { all_user: "*", all_operational: "+", no_attributes: "1.1" }
+  selectors: { all_user: "*", all_operational: "+", no_attributes: "1.1", object_class_prefix: "@" }
   # attrs-mixed-case, attrs-request-order: stored names, stored order.
   attribute_names: as_stored
   attribute_order: entry

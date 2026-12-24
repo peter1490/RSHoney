@@ -2,15 +2,17 @@
 //! when they change (names, sequence numbers, linked attributes), and refuses for their
 //! classes.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::dn;
-use crate::msg::Change;
+use crate::msg::{Change, PartialAttribute};
 use crate::overlay::{OverlayEntry, PrincipalView};
 use crate::persona::{ObjectPolicy, ObjectTemplate, Outcome, Situation};
 use crate::schema::{OBJECT_CLASS_KEY, Schema, Syntax, parse_int};
 use crate::store::{Attribute, DirectoryStore, Entry, Value};
 
+use super::checks::database_int;
 use super::ops::Refusal;
 use super::{Conn, lossy};
 
@@ -18,8 +20,34 @@ use super::{Conn, lossy};
 /// description cannot hold a NUL); it is never returned and no filter reads it.
 pub(crate) const CREATOR_KEY: &str = "\0creator";
 
+/// Key of the attribute that records where the stored directory holds an entry the author
+/// renamed, so that a bind can still be judged as the account it is. Never returned.
+pub(crate) const ORIGIN_KEY: &str = "\0origin";
+
+/// Records that the entry now holding `e` was stored at `from`, unless it was moved before.
+pub(super) fn mark_origin(store: &dyn DirectoryStore, e: &mut Entry, from: &str) {
+    if e.get(ORIGIN_KEY).is_none() && store.lookup(from).is_some() {
+        e.attributes.push(Attribute {
+            name: Arc::from(ORIGIN_KEY),
+            key: Arc::from(ORIGIN_KEY),
+            values: vec![Value::new(from.as_bytes().to_vec())],
+        });
+    }
+}
+
 /// Most entries whose links one request updates.
 const MAX_LINKED: usize = 64;
+
+/// What a write makes of `writes.objects.password_time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stamp {
+    /// Nothing: the attribute stays as it is.
+    Leave,
+    Never,
+    Now,
+    /// The current time where it was never set, else nothing.
+    NowIfNever,
+}
 
 fn values_of(e: &Entry, schema: &Schema, name: &str) -> Vec<Vec<u8>> {
     e.get(&schema.canonical(name))
@@ -55,6 +83,39 @@ pub(super) fn put(e: &mut Entry, schema: &Schema, name: &str, values: Vec<Vec<u8
             values,
         }),
     }
+}
+
+/// Rewrites the values of `attributes` that name a renamed entry, hands `other` the
+/// normalised names of the rest, and says whether anything changed.
+fn relink(
+    e: &mut Entry,
+    schema: &Schema,
+    attributes: &[&str],
+    renames: &HashMap<String, String>,
+    mut other: impl FnMut(String),
+) -> bool {
+    let mut changed = false;
+    for name in attributes {
+        let mut values = values_of(e, schema, name);
+        let mut rewritten = false;
+        for v in &mut values {
+            let Ok(ndn) = schema.normalize_dn(v) else {
+                continue;
+            };
+            match renames.get(&ndn) {
+                Some(new) => {
+                    rewritten |= new.as_bytes() != v.as_slice();
+                    *v = new.clone().into_bytes();
+                }
+                None => other(ndn),
+            }
+        }
+        if rewritten {
+            put(e, schema, name, values);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Moves an attribute to the end of the entry.
@@ -161,14 +222,18 @@ impl Conn {
             })
             .unwrap_or_default();
         let rdn_attribute = table.rdn_attribute(&structural).unwrap_or("cn").to_owned();
-        if !kind.eq_ignore_ascii_case(&rdn_attribute) {
+        let primary = kind.eq_ignore_ascii_case(&rdn_attribute);
+        if !primary && !o.any_class_rdn.iter().any(|a| a.eq_ignore_ascii_case(kind)) {
             return Err(
                 Refusal::new(Outcome::ConstraintViolation, Situation::RdnAttributeInvalid)
                     .attribute(kind)
                     .class_name(structural),
             );
         }
-        let given = values_of(asked, schema, &rdn_attribute);
+        let given = match primary {
+            true => values_of(asked, schema, &rdn_attribute),
+            false => Vec::new(),
+        };
         let same = |v: &Vec<u8>| {
             let key = schema.canonical(&rdn_attribute);
             schema.normalize(&key, v) == schema.normalize(&key, &rdn_value)
@@ -195,7 +260,11 @@ impl Conn {
             chain.iter().map(|c| c.clone().into_bytes()).collect(),
         );
         // The naming value as sent, under the schema's attribute name.
-        set(e, schema, &rdn_attribute, rdn_value.clone());
+        let naming = match primary {
+            true => rdn_attribute,
+            false => kind.to_ascii_lowercase(),
+        };
+        set(e, schema, &naming, rdn_value.clone());
         set(e, schema, &o.name_attribute, rdn_value);
         let dn_text = e.dn.to_string();
         set(e, schema, &o.dn_attribute, dn_text);
@@ -259,12 +328,24 @@ impl Conn {
         if let Some(flags) = &o.account_flags
             && let Some(value) = values_of(e, schema, &flags.attribute).first()
         {
-            let number = parse_int(value).unwrap_or_default();
-            if number & i128::from(flags.types) == 0 {
-                let fixed = number | i128::from(flags.default);
-                set(e, schema, &flags.attribute, fixed.to_string().into_bytes());
+            let number = database_int(value)
+                .and_then(|n| i32::try_from(n).ok())
+                .map_or(0, i128::from);
+            let mut settled = number & !i128::from(flags.cleared);
+            if settled & i128::from(flags.types) == 0 {
+                settled |= i128::from(flags.default);
+            }
+            if settled.to_string().as_bytes() != value.as_slice() {
+                set(
+                    e,
+                    schema,
+                    &flags.attribute,
+                    settled.to_string().into_bytes(),
+                );
             }
         }
+        let listed: Vec<String> = o.derived.iter().map(|d| d.attribute.clone()).collect();
+        self.settle_written(schema, &listed, e, false);
         if templates.iter().any(|t| t.sid)
             && let Some(sid) = self.new_sid(store, o, view)
         {
@@ -460,10 +541,12 @@ impl Conn {
                 && !renamed
             {
                 let (was, is) = (had(Some(b), &link.forward), had(Some(a), &link.forward));
-                for v in was.iter().filter(|v| !is.contains(v)) {
+                let before: HashSet<&Vec<u8>> = was.iter().collect();
+                let after: HashSet<&Vec<u8>> = is.iter().collect();
+                for v in was.iter().filter(|v| !after.contains(v)) {
                     update(v, &link.back, old_dn.as_deref(), None);
                 }
-                for v in is.iter().filter(|v| !was.contains(v)) {
+                for v in is.iter().filter(|v| !before.contains(v)) {
                     update(v, &link.back, None, new_dn.as_deref());
                 }
                 continue;
@@ -484,7 +567,56 @@ impl Conn {
         }
         changed
             .into_iter()
-            .map(|e| (e.ndn.to_string(), OverlayEntry::Present(e)))
+            .map(|mut e| {
+                // The DN ends an entry, after a link the write added.
+                move_last(&mut e, schema, &o.dn_attribute);
+                (e.ndn.to_string(), OverlayEntry::Present(e))
+            })
+            .collect()
+    }
+
+    /// The links of a rename of one entry or a subtree. `moved` holds the entries under
+    /// their new names with their old link values, `renames` the new DN of each old
+    /// normalised one. Values naming a moved entry are rewritten in `moved`; the other
+    /// entries that name one are returned.
+    pub(super) fn relink_moved(
+        &self,
+        store: &dyn DirectoryStore,
+        view: Option<&PrincipalView>,
+        moved: &mut [Entry],
+        renames: &HashMap<String, String>,
+    ) -> Vec<(String, OverlayEntry)> {
+        let Some(o) = self.objects() else {
+            return Vec::new();
+        };
+        let schema = store.schema();
+        let attributes: Vec<&str> = o
+            .links
+            .iter()
+            .flat_map(|l| [l.forward.as_str(), l.back.as_str()])
+            .collect();
+        let mut outside: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for e in moved.iter_mut() {
+            // An entry below a renamed one shows its new DN too.
+            if !values_of(e, schema, &o.dn_attribute).is_empty() {
+                let dn = e.dn.to_string();
+                set(e, schema, &o.dn_attribute, dn.into_bytes());
+            }
+            relink(e, schema, &attributes, renames, |ndn| {
+                if outside.len() < MAX_LINKED && seen.insert(ndn.clone()) {
+                    outside.push(ndn);
+                }
+            });
+            move_last(e, schema, &o.dn_attribute);
+        }
+        outside
+            .into_iter()
+            .filter_map(|ndn| {
+                let mut e = Self::lookup_view(store, view, &ndn)?.0.into_owned();
+                relink(&mut e, schema, &attributes, renames, |_| {})
+                    .then_some((ndn, OverlayEntry::Present(e)))
+            })
             .collect()
     }
 
@@ -502,6 +634,123 @@ impl Conn {
     /// Whether the object policy makes entries of the request's classes.
     pub(super) fn makes_objects(&self) -> bool {
         self.objects().is_some()
+    }
+
+    /// The class of `e`, when `attribute` cannot name an entry of it.
+    pub(super) fn misnamed(&self, e: &Entry, attribute: &str) -> Option<String> {
+        let o = self.objects()?;
+        let class = self.structural_class(e)?;
+        let named = self.class_table().rdn_attribute(&class).unwrap_or("cn");
+        let fine = named.eq_ignore_ascii_case(attribute)
+            || o.any_class_rdn
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(attribute));
+        (!fine).then_some(class)
+    }
+
+    /// `writes.objects.canonical_values`: a written value of `name` as the server keeps it.
+    pub(super) fn canonical_value(&self, name: &str, value: &[u8]) -> Option<Vec<u8>> {
+        self.objects().filter(|o| o.canonical_values)?;
+        let kind = name.split(';').next().unwrap_or_default();
+        let text = match self.class_table().values(kind)?.syntax {
+            #[allow(clippy::cast_possible_truncation)]
+            2 | 10 => (database_int(value)? as i32).to_string(),
+            65 => database_int(value)?.to_string(),
+            24 => crate::values::canonical_time(value)?,
+            _ => return None,
+        };
+        Some(text.into_bytes())
+    }
+
+    /// `account_flags` and `derived` after a write of the attributes `written`.
+    /// `replaced`: a modify, whose changed attributes go to the end of the entry.
+    pub(super) fn settle_written(
+        &self,
+        schema: &Schema,
+        written: &[String],
+        e: &mut Entry,
+        replaced: bool,
+    ) {
+        let Some(o) = self.objects() else {
+            return;
+        };
+        let wrote = |name: &str| {
+            let key = schema.canonical(name);
+            written.iter().any(|w| schema.canonical(w) == key)
+        };
+        let number = |e: &Entry, name: &str| {
+            values_of(e, schema, name)
+                .first()
+                .and_then(|v| database_int(v))
+        };
+        if let Some(flags) = o.account_flags.as_ref().filter(|f| wrote(&f.attribute))
+            && let Some(held) = values_of(e, schema, &flags.attribute).first()
+        {
+            // What the server cannot read as a number counts as no flag at all.
+            let value = database_int(held).and_then(|n| i32::try_from(n).ok());
+            let value = value.map_or(0, i64::from);
+            let mut settled = value & !flags.cleared;
+            if settled & flags.types == 0 {
+                settled |= flags.default;
+            }
+            if settled.to_string().as_bytes() != held.as_slice() {
+                set(
+                    e,
+                    schema,
+                    &flags.attribute,
+                    settled.to_string().into_bytes(),
+                );
+            }
+        }
+        for d in o.derived.iter().filter(|d| wrote(&d.attribute)) {
+            let Some(value) = number(e, &d.attribute) else {
+                continue;
+            };
+            let follows = d
+                .values
+                .iter()
+                .find(|(k, _)| database_int(k.as_bytes()) == Some(value));
+            if let Some((_, follows)) = follows {
+                set(e, schema, &d.sets, follows.clone().into_bytes());
+                if replaced && self.p.writes.replaced_attribute_last {
+                    move_last(e, schema, &d.sets);
+                }
+            }
+        }
+    }
+
+    /// `writes.objects.single_value_first`: the single-valued attribute an add of `changes`
+    /// gives a second value.
+    pub(super) fn added_beside(
+        &self,
+        schema: &Schema,
+        before: &Entry,
+        changes: &[Change],
+    ) -> Option<String> {
+        self.objects().filter(|o| o.single_value_first)?;
+        changes
+            .iter()
+            .filter(|c| c.operation == 0 && !c.modification.values.is_empty())
+            .find_map(|c| {
+                let name = lossy(&c.modification.name);
+                if self.is_password(schema, &name) || self.is_stamp(schema, name.as_bytes()) {
+                    return None;
+                }
+                let def = schema.attr(&name).filter(|d| d.single_valued)?;
+                let held = before.get(&schema.canonical(&name));
+                held.is_some_and(|a| !a.values.is_empty())
+                    .then(|| def.name.clone())
+            })
+    }
+
+    /// Whether `name` is one of the password attributes of `writes.objects.password_time`.
+    pub(super) fn is_password(&self, schema: &Schema, name: &str) -> bool {
+        self.objects()
+            .and_then(|o| o.password_time.as_ref())
+            .is_some_and(|r| {
+                let key = schema.canonical(name);
+                r.passwords.iter().any(|p| schema.canonical(p) == key)
+            })
     }
 
     /// The most derived of the classes an entry lists, superclasses counted.
@@ -566,6 +815,93 @@ impl Conn {
                 let held = c.operation == 0 && !values_of(before, schema, &name).is_empty();
                 (held || c.modification.values.len() > 1).then(|| listed.clone())
             })
+    }
+
+    /// Whether `name` is the attribute of `writes.objects.password_time`.
+    pub(super) fn is_stamp(&self, schema: &Schema, name: &[u8]) -> bool {
+        self.objects()
+            .and_then(|o| o.password_time.as_ref())
+            .is_some_and(|r| schema.canonical(&lossy(name)) == schema.canonical(&r.attribute))
+    }
+
+    /// What the changes of a write do to the password time: what they write to it, or the
+    /// password they write. `operation` is the modify operation (an add request: all 0).
+    pub(super) fn password_stamp(
+        &self,
+        schema: &Schema,
+        changes: &[(i64, &PartialAttribute)],
+    ) -> Result<Stamp, Refusal> {
+        let Some(rule) = self.objects().and_then(|o| o.password_time.as_ref()) else {
+            return Ok(Stamp::Leave);
+        };
+        let passwords: Vec<String> = rule.passwords.iter().map(|p| schema.canonical(p)).collect();
+        let mut asked = None;
+        let mut password = false;
+        for (operation, attribute) in changes {
+            let key = schema.canonical(&lossy(&attribute.name));
+            if passwords.contains(&key) {
+                password |= *operation != 1 && !attribute.values.is_empty();
+            }
+            if !self.is_stamp(schema, &attribute.name) {
+                continue;
+            }
+            if *operation == 1 {
+                return Err(Refusal::worded(
+                    Outcome::UnwillingToPerform,
+                    &rule.undeletable,
+                ));
+            }
+            for value in &attribute.values {
+                asked = if *value.0 == *rule.now.as_bytes() {
+                    Some(Stamp::NowIfNever)
+                } else if *value.0 == *rule.never.as_bytes() {
+                    Some(Stamp::Never)
+                } else {
+                    return Err(Refusal::worded(Outcome::ConstraintViolation, &rule.invalid));
+                };
+            }
+        }
+        Ok(match (asked, password) {
+            (Some(Stamp::Never), _) => Stamp::Never,
+            (_, true) => Stamp::Now,
+            (Some(s), false) => s,
+            (None, false) => Stamp::Leave,
+        })
+    }
+
+    /// Stamps the password time of `e`; `before` is the entry it was (none: it is added).
+    pub(super) fn apply_stamp(
+        &self,
+        schema: &Schema,
+        stamp: Stamp,
+        before: Option<&Entry>,
+        e: &mut Entry,
+    ) {
+        let Some(rule) = self.objects().and_then(|o| o.password_time.as_ref()) else {
+            return;
+        };
+        let held = |e: &Entry| values_of(e, schema, &rule.attribute);
+        let value = match stamp {
+            Stamp::Leave => return,
+            Stamp::Never => rule.never.clone().into_bytes(),
+            Stamp::NowIfNever => {
+                let was = before.map(held).unwrap_or_default();
+                if before.is_some() && was.first().is_none_or(|v| *v != rule.never.as_bytes()) {
+                    put(e, schema, &rule.attribute, was);
+                    return;
+                }
+                crate::values::filetime(self.env.now())
+                    .to_string()
+                    .into_bytes()
+            }
+            Stamp::Now => crate::values::filetime(self.env.now())
+                .to_string()
+                .into_bytes(),
+        };
+        set(e, schema, &rule.attribute, value);
+        if before.is_some() && self.p.writes.replaced_attribute_last {
+            move_last(e, schema, &rule.attribute);
+        }
     }
 
     /// Keeps the class rules for an entry added or moved under `parent`.

@@ -32,6 +32,19 @@ struct ClassDef {
     rdn: Option<String>,
     category: Option<String>,
     hidden: bool,
+    /// The mandatory attributes the class itself adds.
+    required: Vec<String>,
+    /// The auxiliary classes every entry of the class has (`systemAuxiliaryClass`).
+    always_aux: Vec<String>,
+}
+
+/// What the schema partition says about an attribute's values.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AttributeValues {
+    /// `oMSyntax`.
+    pub syntax: i128,
+    pub lower: Option<i128>,
+    pub upper: Option<i128>,
 }
 
 /// The classes and attribute definitions of a schema partition; names are matched without
@@ -41,6 +54,7 @@ pub(crate) struct ClassTable {
     classes: HashMap<String, ClassDef>,
     /// Attributes no client writes: system only, constructed, or a back link.
     unwritable: HashSet<String>,
+    values: HashMap<String, AttributeValues>,
 }
 
 fn texts(e: &Entry, schema: &Schema, name: &str) -> Vec<String> {
@@ -105,15 +119,22 @@ impl ClassTable {
                         rdn: text(e, schema, "rDNAttID"),
                         category: text(e, schema, "defaultObjectCategory"),
                         hidden: flag("defaultHidingValue"),
+                        required: many(&["mustContain", "systemMustContain"]),
+                        always_aux: many(&["systemAuxiliaryClass"]),
                         name,
                     },
                 );
             } else if is("attributeSchema") {
-                let number = |a: &str| {
-                    text(e, schema, a)
-                        .and_then(|v| parse_int(v.as_bytes()))
-                        .unwrap_or(0)
-                };
+                let bound = |a: &str| text(e, schema, a).and_then(|v| parse_int(v.as_bytes()));
+                let number = |a: &str| bound(a).unwrap_or(0);
+                out.values.insert(
+                    name.to_ascii_lowercase(),
+                    AttributeValues {
+                        syntax: number("oMSyntax"),
+                        lower: bound("rangeLower"),
+                        upper: bound("rangeUpper"),
+                    },
+                );
                 // systemFlags 4: constructed; an odd linkID: a back link.
                 if flag("systemOnly") || number("systemFlags") & 4 != 0 || number("linkID") & 1 == 1
                 {
@@ -188,6 +209,47 @@ impl ClassTable {
     /// Whether the table lists `class` (anything, without a table).
     pub(crate) fn knows(&self, class: &str) -> bool {
         self.classes.is_empty() || self.class(class).is_some()
+    }
+
+    pub(crate) fn values(&self, attribute: &str) -> Option<AttributeValues> {
+        self.values.get(&attribute.to_ascii_lowercase()).copied()
+    }
+
+    /// The listed classes among `names` that can name an entry (categories 0 and 1).
+    pub(crate) fn structural<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Vec<&str> {
+        names
+            .into_iter()
+            .filter_map(|n| self.class(n))
+            .filter(|c| c.structural)
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    /// Whether `class` is `of` or one of its superclasses.
+    pub(crate) fn is_superclass(&self, class: &str, of: &str) -> bool {
+        self.superclasses(of)
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(class))
+    }
+
+    /// The attributes an entry of these classes must hold: those of the classes, their
+    /// superclasses and system auxiliary classes, in alphabetical order without regard to
+    /// case.
+    pub(crate) fn required(&self, classes: &[String]) -> Vec<&str> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = classes.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let mut all: BTreeMap<String, &str> = BTreeMap::new();
+        while let Some(n) = queue.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if let Some(c) = self.classes.get(&n) {
+                all.extend(c.required.iter().map(|a| (a.to_lowercase(), a.as_str())));
+                queue.push(c.sup.clone());
+                queue.extend(c.always_aux.iter().map(|a| a.to_ascii_lowercase()));
+            }
+        }
+        all.into_values().collect()
     }
 
     pub(crate) fn writable(&self, attribute: &str) -> bool {

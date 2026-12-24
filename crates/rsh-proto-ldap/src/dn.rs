@@ -5,6 +5,7 @@
 //! sorted, then re-escaped and joined with `,`. Two DNs name the same entry when their
 //! normalised forms are equal. Value comparison inside DNs is therefore case-insensitive.
 
+use crate::persona::DnEscapes;
 use std::fmt::Write as _;
 
 /// Maximum number of RDNs accepted in one DN.
@@ -298,11 +299,73 @@ fn escape_norm_value(out: &mut String, v: &[u8]) {
 /// around separators, the AVAs of one RDN ordered by type, special characters as `\XX`.
 /// Values keep their case.
 pub fn pretty_with(s: &[u8], name: &dyn Fn(&str) -> String) -> Result<String, DnError> {
-    Ok(write_back(&Dn::parse(s)?, name))
+    Ok(write_back(&Dn::parse(s)?, name, None))
 }
 
-/// [`pretty_with`] of a parsed DN.
-pub(crate) fn write_back(dn: &Dn, name: &dyn Fn(&str) -> String) -> String {
+/// Whether `s` is a DN of the plain form: each RDN one `name=value`, the name a letter
+/// followed by letters, digits and hyphens with no space before `=`, RDNs separated by
+/// `,` only. Spaces may pad the rest, and a value may be quoted.
+pub(crate) fn is_basic_syntax(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    let at = |i: usize| s.get(i).copied();
+    let spaces = |i: &mut usize| {
+        while at(*i) == Some(b' ') {
+            *i += 1;
+        }
+    };
+    spaces(&mut i);
+    if i >= s.len() {
+        return true;
+    }
+    loop {
+        spaces(&mut i);
+        if !at(i).is_some_and(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+        while at(i).is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            i += 1;
+        }
+        if at(i) != Some(b'=') {
+            return false;
+        }
+        i += 1;
+        spaces(&mut i);
+        if at(i) == Some(b'"') {
+            i += 1;
+            loop {
+                match at(i) {
+                    None => return false,
+                    Some(b'\\') => i = i.saturating_add(2),
+                    Some(b'"') => break,
+                    Some(_) => i += 1,
+                }
+            }
+            i += 1;
+            spaces(&mut i);
+        } else {
+            loop {
+                match at(i) {
+                    None | Some(b',') => break,
+                    Some(b'\\') => i = i.saturating_add(2),
+                    Some(b'+' | b';') => return false,
+                    Some(_) => i += 1,
+                }
+            }
+        }
+        match at(i) {
+            None => return true,
+            Some(b',') => i += 1,
+            Some(_) => return false,
+        }
+    }
+}
+
+/// [`pretty_with`] of a parsed DN, special characters written as `escapes` says.
+pub(crate) fn write_back(
+    dn: &Dn,
+    name: &dyn Fn(&str) -> String,
+    escapes: Option<&DnEscapes>,
+) -> String {
     let mut out = String::new();
     for (i, rdn) in dn.rdns.iter().enumerate() {
         if i > 0 {
@@ -312,7 +375,12 @@ pub(crate) fn write_back(dn: &Dn, name: &dyn Fn(&str) -> String) -> String {
             .iter()
             .map(|a| {
                 let mut value = String::new();
-                escape_hex_value(&mut value, &a.value);
+                match escapes {
+                    Some(e) if std::str::from_utf8(&a.value).is_ok() => {
+                        escape_listed_value(&mut value, &a.value, e);
+                    }
+                    _ => escape_hex_value(&mut value, &a.value),
+                }
                 (name(&a.attr), value)
             })
             .collect();
@@ -327,6 +395,22 @@ pub(crate) fn write_back(dn: &Dn, name: &dyn Fn(&str) -> String) -> String {
         }
     }
     out
+}
+
+fn escape_listed_value(out: &mut String, v: &[u8], escapes: &DnEscapes) {
+    let s = String::from_utf8_lossy(v);
+    let n = s.chars().count();
+    for (i, ch) in s.chars().enumerate() {
+        let outer = i == 0 || i + 1 == n;
+        if escapes.plain.contains(ch) && (ch != ' ' || outer) {
+            out.push('\\');
+            out.push(ch);
+        } else if ch == '\0' || escapes.hex.contains(ch) {
+            let _ = write!(out, "\\{:02X}", u32::from(ch));
+        } else {
+            out.push(ch);
+        }
+    }
 }
 
 fn escape_hex_value(out: &mut String, v: &[u8]) {

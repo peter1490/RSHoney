@@ -137,6 +137,25 @@ pub fn handler(fx: &Fixture, env: Arc<dyn Env>) -> (Arc<dyn LdapHandler>, Arc<Ru
     (handler, tls)
 }
 
+/// [`handler`] over `directory` instead of the fixture's own store.
+pub fn handler_over(
+    fx: &Fixture,
+    env: Arc<dyn Env>,
+    directory: Arc<dyn DirectoryStore>,
+) -> (Arc<dyn LdapHandler>, Arc<RustlsUpgrader>) {
+    let (tls, certificate) = RustlsUpgrader::self_signed_with_certificate();
+    let tls = Arc::new(tls);
+    let handler = build(
+        fx,
+        env,
+        tls.clone(),
+        &certificate,
+        &fixture_dir(),
+        directory,
+    );
+    (handler, tls)
+}
+
 /// The handler behind `tls`, whose certificate (DER) is `certificate`; `dir` holds the NTLM
 /// persona.
 pub fn handler_with(
@@ -146,10 +165,20 @@ pub fn handler_with(
     certificate: &[u8],
     dir: &Path,
 ) -> Arc<dyn LdapHandler> {
+    build(fx, env, tls, certificate, dir, fx.directory.clone())
+}
+
+fn build(
+    fx: &Fixture,
+    env: Arc<dyn Env>,
+    tls: Arc<RustlsUpgrader>,
+    certificate: &[u8],
+    dir: &Path,
+    directory: Arc<dyn DirectoryStore>,
+) -> Arc<dyn LdapHandler> {
     let accounts = Arc::new(Accounts::new(fx.directory.clone()));
     let factory =
         NtlmFactory::new(Arc::new(ntlm_persona(dir)), accounts.clone(), env).expect("factory");
-    let directory: Arc<dyn DirectoryStore> = fx.directory.clone();
     let handler = BasicHandler::new(directory, accounts)
         .with_tls(tls)
         .with_token_exchange(Arc::new(factory))

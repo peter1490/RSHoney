@@ -112,6 +112,7 @@ pub async fn serve_connection(
         cookie_counter: 0,
         bound_ndn: None,
         operation: control::Operation::default(),
+        password_change: None,
         persist: Vec::new(),
         framing_lost: false,
         oversize: None,
@@ -356,6 +357,8 @@ pub(crate) struct Conn {
     pub bound_ndn: Option<String>,
     /// What the controls of the request being served change about it.
     pub(crate) operation: control::Operation,
+    /// The entry of the password change being carried out, whose old password was right.
+    pub(crate) password_change: Option<String>,
     /// Open persistent and synchronising searches.
     pub(crate) persist: Vec<persist::Persistent>,
     /// A message that does not decode, or bytes that frame none, were received: what
@@ -738,6 +741,8 @@ impl Conn {
             | ProtocolOp::DelResponse(result)
             | ProtocolOp::ModifyDnResponse(result)
             | ProtocolOp::CompareResponse(result)
+            | ProtocolOp::BindResponse { result, .. }
+            | ProtocolOp::ExtendedResponse { result, .. }
                 if self.p.encoding.control_refusal_as_extended
                     && result.code == UNAVAILABLE_CRITICAL_EXTENSION
                     && result.message.0.is_empty() =>
@@ -906,15 +911,20 @@ impl Conn {
 
     /// Evaluates `f` on an entry without access restrictions (persona rules).
     pub fn eval_plain(&self, f: &Filter, entry: &Entry, id: Option<EntryId>) -> bool {
+        self.eval_seen(f, entry, id, None)
+    }
+
+    /// [`Conn::eval_plain`] over the directory as `view` shows it, its chains included.
+    pub fn eval_seen(
+        &self,
+        f: &Filter,
+        entry: &Entry,
+        id: Option<EntryId>,
+        view: Option<&PrincipalView>,
+    ) -> bool {
         let h = Arc::clone(&self.h);
         let none = |_: &str| false;
-        let ev = Evaluator::new(
-            h.directory(),
-            &self.p.matching,
-            &none,
-            self.env.now(),
-            self.p.limits.max_filter_steps,
-        );
+        let ev = self.seeing(h.directory(), &self.p, &none, view);
         matches!(ev.eval(f, EntryView { entry, id }), Ok(Tri::True))
     }
 

@@ -28,6 +28,11 @@ Go module proxy (`lab/refs/samba-ad-4.22.11/README.md`).
 | `collector-scenarios.yaml`, `collector-reference.json` | 24 paged searches after a simple bind over LDAPS: what BloodHound.py 1.9.0 sends for `-c DCOnly` (filters, attributes, scopes, page size 200 and SD flags 5 read from `bloodhound/ad/domain.py` of the installed package; `lastLogon` and `lastLogonTimestamp` left out of the user search) and common enumeration queries written from general knowledge of tools like windapsearch | `lab_scenarios run`, as above, from a freshly started reference |
 | `fixes-read-scenarios.yaml`, `fixes-read-reference.json` | 355 conversations that change nothing: netlogon pings over TCP, controls, security descriptors by reader, constructed attributes, filter and matching forms, request sizes | one `lab_scenarios run` of the file against a freshly started reference |
 | `fixes-write-scenarios.yaml`, `fixes-write-reference.json` | 425 conversations that write or depend on earlier writes: what ordinary accounts may change (own attributes, DNS records), what a domain administrator's adds, modifies, renames and deletes leave behind, protocol edges | one `lab_scenarios run` of the file, in file order, against a freshly started reference; reading steps end after 400 ms of silence |
+| `account-scenarios.yaml`, `account-reference.json` | 71 conversations that write accounts over LDAP and then sign in to them: added users and computers, enabled, disabled, expired, reset, renamed and deleted ones | one `lab_scenarios run` of the file, in file order, against a freshly started reference |
+| `control-scenarios.yaml`, `control-reference.json` | 53 conversations on request controls on every operation, and paged searches with sizes of zero and below | as above |
+| `descriptor-scenarios.yaml`, `descriptor-reference.json` | 26 conversations that write security descriptors and read them back | as above |
+| `admin-scenarios.yaml`, `admin-reference.json` | 333 conversations: what a domain administrator's writes are refused for (values, names, classes, account and group rules), how numbers and times are kept, password changes | as above |
+| `names-scenarios.yaml`, `names-reference.json` | 133 conversations: escaping in the DNs written back, DN forms read and refused, range options, and linked attributes after renames, moves and deletes | as above |
 | `cldap.json` | 184 datagrams (netlogon pings in every `NtVer`, `User`, `AAC` and `Domain*` variant, root DSE reads) and the answers | `capture/cldap_probe.py` from inside the lab network |
 | `cldap-fixes.json` | 55 datagrams: other scopes and operations, binds, several messages in one datagram, bytes behind a message, odd user names | sent by a throw-away script from inside the domain controller's container, one socket each |
 | `ntlm.json` | 58 SASL NTLM and GSS-SPNEGO bind sequences (clear and TLS; sign, seal, none; wrong password, account states, channel bindings, anonymous, name forms) with the search after each | `capture/ntlm_probe.py` |
@@ -60,7 +65,8 @@ account, `lastLogonTimestamp` with its `uSNChanged` and `whenChanged` of another
 `tests/samba_ad_replays.rs` blanks: digits of generalised times, the value of
 `highestCommittedUSN`, the NTLM server challenge and timestamp. `tests/samba_ad_ntlm.rs`
 blanks the challenge and timestamp, compares the first 300 bytes of the search after a
-bind, and treats a TCP reset like an orderly close. The write replay compares the decoded
+bind, and treats a TCP reset like an orderly close. The replays of the sets that write
+(`fixes-write`, `account`, `control`, `descriptor`, `admin`, `names`) compare the decoded
 messages, after blanking times, leaving out the attributes that count changes and logons,
 masking `objectGUID`, `objectSid` and drawn `sAMAccountName`s, ordering `member` and
 `tokenGroups` values and dropping the number after `value #` in an error text. The replay
@@ -138,3 +144,4 @@ The other known differences are listed in the crate's `README.md`.
 - Behaviour over an anonymous NTLM bind that asked for signing or sealing, past the first
   plain message (which the reference answers by resetting the connection).
 - Where between 64 MiB and 256 MiB a declared request length is refused before it arrives.
+- A few request combinations: not sent, the survey needs the server to stay up.

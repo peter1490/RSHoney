@@ -23,6 +23,7 @@ fn setup() -> Setup {
         max_values: 15,
         automatic: true,
         beyond_empty: false,
+        scanf: false,
     });
     let mut s = Setup::new("alpha");
     // 120 people and a group of 50 of them.

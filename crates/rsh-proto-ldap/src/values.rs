@@ -103,6 +103,51 @@ pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// The day count since 1970-01-01 of a proleptic Gregorian date; `month` is 1..=12.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A generalized time (`YYYYMMDDHHMMSS.fZ`) or the two-digit-year form (`YYMMDDHHMMSSZ`) in
+/// the form `YYYYMMDDHHMMSS.0Z`, fields past their range carried into the next one.
+pub(crate) fn canonical_time(value: &[u8]) -> Option<String> {
+    let body = value.strip_suffix(b"Z")?;
+    let body = body.split(|b| *b == b'.').next()?;
+    if !(body.len() == 12 || body.len() == 14) || !body.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = |d: &[u8]| {
+        d.iter()
+            .fold(0i64, |n, b| n * 10 + i64::from(b.saturating_sub(b'0')))
+    };
+    let (year, rest) = body.split_at_checked(body.len() - 10)?;
+    let year = match year.len() {
+        2 if number(year) < 50 => 2000 + number(year),
+        2 => 1900 + number(year),
+        _ => number(year),
+    };
+    let mut fields = rest.chunks_exact(2).map(number);
+    let mut next = || fields.next().unwrap_or_default();
+    let (month, day, hour, minute, second) = (next(), next(), next(), next(), next());
+    let months = year * 12 + month - 1;
+    let days = days_from_civil(months.div_euclid(12), months.rem_euclid(12) + 1, 1) + day - 1;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    let sod = seconds.rem_euclid(86_400);
+    Some(format!(
+        "{year:04}{month:02}{day:02}{:02}{:02}{:02}.0Z",
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60
+    ))
+}
+
 /// Renders a time format (see [`ValueRule::Time`]).
 pub fn format_time(format: &str, now: SystemTime, offset_secs: i64) -> String {
     let (secs, nanos) = unix_parts(now, offset_secs);

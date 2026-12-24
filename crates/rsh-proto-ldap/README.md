@@ -85,7 +85,8 @@ schema::Schema::names(wanted_key, held_key) -> bool   // type, supertype and opt
 persona::{Situation, Diagnostic, WriteAccess, WriteRule, Writer,
           OperationalWrites, OperationalAttribute, OperationalSource, MAX_FILTER_DEPTH,
           ControlSpec, ControlKind, ControlOp, ControlFaults,
-          EntryOrder, SiblingOrder, WalkWhen, SearchField, AliasMatched}
+          EntryOrder, SiblingOrder, WalkWhen, SearchField, AliasMatched,
+          WriteCheck, ValueTest, ObjectPolicy, DerivedValue, DnEscapes, PasswordChange}
 ControlSpec::new(oid, kind)   // what the kind implies, and no faults of its own
 ```
 
@@ -215,6 +216,29 @@ handled per `sasl.on_wrapped_traffic`.
   `refresh_deletes` in the persona reports a full refresh as a delete phase, as OpenLDAP
   does.
 
+## Writes as a server judges them
+
+All of this is persona data; a persona that says nothing keeps the plain behaviour above.
+
+- `writes.checks` refuses values and states with the server's own code and text (`ValueTest`):
+  unknown or not-allowed attributes, syntax, DNs and missing targets, names in use, password
+  quoting, length and complexity, account flags, group and class rules. A check marked
+  `before_access` is judged before the access rules. `in_use` looks a value up in the store's
+  index; an attribute the store does not index costs one pass over it per request.
+- `writes.objects` gives a new object what the server makes up (identifiers, class templates,
+  derived values, account flags), keeps linked attributes in step through renames and deletes,
+  and may rewrite values in their canonical form. `password_change` judges a change by one who
+  gives the old password; `bind.previous_password_secs` lets the old one sign in for a while.
+- `writes.dn_escapes` is how DNs are written back; `schema.basic_dn_syntax` refuses the DN
+  forms some servers do not read (numeric OIDs, `;`).
+- `writes.request_checks_first` judges what needs no entry (descriptions, syntax, the new RDN,
+  a move below itself) before the bind and access; `schema_checks_before_access` does the same
+  for the schema checks of an add; `hidden_contexts` are contexts no write reaches.
+- A matching rule may say where a DN value lies (`dn_one_level`, `dn_subtree`,
+  `dn_subordinate`, `dn_superior`), and with `ia5` which values an assertion naming no
+  attribute tries it on. A type with `subclasses_match` answers for superclasses; one with
+  `presence_only` is present and equal to nothing.
+
 ## What is recorded
 
 - Every request has its event, with the credentials it carried, whatever happens to it:
@@ -296,8 +320,10 @@ The policy sees every attempt, so its records are unchanged, and the persona's a
 rules still apply. At most 1024 accounts are kept per overlay, the oldest dropped. Only a
 SHA-256 digest of each password is kept, so its length does not matter.
 
-Not covered: binds judged by a token exchange (NTLM, GSSAPI, SPNEGO) and a value written as
-a hash (`{SSHA}...`).
+Account state written over LDAP (disabled, expired, renamed, deleted) holds for every bind,
+token exchanges included. Not covered: the written password in a token exchange (NTLM,
+GSSAPI, SPNEGO), which still judges against the policy's password, so an account added over
+LDAP cannot sign in that way; and a value written as a hash (`{SSHA}...`).
 
 ## Persona reference (`LdapPersona`, YAML or JSON)
 
@@ -326,20 +352,22 @@ inside flow lists (`["cn=a,dc=x"]`). `validate()` runs on load and rejects incom
 | `connection` | Idle timeout and its reaction, lifetime, operations per connection, read-ahead while streaming, `cancels_waiting` (a queued search is dropped once an unbind or bind is behind it), `close_grace_ms` (default 2000, at most 60 000) and `close_grace_bytes` (default 256 KiB, at most 16 MiB): what is still read once a write fails, and the most read to record what was received when a connection ends; `auth_wait_ms` (default 30 000, 1 to 600 000): the longest the authentication policy is waited for. |
 | `referrals` | Bases outside the naming contexts (`no_such_object` or `referral` URLs); continuation references. |
 | `pacing` | Response delay ranges (bind success/failure, search, other). |
-| `writes` | `refuse` or `overlay`; `visibility` (`principal`, `actor`, `shared`); outcome for anonymous writes; overlay bounds; `checks_before_refusal`, `schema_checks` (overlay writes checked against the schema), `rename_subtrees` (modify-DN of non-leaf entries), `require_delete_old_rdn`, `access` (with `created`: what the creator of an entry may do with it), `rename_access_first`, `operational`, `canonical_forms`, `replaced_attribute_last`, `checks` (per-attribute value and state checks, each with its diagnostic), `objects` (what a new object gets: identifiers, class templates, links, account flags; single-valued and undeletable rules), `root_operations`. |
+| `writes` | `refuse` or `overlay`; `visibility` (`principal`, `actor`, `shared`); outcome for anonymous writes; overlay bounds; `checks_before_refusal`, `schema_checks` (overlay writes checked against the schema), `rename_subtrees` (modify-DN of non-leaf entries), `require_delete_old_rdn`, `access` (with `created`: what the creator of an entry may do with it), `rename_access_first`, `rename_checks_first`, `request_checks_first`, `schema_checks_before_access`, `hidden_contexts`, `dn_escapes`, `operational`, `canonical_forms`, `replaced_attribute_last`, `checks` (per-attribute value and state checks, each with its diagnostic), `objects` (what a new object gets: identifiers, class templates, links, account flags, derived values; `canonical_values`, `keep_other_naming_attribute`, `password_change`; single-valued and undeletable rules), `root_operations`. |
 | `aliases` | Optional: alias object class, target attribute, hop limit, per-search dereference bound (RFC 4512 §2.6), `problem_matched` (matched DN of a dangling or looping alias); absent: aliases are ordinary entries. |
 | `matching` | Evaluation of unknown attributes, unknown object classes, unsupported rules, approximate match (equality, or `metaphone_words` as slapd); ambiguous name resolution; attribute options (merged or distinct, `known_options`); `empty_assertion_undefined`; `ignore_dn_attributes`; implicit objectClass presence; hidden attributes as Undefined; in-chain bounds; `integer_form`; `compare_assertion_first` (the compare value is judged before the entry is looked up); `options_undefined_on_operational`. |
-| `search` | Selector keywords (`*`, `+`, `1.1` or others, `object_class_prefix` as in `@person`), attribute name case and order, `entry_order`, `field_order` (which fields are checked before the controls), range retrieval policy (`beyond_empty`), `refuse_approx`, `ignore_client_size_limit`, `ignore_types_only`, `object_identifiers` (angle-bracket bases and their texts), `computed` (constructed attributes: from the class schema, the groups, the reader, the parent and so on) with `class_schema`, outcomes for exhausted work and bad scope. |
+| `search` | Selector keywords (`*`, `+`, `1.1` or others, `object_class_prefix` as in `@person`), attribute name case and order, `entry_order`, `field_order` (which fields are checked before the controls), range retrieval policy (`beyond_empty`, `scanf`: the option read as a C library's `sscanf` reads it), `refuse_approx`, `ignore_client_size_limit`, `ignore_types_only`, `object_identifiers` (angle-bracket bases and their texts), `computed` (constructed attributes: from the class schema, the groups, the reader, the parent and so on) with `class_schema`, outcomes for exhausted work and bad scope. |
 | `cldap` | Request/response caps, amplification factor (at most 64), per-source token bucket, `reply_bytes_per_second`, filter-as-parameters, ping attributes built from parts (`hex`, `assertion`, `value`), `netlogon` (the domain controller's record; `and_only`, `answers_unnamed`, `absent_version` and `unknown_aac` say which pings are answered and how), `omit_attributes`, `answer_bad_base`, `answer_bad_scope`, `answer_other_requests`, `ignores_trailing_bytes`, single datagram; optional `directory` (anonymous searches beyond the root entry, bounded by `max_entries`). |
 
 ## Directory descriptor (`DirectoryDescriptor`)
 
 `schema` (attribute types with syntax, `sup`, `operational`, `sensitive`, `password` encoding,
 value aliases and text forms;
-matching rules by OID/name with kind `equality`/`ordering`/`bit_and`/`bit_or`/`in_chain`,
+matching rules by OID/name with kind `equality`/`ordering`/`bit_and`/`bit_or`/`in_chain`/
+`dn_one_level`/`dn_subtree`/`dn_subordinate`/`dn_superior` and `ia5`,
 `binary_transfer`, `strict_dn_attribute_types`, `reject_hex_dn_values`, `checked_dn_values`,
-`strict_dn_values`, `open_classes`; per type `value_form`: `uuid`, `csn`, `ia5`,
-`object_class`),
+`strict_dn_values`, `basic_dn_syntax`, `open_classes`; per type `value_form`: `uuid`, `csn`,
+`ia5`, `object_class`, `boolean`, `printable_string`, and `subclasses_match`,
+`presence_only`),
 `naming_contexts`, `indexes`, `constructed` rules (`back_link`, `transitive`, `value`, `dn`,
 `has_subordinates`), `entries` (wire-ordered attributes, `name;option` ones included;
 entry- and value-level `honeytoken`), optional inline `ldif` (RFC 2849 content records; `x-rsh-honeytoken` and
@@ -375,6 +403,11 @@ of their attribute's syntax, compare and matched-values judgments, DN forms, byt
 operation and password modify, identical after masking what each load and write draws anew
 (`entryUUID`, `entryCSN`, times, password hashes and generated passwords).
 
+`checks-*` adds 159 conversations, identical: the `@class` attribute selectors, the DN matching
+rules, filters on `structuralObjectClass`, `subschemaSubentry`, `hasSubordinates` and
+`telephoneNumber`, telephone number syntax in writes, and which refusal a faulty write gets
+first from an anonymous client and from a user.
+
 Also compared by hand against the live reference (those scripts are not in the repository),
 with no difference in what the client shows, before the changes above:
 
@@ -403,6 +436,8 @@ Known differences from the reference, and choices not captured:
 - The persistent-search event is emitted when the search is registered.
 - Transactions are modelled as a refusal with strongerAuthRequired.
 - The size bound for authenticated messages was not observed.
+- Extensible matches cover the rules the directory descriptor lists; slapd's other rules were
+  not probed. `cn=config` is the only database a write target can lie below unseen.
 
 ## Captured profile: Samba 4.22.11 AD domain controller
 
@@ -418,7 +453,8 @@ the AD controls, and CLDAP netlogon pings.
 |---|---|---|
 | `tests/samba_ad_replays.rs` | 440 LDAP and LDAPS conversations, every byte | 433 identical after blanking times, the change counter and the NTLM challenge; 5 sorted results identical as a set; 2 differ (below) |
 | the same | 355 conversations that change nothing (netlogon over TCP, controls, descriptors, constructed attributes, filters, request sizes), every byte | 345 identical after the same blanking; 10 differ: `replPropertyMetaData`, `tokenGroups` of the root DSE and DirSync content (below) |
-| the same | 425 conversations that write, decoded, without what counts changes and logons or is drawn at random | all identical except 2 (below); the new object read back in one of them without its `nTSecurityDescriptor` |
+| the same | 425 conversations that write, decoded, without what counts changes and logons or is drawn at random | all identical except 1 (below); the new object read back in one of them without its `nTSecurityDescriptor` |
+| the same | 616 more writes and what follows them, compared the same way: binds with accounts written over LDAP (71), request controls (53), security descriptors (26), refused values and password changes (333), names, DN escaping, range options and linked attributes (133; objects made over LDAP as a set) | all identical except 3 (below) |
 | the same | 239 CLDAP datagrams, each to a fresh responder | all identical |
 | the same | 24 paged searches of collectors: those of BloodHound.py 1.9.0 for `-c DCOnly` (read from its source; without `lastLogon` and `lastLogonTimestamp`) and common enumeration queries | all identical |
 | `tests/samba_ad_ntlm.rs` | 58 SASL NTLM / SPNEGO bind sequences with a search after each | all identical (a reset and an orderly close count as the same) |
@@ -464,8 +500,13 @@ Known differences:
   references and orders by its replication data.
 - A new object carries no `nTSecurityDescriptor`.
 - Adding a member to a group does not change the `tokenGroups` of the member.
-- A user changing their own password before the minimum age is answered
-  `insufficientAccessRights`; the reference answers that the password is too young to change.
+- An administrator does not get a written `userPassword` back (the reference returns it), and
+  no password history is kept (the reference refuses a password used earlier).
+- With the show-deleted control, a deleted object is not listed under `CN=Deleted Objects`.
+- After a paged search with a negative page size the engine's next one on the connection
+  answers an empty cookie; the reference says one entry remains.
+- Objects made over LDAP come back from a search in the order they were made; the reference
+  orders them by identifiers it draws at random.
 - The number after `value #` in the text of a refused modify may differ.
 - After a write, values of `member` and `tokenGroups` can come in another order (the
   reference orders them by the identifiers of the linked objects, which are drawn at
@@ -478,7 +519,7 @@ Known differences:
 
 ## Verified and assumed
 
-Verified by the crate's own tests (on 2026-12-24, Linux x86_64, `cargo test` passed 211
+Verified by the crate's own tests (on 2026-12-24, Linux x86_64, `cargo test` passed 219
 tests, `tests/scale.rs` among them, with the container images built and the OpenLDAP client
 tools installed; without those the container tests and `interop_openldap` skip, passing): codec known-answer vectors and
 round trips of every operation in every length form; each BER deviation rejected or tolerated and

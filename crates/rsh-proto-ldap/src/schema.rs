@@ -55,6 +55,14 @@ pub enum RuleKind {
     /// The value chain reaches the asserted DN, following the same attribute through the
     /// referenced entries (a bounded transitive closure).
     InChain,
+    /// The value is the asserted DN or lies below it.
+    DnSubtree,
+    /// The value lies directly below the asserted DN.
+    DnOneLevel,
+    /// The value lies below the asserted DN.
+    DnSubordinate,
+    /// The asserted DN lies below the value.
+    DnSuperior,
 }
 
 /// How a password attribute's written values are decoded for credential capture.
@@ -128,6 +136,14 @@ pub struct AttributeTypeDef {
     /// not is undefined, and a compare of it is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_form: Option<ValueForm>,
+    /// An equality assertion naming a class also matches the classes below it
+    /// (`structuralObjectClass`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subclasses_match: bool,
+    /// The attribute is made up when an entry is returned: a filter finds it present and
+    /// no value equal to anything (`subschemaSubentry`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presence_only: bool,
 }
 
 /// See [`AttributeTypeDef::value_form`].
@@ -142,6 +158,10 @@ pub enum ValueForm {
     Ia5,
     /// The name or numeric OID of an object class the schema knows.
     ObjectClass,
+    /// `TRUE` or `FALSE`.
+    Boolean,
+    /// PrintableString (RFC 4517 §3.2): letters, digits, space and `'()+,-./:=?`, not empty.
+    PrintableString,
 }
 
 impl ValueForm {
@@ -158,6 +178,12 @@ impl ValueForm {
             Self::Ia5 => v.is_ascii(),
             // Judged by the schema, which knows the classes.
             Self::ObjectClass => true,
+            Self::Boolean => matches!(v, b"TRUE" | b"FALSE"),
+            Self::PrintableString => {
+                !v.is_empty()
+                    && v.iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b" '()+,-./:=?".contains(b))
+            }
         }
     }
 }
@@ -280,6 +306,8 @@ impl AttributeTypeDef {
             text_form: None,
             value_aliases: BTreeMap::new(),
             value_form: None,
+            subclasses_match: false,
+            presence_only: false,
         }
     }
 }
@@ -340,6 +368,10 @@ pub struct MatchingRuleDef {
     #[serde(default)]
     pub names: Vec<String>,
     pub kind: RuleKind,
+    /// An assertion that names no attribute tries the rule on IA5 values only (`true`) or
+    /// on other values only (`false`); unset, on any.
+    #[serde(default)]
+    pub ia5: Option<bool>,
 }
 
 /// The schema section of a directory descriptor.
@@ -376,6 +408,10 @@ pub struct SchemaDescriptor {
     /// [`dn::Dn::parse_reading`]).
     #[serde(default)]
     pub strict_dn_values: bool,
+    /// DNs are read only in their plain form: a named attribute type with no space before
+    /// `=`, one value per RDN, `,` between RDNs (Samba ldb).
+    #[serde(default)]
+    pub basic_dn_syntax: bool,
 }
 
 impl SchemaDescriptor {
@@ -392,6 +428,7 @@ impl SchemaDescriptor {
             dn_attribute_options: false,
             checked_dn_values: false,
             strict_dn_values: false,
+            basic_dn_syntax: false,
         }
     }
 }
@@ -410,6 +447,7 @@ pub struct Schema {
     by_name: HashMap<String, usize>,
     /// Lower-cased rule OID or name → kind.
     rules: HashMap<String, RuleKind>,
+    rules_by_ia5: HashMap<String, bool>,
     classes: Vec<ObjectClassDef>,
     /// Lower-cased class name, alias or OID → index into `classes`.
     class_by_name: HashMap<String, usize>,
@@ -418,6 +456,7 @@ pub struct Schema {
     reject_hex_dn: bool,
     checked_dn_values: bool,
     strict_dn_values: bool,
+    basic_dn_syntax: bool,
     dn_options: bool,
     /// Canonical key → keys of its subtypes, direct and indirect.
     subtypes: HashMap<String, Vec<String>>,
@@ -502,7 +541,13 @@ impl Schema {
             }
         }
         let mut rules = HashMap::new();
+        let mut rules_by_ia5 = HashMap::new();
         for r in &d.matching_rules {
+            if let Some(ia5) = r.ia5 {
+                for n in r.names.iter().chain(std::iter::once(&r.oid)) {
+                    rules_by_ia5.insert(n.to_ascii_lowercase(), ia5);
+                }
+            }
             if !crate::persona::is_oid(&r.oid) {
                 return Err(SchemaError(format!("bad matching rule OID {:?}", r.oid)));
             }
@@ -555,6 +600,7 @@ impl Schema {
             attrs: d.attributes.clone(),
             by_name,
             rules,
+            rules_by_ia5,
             classes: d.object_classes.clone(),
             class_by_name,
             open_classes: d
@@ -566,6 +612,7 @@ impl Schema {
             reject_hex_dn: d.reject_hex_dn_values,
             checked_dn_values: d.checked_dn_values,
             strict_dn_values: d.strict_dn_values,
+            basic_dn_syntax: d.basic_dn_syntax,
             dn_options: d.dn_attribute_options,
             subtypes,
             supertypes,
@@ -586,6 +633,25 @@ impl Schema {
     /// Whether the schema defines object classes (schema checks are possible).
     pub fn has_object_classes(&self) -> bool {
         !self.classes.is_empty()
+    }
+
+    /// Whether an unattributed assertion with the rule `oid_or_name` may try IA5 values
+    /// only (`Some(true)`) or other values only (`Some(false)`).
+    pub fn rule_ia5(&self, oid_or_name: &str) -> Option<bool> {
+        self.rules_by_ia5
+            .get(&oid_or_name.to_ascii_lowercase())
+            .copied()
+    }
+
+    /// Whether the class `class` names is the one `of` names or lies below it.
+    pub fn is_class_or_below(&self, class: &[u8], of: &[u8]) -> bool {
+        let Some(of) = self.class_key(of) else {
+            return false;
+        };
+        self.closure(std::iter::once(class))
+            .into_iter()
+            .filter_map(|i| self.classes.get(i))
+            .any(|c| c.name.as_bytes().eq_ignore_ascii_case(&of))
     }
 
     /// Object class by name, alias or OID.
@@ -914,6 +980,9 @@ impl Schema {
 
     /// Parses a DN as this directory reads them.
     pub fn parse_dn(&self, s: &[u8]) -> Result<dn::Dn, dn::DnError> {
+        if self.basic_dn_syntax && !dn::is_basic_syntax(s) {
+            return Err(dn::DnError("not a plain DN".into()));
+        }
         dn::Dn::parse_reading(s, self.dn_options, self.strict_dn_values)
     }
 

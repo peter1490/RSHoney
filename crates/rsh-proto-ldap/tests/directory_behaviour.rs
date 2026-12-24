@@ -1267,3 +1267,25 @@ async fn a_long_written_password_signs_in() {
         assert_eq!(c.bind(BOB, password).await.code, code, "{}", password.len());
     }
 }
+
+#[tokio::test]
+async fn a_renamed_entry_still_passes_the_schema_checks() {
+    let s = typed(|p| {
+        finer_codes(p);
+        diagnostics(p);
+        p.writes.schema_checks = true;
+    });
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(BOB, "Bob-Pass-1").await.code, 0);
+    let moved = "uid=bobby,ou=people,dc=corp,dc=example";
+    assert_eq!(answer(&mut c, rename(BOB, "uid=bobby"), None).await.0, 0);
+    // What the engine notes on a moved entry is not an attribute the schema is asked about.
+    assert_eq!(
+        answer(&mut c, modify(moved, 2, "description", &["after"]), None).await,
+        said(0, "")
+    );
+    assert_eq!(
+        answer(&mut c, rename(moved, "uid=Bobby"), None).await,
+        said(0, "")
+    );
+}

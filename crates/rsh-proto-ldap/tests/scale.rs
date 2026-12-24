@@ -31,6 +31,7 @@ async fn hundred_thousand_entries() {
         max_values: 1500,
         automatic: true,
         beyond_empty: false,
+        scanf: false,
     });
     let mut s = Setup::new("alpha");
     s.directory = dir.clone();

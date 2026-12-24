@@ -103,7 +103,37 @@ impl Selection {
     }
 }
 
-fn parse_range(opt: &str) -> Option<(usize, Option<usize>)> {
+/// The number C's `%u` reads at the start of `s` and what follows it.
+fn scan_unsigned(s: &str) -> Option<(u32, &str)> {
+    let s = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (negative, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, rest) = s.split_at_checked(digits)?;
+    if number.is_empty() {
+        return None;
+    }
+    let value = number.bytes().fold(0u32, |n, d| {
+        n.wrapping_mul(10)
+            .wrapping_add(u32::from(d.saturating_sub(b'0')))
+    });
+    let value = if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    };
+    Some((value, rest))
+}
+
+/// A `range=` option: the first value asked and the last, open when `None`.
+fn parse_range(opt: &str, scanf: bool) -> Option<(usize, Option<usize>)> {
+    if scanf {
+        let (lo, rest) = scan_unsigned(opt.strip_prefix("range=")?)?;
+        let hi = rest.strip_prefix('-').and_then(scan_unsigned);
+        return Some((lo as usize, hi.map(|(h, _)| h as usize)));
+    }
     let rest = opt.strip_prefix("range=").or_else(|| {
         opt.to_ascii_lowercase()
             .starts_with("range=")
@@ -164,7 +194,7 @@ fn parse_paged(v: &[u8], ctx: &DecodeCtx) -> Option<(i64, Vec<u8>)> {
 }
 
 /// The flags of an SD flags control: SEQUENCE { Flags INTEGER } (MS-ADTS 3.1.1.3.4.1.11).
-fn parse_sd_flags(v: &[u8], ctx: &DecodeCtx) -> Option<u32> {
+pub(super) fn parse_sd_flags(v: &[u8], ctx: &DecodeCtx) -> Option<u32> {
     let mut r = Reader::new(v, ctx);
     let seq = r.expect(Tag::SEQUENCE, "sd flags").ok()?;
     let mut c = r.child(&seq).ok()?;
@@ -799,7 +829,8 @@ impl Conn {
                 }
                 let mut parts = text.split(';');
                 let base_raw = parts.next().unwrap_or_default().to_owned();
-                let range = parts.find_map(parse_range);
+                let scanf = self.p.search.range.is_some_and(|r| r.scanf);
+                let range = parts.find_map(|o| parse_range(o, scanf));
                 let key = if self.p.matching.attribute_options == AttributeOptions::Distinct {
                     schema.variant_key(&text)
                 } else {
@@ -827,11 +858,18 @@ impl Conn {
         let Some(known) = &matching.known_options else {
             return false;
         };
-        let ranged = self.p.search.range.is_some();
+        let ranged = self.p.search.range;
         let kept: Vec<&str> = text
             .split(';')
             .enumerate()
-            .filter(|(i, o)| *i == 0 || !(ranged && parse_range(o).is_some()))
+            .filter(|(i, o)| {
+                *i == 0
+                    || !ranged.is_some_and(|r| match r.scanf {
+                        // In another case the option is no range, and is ignored.
+                        true => o.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("range=")),
+                        false => parse_range(o, false).is_some(),
+                    })
+            })
             .map(|(_, o)| o)
             .collect();
         schema.description_kind(&kept.join(";"), known) == DescriptionKind::Unrecognised
@@ -850,9 +888,19 @@ impl Conn {
         };
         match kind {
             ControlKind::PagedResults => {
+                let negative = self
+                    .p
+                    .paging
+                    .as_ref()
+                    .is_some_and(|p| p.negative_size_is_largest);
                 elements(given, &ctx).is_some_and(|e| e.len() == 2)
-                    && parse_paged(given, &ctx).is_some_and(|(size, _)| size >= 0)
+                    && parse_paged(given, &ctx).is_some_and(|(size, _)| size >= 0 || negative)
             }
+            ControlKind::VerifyName => matches!(
+                elements(given, &ctx).as_deref(),
+                Some([(flags, _), (name, _)])
+                    if flags.same_slot(&Tag::INTEGER) && name.same_slot(&Tag::OCTET_STRING)
+            ),
             // An empty list of keys is read; the sort refuses it.
             ControlKind::ServerSort { .. } => {
                 parse_sort(given, &ctx, self.h.directory().schema()).is_some()
@@ -1616,6 +1664,19 @@ impl Conn {
         if let Some(o) = self.search_field_fault(&req) {
             return self.search_done(id, o, &tpl, ev, None, t0, None).await;
         }
+        // A `range=` option without a number fails the whole request, whatever it names.
+        if p.search.range.is_some_and(|r| r.scanf)
+            && req.attributes.iter().any(|a| {
+                let text = lossy(a);
+                text.split(';')
+                    .skip(1)
+                    .any(|o| o.starts_with("range=") && parse_range(o, true).is_none())
+            })
+        {
+            tpl.situation = Some(Situation::RangeMalformed);
+            let o = Outcome::UnwillingToPerform;
+            return self.search_done(id, o, &tpl, ev, None, t0, None).await;
+        }
         let mut req = req;
         if p.search.ignore_client_size_limit {
             req.size_limit = 0;
@@ -1681,7 +1742,14 @@ impl Conn {
                         tpl.situation = Some(Situation::PagedRepeated);
                         fail = Some(Outcome::ProtocolError);
                     } else {
-                        match value.and_then(|v| parse_paged(v, &ctx)) {
+                        let largest = p
+                            .paging
+                            .as_ref()
+                            .filter(|x| x.negative_size_is_largest)
+                            .map(|x| i64::from(x.max_page_size));
+                        match value.and_then(|v| parse_paged(v, &ctx)).map(|(size, cookie)| {
+                            (largest.filter(|_| size < 0).unwrap_or(size), cookie)
+                        }) {
                             Some((size, cookie)) if size >= 0 => {
                                 paged = Some((size, cookie, oid.clone()))
                             }
@@ -1802,6 +1870,7 @@ impl Conn {
                 }
                 ControlKind::NoOperation
                 | ControlKind::Ignore
+                | ControlKind::VerifyName
                 | ControlKind::TreeDelete
                 | ControlKind::Unregistered { .. }
                 // Never search controls: `gate` passes them only where the persona says so.
@@ -2355,6 +2424,15 @@ impl Conn {
                         }
                     }
                 }
+            }
+            if *size == 0
+                && cookie.is_empty()
+                && let Some(refusal) = paging.as_ref().and_then(|pp| pp.zero_size_refusal.clone())
+            {
+                tpl.fault = Some(Box::new(refusal));
+                return self
+                    .search_done(id, Outcome::ProtocolError, &tpl, ev, None, t0, None)
+                    .await;
             }
             if *size == 0 {
                 return self

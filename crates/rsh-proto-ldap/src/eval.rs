@@ -2,6 +2,7 @@
 //! matching from the schema, the persona's rules for unknown attributes and unsupported
 //! matching rules, and a work budget so pathological filters cannot burn CPU.
 
+use crate::dn;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -732,6 +733,9 @@ impl<'a> Evaluator<'a> {
                 UnknownEval::Evaluate => {}
             }
         }
+        if self.schema().attr(&key).is_some_and(|a| a.subclasses_match) {
+            return self.class_or_below(&key, &a.value, view);
+        }
         let syntax = self.schema().syntax(&key);
         // An integer read as C reads it has a value when empty: zero.
         let read_as_zero =
@@ -744,6 +748,25 @@ impl<'a> Evaluator<'a> {
             return Ok(Tri::Undefined);
         }
         self.match_syntax(syntax, &key, &a.value, view)
+    }
+
+    /// Equality on an attribute whose class values also answer for their superclasses.
+    fn class_or_below(
+        &self,
+        key: &str,
+        assertion: &[u8],
+        view: EntryView<'_>,
+    ) -> Result<Tri, Exhausted> {
+        self.step(assertion.len() as u64 / 256)?;
+        if self.schema().class_key(assertion).is_none() {
+            return Ok(Tri::Undefined);
+        }
+        let values = self.values(view, key);
+        self.compared(&values, 1)?;
+        let found = values
+            .iter()
+            .any(|v| self.schema().is_class_or_below(v, assertion));
+        Ok(if found { Tri::True } else { Tri::False })
     }
 
     fn match_syntax(
@@ -765,6 +788,9 @@ impl<'a> Evaluator<'a> {
         let Some(want) = self.schema().normalize_value_of(key, syntax, assertion) else {
             return Ok(Tri::Undefined);
         };
+        if self.schema().attr(key).is_some_and(|a| a.presence_only) {
+            return Ok(Tri::False);
+        }
         let values = self.values(view, key);
         self.compared(&values, 1)?;
         let mut acc = Tri::False;
@@ -988,6 +1014,19 @@ impl<'a> Evaluator<'a> {
             None => {
                 // A string rule is not one of object identifiers, identifiers or change
                 // numbers.
+                let ia5 = e
+                    .rule
+                    .as_ref()
+                    .and_then(|r| self.schema().rule_ia5(&String::from_utf8_lossy(r)));
+                let dn_rule = matches!(
+                    rule,
+                    Some(
+                        RuleKind::DnSubtree
+                            | RuleKind::DnOneLevel
+                            | RuleKind::DnSubordinate
+                            | RuleKind::DnSuperior
+                    )
+                );
                 let text_rule = matches!(
                     rule,
                     Some(RuleKind::Equality(Syntax::CaseIgnore | Syntax::CaseExact))
@@ -998,6 +1037,13 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .map(|a| a.key.to_string())
                     .filter(|k| !self.is_hidden(k, view))
+                    .filter(|k| !dn_rule || self.schema().syntax(k) == Syntax::Dn)
+                    .filter(|k| {
+                        ia5.is_none_or(|wanted| {
+                            let form = self.schema().attr(k).and_then(|a| a.value_form);
+                            (form == Some(ValueForm::Ia5)) == wanted
+                        })
+                    })
                     .filter(|k| {
                         !(text_rule
                             && (self.has_no_text(k.as_bytes())
@@ -1103,7 +1149,51 @@ impl<'a> Evaluator<'a> {
                 Ok(acc)
             }
             Some(RuleKind::InChain) => self.in_chain(key, assertion, view),
+            Some(
+                kind @ (RuleKind::DnSubtree
+                | RuleKind::DnOneLevel
+                | RuleKind::DnSubordinate
+                | RuleKind::DnSuperior),
+            ) => self.dn_scope(kind, key, assertion, view),
         }
+    }
+
+    /// A matching rule on where a DN value lies relative to the asserted one.
+    fn dn_scope(
+        &self,
+        kind: RuleKind,
+        key: &str,
+        assertion: &[u8],
+        view: EntryView<'_>,
+    ) -> Result<Tri, Exhausted> {
+        self.step(assertion.len() as u64 / 256)?;
+        let normal = |v: &[u8]| {
+            let n = self.schema().normalize_syntax(Syntax::Dn, v)?;
+            String::from_utf8(n).ok()
+        };
+        let Some(want) = normal(assertion).filter(|_| self.schema().syntax(key) == Syntax::Dn)
+        else {
+            return Ok(Tri::Undefined);
+        };
+        let values = self.values(view, key);
+        self.compared(&values, 1)?;
+        let mut acc = Tri::False;
+        for v in values {
+            let Some(value) = normal(&v) else {
+                acc = Tri::Undefined;
+                continue;
+            };
+            let found = match kind {
+                RuleKind::DnSubtree => dn::is_under(&value, &want),
+                RuleKind::DnOneLevel => !value.is_empty() && dn::split_first(&value).1 == want,
+                RuleKind::DnSubordinate => value != want && dn::is_under(&value, &want),
+                _ => value != want && dn::is_under(&want, &value),
+            };
+            if found {
+                return Ok(Tri::True);
+            }
+        }
+        Ok(acc)
     }
 
     /// The entry `ndn` as the requester's view has it: added and modified entries as

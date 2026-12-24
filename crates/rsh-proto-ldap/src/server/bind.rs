@@ -6,18 +6,19 @@ use std::time::Duration;
 
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, Mechanism, TokenStep};
 
+use super::objects::ORIGIN_KEY;
 use super::{Conn, Identity, SaslState, Tpl, lossy};
 use crate::binding::{self, ChannelBinding};
 use crate::events::EndReason;
 use crate::events::{AnomalyKind, BindEvent, IdentityClass, LdapEvent};
 use crate::msg::{BindAuth, BindRequest, Control, ProtocolOp};
 use crate::octets::Octets;
-use crate::overlay::password_digest;
+use crate::overlay::{PrincipalView, password_digest};
 use crate::persona::{
     ControlOp, IdentityForm, MethodMatch, OtherAuthRole, Outcome, Permit, SaslBehaviour, Situation,
-    TokenField,
+    TokenField, Visibility,
 };
-use crate::store::{DirectoryStore, EntryId, IndexQuery};
+use crate::store::{DirectoryStore, Entry, EntryId, IndexQuery};
 
 pub(super) const SERVICE: &str = "ldap";
 
@@ -30,7 +31,7 @@ struct BindFacts {
     decision: Option<AuthDecision>,
     outcome: Outcome,
     principal: Option<String>,
-    entry: Option<EntryId>,
+    account: Option<Account>,
     token: Option<Vec<u8>>,
     field: TokenField,
     /// The exchange continues with the next bind request.
@@ -48,13 +49,21 @@ impl BindFacts {
             decision: None,
             outcome,
             principal: None,
-            entry: None,
+            account: None,
             token: None,
             field: TokenField::ServerSaslCreds,
             keep_exchange: false,
             binding: None,
         }
     }
+}
+
+/// The account a bind name stands for, as the connection's author sees the directory: an
+/// entry they added, changed or renamed over LDAP is found with what they made of it.
+pub(super) struct Account {
+    pub entry: Entry,
+    /// Its id, when its DN is a stored one.
+    pub id: Option<EntryId>,
 }
 
 /// Whether the NTLM AUTHENTICATE in `token` (bare or wrapped) asks for signing or sealing.
@@ -220,7 +229,10 @@ impl Conn {
         self.p.bind.reject_non_dn_names
             && !name.is_empty()
             && self.h.directory().schema().normalize_dn(name).is_err()
-            && self.resolve_name(name).0.is_none()
+            && self
+                .resolve_name(name, self.bind_view().as_ref())
+                .0
+                .is_none()
     }
 
     async fn simple_bind(
@@ -272,16 +284,19 @@ impl Conn {
             f.outcome = o;
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
-        let decision = self.password_decision(looked_up, pw, &cred).await;
-        let (mut entry, invalid) = self.resolve_name(looked_up);
+        let view = self.bind_view();
+        let decision = self
+            .password_decision(looked_up, pw, &cred, view.as_ref())
+            .await;
+        let (mut account, invalid) = self.resolve_name(looked_up, view.as_ref());
         if self.p.bind.trims_name && looked_up.iter().any(u8::is_ascii_control) {
-            entry = None;
+            account = None;
         }
-        let (outcome, principal) = self.decide(&decision, entry, invalid);
+        let (outcome, principal) = self.decide(&decision, account.as_ref(), view.as_ref(), invalid);
         f.decision = Some(decision);
         f.outcome = outcome;
         f.principal = principal;
-        f.entry = entry;
+        f.account = account;
         self.finish_bind(id, req, f, tpl, t0).await
     }
 
@@ -391,13 +406,17 @@ impl Conn {
                     f.outcome = o;
                     return self.finish_bind(id, req, f, tpl, t0).await;
                 }
-                let decision = self.password_decision(&authcid, &passwd, &cred).await;
-                let (entry, invalid) = self.resolve_name(&authcid);
-                let (outcome, principal) = self.decide(&decision, entry, invalid);
+                let view = self.bind_view();
+                let decision = self
+                    .password_decision(&authcid, &passwd, &cred, view.as_ref())
+                    .await;
+                let (account, invalid) = self.resolve_name(&authcid, view.as_ref());
+                let (outcome, principal) =
+                    self.decide(&decision, account.as_ref(), view.as_ref(), invalid);
                 f.decision = Some(decision);
                 f.outcome = outcome;
                 f.principal = principal;
-                f.entry = entry;
+                f.account = account;
                 self.finish_bind(id, req, f, tpl, t0).await
             }
             SaslBehaviour::Exchange {
@@ -593,17 +612,19 @@ impl Conn {
                     (_, Some(u)) => u.clone(),
                     _ => String::new(),
                 };
-                let (mut entry, invalid) = if name.is_empty() {
+                let view = self.bind_view();
+                let (mut account, invalid) = if name.is_empty() {
                     (None, false)
                 } else {
-                    self.resolve_name(name.as_bytes())
+                    self.resolve_name(name.as_bytes(), view.as_ref())
                 };
-                if entry.is_none()
+                if account.is_none()
                     && let Some(attribute) = &self.p.sasl.account_attribute
                     && let Some(user) = credential.username.as_deref().filter(|u| !u.is_empty())
                 {
                     let h = Arc::clone(&self.h);
-                    entry = self.find_by_attr(h.directory(), attribute, user.as_bytes());
+                    let store = h.directory();
+                    account = self.find_by_attr(store, view.as_ref(), attribute, user.as_bytes());
                 }
                 let anonymous = self.p.sasl.anonymous_exchange
                     && matches!(decision, AuthDecision::Accept { .. })
@@ -612,7 +633,7 @@ impl Conn {
                 let (mut outcome, principal) = if anonymous {
                     (Outcome::BindSuccess, None)
                 } else {
-                    self.decide(&decision, entry, invalid)
+                    self.decide(&decision, account.as_ref(), view.as_ref(), invalid)
                 };
                 let mut context = None;
                 if self.lacks_channel_binding(f.binding.as_ref()) {
@@ -641,7 +662,7 @@ impl Conn {
                 f.decision = Some(decision);
                 f.outcome = outcome;
                 f.principal = principal;
-                f.entry = entry;
+                f.account = account;
                 f.token = output.filter(|_| {
                     outcome == Outcome::BindSuccess || !self.p.sasl.token_only_on_success
                 });
@@ -700,66 +721,126 @@ impl Conn {
         name: &[u8],
         password: &[u8],
         cred: &CapturedCredential,
+        view: Option<&PrincipalView>,
     ) -> AuthDecision {
         let h = Arc::clone(&self.h);
+        let written = h.overlay().and_then(|overlay| {
+            let ndn = self.account(name, view)?;
+            overlay.password(&self.password_key(), &ndn)
+        });
+        // An account the author renamed is still the one the policy knows: it is asked about
+        // that one, by its stored DN.
+        let asked = match written {
+            None => self.stored_dn(name, view).map(|dn| CapturedCredential {
+                username: Some(dn),
+                domain: None,
+                ..cred.clone()
+            }),
+            Some(_) => None,
+        };
         // The policy sees every attempt, whatever settles it. It is not waited for without
         // end: the attempt is recorded once it is answered.
         let wait = self.policy_wait();
-        let decision = tokio::time::timeout(wait, h.auth_policy().check(&self.conn, SERVICE, cred))
-            .await
-            .unwrap_or(AuthDecision::Reject);
-        let Some(overlay) = h.overlay() else {
-            return decision;
-        };
-        let Some(written) = self
-            .account(name)
-            .and_then(|ndn| overlay.password(&self.password_key(), &ndn))
-        else {
+        let asked = asked.as_ref().unwrap_or(cred);
+        let decision =
+            tokio::time::timeout(wait, h.auth_policy().check(&self.conn, SERVICE, asked))
+                .await
+                .unwrap_or(AuthDecision::Reject);
+        let Some(written) = written else {
             return decision;
         };
         let given = password_digest(password);
+        let accept = |principal: Option<String>| AuthDecision::Accept {
+            principal: principal.unwrap_or_else(|| cred.username.clone().unwrap_or_default()),
+        };
         if written.values.contains(&given) {
-            AuthDecision::Accept {
-                principal: written
-                    .principal
-                    .unwrap_or_else(|| cred.username.clone().unwrap_or_default()),
-            }
-        } else if written.only {
-            AuthDecision::Reject
-        } else {
-            decision
+            return accept(written.principal);
         }
+        // The password a replacement took the place of, while the persona still takes it.
+        let now = self.env.now();
+        let recent = written.previous.filter(|p| {
+            let since = now.duration_since(p.at).unwrap_or_default();
+            self.p
+                .bind
+                .previous_password_secs
+                .is_some_and(|secs| since < Duration::from_secs(secs))
+        });
+        match recent {
+            Some(previous) => match previous.values {
+                Some(values) if values.contains(&given) => accept(written.principal),
+                // Nothing was written before: the policy knows the password it had.
+                None => decision,
+                Some(_) => AuthDecision::Reject,
+            },
+            None if written.only => AuthDecision::Reject,
+            None => decision,
+        }
+    }
+
+    /// The stored DN of the account `name` stands for, where only what the author wrote
+    /// makes it stand for that one (renamed, or given another principal name).
+    fn stored_dn(&self, name: &[u8], view: Option<&PrincipalView>) -> Option<String> {
+        let found = self.resolve_name(name, Some(view?)).0?;
+        let h = Arc::clone(&self.h);
+        let store = h.directory();
+        let from = found
+            .entry
+            .get(ORIGIN_KEY)
+            .and_then(|a| a.values.first())
+            .map(|v| lossy(&v.bytes));
+        let id = store.lookup(from.as_deref().unwrap_or(&found.entry.ndn))?;
+        if self
+            .resolve_name(name, None)
+            .0
+            .is_some_and(|a| a.id == Some(id))
+        {
+            return None;
+        }
+        store.entry(id).map(|e| e.dn.to_string())
+    }
+
+    /// What the connection's author wrote, as a bind of theirs meets it: the accounts they
+    /// added, renamed, enabled or disabled are the ones they can sign in to. `None` when they
+    /// wrote nothing.
+    pub(super) fn bind_view(&self) -> Option<PrincipalView> {
+        let h = Arc::clone(&self.h);
+        let overlay = h.overlay()?;
+        let view = match self.p.writes.visibility {
+            Visibility::Actor => overlay.view(&h.author(&self.conn)),
+            Visibility::Shared => overlay.view(""),
+            // No identity is bound yet: the writes of this author, whoever made them.
+            Visibility::Principal => overlay.view_of_author(&h.author(&self.conn)),
+        };
+        (!view.entries.is_empty()).then_some(view)
     }
 
     /// The normalised DN of the account a bind name stands for.
-    pub(super) fn account(&self, name: &[u8]) -> Option<String> {
-        let h = Arc::clone(&self.h);
-        match self.resolve_name(name).0 {
-            Some(id) => h.directory().entry(id).map(|e| e.ndn.to_string()),
-            None => h.directory().schema().normalize_dn(name).ok(),
+    pub(super) fn account(&self, name: &[u8], view: Option<&PrincipalView>) -> Option<String> {
+        match self.resolve_name(name, view).0 {
+            Some(found) => Some(found.entry.ndn.to_string()),
+            None => self.h.directory().schema().normalize_dn(name).ok(),
         }
     }
 
-    /// Maps the policy verdict and the account state to an outcome.
+    /// Maps the policy verdict and the account state to an outcome. The state is the one the
+    /// author sees, what they wrote included.
     fn decide(
         &self,
         decision: &AuthDecision,
-        entry: Option<EntryId>,
+        account: Option<&Account>,
+        view: Option<&PrincipalView>,
         invalid_dn: bool,
     ) -> (Outcome, Option<String>) {
-        let h = Arc::clone(&self.h);
-        let store = h.directory();
-        let e = entry.and_then(|id| store.entry(id));
         match decision {
             AuthDecision::Accept { principal } => {
-                if let Some(e) = e {
+                if let Some(a) = account {
                     for (f, o, _) in &self.cp.state_rules {
-                        if self.eval_plain(f, e, entry) {
+                        if self.eval_seen(f, &a.entry, a.id, view) {
                             return (*o, None);
                         }
                     }
                 }
-                if e.is_none() && self.p.bind.accept_requires_entry {
+                if account.is_none() && self.p.bind.accept_requires_entry {
                     return (
                         if invalid_dn {
                             Outcome::BindInvalidDn
@@ -772,7 +853,7 @@ impl Conn {
                 (Outcome::BindSuccess, Some(principal.clone()))
             }
             AuthDecision::Reject => {
-                let Some(e) = e else {
+                let Some(a) = account else {
                     return (
                         if invalid_dn {
                             Outcome::BindInvalidDn
@@ -783,7 +864,7 @@ impl Conn {
                     );
                 };
                 for (f, o, needs_password) in &self.cp.state_rules {
-                    if !needs_password && self.eval_plain(f, e, entry) {
+                    if !needs_password && self.eval_seen(f, &a.entry, a.id, view) {
                         return (*o, None);
                     }
                 }
@@ -792,78 +873,101 @@ impl Conn {
         }
     }
 
-    /// Finds the account a bind name designates. Returns (entry, name-was-an-invalid-DN).
-    pub(crate) fn resolve_name(&self, name: &[u8]) -> (Option<EntryId>, bool) {
+    /// Finds the account a bind name designates in the directory as `view` shows it.
+    /// Returns (account, name-was-an-invalid-DN).
+    pub(super) fn resolve_name(
+        &self,
+        name: &[u8],
+        view: Option<&PrincipalView>,
+    ) -> (Option<Account>, bool) {
         let h = Arc::clone(&self.h);
         let store = h.directory();
         let text = lossy(name);
         let mut invalid = false;
         for form in &self.p.bind.identity {
-            match form {
+            let found = match form {
                 IdentityForm::Dn => {
-                    if text.contains('=') {
-                        match store.schema().normalize_dn(name) {
-                            Ok(ndn) => {
-                                if let Some(id) = store.lookup(&ndn) {
-                                    return (Some(id), false);
-                                }
-                            }
-                            Err(_) => invalid = true,
-                        }
+                    if !text.contains('=') {
+                        continue;
                     }
+                    let Ok(ndn) = store.schema().normalize_dn(name) else {
+                        invalid = true;
+                        continue;
+                    };
+                    Self::lookup_view(store, view, &ndn).map(|(e, id)| Account {
+                        entry: e.into_owned(),
+                        id,
+                    })
                 }
-                IdentityForm::Upn { attribute } => {
-                    if text.contains('@')
-                        && !text.contains('=')
-                        && let Some(id) = self.find_by_attr(store, attribute, name)
-                    {
-                        return (Some(id), false);
-                    }
-                }
-                IdentityForm::DownLevel { attribute, domains } => {
-                    if let Some((d, u)) = text.split_once('\\')
-                        && !text.contains('=')
-                        && (domains.is_empty() || domains.iter().any(|x| x.eq_ignore_ascii_case(d)))
-                        && let Some(id) = self.find_by_attr(store, attribute, u.as_bytes())
-                    {
-                        return (Some(id), false);
-                    }
-                }
-                IdentityForm::AtDomain { attribute, domains } => {
-                    if !text.contains('=')
-                        && let Some((u, d)) = text.rsplit_once('@')
-                        && domains.iter().any(|x| x.eq_ignore_ascii_case(d))
-                        && let Some(id) = self.find_by_attr(store, attribute, u.as_bytes())
-                    {
-                        return (Some(id), false);
-                    }
-                }
+                IdentityForm::Upn { attribute } => (text.contains('@') && !text.contains('='))
+                    .then(|| self.find_by_attr(store, view, attribute, name))
+                    .flatten(),
+                IdentityForm::DownLevel { attribute, domains } => text
+                    .split_once('\\')
+                    .filter(|(d, _)| {
+                        !text.contains('=')
+                            && (domains.is_empty()
+                                || domains.iter().any(|x| x.eq_ignore_ascii_case(d)))
+                    })
+                    .and_then(|(_, u)| self.find_by_attr(store, view, attribute, u.as_bytes())),
+                IdentityForm::AtDomain { attribute, domains } => text
+                    .rsplit_once('@')
+                    .filter(|(_, d)| {
+                        !text.contains('=') && domains.iter().any(|x| x.eq_ignore_ascii_case(d))
+                    })
+                    .and_then(|(u, _)| self.find_by_attr(store, view, attribute, u.as_bytes())),
                 IdentityForm::Plain { attribute } => {
-                    if !text.contains('=')
-                        && !text.contains('@')
-                        && !text.contains('\\')
-                        && let Some(id) = self.find_by_attr(store, attribute, name)
-                    {
-                        return (Some(id), false);
-                    }
+                    (!text.contains('=') && !text.contains('@') && !text.contains('\\'))
+                        .then(|| self.find_by_attr(store, view, attribute, name))
+                        .flatten()
                 }
+            };
+            if let Some(found) = found {
+                return (Some(found), false);
             }
         }
         (None, invalid)
     }
 
-    /// First entry whose `attribute` equals `value`, by index or bounded scan.
+    /// First entry whose `attribute` equals `value`: what `view` holds first, then, by index
+    /// or bounded scan, the stored entries it has not changed.
     fn find_by_attr(
         &self,
         store: &dyn DirectoryStore,
+        view: Option<&PrincipalView>,
         attribute: &str,
         value: &[u8],
-    ) -> Option<EntryId> {
+    ) -> Option<Account> {
         let schema = store.schema();
         let key = schema.canonical(attribute);
         let want = schema.normalize(&key, value)?;
+        let holds = |e: &Entry| {
+            e.get(&key).is_some_and(|a| {
+                a.values
+                    .iter()
+                    .any(|v| schema.normalize(&key, &v.bytes).as_deref() == Some(&want[..]))
+            })
+        };
+        if let Some(e) = view.and_then(|v| v.present().find(|e| holds(e))) {
+            return Some(Account {
+                entry: e.clone(),
+                id: store.lookup(&e.ndn),
+            });
+        }
+        // An entry the author changed or deleted is no longer what the store says.
+        let stored = |id: EntryId| {
+            store
+                .entry(id)
+                .filter(|e| !view.is_some_and(|v| v.entries.contains_key(&*e.ndn)))
+        };
+        let account = |id: EntryId, e: &Entry| Account {
+            entry: e.clone(),
+            id: Some(id),
+        };
         if let Some(ids) = store.index_lookup(&key, IndexQuery::Equal(&want)) {
-            return ids.first().copied();
+            return ids
+                .into_iter()
+                .find_map(|id| stored(id).map(|e| account(id, e)));
         }
         let mut all = Vec::new();
         for nc in store.naming_contexts() {
@@ -872,13 +976,9 @@ impl Conn {
             }
         }
         let cap = self.p.limits.max_examined_entries as usize;
-        all.into_iter().take(cap).find(|&id| {
-            store.entry(id).and_then(|e| e.get(&key)).is_some_and(|a| {
-                a.values
-                    .iter()
-                    .any(|v| schema.normalize(&key, &v.bytes).as_deref() == Some(&want[..]))
-            })
-        })
+        all.into_iter()
+            .take(cap)
+            .find_map(|id| stored(id).filter(|e| holds(e)).map(|e| account(id, e)))
     }
 
     async fn finish_bind(
@@ -892,9 +992,9 @@ impl Conn {
         let h = Arc::clone(&self.h);
         let store = h.directory();
         let entry_dn = f
-            .entry
-            .and_then(|e| store.entry(e))
-            .map(|e| e.dn.to_string())
+            .account
+            .as_ref()
+            .map(|a| a.entry.dn.to_string())
             // A name no stored entry has, in the directory's forms where the persona has
             // them (a DN; other names are kept as sent).
             .or_else(|| {
@@ -906,6 +1006,7 @@ impl Conn {
                             store.schema(),
                             req.name.as_bytes(),
                             self.makes_objects(),
+                            self.p.writes.dn_escapes.as_ref(),
                         )
                     })
                     .flatten()
@@ -940,11 +1041,12 @@ impl Conn {
         }
         match (&f.principal, success) {
             (Some(p), true) => {
-                let class = self.class_for(p, f.entry);
+                let view = f.account.is_some().then(|| self.bind_view()).flatten();
+                let class = self.class_for(p, f.account.as_ref(), view.as_ref());
                 self.bound_ndn = f
-                    .entry
-                    .and_then(|e| store.entry(e))
-                    .map(|e| e.ndn.to_string())
+                    .account
+                    .as_ref()
+                    .map(|a| a.entry.ndn.to_string())
                     .or_else(|| store.schema().normalize_dn(&req.name).ok());
                 self.identity = Identity::Bound {
                     principal: p.clone(),
@@ -1011,7 +1113,12 @@ impl Conn {
         Ok(())
     }
 
-    pub(super) fn class_for(&self, principal: &str, entry: Option<EntryId>) -> IdentityClass {
+    pub(super) fn class_for(
+        &self,
+        principal: &str,
+        account: Option<&Account>,
+        view: Option<&PrincipalView>,
+    ) -> IdentityClass {
         if self
             .p
             .access
@@ -1021,13 +1128,10 @@ impl Conn {
         {
             return IdentityClass::Privileged;
         }
-        if let (Some(f), Some(id)) = (&self.cp.privileged_filter, entry) {
-            let h = Arc::clone(&self.h);
-            if let Some(e) = h.directory().entry(id)
-                && self.eval_plain(f, e, Some(id))
-            {
-                return IdentityClass::Privileged;
-            }
+        if let (Some(f), Some(a)) = (&self.cp.privileged_filter, account)
+            && self.eval_seen(f, &a.entry, a.id, view)
+        {
+            return IdentityClass::Privileged;
         }
         IdentityClass::Authenticated
     }

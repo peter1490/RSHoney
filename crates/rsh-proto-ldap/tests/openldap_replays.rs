@@ -9,6 +9,9 @@
 //! * `dnoption-*`: attribute options in DNs, and authorization DNs.
 //! * `option-*`: an entry holding attributes with options.
 //! * `optionwrite-*`: the forms options take on write.
+//! * `checks-*`: the `@class` selectors, the DN matching rules, `structuralObjectClass` and
+//!   the other made-up attributes in filters, telephone number syntax, and which refusal a
+//!   faulty write gets first.
 //!
 //! Each recording is taken again with `cargo run --example lab_scenarios -- run` and the
 //! scenario file beside it.
@@ -104,6 +107,11 @@ async fn the_engine_matches_by_sound_as_slapd_did() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engine_shows_an_actors_writes_to_its_other_sessions() {
     replay("visibility", 21, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_filters_and_refuses_writes_in_the_order_slapd_did() {
+    replay("checks", 159, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

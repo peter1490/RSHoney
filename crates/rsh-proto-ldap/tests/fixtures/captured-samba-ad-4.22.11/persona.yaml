@@ -245,6 +245,9 @@ bind:
   accept_requires_entry: true
   # keep-*: a failed bind leaves the identity of the one before it.
   failed_bind_keeps_identity: true
+  # acct/reset-*: after a reset the password before still signs in, the one before that does
+  # not. The period is the reference's `old password allowed period` (testparm: 60 minutes).
+  previous_password_secs: 3600
   # bind-unauth (over TLS; in clear the transport is refused first).
   unauthenticated: refuse
   # bind-dn, bind-upn, bind-nt4, bind-at-netbios: DN, userPrincipalName,
@@ -311,51 +314,63 @@ sasl:
   on_wrapped_traffic: { action: close }
   max_legs: 4
 controls:
+  # ctl/*, ctlw/*, ctld/*, cmp/*: a registered control is accepted on every operation,
+  # critical or not. Sort, VLV, DirSync and verify name are refused on writes (seen on add
+  # and modify; assumed for delete and rename, which were not sent for them: the survey needs
+  # the server to stay up).
   # paged-*.
-  - { oid: 1.2.840.113556.1.4.319, kind: paged_results }
+  - { oid: 1.2.840.113556.1.4.319, kind: paged_results, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # sd-flags-*: nTSecurityDescriptor is returned only with this control, cut to its parts.
-  - { oid: 1.2.840.113556.1.4.801, kind: sd_flags, attribute: nTSecurityDescriptor }
+  - { oid: 1.2.840.113556.1.4.801, kind: sd_flags, attribute: nTSecurityDescriptor, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # search-sort*: entries sorted, no response control; an unknown attribute leaves the order.
-  - { oid: 1.2.840.113556.1.4.473, kind: server_sort, response_oid: 1.2.840.113556.1.4.474, max_entries: 100000, too_many_result: 11, bad_key_result: 0, omit_response: true }
+  - { oid: 1.2.840.113556.1.4.473, kind: server_sort, response_oid: 1.2.840.113556.1.4.474, max_entries: 100000, too_many_result: 11, bad_key_result: 0, omit_response: true, operations: [bind, search, compare, extended], faults: {not_applicable: {code: 12, message: "0000202C: Unsupported critical extension 1.2.840.113556.1.4.473"}} }
   # search-domain-scope: no continuation references.
-  - { oid: 1.2.840.113556.1.4.1339, kind: manage_dsa_it }
+  - { oid: 1.2.840.113556.1.4.1339, kind: manage_dsa_it, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # extdn-*: DNs carry GUID and SID, hex without a value or with format 0, text with format
   # 1; format 2 closes the connection.
-  - { oid: 1.2.840.113556.1.4.529, kind: extended_dn, other_format: { action: close } }
+  - { oid: 1.2.840.113556.1.4.529, kind: extended_dn, other_format: { action: close }, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # search-deleted-*: the Deleted Objects containers are listed only with this control.
-  - { oid: 1.2.840.113556.1.4.417, kind: show_deleted, attribute: isDeleted }
+  - { oid: 1.2.840.113556.1.4.417, kind: show_deleted, attribute: isDeleted, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # search-notification: nothing is sent until a change. The limit of five per connection is
   # assumed (not captured).
-  - { oid: 1.2.840.113556.1.4.528, kind: notification, max_per_connection: 5 }
+  - { oid: 1.2.840.113556.1.4.528, kind: notification, max_per_connection: 5, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # search-phantomroot, phantom-cn, domainscope-cn: flag 1 leaves references out, flag 2
   # searches the subordinate partitions too. Other flag bits are accepted (not observed).
-  - { oid: 1.2.840.113556.1.4.1340, kind: search_options, known_flags: -1, unknown_flags: {}, domain_scope_flag: 1, phantom_root_flag: 2, phantom_order: ["CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "CN=Configuration,DC=northwind-trading,DC=example", "DC=DomainDnsZones,DC=northwind-trading,DC=example", "DC=ForestDnsZones,DC=northwind-trading,DC=example", "DC=northwind-trading,DC=example"] }
+  - { oid: 1.2.840.113556.1.4.1340, kind: search_options, known_flags: -1, unknown_flags: {}, domain_scope_flag: 1, phantom_root_flag: 2, phantom_order: ["CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "CN=Configuration,DC=northwind-trading,DC=example", "DC=DomainDnsZones,DC=northwind-trading,DC=example", "DC=ForestDnsZones,DC=northwind-trading,DC=example", "DC=northwind-trading,DC=example"], operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # v-*, vn-*: a window over the sorted entries. No window is out of range or too large;
   # the response names a context counted on the connection; without a sort the search is
   # an operations error without the control, and with paging it is refused.
-  - { oid: 2.16.840.1.113730.3.4.9, kind: vlv, response_oid: 2.16.840.1.113730.3.4.10, max_window: 100000, too_large_result: 11, offset_range_result: 61, sort_missing_result: 60, sort_missing_bare: true, unchecked_window: true, assigns_context: true, paged_refusal: { code: 12, message: "error in module dsdb_paged_results: Unsupported critical extension during LDB_SEARCH (12)" } }
+  - { oid: 2.16.840.1.113730.3.4.9, kind: vlv, response_oid: 2.16.840.1.113730.3.4.10, max_window: 100000, too_large_result: 11, offset_range_result: 61, sort_missing_result: 60, sort_missing_bare: true, unchecked_window: true, assigns_context: true, paged_refusal: { code: 12, message: "error in module dsdb_paged_results: Unsupported critical extension during LDB_SEARCH (12)" }, operations: [bind, search, compare, extended], faults: {not_applicable: {code: 12, message: "0000202C: Unsupported critical extension 2.16.840.1.113730.3.4.9"}} }
   # asq*: the entries the base's attribute names; 21 for an attribute that is not of DN
   # syntax, 53 for a search of more than the base.
-  - { oid: 1.2.840.113556.1.4.1504, kind: attribute_scoped_query, not_dn_result: 21, scope_result: 53 }
+  - { oid: 1.2.840.113556.1.4.1504, kind: attribute_scoped_query, not_dn_result: 21, scope_result: 53, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # ds-*: only a naming context, and without the object security flag only for a privileged
   # identity. The answer is the plain search with the captured response control: the
   # reference returns the replicated attributes alone (not reproduced).
   - oid: 1.2.840.113556.1.4.841
+    operations: [bind, search, compare, extended]
+    faults: {not_applicable: {code: 12, message: "0000202C: Unsupported critical extension 1.2.840.113556.1.4.841"}}
     kind: dir_sync
     object_security_flag: 1
     response: { oid: 1.2.840.113556.1.4.841, criticality: true, value: { hex: "3074020100020100046c4d53445303000000002dffcf9593dd01000000000000000028000000d4100000000000000000000000000000d410000000000000cf8a11c9579a2e44933bcc2225b31f5901000000000000000100000000000000cf8a11c9579a2e44933bcc2225b31f59d410000000000000" } }
     denied: { code: 50, message: "error in module dirsync: insufficient access rights during LDB_SEARCH (50)" }
     not_naming_context: { code: 50, message: "dN is not one of the naming context at source4/dsdb/samdb/ldb_modules/dirsync.c:1010" }
   # td-*: deletes take the entries below along.
-  - { oid: 1.2.840.113556.1.4.805, kind: tree_delete, operations: [delete, search] }
+  - { oid: 1.2.840.113556.1.4.805, kind: tree_delete, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # pm-*: deleting a value or an attribute that is not there succeeds; the rest is as without.
-  - { oid: 1.2.840.113556.1.4.1413, kind: permissive_modify, missing_values_succeed: true, operations: [modify, search] }
+  - { oid: 1.2.840.113556.1.4.1413, kind: permissive_modify, missing_values_succeed: true, operations: [bind, search, compare, add, modify, delete, rename, extended] }
   # c-*: not registered on this server.
   - { oid: 1.2.840.113556.1.4.2065, kind: unregistered, refusal: { message: "Attempt to use critical non-registered control '{oid}'" } }
   - { oid: 1.2.840.113556.1.4.619, kind: unregistered, refusal: { message: "Attempt to use critical non-registered control '{oid}'" } }
+  # adm/relax, adm3/relax-*: LDAP relax rules, on every operation.
+  - { oid: 1.3.6.1.4.1.4203.666.5.12, kind: unregistered, refusal: { message: "Attempt to use critical non-registered control '{oid}'" } }
   # Accepted on a search and observed to change nothing there.
   - { oid: 1.2.840.113556.1.4.2064, kind: ignore }
   - { oid: 1.2.840.113556.1.4.1341, kind: ignore }
+  # verify/*: a value of another form cannot be read (critical: refused). Writes refuse it
+  # when critical; on a delete this is assumed, and on a rename it was not sent, the survey
+  # needs the server to stay up.
+  - { oid: 1.2.840.113556.1.4.1338, kind: verify_name, operations: [bind, search, compare, extended], faults: {not_applicable: {code: 12, message: "0000202C: Unsupported critical extension 1.2.840.113556.1.4.1338"}} }
 extended:
   # starttls, starttls-value: the value is not looked at.
   - { oid: 1.3.6.1.4.1.1466.20037, kind: start_tls, anonymous: true, response_name: true, reject_value: false }
@@ -377,6 +392,8 @@ access:
   bare_entry_attribute: labUnreadableEntry
   # flt-*: a presence filter still finds these on them.
   bare_entry_filterable: [name, objectGUID]
+  # adm4/cmp-*: a compare of a password attribute is false, whoever asks.
+  never_returned_compare_false: true
   privileged_principals: ["CN=Administrator,CN=Users,DC=northwind-trading,DC=example"]
   # sd-*: nested membership counts (dpatel is a domain administrator through IT-Admins).
   privileged_filter: "(memberOf:1.2.840.113556.1.4.1941:=CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example)"
@@ -401,6 +418,8 @@ access:
     size_limit: 0
     time_limit_secs: 0
 paging:
+  # paged/neg*: a negative size asks for everything.
+  negative_size_is_largest: true
   # paged-*: the cookie is a per-connection decimal handle and a NUL, kept across the pages
   # of one search; the size field is the number of results, 0 on the last page.
   max_page_size: 1000000
@@ -411,6 +430,8 @@ paging:
   bypasses_size_limit: true
   strict_cookie: true
   zero_size_abandon: true
+  # paged/zero: a first search with a page size of 0.
+  zero_size_refusal: { code: 1, message: "error in module dsdb_paged_results: Operations error during LDB_SEARCH (1)" }
   control_on_size_limit: false
 malformed:
   # mal-long-length, mal-garbage, mal-text, mal-indefinite, mal-short-op, mal-unknown-op*,
@@ -461,17 +482,22 @@ referrals:
 writes:
   # write-*, self-*: an ordinary account writes the attributes of its own entry that the
   # reference lists for it in allowedAttributesEffective (contact details, addresses,
-  # certificates, a few others) and none of anyone else's. Writes are kept in an overlay
-  # that only the writing account sees.
+  # certificates, a few others) and none of anyone else's. Writes are kept in an overlay:
+  # every session of the author (with `visibility: actor`, one source address) sees them,
+  # and nobody else does.
   mode: overlay
   visibility: actor
   anonymous: anonymous_denied
   checks_before_refusal: true
   schema_checks: false
+  # nm*/add*, es*/add*: how special characters of a DN value come back.
+  dn_escapes: { plain: " ,+\"\\<>#?", hex: ";=\n\r" }
   canonical_forms: true
   replaced_attribute_last: true
   rename_subtrees: true
   rename_access_first: true
+  # adm4/js-ren-*, adm2/ren-nope-*: the names of a modify DN are judged before who asks.
+  rename_checks_first: true
   # anon-moddn.
   require_delete_old_rdn: true
   # Not observed: overlay bounds.
@@ -519,10 +545,19 @@ writes:
     # dns-*: any account may add records to a zone, and then change and remove its own.
     created:
       - { class: dnsNode, parent_class: dnsZone }
-  # self-*, wx-*, wy-*, wadm-*: what the reference refuses for the attribute or the form of a
-  # value. The first two are read before anyone's rights are looked at.
+  # self-*, wx-*, wy-*, wadm-*, adm*/*: what the reference refuses for the attribute, the form
+  # of a value or the names of a request. Those before access are read before anyone's rights
+  # are looked at. The first rule that applies to a change wins.
   checks:
+    - { test: empty, before_access: true, code: 21, message: "Element {attribute} has empty attribute in ldb message ({dn})!" }
     - { test: always, attributes: [distinguishedName], before_access: true, operations: [modify], code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: multi_valued_rdn, before_access: true, operations: [add], code: 34, message: "00002032: ldb_add: invalid dn '(null)'" }
+    - { test: multi_valued_rdn, before_access: true, operations: [rename], code: 80, message: "00002095: Other" }
+    - { test: entry_under, base: "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", before_access: true, operations: [delete], code: 50, message: "dsdb_access: Access check failed on {other}" }
+    - { test: entry_under, base: "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", before_access: true, operations: [rename], code: 53, message: "00002035: subtree_rename: Cannot rename {dn} within schema partition" }
+    - { test: no_structural_class, attributes: [objectClass], before_access: true, operations: [add], code: 53, message: "Failed to find a structural class for {dn}" }
+    - { test: unrelated_classes, attributes: [objectClass], before_access: true, operations: [add], code: 65, message: "00002014: objectclass: the objectclass '{value}' seems to be unrelated to {other}!" }
+    - { test: structural_change, attributes: [objectClass], operations: [modify], code: 65, message: "00002014: objectclass: not permitted to change the structural objectClass on {dn} [{other}] => [{value}]!" }
     - { test: unknown_class, attributes: [objectClass], operations: [add], code: 16, message: "0000200A: objectclass {value} is not a valid objectClass in schema" }
     - { test: not_dn, before_access: true, code: 34, message: "could not parse {value} as a 1.3.6.1.4.1.1466.115.121.1.12 DN" }
     - test: not_dn_binary
@@ -534,21 +569,57 @@ writes:
       message: "could not parse {value} as a 1.2.840.113556.1.4.903 DN"
     - { test: undefined, before_access: true, operations: [modify], code: 16, message: "acl_modify: attribute '{attribute}' on entry '{dn}' was not found in the schema!" }
     - { test: undefined, operations: [add], code: 16, message: "0000200A: objectclass_attrs: attribute '{attribute}' on entry '{dn}' was not found in the schema!" }
-    - { test: no_such_entry, attributes: [manager, assistant, memberOf], code: 19, message: "000020B5: Referenced object not found at source4/dsdb/samdb/ldb_modules/extended_dn_store.c:357:extended_replace_callback" }
+    - { test: entry_under, base: "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", operations: [add], code: 53, message: "00002035: schema_data_add: updates are not allowed: reject add request\n" }
+    - { test: entry_under, base: "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", operations: [modify], code: 53, message: "00002035: schema_data_modify: updates are not allowed: reject modify request\n" }
+    - { test: missing_mandatory, attributes: [objectClass], supplied: [objectClass, instanceType, objectCategory, nTSecurityDescriptor, cn, sAMAccountName, objectSid, groupType], operations: [add], code: 65, message: "00002014: objectclass_attrs: at least one mandatory attribute ('{attribute}') on entry '{dn}' wasn't specified!" }
+    - { test: one_of, values: [trustedDomain], attributes: [objectClass], operations: [add], code: 53, message: "00002035: objectclass_attrs: LSA objectclasses (entry '{dn}') cannot be created or changed over LDAP!" }
     - { test: no_such_entry, attributes: [member], code: 32, message: "00000525: specified dn doesn't exist at source4/dsdb/samdb/ldb_modules/extended_dn_store.c:160:extended_dn_handle_fpo_attr" }
+    - { test: no_such_entry, code: 19, message: "000020B5: Referenced object not found at source4/dsdb/samdb/ldb_modules/extended_dn_store.c:357:extended_replace_callback" }
     - { test: already_present, attributes: [member], operations: [modify], code: 68, message: "Attribute member already exists for target GUID {other}" }
     - { test: not_present, attributes: [member], operations: [modify], code: 53, message: "Attribute member doesn't exist for target GUID {other}" }
-    - { test: always, attributes: [memberOf], code: 53, message: "00002035: objectclass_attrs: attribute 'memberOf' on entry '{dn}' must not be modified directly, it is a linked attribute" }
+    - { test: always, attributes: [memberOf, directReports, managedObjects], code: 53, message: "00002035: objectclass_attrs: attribute '{attribute}' on entry '{dn}' must not be modified directly, it is a linked attribute" }
     - { test: always, attributes: [cn], operations: [modify], code: 67, message: "00002016: Modify of RDN 'CN' on {dn} not permitted, must use 'rename' operation instead" }
     - { test: always, attributes: [name], operations: [modify], code: 67, message: "00002016: Modify of 'name' on {dn} not permitted, must use 'rename' operation instead" }
-    - { test: always, attributes: [objectGUID, whenCreated], operations: [modify], code: 19, message: "0000202F: objectclass_attrs: attribute '{attribute}' on entry '{dn}' can only be modified as system" }
+    - { test: always, attributes: [objectGUID, whenCreated, whenChanged, uSNCreated, uSNChanged, isDeleted, canonicalName], operations: [modify], code: 19, message: "0000202F: objectclass_attrs: attribute '{attribute}' on entry '{dn}' can only be modified as system" }
+    - { test: always, attributes: [tokenGroups], operations: [modify], code: 19, message: "0000202F: objectclass_attrs: attribute '{attribute}' on entry '{dn}' is constructed!" }
+    - { test: always, attributes: [entryTTL], operations: [add], code: 17, message: "0000200C: objectclass_attrs: attribute '{attribute}' on entry '{dn}' is constructed!" }
+    - { test: always, attributes: [instanceType], operations: [modify], code: 19, message: "0000202F: instancetype: the 'instanceType' attribute can never be changed!" }
     - { test: always, attributes: [msDS-AllowedToActOnBehalfOfOtherIdentity], code: 19, message: "0000202F: objectclass_attrs: attribute '{attribute}' on entry '{dn}' can only be modified as system" }
     - { test: always, attributes: [objectSid], operations: [modify], code: 53, message: "00002035: samldb: objectSid must not be specified!" }
-    - { test: length_outside, attributes: [c], max: 3, code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
-    - { test: length_outside, attributes: [mSMQDigests], min: 16, max: 16, code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
-    - { test: not_integer, attributes: [msDS-SupportedEncryptionTypes], code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: always, attributes: [sAMAccountType], code: 53, message: "00002035: samldb: sAMAccountType must not be specified!" }
+    - { test: always, attributes: [sIDHistory], code: 53, message: "00002035: sidHistory (entry {dn}) cannot be created or changed over LDAP!" }
+    - { test: always, attributes: [isCriticalSystemObject], operations: [modify], code: 53, message: "00002035: samldb: isCriticalSystemObject must not be specified!" }
+    - { test: always, attributes: [isCriticalSystemObject], operations: [add], code: 53, message: "00002035: objectclass: 'isCriticalSystemObject' must not be specified!" }
+    - { test: always, attributes: [primaryGroupID], operations: [add], code: 53, message: "00002035: The primary group isn't settable on add operations!" }
+    - { test: not_group_rid, membership: memberOf, sid: objectSid, attributes: [primaryGroupID], operations: [modify], code: 53, message: "error in module samldb: Unwilling to perform during LDB_MODIFY (53)" }
+    - { test: add_without_delete, attributes: [unicodePwd], operations: [modify], code: 53, message: "00002035: Only the add action for a password change specified!" }
+    - { test: delete_without_add, attributes: [unicodePwd], operations: [modify], code: 53, message: "00002035: setup_io: It's not possible to delete the password (changes using the LAN Manager hash alone could be deactivated)!" }
+    - { test: always, attributes: [dBCSPwd], code: 53, message: "00002035: setup_io: it's not allowed to set the LM hash password (dBCSPwd)'" }
+    - { test: always, attributes: [ntPwdHistory, lmPwdHistory, supplementalCredentials], operations: [modify], code: 53, message: "error in module password_hash: Unwilling to perform during LDB_MODIFY (53)" }
+    - { test: deleted, attributes: [userAccountControl], operations: [modify], code: 53, message: "00002077: samldb: 'userAccountControl' can't be deleted!" }
+    - { test: deleted, attributes: [sAMAccountName], operations: [modify], code: 53, message: "00002077: samldb: 'samAccountName' can't be deleted/empty!" }
+    - { test: flags_set, bits: 2048, attributes: [userAccountControl], operations: [add], code: 50, message: "Failed to add {dn}: Updating the UF_INTERDOMAIN_TRUST_ACCOUNT bit in userAccountControl is not permitted over LDAP.  This bit is restricted to the LSA CreateTrustedDomain interface" }
+    - { test: flags_set, bits: 2048, attributes: [userAccountControl], operations: [modify], code: 50, message: "Failed to modify {dn}: Updating the UF_INTERDOMAIN_TRUST_ACCOUNT bit in userAccountControl is not permitted over LDAP.  This bit is restricted to the LSA CreateTrustedDomain interface" }
+    - { test: flags_set, bits: 67108864, without: 4096, attributes: [userAccountControl], operations: [modify], code: 80, message: "Failed to modify {dn}: Setting UF_PARTIAL_SECRETS_ACCOUNT only permitted with UF_WORKSTATION_TRUST_ACCOUNT" }
+    - { test: flags_without_class, bits: 8192, class: computer, attributes: [userAccountControl], code: 65, message: "0000217C: samldb: UF_SERVER_TRUST_ACCOUNT requires objectclass 'computer'!" }
+    # adm2/gadd-*, adm2/gmod-*, adm3/tr-*, adm4/tr*: the group types taken and their changes.
+    - { test: one_of, values: ["-2147483643"], attributes: [groupType], operations: [add], code: 53, message: "error in module samldb: Unwilling to perform during LDB_ADD (53)" }
+    - { test: not_one_of, values: ["2", "4", "8", "-2147483646", "-2147483644", "-2147483640"], attributes: [groupType], operations: [add], code: 53, message: "00002035: samldb: Unrecognized account type!" }
+    - { test: not_one_of, values: ["2", "4", "8", "-2147483646", "-2147483644", "-2147483640"], attributes: [groupType], operations: [modify], code: 53, message: "error in module samldb: Unwilling to perform during LDB_MODIFY (53)" }
+    - { test: transition, from: ["2", "-2147483646"], to: ["4", "-2147483644"], attributes: [groupType], operations: [modify], code: 53, message: "00002035: samldb: Change from security/distribution global group forbidden!" }
+    - { test: transition, from: ["4", "-2147483644"], to: ["2", "-2147483646"], attributes: [groupType], operations: [modify], code: 53, message: "00002035: samldb: Change from security/distribution local group forbidden!" }
+    - { test: forbidden_characters, characters: "\\/[]:;|=,+*?<>\"", attributes: [sAMAccountName], code: 19, message: "0000202F: samldb: sAMAccountName contains invalid '{value}' character\n" }
+    - { test: ends_with, suffix: ".", attributes: [sAMAccountName], code: 19, message: "0000202F: samldb: sAMAccountName ends with '.'" }
+    - { test: components_outside, separator: "/", min: 2, max: 3, cap: 4, attributes: [servicePrincipalName], code: 19, message: "0000202F: samldb: spn[{value}] invalid with {other} components" }
+    # adm3/syn*, adm4/int*, adm4/time*: syntax and range as the schema partition gives them.
+    # uac/*: an account flags value that is no number counts as none where the server takes it.
+    - { test: number_unread, unless_held: 512, unless_set: pwdLastSet, attributes: [userAccountControl], operations: [modify], code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: bad_syntax, except: [userAccountControl], code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
+    - { test: outside_schema_range, code: 21, message: "0000200B: objectclass_attrs: attribute '{attribute}' on entry '{dn}' contains at least one invalid value!" }
     - { test: not_quoted_utf16, attributes: [unicodePwd], code: 53, message: "00002035: setup_io: it's not allowed to set the NT hash password directly'" }
     - { test: quoted_shorter_than, attributes: [unicodePwd], min: 7, code: 19, message: "0000052D: Constraint violation - check_password_restrictions: the password is too short. It should be equal to or longer than 7 characters!" }
+    # adm6/*, adm5/simple: three kinds of character (upper, lower, digits, others).
+    - { test: too_simple, categories: 3, attributes: [unicodePwd], code: 19, message: "0000052D: Constraint violation - check_password_restrictions: the password does not meet the complexity criteria!" }
     - { test: in_use, attributes: [sAMAccountName], code: 68, message: "00002071: samldb: sAMAccountName '{value}' already in use!" }
     - { test: in_use, attributes: [userPrincipalName], code: 19, message: "0000202F: samldb: userPrincipalName '{value}' is already in use " }
     - { test: in_use, attributes: [servicePrincipalName], code: 19, message: "0000202F: samldb: spn[{value}] would cause a conflict" }
@@ -576,13 +647,61 @@ writes:
       accountExpires, logonCount, sAMAccountName, sAMAccountType, groupType, dNSHostName,
       servicePrincipalName, userPrincipalName, objectCategory, mail, isCriticalSystemObject,
       dNSTombstoned, dnsRecord, dc, distinguishedName]
-    links: [{ forward: member, back: memberOf }]
+    # lnk/*: the back link follows its forward link through writes, renames and deletes.
+    links:
+      - { forward: member, back: memberOf }
+      - { forward: manager, back: directReports }
+      - { forward: managedBy, back: managedObjects }
     # A flags value naming no account type gets the normal account bit (adm-add-uac-zero).
     # x-adm-single, dl-desc-*: an account or group has one description.
     single_valued: { classes: [user, group], attributes: [description] }
+    # adm/sv-add-perm: an add beside a value, the same one included.
+    single_value_first: true
+    # adm3/rdn-*, adm*/ren-*: CN names an entry of any class.
+    any_class_rdn: [cn]
+    # adm4/chg-*, adm5/*: a change of password by one who gives the old one.
+    password_change:
+      attribute: unicodePwd
+      set_time: pwdLastSet
+      minimum_age: minPwdAge
+      wrong_old: { code: 19, message: "00000056: Constraint violation - check_password_restrictions: The old password specified doesn't match!" }
+      too_young: { code: 19, message: "0000052D: Constraint violation - check_password_restrictions: password is too young to change!" }
+      reused: { code: 19, message: "0000052D: Constraint violation - check_password_restrictions: the password was already used (previous password)!" }
     # dl-*: FLAG_DISALLOW_DELETE; refused whoever asks.
     undeletable: { attribute: systemFlags, bits: 2147483648 }
-    account_flags: { attribute: userAccountControl, types: 15104, default: 512 }
+    # fixes-acct: a password written stamps pwdLastSet; -1 asks for the time (on a change only
+    # where it was 0), 0 keeps it unset.
+    # sd/*: an administrator's write replaces the parts the SD flags control names (all
+    # without it); an unprotected DACL keeps the inherited entries after the ones sent. Anyone
+    # else is refused, a write naming the owner as an invalid owner.
+    descriptor:
+      attribute: nTSecurityDescriptor
+      malformed: { code: 1, message: "00002020: operations error at source4/dsdb/samdb/ldb_modules/descriptor.c:963" }
+      malformed_with_flags: { code: 1, message: "00002020: operations error at source4/dsdb/samdb/ldb_modules/descriptor.c:1064" }
+      empty: { code: 21, message: "Element nTSecurityDescriptor has empty attribute in ldb message ({dn})!" }
+      deleted: { code: 53, message: "00002035: MOD_DELETE for nTSecurityDescriptor not supported yet at source4/dsdb/samdb/ldb_modules/descriptor.c:932" }
+      cleared: { code: 53, message: "00002035: objectclass_attrs: delete protected attribute 'nTSecurityDescriptor' on entry '{dn}' missing!" }
+      added: { code: 20, message: "0000200D: SINGLE-VALUE attribute nTSecurityDescriptor on {dn} specified more than once" }
+      owner_denied: { code: 19, message: "0000051B: invalid modification of owner SID at source4/dsdb/samdb/ldb_modules/descriptor.c:975:descriptor_modify" }
+      denied: { code: 50, message: "00002098: Object {dn} has no write dacl access\n" }
+    password_time:
+      attribute: pwdLastSet
+      passwords: [unicodePwd]
+      now: "-1"
+      never: "0"
+      invalid: { code: 80, message: "00000057: setup_last_set_field: pwdLastSet must be 0 or -1 only! at source4/dsdb/samdb/ldb_modules/password_hash.c:2439:setup_last_set_field" }
+      undeletable: { code: 53, message: "00002077: samldb: 'pwdLastSet' can't be deleted!" }
+    # adm*/uac-*: SCRIPT, LOCKOUT and PASSWORD_EXPIRED are not kept as written.
+    account_flags: { attribute: userAccountControl, types: 15104, default: 512, cleared: 8388625 }
+    # adm2/gadd-*, adm/gtype-*: the account type follows from the group type.
+    derived:
+      - attribute: groupType
+        sets: sAMAccountType
+        values: { "2": "268435457", "4": "536870913", "8": "268435457", "-2147483646": "268435456", "-2147483644": "536870912", "-2147483640": "268435456" }
+    # adm3/syn*, adm4/int*, adm4/time*: how numbers and times are kept.
+    canonical_values: true
+    # adm2/ren-to-cn-ou
+    keep_other_naming_attribute: true
     classes:
       - class: user
         sid: true
@@ -658,6 +777,11 @@ diagnostics:
   child_class_not_allowed: { code: 64, message: "00002037: structural objectClass {class} is not a valid child class for {other}" }
   rename_child_class_not_allowed: { code: 64, message: "00002037: objectclass: structural objectClass {class} is not a valid child class for {other}" }
   rdn_attribute_invalid: { code: 64, message: "00002037: objectclass: Invalid RDN '{attribute}' for objectclass '{class}'!" }
+  # adm*/ren-*, adm2/ren-self2, adm/increment.
+  rename_rdn_invalid: { code: 53, message: "00002035: objectclass: Invalid RDN '{attribute}' for objectclass '{class}'!" }
+  rename_below_itself: { code: 53, message: "00002035: objectclass: Cannot rename {dn} to be a child of itself" }
+  range_malformed: { code: 53, message: "00002035: range request error: range request malformed" }
+  increment_unsupported: { code: 2, message: "00002021: Protocol error. Invalid LDAP_MODIFY_* type" }
   rdn_value_mismatch: { code: 34, message: "00002032: RDN mismatch on {dn}: {attribute} ({value}) should match one of: ({other})" }
   not_leaf: { code: 66, message: "00002015: subtree_delete: Unable to delete a non-leaf node (it has {index} children)!" }
   object_class_missing: { code: 65, message: "00002014: objectclass: Cannot add {dn}, no objectclass specified!" }
@@ -788,9 +912,9 @@ search:
     - { name: allowedChildClasses, place: final, source: child_classes }
     - { name: allowedChildClassesEffective, place: final, source: child_classes, privileged_only: true }
     - { name: sDRightsEffective, place: final, source: by_reader, privileged: "15", other: "0", creator: "7" }
-  # search-range: not observed beyond member;range.
+  # rng*/: how a range option is read and refused.
   # search-range-beyond: a range past the last value returns the attribute without values.
-  range: { max_values: 1500, automatic: true, beyond_empty: true }
+  range: { max_values: 1500, automatic: true, beyond_empty: true, scanf: true }
 cldap:
   # A real DC answers a rootDSE search over UDP with about 3 KB to a request of about 60
   # bytes, so it amplifies; these limits bound the decoy's share of that.

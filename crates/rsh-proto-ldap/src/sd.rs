@@ -91,6 +91,152 @@ pub(crate) fn select(sd: &[u8], flags: u32, privileged: bool) -> Option<Vec<u8>>
     Some(out)
 }
 
+/// The control bit that keeps a DACL from inheriting.
+const DACL_PROTECTED: u16 = 0x1000;
+/// The control bit of a DACL whose inherited entries the server computed.
+const DACL_AUTO_INHERITED: u16 = 0x0400;
+/// The ACE flag of an inherited entry.
+const INHERITED_ACE: u8 = 0x10;
+
+/// A self-relative descriptor taken apart; every part lies inside the input.
+struct Parts<'a> {
+    control: u16,
+    owner: Option<&'a [u8]>,
+    group: Option<&'a [u8]>,
+    sacl: Option<&'a [u8]>,
+    dacl: Option<&'a [u8]>,
+}
+
+/// The entries of an ACL, or `None` when one does not fit.
+fn entries(acl: &[u8]) -> Option<Vec<&[u8]>> {
+    let count = le16(acl, 4)?;
+    let mut at = 8usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let size = usize::from(le16(acl, at.checked_add(2)?)?);
+        if size < 4 {
+            return None;
+        }
+        let end = at.checked_add(size)?;
+        out.push(acl.get(at..end)?);
+        at = end;
+    }
+    Some(out)
+}
+
+fn parts(sd: &[u8]) -> Option<Parts<'_>> {
+    let control = le16(sd, 2)?;
+    if sd.len() < HEADER || *sd.first()? != 1 || control & SELF_RELATIVE == 0 {
+        return None;
+    }
+    let part = |field: usize, list: bool| -> Option<Option<&[u8]>> {
+        let at = usize::try_from(le32(sd, field)?).ok()?;
+        if at == 0 {
+            return Some(None);
+        }
+        if list {
+            let found = acl(sd, at)?;
+            entries(found)?;
+            Some(Some(found))
+        } else {
+            sid(sd, at).map(Some)
+        }
+    };
+    Some(Parts {
+        control,
+        owner: part(4, false)?,
+        group: part(8, false)?,
+        sacl: part(12, true)?,
+        dacl: part(16, true)?,
+    })
+}
+
+/// Whether `sd` is a self-relative security descriptor with all its parts inside it.
+pub(crate) fn is_descriptor(sd: &[u8]) -> bool {
+    parts(sd).is_some()
+}
+
+/// The ACL of `explicit`'s entries that are not inherited followed by the inherited entries
+/// of `stored`.
+fn inherit(explicit: &[u8], stored: Option<&[u8]>) -> Option<Vec<u8>> {
+    let inherited = |a: &&[u8]| a.get(1).is_some_and(|f| f & INHERITED_ACE != 0);
+    let mut aces: Vec<&[u8]> = entries(explicit)?;
+    aces.retain(|a| !inherited(a));
+    if let Some(stored) = stored {
+        aces.extend(entries(stored)?.into_iter().filter(inherited));
+    }
+    let body: usize = aces.iter().map(|a| a.len()).sum();
+    let size = u16::try_from(body.checked_add(8)?).ok()?;
+    let count = u16::try_from(aces.len()).ok()?;
+    let mut out = vec![*explicit.first()?, 0];
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    for a in aces {
+        out.extend_from_slice(a);
+    }
+    Some(out)
+}
+
+/// The descriptor held after `new` is written over `stored` with the parts `flags` names;
+/// an unprotected DACL inherits the inherited entries of `parent_given` (what the object had
+/// from the directory). `None` when `new` is not a descriptor or the result does not fit the
+/// format.
+pub(crate) fn written(
+    stored: Option<&[u8]>,
+    parent_given: Option<&[u8]>,
+    new: &[u8],
+    flags: u32,
+) -> Option<Vec<u8>> {
+    let given = parent_given.and_then(parts).and_then(|p| p.dacl);
+    let new = parts(new)?;
+    let old = stored.and_then(parts);
+    let old = old.as_ref();
+    let mut control = SELF_RELATIVE;
+    let takes = |flag: u32, part: Option<&[u8]>| flags & flag != 0 && part.is_some();
+    let mut plain = |flag: u32, bits: u16, sent: Option<&[u8]>, held: Option<&[u8]>| {
+        if takes(flag, sent) {
+            control |= new.control & bits;
+            sent.map(<[u8]>::to_vec)
+        } else {
+            control |= old.map_or(0, |o| o.control & bits);
+            held.map(<[u8]>::to_vec)
+        }
+    };
+    let owner = plain(OWNER, OWNER_BITS, new.owner, old.and_then(|o| o.owner));
+    let group = plain(GROUP, GROUP_BITS, new.group, old.and_then(|o| o.group));
+    let sacl = plain(SACL, SACL_BITS, new.sacl, old.and_then(|o| o.sacl));
+    let held = old.and_then(|o| o.dacl);
+    let dacl = if takes(DACL, new.dacl) {
+        control |= new.control & DACL_BITS;
+        let sent = new.dacl?;
+        if new.control & DACL_PROTECTED != 0 {
+            Some(sent.to_vec())
+        } else {
+            control |= DACL_AUTO_INHERITED;
+            Some(inherit(sent, given.or(held))?)
+        }
+    } else {
+        control |= old.map_or(0, |o| o.control & DACL_BITS);
+        held.map(<[u8]>::to_vec)
+    };
+    let mut offsets = [0u32; 4];
+    let mut body = Vec::new();
+    for (offset, part) in offsets.iter_mut().zip([owner, group, sacl, dacl]) {
+        if let Some(part) = part {
+            *offset = u32::try_from(HEADER.checked_add(body.len())?).ok()?;
+            body.extend(part);
+        }
+    }
+    let mut out = vec![1, 0];
+    out.extend_from_slice(&control.to_le_bytes());
+    for o in offsets {
+        out.extend_from_slice(&o.to_le_bytes());
+    }
+    out.extend(body);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +257,10 @@ mod tests {
             if let Some(out) = select(&b, flags, privileged) {
                 // Never more than the header and four parts of the input.
                 prop_assert!(out.len() <= HEADER + 4 * b.len());
+            }
+            if let Some(out) = written(Some(&b), Some(&b), &b, flags) {
+                prop_assert!(out.len() <= HEADER + 8 * b.len() + 8);
+                prop_assert!(is_descriptor(&out));
             }
         }
     }

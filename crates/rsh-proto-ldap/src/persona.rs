@@ -573,6 +573,11 @@ pub struct BindPolicy {
     /// anonymous.
     #[serde(default)]
     pub failed_bind_keeps_identity: bool,
+    /// After a password written through the overlay replaces another, the one before it
+    /// still signs in for this many seconds (Samba's `old password allowed period`).
+    /// Absent: it is refused at once.
+    #[serde(default)]
+    pub previous_password_secs: Option<u64>,
 }
 
 /// What a SASL mechanism does.
@@ -790,6 +795,9 @@ pub enum ControlKind {
     NoOperation,
     /// Recognised and ignored.
     Ignore,
+    /// Active Directory's verify name (value `SEQUENCE { flags, server name }`): read, and
+    /// nothing changes. A value that is not of that form cannot be read.
+    VerifyName,
     /// Matched values (RFC 3876): a search returns only the values matching one of the
     /// filter items in the control value, and no attribute without one. An empty sequence
     /// filters nothing.
@@ -1261,6 +1269,7 @@ impl ControlSpec {
             &f.value_present,
             &f.value_nonempty,
             &f.undecodable,
+            &f.not_applicable,
         ]
         .into_iter()
         .map(Option::as_ref)
@@ -1310,6 +1319,10 @@ pub struct ControlFaults {
     /// The value cannot be read (`search_options`, `session_tracking`, `matched_values`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undecodable: Option<Diagnostic>,
+    /// What is said, in place of the diagnostic of a control that does not apply, when it
+    /// is critical on an operation not among [`ControlSpec::operations`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_applicable: Option<Diagnostic>,
 }
 
 impl ControlFaults {
@@ -1433,6 +1446,10 @@ pub struct AccessPolicy {
     /// Attributes of such an entry that a presence filter finds all the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bare_entry_filterable: Vec<String>,
+    /// A compare of one of `never_returned` answers that the value is not there, instead of
+    /// refusing access.
+    #[serde(default)]
+    pub never_returned_compare_false: bool,
     /// Principals treated as privileged.
     #[serde(default)]
     pub privileged_principals: Vec<String>,
@@ -1493,6 +1510,12 @@ pub struct PagingPolicy {
     /// set is invalid.
     #[serde(default)]
     pub signed_entry_cookie: bool,
+    /// What a page size of 0 without a cookie is refused with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_size_refusal: Option<Diagnostic>,
+    /// A negative page size asks for the largest page (else it is a bad value).
+    #[serde(default)]
+    pub negative_size_is_largest: bool,
     /// With `report_total`: the response control of the last page says 0.
     #[serde(default)]
     pub total_zero_on_last_page: bool,
@@ -1803,6 +1826,96 @@ pub struct ObjectPolicy {
     /// An entry with one of these flags is not deleted, whoever asks.
     #[serde(default)]
     pub undeletable: Option<UndeletableFlag>,
+    /// Attributes that follow from others, kept in step on adds and modifies.
+    #[serde(default)]
+    pub derived: Vec<DerivedValue>,
+    /// Numbers and times written are kept in the server's form: a 32-bit number cut to 32
+    /// bits without sign or leading zeros, a generalized time as `YYYYMMDDHHMMSS.0Z`.
+    #[serde(default)]
+    pub canonical_values: bool,
+    /// A modify DN that names the entry by another attribute leaves the old one's value.
+    #[serde(default)]
+    pub keep_other_naming_attribute: bool,
+    /// An add to a single-valued attribute that has a value is refused for that, whatever
+    /// the value (with [`Situation::SingleValuedAdd`]), before the value is compared.
+    #[serde(default)]
+    pub single_value_first: bool,
+    /// Attributes any class may be named by, beside the RDN attribute of the class.
+    #[serde(default)]
+    pub any_class_rdn: Vec<String>,
+    /// How a modify that deletes a password and adds another is taken from a user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_change: Option<PasswordChange>,
+    /// How a write of a security descriptor is judged and what the entry holds afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<DescriptorWrites>,
+    /// When the password was set, as the server stamps it.
+    #[serde(default)]
+    pub password_time: Option<PasswordTime>,
+}
+
+/// A write of a self-relative security descriptor. An administrator's is merged by the parts
+/// the SD flags control names: a part named and sent replaces the stored one, and an
+/// unprotected DACL keeps the inherited entries it had after the ones sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescriptorWrites {
+    /// The attribute holding the descriptor.
+    pub attribute: String,
+    /// The value is not a descriptor, and the request has no SD flags control.
+    pub malformed: Diagnostic,
+    /// The same with the control.
+    pub malformed_with_flags: Diagnostic,
+    /// An empty value.
+    pub empty: Diagnostic,
+    /// A delete of the attribute.
+    pub deleted: Diagnostic,
+    /// A replace with no value.
+    pub cleared: Diagnostic,
+    /// A value added to the one there is, or two values.
+    pub added: Diagnostic,
+    /// A writer who is no administrator, and the owner is among the parts named.
+    pub owner_denied: Diagnostic,
+    /// Any other write by such a writer.
+    pub denied: Diagnostic,
+}
+
+/// See [`ObjectPolicy::password_time`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordTime {
+    /// The attribute, a FILETIME (`pwdLastSet`).
+    pub attribute: String,
+    /// A write of one of these stamps it with the current time (`unicodePwd`).
+    pub passwords: Vec<String>,
+    /// The value that asks for the current time (`-1`): on a change it is taken only where
+    /// the attribute holds `never`, on an add always.
+    pub now: String,
+    /// The value that leaves it unset, whatever the password does (`0`).
+    pub never: String,
+    /// The answer to any other value.
+    pub invalid: Diagnostic,
+    /// The answer to a change that deletes it.
+    pub undeletable: Diagnostic,
+}
+
+/// A password change: a modify that only deletes `attribute` with the old value and adds it
+/// with the new one. Anyone may ask it of any account whose old password they give; it is
+/// judged in this order: the old password, then the age of the current one, then the new
+/// password (the other `writes.checks`, and that it is not the old one).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordChange {
+    pub attribute: String,
+    /// The entry's attribute saying when the password was set, a FILETIME (`pwdLastSet`).
+    pub set_time: String,
+    /// The naming context root's attribute with the minimum age of a password, a negative
+    /// number of 100 ns intervals (`minPwdAge`).
+    pub minimum_age: String,
+    pub wrong_old: Diagnostic,
+    pub too_young: Diagnostic,
+    /// The answer when the new password is the old one.
+    pub reused: Diagnostic,
 }
 
 /// A modify of the root entry naming `attribute`: a privileged identity's succeeds (and
@@ -1845,6 +1958,19 @@ pub struct AccountFlags {
     /// The bits one of which names an account type.
     pub types: i64,
     pub default: i64,
+    /// Bits a write cannot set: the server works them out, or ignores them.
+    #[serde(default)]
+    pub cleared: i64,
+}
+
+/// An attribute whose value follows from another's (`sAMAccountType` from `groupType`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedValue {
+    pub attribute: String,
+    pub sets: String,
+    /// The value of `sets` per value of `attribute`.
+    pub values: IndexMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1882,7 +2008,7 @@ pub struct WriteCheck {
 }
 
 /// What a [`WriteCheck`] finds wrong.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "test", rename_all = "snake_case")]
 pub enum ValueTest {
     /// The attribute is written at all.
@@ -1918,12 +2044,122 @@ pub enum ValueTest {
     NotPresent,
     /// An object class `search.class_schema` does not list.
     UnknownClass,
+    /// A value of no bytes.
+    Empty,
+    /// The attribute, or its last value, is deleted: a delete, or a replace with none.
+    Deleted,
+    /// A value that is not of the syntax the schema partition gives the attribute
+    /// (boolean, integer, time), for attributes not in `except`.
+    BadSyntax {
+        #[serde(default)]
+        except: Vec<String>,
+    },
+    /// A value that is no 32-bit number, written over another than `unless_held` on an
+    /// entry whose `unless_set` attribute is 0 or absent.
+    NumberUnread {
+        unless_held: i64,
+        unless_set: String,
+    },
+    /// A value outside `rangeLower`..`rangeUpper` of the attribute's definition in the schema
+    /// partition: the number for an integer, the characters of a string, the bytes of an
+    /// octet string.
+    OutsideSchemaRange,
+    /// One of these values (numbers are compared as numbers, text without regard to case).
+    OneOf {
+        values: Vec<String>,
+    },
+    /// A value that is none of these.
+    NotOneOf {
+        values: Vec<String>,
+    },
+    /// A value in `to` written over a held value in `from`.
+    Transition {
+        from: Vec<String>,
+        to: Vec<String>,
+    },
+    /// An integer with any of `bits` set and none of `without`.
+    FlagsSet {
+        bits: i64,
+        #[serde(default)]
+        without: i64,
+    },
+    /// An integer with any of `bits` set on an entry that is not of `class`.
+    FlagsWithoutClass {
+        bits: i64,
+        class: String,
+    },
+    /// A value holding one of these characters; `{value}` is the character.
+    ForbiddenCharacters {
+        characters: String,
+    },
+    /// A value ending in `suffix`.
+    EndsWith {
+        suffix: String,
+    },
+    /// A value of fewer than `min` or more than `max` parts divided by `separator`; the parts
+    /// are counted up to `cap`, and `{other}` is the count.
+    ComponentsOutside {
+        separator: char,
+        min: usize,
+        max: usize,
+        cap: usize,
+    },
+    /// A value that is neither the one held nor the last number of the `sid` attribute of an
+    /// entry the entry's `membership` attribute names (a primary group).
+    NotGroupRid {
+        membership: String,
+        sid: String,
+    },
+    /// An add of the attribute in a modify that deletes no value of it.
+    AddWithoutDelete,
+    /// A delete of the attribute in a modify that writes no value of it.
+    DeleteWithoutAdd,
+    /// A quoted UTF-16LE password with characters of fewer than `categories` kinds: upper
+    /// case, lower case, digits and the others.
+    TooSimple {
+        categories: usize,
+    },
+    /// Object classes that name no structural class.
+    NoStructuralClass,
+    /// A modify of the object classes that would change the structural class; `{value}` is
+    /// the class it would be, `{other}` the one it is.
+    StructuralChange,
+    /// Two structural classes, neither a subclass of the other; `{value}` is the one left
+    /// over, `{other}` the one the entry would be.
+    UnrelatedClasses,
+    /// A new entry without a mandatory attribute of its classes, other than those of
+    /// `supplied` (which the server gives it); `{attribute}` is the first missing.
+    MissingMandatory {
+        supplied: Vec<String>,
+    },
+    /// An entry below `base`. For a delete or a rename, with `operations` naming it.
+    EntryUnder {
+        base: String,
+    },
+    /// An RDN of more than one value: of the entry added, or the new one of a rename.
+    MultiValuedRdn,
 }
 
 /// Write behaviour.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WritePolicy {
+    /// The checks of a request that need no entry (descriptions, value syntax, the new RDN,
+    /// a move below itself, writes under a subschema entry) come before the bind and access
+    /// are judged.
+    #[serde(default)]
+    pub request_checks_first: bool,
+    /// The schema checks of an add come before access is judged.
+    #[serde(default)]
+    pub schema_checks_before_access: bool,
+    /// Naming contexts the server holds that no write reaches: a target below one is a
+    /// missing object, not one outside every context.
+    #[serde(default)]
+    pub hidden_contexts: Vec<String>,
+    /// The escapes of the DNs the directory writes back; without it RFC 4514's special
+    /// characters are written as `\XX`.
+    #[serde(default)]
+    pub dn_escapes: Option<DnEscapes>,
     pub mode: WriteMode,
     /// Who sees accepted writes.
     #[serde(default)]
@@ -1942,6 +2178,10 @@ pub struct WritePolicy {
     /// the parent of the DN given exists.
     #[serde(default)]
     pub rename_access_first: bool,
+    /// The names of a modify DN are judged before who asks: the new parent exists, then the
+    /// entry, the attribute of the new RDN and that the entry does not move below itself.
+    #[serde(default)]
+    pub rename_checks_first: bool,
     /// A modify DN that keeps the old RDN value is refused with
     /// [`Situation::OldRdnKept`](Situation) before anything else, the bind included.
     #[serde(default)]
@@ -2177,6 +2417,22 @@ pub struct RangePolicy {
     /// (otherwise the attribute is left out).
     #[serde(default)]
     pub beyond_empty: bool,
+    /// The option is read as C's `sscanf("range=%u-%u")` reads it: `range=` in lower case,
+    /// a low number that wraps at 32 bits, a high one that may be missing or unreadable
+    /// (the range is then open) and may lie below the low one (no values). An option
+    /// without a low number fails the search ([`Situation::RangeMalformed`]).
+    #[serde(default)]
+    pub scanf: bool,
+}
+
+/// How special characters of a DN value are written back (`writes.canonical_forms`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnEscapes {
+    /// Characters written as `\c`; a space here means one that starts or ends a value.
+    pub plain: String,
+    /// Characters written as `\XX` (NUL always is).
+    pub hex: String,
 }
 
 /// One attribute of `search.computed`.
@@ -2615,6 +2871,13 @@ pub enum Situation {
     RenameAcrossServers,
     /// A rename of an entry under itself.
     RenameBelowItself,
+    /// A modify DN that names the entry by an attribute its class is not named by.
+    /// `{attribute}`, `{class}`.
+    RenameRdnInvalid,
+    /// An attribute option `range=` that yields no number (`search.range.scanf`).
+    RangeMalformed,
+    /// A modify operation that adds to a value (RFC 4525) where the server takes none.
+    IncrementUnsupported,
     /// Refused by `writes.access`.
     AddDenied,
     DeleteDenied,

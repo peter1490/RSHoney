@@ -253,7 +253,7 @@ async fn the_engine_answers_the_targeted_reads_as_the_samba_domain_controller_di
 }
 
 /// Attributes that follow from when a run happened, or count its own binds and changes.
-const RUN_DEPENDENT: [&str; 13] = [
+const RUN_DEPENDENT: [&str; 12] = [
     "lastLogon",
     "lastLogonTimestamp",
     "logonCount",
@@ -266,7 +266,6 @@ const RUN_DEPENDENT: [&str; 13] = [
     "whenChanged",
     "createTimeStamp",
     "modifyTimeStamp",
-    "pwdLastSet",
 ];
 
 /// A frame as text with what each run draws anew taken out: new GUIDs and SIDs, generated
@@ -295,6 +294,9 @@ fn comparable(frame: &str, descriptors: bool) -> String {
                 for v in &mut a.values {
                     if matches!(name.as_str(), "objectGUID" | "objectSid") {
                         v.0 = b"#".to_vec();
+                    } else if name == "pwdLastSet" && v.0 != b"0" {
+                        // When it was set is the run's; that it was set is not.
+                        v.0 = b"T".to_vec();
                     } else if name == "sAMAccountName" && v.0.first() == Some(&b'$') {
                         v.0 = b"$#".to_vec();
                     }
@@ -319,34 +321,40 @@ fn comparable(frame: &str, descriptors: bool) -> String {
     format!("{message:?}")
 }
 
-/// Writes by administrators and by users about themselves, in file order with one
-/// directory, as they were recorded on a fresh domain controller.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_engine_answers_writes_as_the_samba_domain_controller_did() {
+/// Replays a recording in file order against one directory, as it was taken on a fresh
+/// domain controller, and says where the engine differs. `no_descriptor` scenarios are
+/// compared without security descriptors; `known` ones must differ. The entries of a
+/// scenario starting with `unordered` are compared as a set (their order on the reference
+/// follows the random GUIDs of the objects it made).
+async fn replay_in_order(
+    scenarios: &str,
+    recording: &str,
+    no_descriptor: &[&str],
+    known: &[&str],
+    unordered: &str,
+) -> Vec<String> {
     let fx = Arc::new(fixture::load());
     let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
     let (handler, tls) = fixture::handler(&fx, env.clone());
-    let scenarios =
-        scenario::parse_scenarios(&read("fixes-write-scenarios.yaml")).expect("scenarios");
-    let reference: Transcripts =
-        serde_json::from_str(&read("fixes-write-reference.json")).expect("recording");
+    let scenarios = scenario::parse_scenarios(&read(scenarios)).expect("scenarios");
+    let reference: Transcripts = serde_json::from_str(&read(recording)).expect("recording");
     assert_eq!(scenarios.len(), reference.len());
-    let told = |t: &Transcript, descriptors: bool| -> Vec<(String, Vec<String>)> {
+    let told = |t: &Transcript, descriptors: bool, as_set: bool| -> Vec<(String, Vec<String>)> {
         t.observed
             .iter()
             .map(|o| {
-                let frames = o.frames.iter().map(|f| comparable(f, descriptors));
-                (o.end.clone(), frames.collect())
+                let mut frames: Vec<String> = o
+                    .frames
+                    .iter()
+                    .map(|f| comparable(f, descriptors))
+                    .collect();
+                if as_set {
+                    frames.sort();
+                }
+                (o.end.clone(), frames)
             })
             .collect()
     };
-    // Reads an entry the scenarios created: the reference gives it a security descriptor
-    // built from its parent's, the engine none.
-    const NEW_OBJECT_READS: [&str; 1] = ["wadm/adm-add-user"];
-    // A user's change of their own password within the minimum age is refused as too young
-    // on the reference, and for want of the right by the engine; `tokenGroups` is not
-    // recomputed when a user is added to a group.
-    const KNOWN: [&str; 2] = ["wadm/adm-add-into-group2", "wy/y-self-pwd-del"];
     let mut failures = Vec::new();
     let mut compared = 0usize;
     for sc in &scenarios {
@@ -355,9 +363,11 @@ async fn the_engine_answers_writes_as_the_samba_domain_controller_did() {
             .get(&sc.id)
             .unwrap_or_else(|| panic!("{} is not recorded", sc.id));
         compared += 1;
-        let descriptors = !NEW_OBJECT_READS.contains(&sc.id.as_str());
-        let (want, got) = (told(want, descriptors), told(&got, descriptors));
-        if KNOWN.contains(&sc.id.as_str()) {
+        let descriptors = !no_descriptor.contains(&sc.id.as_str());
+        let as_set = !unordered.is_empty() && sc.id.starts_with(unordered);
+        let want = told(want, descriptors, as_set);
+        let got = told(&got, descriptors, as_set);
+        if known.contains(&sc.id.as_str()) {
             if want == got {
                 failures.push(format!("{}: listed as differing, but matches", sc.id));
             }
@@ -371,6 +381,130 @@ async fn the_engine_answers_writes_as_the_samba_domain_controller_did() {
         }
     }
     assert_eq!(compared, reference.len());
+    failures
+}
+
+/// Writes by administrators and by users about themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_answers_writes_as_the_samba_domain_controller_did() {
+    // Reads an entry the scenarios created: the reference gives it a security descriptor
+    // built from its parent's, the engine none.
+    const NEW_OBJECT_READS: [&str; 1] = ["wadm/adm-add-user"];
+    // `tokenGroups` is not recomputed when a user is added to a group.
+    const KNOWN: [&str; 1] = ["wadm/adm-add-into-group2"];
+    let failures = replay_in_order(
+        "fixes-write-scenarios.yaml",
+        "fixes-write-reference.json",
+        &NEW_OBJECT_READS,
+        &KNOWN,
+        "",
+    )
+    .await;
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Accounts changed over LDAP and then signed in to: added users and computers, enabled,
+/// disabled, expired, reset, renamed and deleted ones, and when a password was set.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_signs_in_written_accounts_as_the_samba_domain_controller_did() {
+    let failures = replay_in_order(
+        "account-scenarios.yaml",
+        "account-reference.json",
+        &[],
+        &[],
+        "",
+    )
+    .await;
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Request controls on every operation, and page sizes of zero and below.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_takes_controls_as_the_samba_domain_controller_did() {
+    // After a negative page size the reference's next paged search on the connection says
+    // one entry remains; the engine sends an empty cookie.
+    const KNOWN: [&str; 1] = ["paged/neg-sub"];
+    let failures = replay_in_order(
+        "control-scenarios.yaml",
+        "control-reference.json",
+        &[],
+        &KNOWN,
+        "ctl",
+    )
+    .await;
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Writes of security descriptors: who may, what is refused, and what is read back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_writes_security_descriptors_as_the_samba_domain_controller_did() {
+    let failures = replay_in_order(
+        "descriptor-scenarios.yaml",
+        "descriptor-reference.json",
+        &[],
+        &[],
+        "",
+    )
+    .await;
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// What an administrator's writes are refused for (values, names, classes, account and group
+/// rules), how numbers and times are kept, and password changes by one who gives the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_refuses_writes_as_the_samba_domain_controller_did() {
+    // The reference shows an administrator a `userPassword` written before, and refuses a
+    // password used earlier; the engine never returns the one and keeps no history.
+    const KNOWN: [&str; 2] = ["adm4/admin-read-userpw", "adm5/history"];
+    let failures = replay_in_order(
+        "admin-scenarios.yaml",
+        "admin-reference.json",
+        &[],
+        &KNOWN,
+        "",
+    )
+    .await;
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Names: escaping in DNs written back, DN forms read and refused, range options, and what
+/// follows a rename or delete through linked attributes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_reads_names_and_ranges_as_the_samba_domain_controller_did() {
+    // The reference lists entries in the order of the GUIDs it drew (`set/`).
+    let failures = replay_in_order(
+        "names-scenarios.yaml",
+        "names-reference.json",
+        &[],
+        &[],
+        "set/",
+    )
+    .await;
     assert!(
         failures.is_empty(),
         "{} differences\n{}",
@@ -434,4 +568,122 @@ fn the_engine_answers_cldap_as_the_samba_domain_controller_did() {
         probes.len(),
         failures.join("\n")
     );
+}
+
+/// The entries the engine reads from its store to add the user `counted` with `extra`
+/// attributes.
+async fn entries_read_by_an_add(extra: &str) -> usize {
+    let fx = Arc::new(fixture::load());
+    let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+    let store = Arc::new(counting::CountingStore::new(fx.directory.clone()));
+    let (handler, tls) = fixture::handler_over(&fx, env.clone(), store.clone());
+    let yaml = format!(
+        r#"scenarios:
+  - id: "count"
+    service: ldaps
+    steps:
+      - send: {{"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!"}}
+      - recv: {{}}
+      - send: {{"id": 2, "op": "add", "dn": "CN=counted,CN=Users,DC=northwind-trading,DC=example", "attrs": {{"objectClass": ["user"], "sAMAccountName": ["counted"]{extra}}}}}
+      - recv: {{"timeout_ms": 20000}}
+"#
+    );
+    let scenario = scenario::parse_scenarios(&yaml)
+        .expect("scenario")
+        .remove(0);
+    let got = engine::run_in_memory(&scenario, &fx, handler, tls, env).await;
+    let last = got
+        .observed
+        .last()
+        .and_then(|o| o.frames.last())
+        .expect("an answer");
+    // AddResponse ([APPLICATION 9]) of message 2, resultCode success.
+    assert!(
+        last.contains("02010269") && last.contains("0a0100"),
+        "add was refused: {last}"
+    );
+    store.entries_read()
+}
+
+/// Whether a value is already in use is looked up in the store's index: names that must be
+/// unique do not make an add read the directory through.
+#[tokio::test]
+async fn values_in_use_are_looked_up_not_searched_for() {
+    let spns: Vec<String> = (0..200).map(|i| format!("\"HOST/counted{i}\"")).collect();
+    let names = format!(
+        r#", "userPrincipalName": ["counted@northwind-trading.example"], "servicePrincipalName": [{}]"#,
+        spns.join(", ")
+    );
+    let without = entries_read_by_an_add("").await;
+    let with = entries_read_by_an_add(&names).await;
+    assert!(
+        with <= without + 50,
+        "{with} entries read with the names, {without} without"
+    );
+}
+
+mod counting {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::SystemTime;
+
+    use rsh_proto_ldap::schema::Schema;
+    use rsh_proto_ldap::store::{ConstructedRule, EntryId, IndexQuery};
+    use rsh_proto_ldap::{DirectoryStore, Entry, MemDirectory};
+
+    /// The directory, counting the entries read from it.
+    pub struct CountingStore {
+        inner: Arc<MemDirectory>,
+        read: AtomicUsize,
+    }
+
+    impl CountingStore {
+        pub fn new(inner: Arc<MemDirectory>) -> Self {
+            Self {
+                inner,
+                read: AtomicUsize::new(0),
+            }
+        }
+
+        pub fn entries_read(&self) -> usize {
+            self.read.load(Ordering::Relaxed)
+        }
+    }
+
+    impl DirectoryStore for CountingStore {
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn naming_contexts(&self) -> &[String] {
+            self.inner.naming_contexts()
+        }
+        fn lookup(&self, ndn: &str) -> Option<EntryId> {
+            self.inner.lookup(ndn)
+        }
+        fn entry(&self, id: EntryId) -> Option<&Entry> {
+            self.read.fetch_add(1, Ordering::Relaxed);
+            self.inner.entry(id)
+        }
+        fn parent(&self, id: EntryId) -> Option<EntryId> {
+            self.inner.parent(id)
+        }
+        fn children(&self, id: EntryId) -> Vec<EntryId> {
+            self.inner.children(id)
+        }
+        fn subtree(&self, id: EntryId, out: &mut Vec<EntryId>) {
+            self.inner.subtree(id, out);
+        }
+        fn index_lookup(&self, key: &str, query: IndexQuery<'_>) -> Option<Vec<EntryId>> {
+            self.inner.index_lookup(key, query)
+        }
+        fn constructed_rules(&self) -> &[ConstructedRule] {
+            self.inner.constructed_rules()
+        }
+        fn constructed_values(&self, id: EntryId, rule: usize, now: SystemTime) -> Vec<Vec<u8>> {
+            self.inner.constructed_values(id, rule, now)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
 }
