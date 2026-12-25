@@ -44,7 +44,8 @@ RULES
 mkdir -p /tmp/www/cgi-bin /run/rsh/conf /run/rsh/guard
 printf '#!/bin/sh\necho "Content-Type: text/plain"\necho\necho "$REMOTE_ADDR"\n' >/tmp/www/cgi-bin/who
 chmod +x /tmp/www/cgi-bin/who
-for ns in farm peer out; do ip netns exec "$ns" busybox-extras httpd -p 80 -h /tmp/www || die "httpd in $ns"; done
+# On IPv4, as the farm listens (bind_map): a server on both families is told ::ffff:10.9.9.2.
+for ns in farm peer out; do ip netns exec "$ns" busybox-extras httpd -p 0.0.0.0:80 -h /tmp/www || die "httpd in $ns"; done
 busybox-extras httpd -p 80 -h /tmp/www || die "httpd on the host"
 
 get() { ip netns exec "$1" wget -q -T 3 -O - "http://$2/cgi-bin/who"; }
