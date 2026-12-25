@@ -61,7 +61,7 @@ services:
   # --- Events store -------------------------------------------------------
   clickhouse:
     <<: *hardening
-    image: clickhouse/clickhouse-server:26.8.65.19-alpine@sha256:50ed04185e5da1dde9199083a0056475842a552b92e877752330858bc7b92600
+    image: clickhouse/clickhouse-server:26.12.3.7-alpine@sha256:da1f64b9dfdce5104762b25f1d0d97bf23e254d5585708331b612fdefb952b2b
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DB:?set in deploy/dev/.env}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:?set in deploy/dev/.env}
