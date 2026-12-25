@@ -1428,6 +1428,16 @@ mod tests {
         p.compile()
     }
 
+    /// The texts of `v` in the order the filter reads them.
+    fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::Object(m) => m.values().for_each(|v| texts(v, out)),
+            Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+            Value::String(s) => out.push(s),
+            _ => {}
+        }
+    }
+
     /// Small documents that expand enormously take no more reading than the document has a
     /// right to, however many values, objects and joins there are; what was not looked at
     /// does not leave, and the ordinary values stay.
@@ -1451,19 +1461,24 @@ mod tests {
         // What the document has, the shares of its 40 long strings and the joined texts'.
         let most = MAX_DOCUMENT_DERIVED_BYTES + MAX_JOINED_DERIVED_BYTES + (16 << 20);
         assert!(allowance.spent <= most, "{} bytes read", allowance.spent);
-        // The first read to their end were found clean, the rest were not looked at.
-        assert_eq!(out["http"]["request"]["headers"]["x-h00"], *bomb, "{out}");
-        assert_eq!(
-            out["http"]["request"]["headers"]["x-h09"], REDACTED,
-            "{out}"
-        );
-        assert!(
-            out["tags"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|t| t == REDACTED)
-        );
+        // The first read to their end were found clean, the rest were not looked at. Which
+        // are first is for the order of the keys to say: sorted, or as written where a crate
+        // of the build turns on serde_json's `preserve_order`. (The body in `flat` is not
+        // counted: joined with the text beside it, it may be too much to read.)
+        let mut bombs = Vec::new();
+        for (_, v) in out
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| *k != "flat")
+        {
+            texts(v, &mut bombs);
+        }
+        bombs.retain(|t| *t == bomb || *t == REDACTED);
+        assert_eq!(bombs.len(), 24 + 10, "{out}");
+        let kept = bombs.iter().take_while(|t| **t == bomb).count();
+        assert!(kept > 0 && kept < bombs.len(), "{kept} kept: {out}");
+        assert!(bombs.iter().skip(kept).all(|t| *t == REDACTED), "{out}");
         // The ordinary values stay, also beside a bomb.
         assert_eq!(out["rule"], doc["rule"]);
         assert_eq!(out["source"], doc["source"]);
