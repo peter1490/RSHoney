@@ -1,7 +1,8 @@
 # ClickHouse init SQL (development stack)
 
-Another agent owns the DDL in this directory. This README only describes how
-the files are applied.
+The SQL in this directory is generated from `crates/rsh-store`
+(`src/sqlfiles.rs`): change it there. This README only describes how the files
+are applied.
 
 - Every `*.sql` file here is executed by the ClickHouse image entrypoint, in
   lexical order, **once**: when the `clickhouse-data` volume is empty (first

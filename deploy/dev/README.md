@@ -134,8 +134,8 @@ proposal: crates adopt (or rename) them when they add configuration.
 ## Schema (init SQL)
 
 `init/clickhouse/` and `init/postgres/` are mounted as the images'
-`/docker-entrypoint-initdb.d`. Another agent owns the DDL; the READMEs there
-describe the contract: files run once on an empty volume, in lexical order,
+`/docker-entrypoint-initdb.d`. Their SQL is generated from `crates/rsh-store`;
+the READMEs there describe the contract: files run once on an empty volume, in lexical order,
 and `just dev-migrate` re-applies `*.sql` to a running stack (so statements
 must be idempotent).
 
@@ -294,7 +294,7 @@ API reserves to people (two Dex users sign in with authorization code + PKCE).
 | `recording.withheld_without_grant`, `recording.withheld_after_grant` | the capture of a session with a credential is refused to the development key, and again once the grant below is revoked |
 | `recording.<protocol>` | to a person of the intel role with a named grant for `credentials.cleartext`: the session's recording manifest and `wire.pcapng` download (digests verified), and the client byte stream in the capture equals what the attack sent (SSH: the identification line; the rest is encrypted) |
 | `credentials.captured` | every attempt the attack made is captured, right ones `accepted`, wrong ones not |
-| `credentials.one_record_per_attempt` | one stored attempt per attempt made (known gap: a MySQL plugin switch counts twice; both secrets are kept on purpose) |
+| `credentials.one_record_per_attempt` | one stored attempt per attempt made, a MySQL login that switches plugin included |
 | `credentials.patterns_served`, `.directory_matches_served`, `.honey_credentials_served` | the API serves the attack's credential patterns, the directory matches of the names tried and the use of the planted credential |
 | `credentials.reveal_refused` | clear-text reveal without a named grant answers 403 `grant_required` |
 | `alerts.raised_by_rules` | alerts raised by `low.bruteforce`, `low.credential-attempt`, `med.file-dropped` and `high.honeytoken-trip`, each naming its rule |
@@ -331,10 +331,16 @@ It does not prove:
 - production settings: no TLS between components except the farm's pull,
   development API key, public credentials, one host.
 
-### Verified (2026-12-23, macOS arm64, Docker 29.10.2)
+### Verified (2026-12-25, Linux x86_64, Docker 29.10.1)
+
+`demo.sh e2e` from empty volumes on the merged tree: 34 passed, 0 failed, 0
+known gaps, 0 skipped. The Docker daemon there may open 20000 files at most, so
+it ran with `CLICKHOUSE_NOFILE=20000`.
+
+### Verified earlier (2026-12-23, macOS arm64, Docker 29.10.2)
 
 `demo.sh e2e` from empty volumes on the merged tree: 33 passed, 0 failed, 1
-known gap (the MySQL double count), 0 skipped. On a disk that does not tell `KILL` from `kill`, as macOS's by
+known gap (the MySQL double count, closed since), 0 skipped. On a disk that does not tell `KILL` from `kill`, as macOS's by
 default, the farm had held every decoy: its kill file and its kill directory now
 have different names.
 
