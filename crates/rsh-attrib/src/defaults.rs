@@ -1,16 +1,22 @@
 //! Every default confidence, weight and threshold of the crate, by name.
 //!
 //! Each constant is the default of one configuration field (named in its documentation), so
-//! a deployment can override any of them and a reader can find them all in one place. None
-//! was measured: they are starting points to calibrate on labelled lab traffic (docs/06
-//! §4.5).
+//! a deployment can override any of them and a reader can find them all in one place.
+//!
+//! The template and IDS constants were set from labelled lab traffic (docs/06 §4.5): requests
+//! of nuclei 3.11.1 labelled with the template that sent them, and the alerts Suricata raised
+//! on them (`README.md`, "Measured"). The tool threshold was checked against the captured
+//! tool runs. The classifier weights and the other constants were not measured: they are
+//! starting points.
 
 // ---------------------------------------------------------------------------------------------
 // Attributor (`AttributorConfig`)
 // ---------------------------------------------------------------------------------------------
 
 /// `AttributorConfig::tool_min_confidence`: smallest combined confidence for a tool to be
-/// reported (a tool's own `min_confidence` overrides it).
+/// reported (a tool's own `min_confidence` overrides it). With `rules/tools.yaml`, every
+/// value from 0.2 to 0.5 gave the same result on the recorded runs; 0.6 lost tools whose
+/// user agent was changed.
 pub const TOOL_MIN_CONFIDENCE: f64 = 0.5;
 /// `AttributorConfig::stage_min_confidence`: smallest finding confidence that may advance a
 /// session's furthest stage.
@@ -37,11 +43,13 @@ pub const PACK_ROUTE_CONFIDENCE: f64 = 0.3;
 // ---------------------------------------------------------------------------------------------
 
 /// `IdsMapping::structured_confidence`: an IDS alert whose vulnerability comes from metadata
-/// or references.
-pub const IDS_STRUCTURED_CONFIDENCE: f64 = 0.6;
+/// or references. Measured: 1605 of 1938 such alerts (82.8 %) named the CVE the request was
+/// sent for.
+pub const IDS_STRUCTURED_CONFIDENCE: f64 = 0.8;
 /// `IdsMapping::message_confidence`: an IDS alert whose vulnerability comes only from the
-/// message text.
-pub const IDS_MESSAGE_CONFIDENCE: f64 = 0.4;
+/// message text. Measured: 12 of 14 (85.7 %), too few alerts to trust, so set below the
+/// structured value.
+pub const IDS_MESSAGE_CONFIDENCE: f64 = 0.6;
 /// `IdsMapping::unlabelled_confidence`: an IDS alert naming no vulnerability.
 pub const IDS_UNLABELLED_CONFIDENCE: f64 = 0.3;
 
@@ -49,12 +57,41 @@ pub const IDS_UNLABELLED_CONFIDENCE: f64 = 0.3;
 // Scanner templates (`TemplateConfig`)
 // ---------------------------------------------------------------------------------------------
 
-/// `TemplateConfig::base_confidence`: a request-shape match.
-pub const TEMPLATE_BASE_CONFIDENCE: f64 = 0.5;
-/// `TemplateConfig::marker_bonus`: added when a header or body marker also matched.
-pub const TEMPLATE_MARKER_BONUS: f64 = 0.15;
-/// `TemplateConfig::max_confidence`: ceiling of template matches.
-pub const TEMPLATE_MAX_CONFIDENCE: f64 = 0.7;
+/// `TemplateConfig::base_confidence`: a match of the template's request shape with a header or
+/// body of its own, or with the one fetch a check consists of. Measured on every nuclei HTTP
+/// template and on the recorded runs of other clients and login sprays (README, "Measured"):
+/// with equal numbers of requests of both kinds such a label is right 95 % of the time; 70 % is
+/// what remains at about eight requests of other clients for each of nuclei's, which is nearer
+/// to what a honeypot sees.
+pub const TEMPLATE_BASE_CONFIDENCE: f64 = 0.7;
+/// `TemplateConfig::marker_bonus`: added when a header or body value of the template's own
+/// also matched. One of the 15,344 recorded requests of other clients got such a label (a
+/// default log-in whose user and password are both on the template's lists), and on nuclei's
+/// own requests it names a sender 99 % of the time.
+pub const TEMPLATE_MARKER_BONUS: f64 = 0.2;
+/// `TemplateConfig::max_confidence`: ceiling of template matches. Below the 99 % measured,
+/// since only the recorded clients were.
+pub const TEMPLATE_MAX_CONFIDENCE: f64 = 0.9;
+/// `TemplateConfig::url_confidence`: confidence of a label matched on the URL alone. Such
+/// labels are right 74 % of the time in equal numbers of requests of both kinds, and 51 % of
+/// the time on a run of the vulnerability templates alone, against 95 % with a header or a
+/// body (README, "Measured").
+pub const TEMPLATE_URL_CONFIDENCE: f64 = 0.5;
+/// `TemplateConfig::probe_confidence`: confidence of a label that names no vulnerability
+/// although its template has one (the request carries nothing of the check itself). The same as
+/// an IDS alert that names none; below what stores a finding or advances a stage by default.
+pub const TEMPLATE_PROBE_CONFIDENCE: f64 = 0.3;
+/// `TemplateConfig::long_path_literal`: letters and digits (percent-decoded) from which a
+/// path names its template even when every word of it is common. Chosen on set B and the runs
+/// of other clients, before the count was of decoded letters (README, "Measured").
+pub const TEMPLATE_LONG_PATH_LITERAL: usize = 16;
+/// `TemplateConfig::min_identifying_value`: fewest letters and digits of a body or header
+/// value that can identify a template.
+pub const TEMPLATE_MIN_IDENTIFYING_VALUE: usize = 5;
+/// `TemplateConfig::min_specificity`: share of the most specific match a match needs.
+pub const TEMPLATE_MIN_SPECIFICITY: f64 = 0.9;
+/// `TemplateConfig::max_labels`: more matching templates than this name none of them.
+pub const TEMPLATE_MAX_LABELS: usize = 5;
 
 // ---------------------------------------------------------------------------------------------
 // Source classifier (`ClassifierConfig`)

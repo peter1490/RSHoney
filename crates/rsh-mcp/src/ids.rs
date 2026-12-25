@@ -28,6 +28,11 @@ pub fn is_session_id(s: &str) -> bool {
     platform_id(s, "ses_")
 }
 
+/// Contract `MissId`: `^mis_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
+pub fn is_miss_id(s: &str) -> bool {
+    platform_id(s, "mis_")
+}
+
 /// Contract `ActorId`: `^act_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
 pub fn is_actor_id(s: &str) -> bool {
     platform_id(s, "act_")
@@ -209,6 +214,21 @@ pub const TLP_MARKINGS: &[&str] = &["clear", "green", "amber", "amber_strict", "
 pub const CLUSTER_OP_STATUSES: &[&str] = &["pending", "applied", "refused"];
 /// Kinds of a `ClusterOperation` (the contract's description of `kind`).
 pub const CLUSTER_OP_KINDS: &[&str] = &["merge", "split", "pin_together", "pin_apart", "undo"];
+
+/// Contract `MissStatus`.
+pub const MISS_STATUSES: &[&str] = &["open", "replaying", "replayed", "closed"];
+/// Contract `MissBasis`: what answered the request that had no exact answer.
+pub const MISS_BASES: &[&str] = &["degraded", "twin", "none"];
+/// Contract `MissResolution`.
+pub const MISS_RESOLUTIONS: &[&str] = &[
+    "fixed",
+    "duplicate",
+    "accepted",
+    "not_reproducible",
+    "wont_fix",
+];
+/// Contract `LabJobState`.
+pub const LAB_JOB_STATES: &[&str] = &["queued", "running", "done", "failed"];
 
 /// The contract's spelling of `s` if it is one of `set`.
 pub fn known(set: &'static [&'static str], s: &str) -> Option<&'static str> {

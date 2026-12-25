@@ -141,7 +141,8 @@ compilation.
 | `postgres-data`, `clickhouse-data`, `s3-data`, `nats-data` | State, events, recordings and artifacts, events not yet processed | Data loss |
 | `control-keys` | Fleet signing key, honeytoken keyring, credential encryption keys and pepper | Sealed credentials can no longer be revealed; honeytokens no longer recognised; the farm must be re-pinned (re-run `init`) |
 | `gateway-tls` | Local CA and node-gateway certificate | Re-created by `init` |
-| `farm-config`, `farm-state` | The farm's object-store key and node token; its last applied desired state, upload spool and kill-switch markers | Re-created by `init`, `storage` and `seed` (the earlier object-store user is removed) |
+| `farm-config` | The farm's object-store key and node token | Re-created by `init`, `storage` and `seed` (the earlier object-store user is removed) |
+| `farm-state` | The kill files and the newest signed kill list; the last applied desired state; recordings and events not yet sent; the recorder's chain and event numbers | **Kill files made by hand are gone: put them back before the farm starts.** Unsent recordings and events are lost; the console's switches come again with the next list |
 | `farm-conf`, `farm-run` | The farm's configuration as rendered, and the copy `farm-guard` hands over (in memory) | Re-created by `init` and `farm-guard` |
 | `bundle-key` | The profile bundle signing key | A new one is created: releases signed with the old key must be signed again |
 | `signed-bundles` | The shipped bundles, signed | Re-created by `init` |
@@ -265,8 +266,20 @@ in the console first (narrowing needs no approval), then change `.env`.
 The console stays on `127.0.0.1` whatever `RSH_DECOY_BIND` says.
 
 On Linux, Docker publishes ports with DNAT, so the farm sees the attacker's real
-source address. Docker Desktop (macOS, Windows) replaces it with an internal
-one. Use a Linux host for anything but trying the stack.
+source address, also with Docker's userland proxy on (the default). Clients on
+the Docker host itself are different, because `docker-proxy` carries their
+connections:
+
+| Client on the Docker host | The farm sees |
+|---|---|
+| connects to `127.0.0.1` (the only way in with the default `RSH_DECOY_BIND`) or to the `docker0` address | the gateway of the farm's network |
+| connects to another address of the host (its LAN address) | that address |
+| a container of another Docker network | the gateway of the farm's network |
+
+So a try from the host shows an internal address, not the tester's; test source
+addresses from another machine. Docker Desktop (macOS, Windows) replaces every
+source address with an internal one. Use a Linux host for anything but trying
+the stack.
 
 ## Alerts
 
@@ -356,7 +369,8 @@ $c down -v                     # stop and DELETE every volume (data, keys)
 - After `down -v`, run `setup.sh --force` if you want new secrets. Otherwise the
   existing `.env` is reused.
 - The farm keeps the last desired state it applied and refuses an older one.
-  If you reset the stores but not `farm-state`, remove that volume too.
+  If you reset the stores to empty (a new deployment, not a restore) but not
+  `farm-state`, remove that volume too. It holds the kill files: see *Volumes*.
 - The farm node's credential lasts `RSH_NODE_CREDENTIAL_DAYS` (365 by
   default). Each `up` runs `seed`, which renews the credential once half of
   that time has passed.
@@ -367,9 +381,12 @@ $c down -v                     # stop and DELETE every volume (data, keys)
   `docker run --rm --network host --cap-add NET_ADMIN --entrypoint nft rshoney/rsh-guard:local delete table inet rshoney_guard_rsh_farm`
   (the bridge name, with `-` as `_`).
 - `seed` sets every decoy `active` at each `up`, so a decoy paused in the
-  console comes back at the next `up`. While a kill switch covers a decoy, the
-  platform refuses to reactivate it, so expect `seed`, and `up`, to fail until
-  the kill switch is released (not tested here).
+  console comes back at the next `up`. While a kill switch on a decoy, a sensor,
+  a sensor group or everything is engaged, the platform would refuse part of
+  that: `seed` then says so and does not apply the fleet definition at all, so
+  `up` succeeds and the decoys stay as they are (tested against rsh-api on its
+  in-memory stores, `deploy/tests/seed/run.sh`). Run `up` again after the
+  release.
 - Do not `restart` the gateway alone. The API lives in its network namespace,
   which a restart replaces, and the API then loses its network (the console's
   API calls answer 502). After changing `config/Caddyfile`, recreate both:
@@ -504,16 +521,40 @@ volumes:
   *Upgrading this deployment* in [Operations](#operations); `down`, then
   `up -d`, restored it.
 
+On a Linux x86_64 host (Engine 29.10.1, iptables over nftables, userland proxy
+on, cgroup v1), without the RSHoney images (stand-in containers):
+
+- `setup.sh` on a checkout with owner-only file modes: it makes every
+  bind-mounted file readable by the containers' uid and keeps `.env` and
+  `initial-passwords.txt` at mode 600, owned by the invoking user under `sudo`.
+  That daemon gives a container at most 20000 open files, not the 262144
+  `compose.yaml` asks for ClickHouse; `setup.sh` says so and writes
+  `CLICKHOUSE_NOFILE=20000` into `.env`.
+- `check.py egress failclosed`, on a stack made from this compose file's own
+  `farm-guard` service (its image built from `rsh.Dockerfile`), farm networks,
+  resolver and published port, with `busybox` servers in place of the farm,
+  NATS and the gateway: both pass. The farm's connections outside its network
+  time out and the guard counts them; a farm started before the guard serves
+  nothing; a guard without `NET_ADMIN` keeps the farm down. That machine's
+  containers have no internet, so the drop counters, not the timeouts, are the
+  evidence for the internet case.
+- A published port seen from a client outside the host (a network namespace
+  behind a veth pair): the server sees the client's own address.
+- `deploy/validate.sh farm-guard` (repeatable): `guard.sh` between a bridge, a
+  DNAT-published port and clients, each in its own network namespace.
+
 Not verified:
 
-- A Linux host, and a client on another machine. `farm-guard` ran in Docker
-  Desktop's Linux VM, not next to a distribution's own firewall (ufw,
-  firewalld) and Docker's iptables rules on a real host. The source-address and FTP
-  passive-mode behaviour through DNAT, with `RSH_DECOY_ADDRESS` set to a
-  public address, was not tested.
-- An x86_64 build.
+- A Linux host next to a distribution's own firewall (ufw, firewalld), and a
+  host with cgroup v2.
+- A client on another machine, and FTP passive mode through DNAT with
+  `RSH_DECOY_ADDRESS` set to a public address.
+- The whole stack on Linux or x86_64: the images were not built there.
 - The console's pages beyond the Overview page they open on after sign-in.
-- Long runs, load, upgrades from one build to the next, backup and restore.
+- Long runs, load, upgrades from one build to the next. Backup and restore with
+  the platform running: `backup/rsh-backup.sh` was tried on this file's four
+  stores, key volumes and `farm-state`, with stand-ins for the RSHoney
+  services (`deploy/tests/backup/run.sh compose`).
 
 ## Limits
 
@@ -557,7 +598,9 @@ Not verified:
 - **Development switch for bootstrap:** the API runs with `[dev] development =
   true` only so that it can mint the 1-day admin key `seed` uses. That is the
   only behaviour the switch changes (crates/rsh-api, "Development API key").
-- **No notifications, no backups, no MFA.** The `monitoring` profile evaluates
+- **No notifications, no scheduled backups, no MFA.** Back up with
+  `deploy/backup/rsh-backup.sh`
+  ([../runbooks/backup-restore.md](../runbooks/backup-restore.md)). The `monitoring` profile evaluates
   alerts and tells nobody ([Monitoring](#monitoring)); Grafana from `deploy/dev`
   is not included. The farm's and the workers' ops endpoints (metrics, health)
   answer on their compose networks, and are not published.

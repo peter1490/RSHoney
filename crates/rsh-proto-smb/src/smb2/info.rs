@@ -17,6 +17,7 @@ pub(crate) mod file_class {
     pub(crate) const ACCESS: u8 = 8;
     pub(crate) const NAME: u8 = 9;
     pub(crate) const RENAME: u8 = 10;
+    pub(crate) const LINK: u8 = 11;
     pub(crate) const NAMES: u8 = 12;
     pub(crate) const DISPOSITION: u8 = 13;
     pub(crate) const POSITION: u8 = 14;
@@ -122,10 +123,14 @@ pub(crate) struct FileInfoCtx<'a> {
     /// Named alternate data streams, for `FILE_STREAM_INFORMATION`.
     pub(crate) streams: &'a [StreamInfo],
     pub(crate) delete_pending: bool,
+    /// The number of names of the file.
+    pub(crate) links: u32,
     /// Persona `files.alternate_name`.
     pub(crate) alternate_name: Option<&'a AlternateNamePersona>,
     /// The handle is the root directory of the share.
     pub(crate) is_root: bool,
+    /// The open's file position.
+    pub(crate) position: u64,
 }
 
 fn basic(b: &mut Vec<u8>, m: &FileMeta) {
@@ -141,7 +146,7 @@ fn standard(b: &mut Vec<u8>, c: &FileInfoCtx<'_>) {
     let m = c.meta;
     b.put_u64(m.allocation_size);
     b.put_u64(m.size);
-    b.put_u32(1);
+    b.put_u32(c.links);
     b.put_u8(u8::from(c.delete_pending));
     b.put_u8(u8::from(m.is_directory));
     b.put_u16(0);
@@ -196,7 +201,7 @@ pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usiz
             8
         }
         file_class::POSITION => {
-            b.put_u64(0);
+            b.put_u64(c.position);
             8
         }
         file_class::MODE => {
@@ -213,7 +218,7 @@ pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usiz
             b.put_u64(m.file_id);
             b.put_u32(m.ea_size);
             b.put_u32(c.granted_access);
-            b.put_u64(0);
+            b.put_u64(c.position);
             b.put_u32(c.mode);
             b.put_u32(c.alignment);
             let n = utf16le(c.full_name);
@@ -504,11 +509,13 @@ mod tests {
             granted_access: 0x0012_0089,
             mode: 0,
             alignment: 0,
+            links: 1,
             stream_name: "::$DATA",
             streams: &[],
             delete_pending: false,
             alternate_name: None,
             is_root: false,
+            position: 0,
         };
         let (b, fixed) = file_info(file_class::ALL, &c).unwrap_or_default();
         // The smallest buffer accepted is sizeof(FILE_ALL_INFORMATION); the data itself has

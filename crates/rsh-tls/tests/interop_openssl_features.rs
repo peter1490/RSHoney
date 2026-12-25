@@ -15,8 +15,8 @@ use common::{
 use rsh_tls::cert::{self, CertExtension, SctSignature, SctSpec, SctTime};
 use rsh_tls::codes::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme};
 use rsh_tls::persona::{
-    DhParamsRule, DheRules, HelloRequestRule, NoCommonFfdhe, Reaction, RenegotiationPolicy,
-    TicketUse,
+    AnonymousDhParams, DhParamsRule, DheRules, HelloRequestRule, NoCommonFfdhe, Reaction,
+    RenegotiationPolicy, TicketUse,
 };
 use rsh_tls::{ExtensionRule, RenegotiationOutcome, ServerIdentity, TlsPersona};
 
@@ -50,6 +50,7 @@ fn dhe_persona(params: DhParamsRule, negotiate_ffdhe: bool) -> TlsPersona {
         on_no_common_ffdhe: NoCommonFfdhe::SkipDhe,
         pad_public_value: true,
         exponent_bits: 0,
+        anonymous: Vec::new(),
     });
     p
 }
@@ -101,7 +102,91 @@ fn info(o: &Outcome) -> &rsh_tls::HandshakeInfo {
     }
 }
 
+// ----- Encrypt-then-MAC -----
+
+#[tokio::test]
+async fn encrypt_then_mac_with_cbc_suites_in_every_legacy_version_and_on_resumption() {
+    let Some(tool) = openssl_or_skip() else {
+        return;
+    };
+    let mut persona = resuming(true, false);
+    persona.server_hello.tls12_extensions.push(ExtensionRule {
+        ext_type: rsh_tls::codes::ExtensionType(22),
+        when: rsh_tls::persona::When::IfOffered,
+        data: None,
+    });
+    persona.validate().expect("valid persona");
+    let mut server = Server::start(persona, pki().identity.clone(), After::Echo).await;
+    const SEEN: &str = "TLS server extension \"encrypt-then-mac\" (id=22), len=0";
+    for (version, cipher) in [
+        ("-tls1_2", "ECDHE-RSA-AES128-SHA"),
+        ("-tls1_2", "ECDHE-ECDSA-AES256-SHA384"),
+        ("-tls1_1", "ECDHE-RSA-AES256-SHA:@SECLEVEL=0"),
+        // TLS 1.0: the IV is chained and the MAC covers the ciphertext alone.
+        ("-tls1", "ECDHE-RSA-AES128-SHA:@SECLEVEL=0"),
+    ] {
+        let args = [version, "-cipher", cipher, "-tlsextdebug"];
+        let (one, two, out) = offer_again(&mut server, &tool, &args, &args).await;
+        assert!(!info(&one).resumed, "{version} {cipher}");
+        assert!(info(&two).resumed, "{version} {cipher}:\n{out}");
+        assert!(out.contains(SEEN), "{version} {cipher}:\n{out}");
+    }
+    // An AEAD suite has no MAC to move, and a client that does not offer it gets MtE.
+    for args in [
+        [
+            "-tls1_2",
+            "-cipher",
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "-tlsextdebug",
+        ],
+        ["-tls1_2", "-cipher", "ECDHE-RSA-AES128-SHA", "-no_etm"],
+    ] {
+        let mut all = args.to_vec();
+        if all.last() == Some(&"-no_etm") {
+            all.push("-tlsextdebug");
+        }
+        let (out, _) = converse(&mut server, tool.clone(), &all).await;
+        assert!(!out.contains("encrypt-then-mac"), "{all:?}:\n{out}");
+    }
+}
+
 // ----- Finite-field Diffie-Hellman -----
+
+#[tokio::test]
+async fn anonymous_suites_take_the_group_listed_for_their_strength() {
+    let Some(tool) = openssl_or_skip() else {
+        return;
+    };
+    let mut persona = dhe_persona(named(256), false);
+    // ADH-AES128-SHA256 and ADH-AES256-SHA256.
+    persona
+        .cipher_suites
+        .extend([CipherSuite(0x006c), CipherSuite(0x006d)]);
+    let rules = persona.dhe.as_mut().expect("dhe");
+    rules.anonymous = vec![
+        AnonymousDhParams {
+            max_key_bits: Some(128),
+            params: named(257),
+        },
+        AnonymousDhParams {
+            max_key_bits: None,
+            params: named(258),
+        },
+    ];
+    persona.validate().expect("valid persona");
+    let mut server = Server::start(persona, pki().identity.clone(), After::Echo).await;
+    for (cipher, bits) in [
+        ("ADH-AES128-SHA256:@SECLEVEL=0", 3072),
+        ("ADH-AES256-SHA256:@SECLEVEL=0", 4096),
+        ("DHE-RSA-AES128-GCM-SHA256", 2048),
+    ] {
+        let (out, _) = converse(&mut server, tool.clone(), &["-tls1_2", "-cipher", cipher]).await;
+        assert!(
+            out.contains(&format!(" Temp Key: DH, {bits} bits")),
+            "{cipher}:\n{out}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn dhe_every_suite_with_the_persona_group() {

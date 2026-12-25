@@ -65,7 +65,15 @@ const COLUMNS: readonly ColumnDef<CampaignSummary>[] = [
     id: 'ongoing',
     header: 'State',
     value: (c) => (c.ongoing ? 'ongoing' : 'ended'),
-    cell: (c) => (c.ongoing ? <Badge tone="danger">Ongoing</Badge> : <Badge>Ended</Badge>),
+    cell: (c) => {
+      if (c.merged_into)
+        return (
+          <Badge tone="info" title="Taken into another campaign: open it to see which">
+            Merged
+          </Badge>
+        );
+      return c.ongoing ? <Badge tone="danger">Ongoing</Badge> : <Badge>Ended</Badge>;
+    },
     width: 100,
     sortable: false,
   },

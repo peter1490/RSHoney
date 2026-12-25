@@ -1,0 +1,99 @@
+# Lab reference: Apache Tomcat 11.0.30, official image tomcat:11.0.30-jre21-temurin-noble
+# (Ubuntu 24.04, Eclipse Temurin 21). seed.sh turns the image into an administrator's
+# installation: the default web applications, the manager open to remote clients, accounts of
+# the persona, an HTTPS connector (JSSE) and the portal application (README.md).
+#
+# Instances (lab/refs/tomcat-11.0.30/<variant>/target.yaml):
+#   a  persona northwind   tc-a  10.231.30.10
+#   b  persona kestrel     tc-b  10.231.30.11
+#
+# Published on 127.0.0.1 only, through the gateway (socat, byte-for-byte):
+#   18300 -> tc-a:8080  http        18301 -> tc-a:8443 https
+#   18302 -> tc-b:8080  http        18303 -> tc-b:8443 https
+#
+# Network "lab" is internal: no route out, no external DNS. Only the gateway is
+# also attached to "edge", which exists solely so Docker can publish its ports.
+# Start with lab/up.sh tomcat-11.0.30, stop with lab/down.sh tomcat-11.0.30.
+name: rshlab-tomcat-11-0-30
+
+x-tc: &tc
+  image: tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6
+  restart: "no"
+  # No raw sockets (root in the container would reach this host over the bridge) and no
+  # core dumps (the host's crash reporter would write them on this disk).
+  cap_drop: [NET_RAW]
+  ulimits: { core: { soft: 1, hard: 1 } }
+  mem_limit: 768m
+  entrypoint: ["/bin/bash", "/seed/seed.sh"]
+  healthcheck:
+    test: ["CMD", "bash", "/seed/health.sh"]
+    interval: 30s
+    timeout: 120s
+    retries: 3
+    start_period: 180s
+    start_interval: 3s
+
+services:
+  tc-a:
+    <<: *tc
+    hostname: nwt-app01
+    domainname: northwind-trading.example
+    volumes:
+      - ./seed.sh:/seed/seed.sh:ro
+      - ./health.sh:/seed/health.sh:ro
+      - ./conf/https-connector.xml:/seed/https-connector.xml:ro
+      - ../../out/cache/tomcat-11.0.30/northwind:/seed/app:ro
+      - ../../out/certs/northwind/www:/seed/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.30.10
+        aliases: [www.northwind-trading.example]
+
+  tc-b:
+    <<: *tc
+    hostname: kes-apps-03
+    domainname: kestrel.test
+    volumes:
+      - ./seed.sh:/seed/seed.sh:ro
+      - ./health.sh:/seed/health.sh:ro
+      - ./conf/https-connector.xml:/seed/https-connector.xml:ro
+      - ../../out/cache/tomcat-11.0.30/kestrel:/seed/app:ro
+      - ../../out/certs/kestrel/www:/seed/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.30.11
+        aliases: [portal.kestrel.test]
+
+  gateway:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    mem_limit: 64m
+    environment:
+      FORWARDS: "18300=tc-a:8080 18301=tc-a:8443 18302=tc-b:8080 18303=tc-b:8443"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18300:18300"
+      - "127.0.0.1:18301:18301"
+      - "127.0.0.1:18302:18302"
+      - "127.0.0.1:18303:18303"
+    networks:
+      lab:
+        ipv4_address: 10.231.30.2
+      edge: {}
+    depends_on:
+      tc-a: { condition: service_healthy }
+      tc-b: { condition: service_healthy }
+
+networks:
+  lab:
+    labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" }
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{ subnet: 10.231.30.0/24 }]
+  edge: { labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" } }

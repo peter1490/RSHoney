@@ -22,7 +22,7 @@ tun-rs = { version = "2.8.21", default-features = false, features = ["async_toki
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Real kernel sockets for examples/linux_lab (the harness the Linux-stack test runs).
 libc = "0.2.191"
-nix = { version = "0.32", features = ["socket"] }
+nix = { version = "0.32", features = ["socket", "net"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 
 [dev-dependencies]

@@ -65,6 +65,7 @@ tolerance:
   non_minimal_integer: true
   non_canonical_boolean: true
   trailing_data: true
+  first_trailing_only: true
   negative_message_id: true
   non_context_filter: true
   # mal-search-scope-string (scope sent as an OCTET STRING is read as 0),
@@ -74,6 +75,10 @@ tolerance:
   # flt-sub-empty*: a substrings filter with an empty list is accepted.
   empty_substrings: true
   # mal-indefinite-length closes; mal-constructed-string is not reassembled (see wrong_tag).
+  # flt-*, mf-*, fz-*: the filter, the attribute list and the filter of an assertion control
+  # are read positionally, as slapd's liblber reads them (an element is bounded by the
+  # message alone; what one reader leaves the next one reads).
+  positional_search: true
   indefinite_length: false
   high_tag_form: false
   constructed_string: false
@@ -87,7 +92,7 @@ limits:
     max_depth: 200
     max_elements: 100000
     max_filter_items: 8192
-    max_filter_depth: 128
+    max_filter_depth: 256
     max_attributes: 256
     max_values: 10000
     max_controls: 16
@@ -238,6 +243,7 @@ results:
   unknown_request: { code: 2, message: "unknown LDAP request" }
   # mal-bad-controls.
   notice_bad_controls: { code: 2, message: "decoding controls error" }
+  notice_trailing: { code: 2, message: "unexpected data in PDU" }
   # mal-search-missing-filter.
   notice_bad_attributes: { code: 2, message: "decoding attrs error" }
   # assertion-control-false.
@@ -303,6 +309,10 @@ controls:
     computed: [entryDN, subschemaSubentry, hasSubordinates]
     not_sequence: { message: "error decoding vrFilter, expect SEQUENCE tag" }
     notice_and_continue: true
+    # zs-*: each item stands alone.
+    lenient_items: true
+    item_undecodable: { message: "Error decoding attribute value assertion" }
+    unknown_rule: { message: "matching rule not recognized" }
     faults:
       repeated: { message: "valuesReturnFilter control specified multiple times" }
       value_absent: { message: "valuesReturnFilter control value is absent" }
@@ -379,6 +389,11 @@ extended:
     accept: true
     with_old_password: password_modify_old_refused
     verify_old_password: true
+    # pw-*: the accepted password is written hashed (a 4-byte salt), with entryCSN and
+    # modifiersName following.
+    stored: { attribute: userPassword, salt_bytes: 4 }
+    # pv-13 and 300 further requests without a new password: 8 characters of these 64.
+    generate: { length: 8, alphabet: "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" }
     anonymous: false
     response_name: false
   # bind-*-whoami, whoami-with-value.
@@ -457,10 +472,17 @@ malformed:
   # tr-ctl-*: what follows a control value is read as the next control.
   control_surplus: { action: notice, outcome: notice_bad_controls }
   bad_parts:
+    # What follows the operation and is no element (a byte, a length past the end). An add
+    # is told and not performed, and the connection stays; an abandon says nothing.
+    - { part: after_operation, operation: 8, reaction: { action: notice_kept, outcome: notice_trailing } }
+    - { part: after_operation, operation: 16, reaction: { action: close } }
+    - { part: after_operation, reaction: { action: notice, outcome: notice_trailing } }
     # mal-bad-controls.
     - { part: controls, reaction: { action: notice, outcome: notice_bad_controls } }
     # mal-search-missing-filter.
     - { part: search_attributes, reaction: { action: notice, outcome: notice_bad_attributes } }
+    # mf-*: a filter that stops the positional reading; the diagnostic is the situation's.
+    - { part: search_filter, reaction: { action: notice, outcome: notice_bad_filter } }
     # mal-abandon-not-integer, mal-abandon-not-integer-then-search.
     - { part: abandon, reaction: { action: ignore } }
     # mal-missing-op.
@@ -481,18 +503,28 @@ connection:
   idle_timeout_secs: 900
   idle_reaction: { action: close }
   max_connection_secs: 3600
-  max_operations: 10000
+  # An engine bound too. slapd sets none that a client meets: it answered 12,000 searches on
+  # one connection (ldapsearch -f, tool verdicts in the crate README).
+  max_operations: 1000000
   over_operations: { action: close }
   max_read_ahead: 128
 referrals:
   outside: { mode: no_such_object }
 writes:
-  # add-*, delete-*, modify-*, moddn-*, w-*: kept in the principal's private overlay; the
-  # DN, the naming context (add), the bind and the entry are checked in slapd's order.
+  # add-*, delete-*, modify-*, moddn-*, w-*: kept in an overlay; the DN, the naming context
+  # (add), the bind and the entry are checked in slapd's order.
   mode: overlay
+  # vis-*: what one session wrote, every other session of the same actor meets, as it would
+  # on slapd. Actors do not see each other's writes (`shared` would, as slapd does).
+  visibility: actor
   anonymous: stronger_auth_required
   checks_before_refusal: true
   schema_checks: true
+  # chk-*: what needs no entry is judged before the bind; an add's schema before access.
+  request_checks_first: true
+  schema_checks_before_access: true
+  # bd-12: the configuration database is there, and nobody sees into it.
+  hidden_contexts: ["cn=config"]
   canonical_forms: true
   replaced_attribute_last: true
   rename_subtrees: true
@@ -532,6 +564,14 @@ diagnostics:
   # tr-ctl-order.
   manage_dsa_it_value: { code: 2, message: "manageDSAit control value not absent" }
   # as-absent, as-empty.
+  # mf-*: what a filter that stops the reading is answered with.
+  # tg-depth-*: slapd refuses the 1001st nested operator; the engine stops at 256 (its cap).
+  filter_too_deep: { code: 2, message: "filter nested too deeply" }
+  filter_undecodable: { code: 2, message: "error decoding filter" }
+  filter_assertion_undecodable: { code: 2, message: "Error decoding attribute value assertion" }
+  filter_matching_rule_undecodable: { code: 2, message: "Error parsing matching rule assertion" }
+  filter_matching_value_missing: { code: 2, message: "Missing value in matching rule assertion" }
+  filter_dn_attributes_undecodable: { code: 2, message: "Error decoding dnattrs matching rule assertion" }
   assertion_value_absent: { code: 2, message: "assert control value is absent" }
   assertion_value_empty: { code: 2, message: "assert control value is empty" }
   # opt-compare-2.
@@ -629,9 +669,12 @@ aliases:
 matching:
   # filter-unknown-attribute, filter-not-unknown-attribute: no results either way.
   unknown_attribute: undefined
+  # ng-*: (!(nosuch=*)) matches nothing.
+  unknown_present: undefined
   unsupported_rule: undefined
-  # filter-approx.
+  # filter-approx, ap-*: `~=` on text compares by sound (metaphone, word by word).
   approx: evaluate
+  approx_algorithm: metaphone_words
   objectclass_always_present: true
   # filter-userpassword-present-anon.
   hidden_is_undefined: true
@@ -639,13 +682,17 @@ matching:
   # on a type not transferred in binary and `;range=` are unrecognised.
   attribute_options: distinct
   known_options: ["lang-"]
+  # on-*: none on an operational attribute, whatever the value asserted.
+  options_undefined_on_operational: true
   # flt2-oc-unknown-not, flt2-cn-empty-not: Undefined, under NOT too.
   unknown_object_class: undefined
   empty_assertion_undefined: true
+  # zc-*: judged before the entry is looked for.
+  compare_assertion_first: true
   max_chain_depth: 16
   max_chain_nodes: 5000
 search:
-  selectors: { all_user: "*", all_operational: "+", no_attributes: "1.1" }
+  selectors: { all_user: "*", all_operational: "+", no_attributes: "1.1", object_class_prefix: "@" }
   # attrs-mixed-case, attrs-request-order: stored names, stored order.
   attribute_names: as_stored
   attribute_order: entry

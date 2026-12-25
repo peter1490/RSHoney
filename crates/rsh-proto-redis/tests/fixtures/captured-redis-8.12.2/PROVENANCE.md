@@ -234,3 +234,87 @@ in `s11/`. `tests/captured_types.rs` (`core_commands`) replays both files; the d
 allows are listed there with their causes. Two of them come from the capture host: an x86_64
 server prints `INCRBYFLOAT` results from an 80-bit long double (`205.10000000000000001`), the
 persona's arm64 host has a 128-bit one and prints `205.1`.
+
+## Sessions S16 to S28: commands the decoy answered with a miss (2026-12-23 and 24)
+
+The reference was the same image as above, started on its own, without its modules, on an
+x86_64 host, published on a loopback port:
+
+```sh
+docker run -d --name rsh-proto-redis-ref --hostname nwt-cache01 \
+  --domainname northwind-trading.example -p 127.0.0.1:PORT:6379 --cap-drop NET_RAW \
+  --ulimit core=1:1 --entrypoint redis-server --user redis \
+  redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+```
+
+Each `surveys_sNN.py PORT sNN` was run from this directory (`scenes.py` records the format:
+a scene starts after `FLUSHALL`, `SCRIPT FLUSH`, `FUNCTION FLUSH` and `CONFIG RESETSTAT`, and
+the replay gives each scene a fresh decoy). `docker restart` ran between most surveys. Nothing
+here replaces a value of S1: where the x86_64 reference differs from the arm64 one in a value
+of the host, the persona keeps S1's.
+
+| Session | Last transcript (UTC) | What was recorded | Persona fields it filled | Replayed by |
+|---|---|---|---|---|
+| S16, S16b, S16c | 2026-12-23T22:02 | stream consumer groups, `XINFO`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XSETID`, `XACKDEL`, `XDELEX`; times, precedence and listpack nodes; refusals and their order | `data_types.streams` group texts | `captured_groups.rs` |
+| S17, S17b | 2026-12-23T22:35 | hash field expiry (`HEXPIRE` family, `HSETEX`, `HGETEX`, `HGETDEL`), order of checks, conversions, watched keys, `INFO keyspace` | `data_types.hash_commands.expiry`, `subexpiry` of the keyspace line | `captured_hashes.rs` |
+| S18 | 2026-12-23T22:43 | `DUMP` payloads of every type, `RESTORE`, its options, payloads that do not load | `data_types.core.dump` | `captured_dump.rs` |
+| S19 | 2026-12-23T22:48 | the geospatial commands: scores, positions, geohashes, distances, search shapes and order, stores, refusals | `data_types.geo` | `captured_geo.rs` |
+| S20 | 2026-12-23T22:53 | `DIGEST`, `SET IFDEQ`/`IFDNE`, `DELEX` | the digest texts of `data_types.core` | `captured_digest.rs` |
+| S21 | 2026-12-23T22:59 | refused arguments: `CONFIG SET` values and names, `REPLICAOF`, `REPLCONF`, `CLIENT SETINFO`, `CLIENT LIST`/`KILL` filters, overflowing numbers | `kind` and `alias_of` of the configuration parameters, texts of `data_types.core` | `captured_arguments.rs` |
+| S22 | 2026-12-23T23:21 | scripts that do not compile, what a script returns and raises, the libraries, functions, the scripts lock and attack tools send | `data_types.lua` | `captured_scripts.rs` |
+| S23 | 2026-12-23T23:49 | the slow log, `MEMORY USAGE` of larger encodings and of strings changed in place, `OBJECT FREQ` under an LFU policy | `data_types.slowlog`, `object.idle_unavailable`, the memory model's `hashtable`, `quicklist_nodes`, `stream` and `string_preallocation_max` | `captured_usage.rs` |
+| S24 | 2026-12-24T00:00 | users made with `ACL SETUSER`: refused commands, keys and channels, first-argument rules, `MULTI`, `EXEC` after a change, scripts, `redis.acl_check_cmd`, `ACL LOG` and its grouping, revoked and deleted users | `acl.denied`, `acl.log.denied`, `group_ms`, `group_scan`, `rule_errors.first_arg_of_subcommand`, `core.dryrun_no_channel`, `lua.server.acl_check_*` | `captured_acl.rs` |
+| S25 | 2026-12-24T00:04 | `CLUSTER` without cluster support, the arguments of `LOLWUT`, and 38 of its outputs (`s25/lolwut_outputs.json`) | `data_types.lolwut` (its `outputs` are that file's); the fixed `LOLWUT` entry of the recorded replies was removed | `captured_cluster.rs` |
+| S26 | 2026-12-24T06:23 | permissions again: rules in upper and mixed case, rules that replace earlier ones, shard channels, an `EXEC` that may not run, patterns with spaces, `DRYRUN`, `ACL LOG` counts | `acl.denied.exec_abort` | `captured_acl.rs` |
+| S27 | 2026-12-24T08:33 | what a script's libraries answer (`cjson`, `cmsgpack`, `struct`, metatables, seeded random numbers, commands a script sends), help texts, refused arguments, stream trimming and deletion rules, field order of a hash with expiry, `CONFIG SET` checks, number texts, function payloads, `MEMORY USAGE` of sorted sets held in trees and of expiring fields, the nodes of long lists | `data_types.lua`, `streams`, `object.memory.btree`, `hashtable.ttl_embedded`/`ttl_apart`, the `HELP` recordings, `config` kinds, `core.script_arguments` | `captured_scripts.rs` |
+| S28 | 2026-12-24T14:55 | `COMMAND GETKEYSANDFLAGS` over every command that names keys, `ACL DRYRUN` and executed commands of users with `%R~` or `%W~` only and with selectors, how key and channel patterns add up, the script cache seen from two connections, the digest of a script nobody sent, a refused `AUTH`, shebang lines, `FUNCTION RESTORE`, `EXPIRE`/`ZRANK`/`ZSCAN`/`HOTKEYS` refusals, pattern, format and replication refusals of scripts, the order `pairs` walks the library tables, `XSETID` against group counters, blocked commands whose keys or user change | `core.getkeys_invalid`, `core.expire_unsupported`, `core.function_libraries`, `lua.walk_order`, the pattern, format, `select`, `insert`, `bad_self` and replication texts of `lua`, `HOTKEYS` recordings | `captured_keys.rs` |
+
+`data_types.object.stats` (the fields of `MEMORY STATS` and their order) was read from the
+same server with one-off `MEMORY STATS` probes in RESP2 and RESP3, on an empty server and
+with keys in one and two databases, with and without expiring keys, and is not replayed: its
+values are measurements of the process. `overhead.total` is the sum of the startup, script cache,
+function cache, script machine and hash template figures and the databases' tables (a probe with
+one script loaded showed `lua.caches` counted). The sizes it derives the per-database figures from
+(an empty table, 232 bytes; the table of a database that holds keys, 328; 32 for each key;
+296 and 16 for expiring keys; 8 a slot, at least 4) are x86_64 ones. The absolute totals are
+the persona's arm64 values of S1.
+
+Constants of the mechanisms that a survey does not show directly were measured on the same
+server with one-off probes that are not kept; S23 and S24 replay their effect:
+
+- memory: the overhead, bucket and entry sizes of hash tables, the node sizes of lists and
+  streams, the sizes of consumer groups, consumers and pending entries, and how a string
+  changed in place grows, from `MEMORY USAGE … SAMPLES 0` over series of sizes. The figures
+  of streams with several nodes, groups and consumers are approximations of those series;
+- LFU: a new key starts at 5, the first read makes it 6, `OBJECT`, `EXISTS`, `TYPE` and `TTL`
+  do not count, a key written before the policy was chosen reads 0;
+- slow log: at most 32 arguments and 128 bytes of each are kept, which arguments are
+  replaced by `(redacted)`;
+- scripts and `CONFIG SET`: which argument values each parameter accepts.
+
+`slowlog.duration_us` and `command_duration_us` are chosen ranges, not observations: the decoy
+does not time its commands, and durations differ from host to host.
+
+Further mechanisms measured with one-off probes and replayed only in part:
+
+- scripts: a table is walked in the order of Lua 5.1's `ltable.c`, its string hash taken over
+  every byte; `math.random` is the C library's `drand48`, one state for the whole server,
+  which starts at `0x1234ABCD330E`; a built-in called through `pcall` is named `?` and has no
+  position; a number out of the integer range replies -9223372036854775808 on this x86_64
+  host (another machine may differ; the persona holds the value);
+- numbers: doubles are written with `fpconv_dtoa` (grisu2), which is not always the shortest
+  text; the image's C library is musl, whose trigonometry the geo commands round as;
+- memory of a tree of a sorted set: bytes of leaves, inner nodes and of the table from
+  `MEMORY USAGE … SAMPLES 0` over series of members of one length added in score order. The
+  only leaf grows with the members added and the figure matches the series at all but about
+  one count in a hundred. A hash table being rehashed counts both tables on the reference and
+  one in the decoy;
+- a positive blocking timeout too small for a double is read as a long double and waits one
+  millisecond.
+
+The geohash cell walk of `src/geohash.rs` was first written as a throwaway model and compared
+with the server on 7200 random `GEOSEARCH` calls (four seeds, no difference); S19 is the
+recorded check of the engine itself.
+
+`ACL GETUSER` of a user holding a first-argument rule with a space (`+get|x y`) was left out of the
+captures. The decoy lists the rule.

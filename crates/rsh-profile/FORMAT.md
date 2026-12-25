@@ -106,12 +106,14 @@ latency: { default: <class>, classes: { <class>: Distribution } }   # §7.6
 layers: [ LayerSpec ]                        # §7.1
 credentials: [ CredentialSpec ]              # §7.5
 honeytokens: [ { id, kind, description? } ]  # §8.3
-miss: { fallback: <route-id> }               # §7.4
+miss: { fallback: <route-id>, tls_fallback: <route-id> }   # §7.4; `tls_fallback` optional
+canonical: CanonicalSpec                     # optional: spellings of one target, §7.2.1
 head_as_get: false                           # true: a HEAD no route answers is answered by the
-                                             # route a GET selects, and no HEAD answer has a body
+                                             # route a GET selects. No HEAD answer ever has a body.
 limits: { max_inspect_body, max_render_bytes, max_reflect_bytes, max_fields, max_headers, max_eval_depth,
           max_state_retries, max_auth_exchanges, max_auth_token_bytes,
-          max_handler_effects, max_handler_state_keys, max_handler_state_bytes }
+          max_handler_effects, max_handler_state_keys, max_handler_state_bytes,
+          max_session_held_bytes }            # held by the engine per connection (default 8 MiB)
 ```
 
 **Gate.** The checks are `tools`, `bytes`, `fingerprints`, `detectors`, `consistency`,
@@ -217,13 +219,15 @@ A condition is one single-key map (or a string for none). All byte comparisons a
 | `method`, `target`, `path`, `query`, `version` | BytesMatch | on the raw method / target / path / query (empty when absent) / version token |
 | `query_present` | `bool` | the target contains `?` |
 | `header` | `{ name: ByteLit, name_case_sensitive?, present?: bool, value?: BytesMatch, occurrence?: any\|first\|last\|all, count?: Range }` | header lines with that name (ASCII case-insensitive unless `name_case_sensitive`); `value` applies to the chosen occurrences (`all` requires at least one) |
+| `header_facts` | `{ name: ByteLit, equals: [ {literal: ByteLit} \| {fact: path} ], list?: bool }` | the first header of that name (without case) is exactly these pieces, one after the other; with `list`, it is a comma-separated list and one item (ASCII whitespace trimmed) is. Between 1 and 16 pieces. A fact the decoy does not have, or that is not a scalar, makes it false. Used to compare a validator the client sends back with what the decoy sends (`If-None-Match` with the `ETag`) |
 | `header_order` | `{ names: [ByteLit], mode?: exact\|prefix\|subsequence, case_sensitive?: bool }` | header names in arrival order are exactly / start with / contain in order the listed names |
 | `header_count` | Range | number of header lines |
+| `byte_range` | `{ header: ByteLit, unit: string, length: u64, asks: [kind] }` | the first header of that name (without case) is `<unit>=` and one range, of one of the listed kinds against a body of `length` bytes: `closed` (`first-last`, both inside), `closed_past_end` (`last` past the end), `open` (`first-`), `suffix` (`-count`, no more than the body), `suffix_past_start` (`-count`, more), `unsatisfiable` (`first` past the end, or `-0`). A value that is not one range (several, `last` before `first`, other unit, longer than 256 bytes) is none of them. Which answer each kind gets is up to the routes |
 | `body` | `{ length?: Range, content?: BytesMatch }` | `length` uses the length the engine declared or observed; `content` the inspected prefix (≤ `max_inspect_body`) |
 | `field` | `{ from: query\|form\|cookie\|param, name: ByteLit, present?: bool, value?: BytesMatch, fact?: [path] }` | first value of a query parameter, `application/x-www-form-urlencoded` field (percent-decoded, `+` as space), cookie, or path parameter; `fact`: the value is, byte for byte, one of these persona facts (each a scalar or a list of scalars), which tells an account the decoy has from one it has not. A decoy without such a fact is refused at instantiation |
 | `tls` | `bool` | the connection is TLS |
 | `sni` | BytesMatch | server name from the TLS handshake |
-| `anomaly` | string | the engine reported this parser anomaly (`bare-lf`, …) |
+| `anomaly` | string | the engine reported this parser anomaly (`bare-lf`, …): the engine's serde tag in kebab case (`anomaly_name`). Bytes it could not delimit as a request carry `unparseable`, the cause (`timeout`, `limit`, …) and the engine's anomalies |
 | `flow_state` | `{ flow, in: [state] }` | current state of the flow instance |
 | `flow_var` | `{ flow, var, int?: Range, text?: BytesMatch }` | value of a flow variable |
 | `auth` | `{ state: none\|accepted\|rejected\|challenged\|failed, extractor?: id, failure?: malformed\|unsupported\|mismatch\|stale\|replayed }` | verdict of the auth policy on credentials extracted from this request (§7.5): `none` no credential; `accepted` at least one accepted; `rejected` at least one and none accepted; `challenged` a token exchange calls for another leg (`${auth.challenge}` holds it); `failed` a token or Digest response was malformed, out of sequence, stale or for another realm. `failure` (only with `state: failed`) narrows `failed` to one kind (§7.5) |
@@ -283,6 +287,13 @@ response:
 | `literal: ByteLit` | inline bytes |
 | `seeded: <id>` | a pack's seeded content (pack routes only) |
 
+`range: { header: ByteLit, unit: string }` (optional, beside the source; not with `encode`)
+serves the one part of the body that header asks for: when its first value names bytes of the
+rendered body (the kinds of `byte_range` other than `unsatisfiable`), the body is those bytes and
+`${range.first}`, `${range.last}`, `${range.total}` and `${body.length}` describe them; otherwise
+the body is whole and the `range.*` sources are empty. The template writes the status line and
+`Content-Range`; a `byte_range` condition keeps the route to the requests it is right for.
+
 `encode` (optional, beside the source) compresses the rendered body: `{ gzip: { level, mtime,
 xfl, os, name? } }` writes one RFC 1952 member whose header fields are exactly those given
 (`name` sets FLG.FNAME; no NUL), or `{ deflate: { level, zlib } }` a zlib stream (`zlib: true`)
@@ -316,10 +327,25 @@ forms:
 A `Connection` or `Expect` value longer than 256 bytes is of no listed form. At most 1024 forms
 per route. A route without `forms` answers any form.
 
+**HTTP/2.** A request over HTTP/2 (version `HTTP/2`) also takes what a route says of HTTP/1.1 on
+a connection that is kept: it is of a form whose version is `HTTP/1.1` and whose `connection` is
+absent or `keep-alive` (with the same `host`, `expect` and `body`; a body sent without
+`Content-Length` counts as one of its length), and a `version` condition that holds for
+`HTTP/1.1` holds for it. This applies to every route: exact, parametric, class and the miss
+answer. The engine drops the header fields HTTP/2 forbids (`Connection`, `Keep-Alive`,
+`Proxy-Connection`, `Transfer-Encoding`, `Upgrade`) from the answer. Nothing about HTTP/2 was
+captured: that a product answers it as it answers HTTP/1.1 is an assumption.
+
 ## 5. Variables
 
 Declared in `profile.yaml` (`variables`), `pack.yaml` (`variables`), routes (`vars`) and text
 documents. Exactly one generator per variable, plus `scope`:
+
+A variable may also carry `reference: ByteLit`, the value the captured instance had. It is
+rendered instead of a generated value only when the runtime is built with
+`RuntimeDeps::with_reference_values`, which the lab does to compare a replica byte for byte with
+the captures (a multipart boundary or the order of an `Allow` list is drawn once per server
+instance: a decoy draws its own, the lab sees the captured one).
 
 | generator | form | value |
 |---|---|---|
@@ -331,7 +357,7 @@ documents. Exactly one generator per variable, plus `scope`:
 | `uptime` | `{ boot: TimeSource, unit?: TimeUnit, number?: NumberFormat }` | now − boot |
 | `random` | `{ chars: { length, alphabet } }`, `{ guid: { upper?, braces?, compact?, version4?: true } }`, `{ hex: { bytes, upper? } }`, `{ base64: { bytes, url_safe?, pad?: true } }`, `{ integer: { min, max, number? } }`, `{ one_of: { values: [ByteLit], weights?: [u32] } }`, `{ chars_range: { min_length, max_length, alphabet } }`, `{ bytes: { min_length, max_length, encoding?: raw } }` | randomness from `Env`; lengths 1…4096 (see below for the last three) |
 | `counter` | `{ start?: 0, step?: 1, scope: session\|actor\|decoy, number? }` | `start + (n−1)·step` for the n-th response that uses it within the scope |
-| `reflect` | `{ part: <request source>, encode?: [encoder], max_len?, default?: ByteLit }` | a request part (same names as `${req.…}`), truncated to `max_len`, encoded in order |
+| `reflect` | `{ part: <request source>, only?: regex, otherwise?: Template, encode?: [encoder], max_len?, default?: ByteLit }` | a request part (same names as `${req.…}`), truncated to `max_len`, encoded in order. With `only` (over bytes, anchored to the whole part) a part that does not match is treated as absent; `otherwise` is rendered, through the same encoders, when the part is absent or does not match (`default` is then unused) |
 | `digest` | `{ algorithm: md5\|sha1\|sha256, of: Template, encoding?: hex\|hex_upper\|base64\|base64_url, truncate? }` | digest of a rendered template |
 | `ext` | `{ kind, params }` | generator registered in `GeneratorRegistry` by the embedding application |
 
@@ -379,8 +405,10 @@ query) render as empty; a missing persona fact or an unresolvable honeytoken is 
 | `<variable>` | a visible variable |
 | `fact.<dotted.path>` | persona fact (scalar) |
 | `req.method`, `req.target`, `req.path`, `req.query`, `req.version`, `req.body`, `req.host` | raw request parts (`req.body`: inspected prefix) |
+| `req.host_name` | the `Host` value without its port (`a.example:8080` gives `a.example`) |
 | `req.header.<Name>` | first header value, name case-insensitive |
 | `req.query.<n>`, `req.form.<n>`, `req.cookie.<n>` | first field value (decoded); the name may contain dots |
+| `req.xml.<name>` | the text of the first element `<name>…</name>` of the inspected body that has no child element (`<name>` written without attributes); entity references are not decoded; absent when there is none. An XML-RPC method name is `req.xml.methodName` |
 | `req.peer_ip`, `req.peer_port`, `req.local_ip`, `req.local_port`, `req.local_host`, `req.sni` | connection (`req.local_host`: the local IP, bracketed for IPv6, as in a URI) |
 | `param.<name>` | parametric route parameter |
 | `flow.<flow>.state`, `flow.<flow>.vars.<var>` | flow instance (after this request's transitions) |
@@ -388,6 +416,7 @@ query) render as empty; a missing persona fact or an unresolvable honeytoken is 
 | `auth.challenge` | the token a token exchange answers with (raw bytes: write `${auth.challenge \| base64}`), or the fresh Digest nonce (already encoded) |
 | `honeytoken.<id>` | honeytoken value (§8.3) |
 | `body.length` | rendered body length (status, headers, trailers only) |
+| `range.first`, `range.last`, `range.total` | the part being served by a body with `range` (§4.3): first and last byte and the length of the whole, in decimal (status, headers, trailers only) |
 | `in.<name>` | caller input (text templates only) |
 | `request_count(scope=session, offset=1, step=1, floor=…)` | `max(floor, offset + step × (n − 1))` in decimal, where n is the number of requests of the scope this one included (§4.2 `request_count`; the first request is n = 1). Arguments are optional `name=value` pairs separated by commas, in any order: `scope` (`session` default, `actor`, `decoy`), `offset` (i64, default 1), `step` (i64, default 1, may be negative), `floor` (i64, default none). No request in texts |
 
@@ -469,6 +498,28 @@ does not hold.
 (files in path order, routes in file order). Exact and parametric routes whose key matched but
 whose `when` failed are reported as near misses.
 
+### 7.2.1 Other spellings of a target
+
+```yaml
+canonical:
+  path: [percent_decode, merge_slashes, dot_segments]   # applied in this order
+  absolute_form: true      # `http://host/a` is read as `/a`
+  address_host: true       # a `Host` that is an IP address is served as a host name
+```
+
+A server treats some spellings of a target as one. A profile says which only when the
+reference did; nothing is rewritten by default. Steps: `percent_decode_unreserved`
+(`%41` is `A`), `percent_decode` (every well-formed escape; a decoded control character, `?`,
+`#` or `%` refuses the spelling), `merge_slashes`, `dot_segments` (climbing above the root
+refuses the spelling), `backslash_to_slash`, `lowercase`, `trailing_slash` (a final `/` does
+not matter). A malformed escape refuses the spelling.
+
+The request is matched as it was sent first. An exact or parametric match answers it. Otherwise
+the canonical request (target rewritten, an address `Host` replaced by the persona fact
+`canonical_host`, or `localhost`) is matched; an exact, parametric or class match of it answers,
+else the result of the first match stands. The answer is rendered for the request as sent:
+`${req.host}` and the other request sources see what the client wrote.
+
 ### 7.3 Answer
 
 The answer's annotations carry the route id, `source` (`exact` for exact and parametric
@@ -484,9 +535,12 @@ reason (`no_layer`, `no_route`, `unvalidated_class`, `uncaptured_form`, `handler
 nearest degraded answer: the remembered unvalidated class rule, else the `fallback` of the
 first layer that answered, else the `fallback` of the layer where the search stopped, else
 `miss.fallback`. `uncaptured_form` names a route that would have answered had the request been
-of one of its forms. The degraded answer to a `HEAD` is its head alone, whatever it was made
-from. When the selected route fails (handler, render, state), the degraded answer is
-its layer's `fallback`, else `miss.fallback`. Fallbacks must be profile routes. A degraded
+of one of its forms. The answer to a `HEAD`, degraded or not, is its head alone, whatever it was
+made from: a `raw` answer is cut after its final head, and one without a status line is not sent
+at all. When the selected route fails (handler, render, state), the degraded answer is
+its layer's `fallback`, else `miss.fallback`. Over TLS `miss.tls_fallback`, when set, stands
+in for `miss.fallback`: a server whose error page names its port or scheme has one page per
+surface. Fallbacks must be profile routes. A degraded
 answer applies its flow events like any answer.
 
 ### 7.5 Credentials

@@ -33,7 +33,8 @@ pub struct VersionToken {
     pub minor_value: Option<u32>,
     /// The token is exactly `HTTP/` DIGIT `.` DIGIT.
     pub canonical: bool,
-    /// Whitespace between the token and the line terminator (empty when none).
+    /// Whitespace between the token and the line terminator (empty when none). After a
+    /// version its major number decides, everything up to the terminator.
     pub trailing: RawBytes,
 }
 
@@ -78,23 +79,150 @@ impl VersionToken {
         } else {
             self.name == "HTTP"
         };
-        if !name_ok || !self.has_slash || !self.has_dot {
+        if !name_ok || !self.has_slash {
             return None;
         }
-        let number = |digits: &RawBytes, value: Option<u32>| -> Option<u8> {
+        if let Some(above) = syntax.major_decides_above
+            && let Some(major) = deciding_major(self.major.as_slice(), above)
+        {
+            return Some(HttpVersion { major, minor: 0 });
+        }
+        if !self.has_dot {
+            return None;
+        }
+        let zeros_refused =
+            |d: &[u8], allowed: bool| d.len() > 1 && d.first() == Some(&b'0') && !allowed;
+        let number = |digits: &RawBytes, value: Option<u32>, zeros: bool| -> Option<u8> {
             let d = digits.as_slice();
             if d.is_empty() || d.len() > usize::from(syntax.max_digits.max(1)) {
                 return None;
             }
-            if d.len() > 1 && d.first() == Some(&b'0') && !syntax.leading_zeros {
+            if zeros_refused(d, zeros) {
                 return None;
             }
             u8::try_from(value?).ok()
         };
+        let minor_zeros = syntax.minor_leading_zeros.unwrap_or(syntax.leading_zeros);
+        let minor = match syntax.minor_max {
+            None => number(&self.minor, self.minor_value, minor_zeros)?,
+            // Any number of digits, bounded by value.
+            Some(max) => {
+                let d = self.minor.as_slice();
+                if d.is_empty()
+                    || !d.iter().all(u8::is_ascii_digit)
+                    || zeros_refused(d, minor_zeros)
+                {
+                    return None;
+                }
+                let value = d.iter().fold(0u64, |acc, &b| {
+                    acc.saturating_mul(10)
+                        .saturating_add(u64::from(b.saturating_sub(b'0')))
+                });
+                if value > u64::from(max) {
+                    return None;
+                }
+                u8::try_from(value).unwrap_or(u8::MAX)
+            }
+        };
         Some(HttpVersion {
-            major: number(&self.major, self.major_value)?,
-            minor: number(&self.minor, self.minor_value)?,
+            major: number(&self.major, self.major_value, syntax.leading_zeros)?,
+            minor,
         })
+    }
+}
+
+/// The leading digits of `major`, when they start with `1` to `9` and name a number above
+/// `above`, whatever follows them; numbers above 255 read as 255.
+fn deciding_major(major: &[u8], above: u8) -> Option<u8> {
+    if !matches!(major.first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    let value = major
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0u8, |acc, &b| {
+            acc.saturating_mul(10)
+                .saturating_add(b.saturating_sub(b'0'))
+        });
+    (value > above).then_some(value)
+}
+
+/// Looks for the byte that decides a request's version by its major number alone: the digit
+/// of the third token of the request line (`HTTP/` digits) that takes the major number above
+/// `major_decides_above`. Each call looks only at bytes it has not seen.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VersionWatch {
+    pos: usize,
+    /// Tokens completed before the current one.
+    token: u8,
+    in_token: bool,
+    /// Bytes of the third token seen.
+    taken: usize,
+    major: u32,
+    done: bool,
+}
+
+impl VersionWatch {
+    /// `buf`: the bytes of this request received so far (it only grows between calls). The
+    /// offset of the deciding byte, once it is there.
+    pub(crate) fn step(&mut self, buf: &[u8], syntax: &VersionSyntax) -> Option<usize> {
+        let above = u32::from(syntax.major_decides_above?);
+        while !self.done {
+            let &b = buf.get(self.pos)?;
+            let at = self.pos;
+            self.pos = self.pos.saturating_add(1);
+            let empty_line = self.token == 0 && !self.in_token && matches!(b, b'\r' | b'\n');
+            if empty_line {
+                continue;
+            }
+            if b == b'\n' {
+                self.done = true;
+                continue;
+            }
+            if is_ws(b) {
+                if self.in_token {
+                    self.in_token = false;
+                    self.token = self.token.saturating_add(1);
+                    // The third token ended without deciding.
+                    self.done = self.token > 2;
+                }
+                continue;
+            }
+            self.in_token = true;
+            if self.token < 2 {
+                continue;
+            }
+            let k = self.taken;
+            self.taken = self.taken.saturating_add(1);
+            match k {
+                0..=3 => {
+                    let want = b"HTTP".get(k).copied().unwrap_or_default();
+                    let same = if syntax.case_insensitive_name {
+                        want.eq_ignore_ascii_case(&b)
+                    } else {
+                        want == b
+                    };
+                    self.done = !same;
+                }
+                4 => self.done = b != b'/',
+                _ => {
+                    // A major number does not start with 0.
+                    if !b.is_ascii_digit() || (k == 5 && b == b'0') {
+                        self.done = true;
+                        continue;
+                    }
+                    self.major = self
+                        .major
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(b.saturating_sub(b'0')));
+                    if self.major > above {
+                        self.done = true;
+                        return Some(at);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -687,10 +815,19 @@ fn parse_request_line(
         .copied()
         .filter(|&(s, _)| s >= method_end)
         .collect();
+    // Whatever follows a version that its major number decides is not part of the line's
+    // meaning: `GET / HTTP/3 junk` asks for `/` in HTTP/3.
+    let decided = |span: &Span| {
+        let token = RawBytes(raw.slice(at(span.0)..at(span.1)));
+        let t = VersionToken::split(&token, RawBytes::new());
+        syntax.major_decides_above.is_some_and(|above| {
+            deciding_major(t.major.as_slice(), above).is_some() && t.version_under(syntax).is_some()
+        })
+    };
     let (target, version): (Option<Span>, Option<Span>) = match rest.as_slice() {
         [] => (None, None),
         [t] => (Some(*t), None),
-        [t, v] => (Some(*t), Some(*v)),
+        [t, v, ..] if rest.len() == 2 || decided(v) => (Some(*t), Some(*v)),
         [first, .., last] => {
             let mid_end = rest
                 .get(rest.len().saturating_sub(2))

@@ -1,0 +1,1 @@
+{"body": "", "head": "GET /item?id=5 HTTP/1.1\r\nCache-Control: no-cache\r\nCookie: sid=1\r\nUser-Agent: Mozilla/5.0 (Windows; U; Windows NT 6.0; en-US) AppleWebKit/532.0 (KHTML, like Gecko) Chrome/4.0.211.2 Safari/532.0\r\nHost: 10.237.77.10\r\nAccept: */*\r\nAccept-Encoding: gzip,deflate\r\nConnection: close\r\n\r\n", "kind": "http", "run": "sqlmap-h1", "t_ms": 0}

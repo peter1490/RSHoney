@@ -420,6 +420,29 @@ fn gmac(key: &[u8; 16], msg: &[u8]) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// RC4 of one 16-byte block (MS-NLMP `RC4K`), for the session key an anonymous NTLM logon
+/// chooses.
+pub(crate) fn rc4(key: &[u8; 16], data: [u8; 16]) -> [u8; 16] {
+    let mut s = [0u8; 256];
+    for (i, b) in (0..=u8::MAX).zip(s.iter_mut()) {
+        *b = i;
+    }
+    let mut j = 0u8;
+    for (i, k) in (0..=u8::MAX).zip(key.iter().cycle()) {
+        j = j.wrapping_add(s[usize::from(i)]).wrapping_add(*k);
+        s.swap(usize::from(i), usize::from(j));
+    }
+    let (mut i, mut j) = (0u8, 0u8);
+    let mut out = data;
+    for b in &mut out {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[usize::from(i)]);
+        s.swap(usize::from(i), usize::from(j));
+        *b ^= s[usize::from(s[usize::from(i)].wrapping_add(s[usize::from(j)]))];
+    }
+    out
+}
+
 /// Signs one SMB2 message in place: sets `SMB2_FLAGS_SIGNED`, zeroes then fills `Signature`.
 /// Messages shorter than a header are left untouched.
 pub(crate) fn sign(key: &SigningKey, msg: &mut [u8]) {
@@ -469,6 +492,14 @@ mod tests {
 
     fn unhex(s: &str) -> Vec<u8> {
         hex::decode(s).unwrap_or_default()
+    }
+
+    #[test]
+    fn rc4_matches_rfc_6229() {
+        // RFC 6229, key 0x0102030405060708090a0b0c0d0e0f10, keystream offset 0.
+        let key: [u8; 16] = std::array::from_fn(|i| u8::try_from(i + 1).unwrap_or(0));
+        let stream = rc4(&key, [0; 16]);
+        assert_eq!(hex::encode(stream), "9ac7cc9a609d1ef7b2932899cde41b97");
     }
 
     /// The example of MS-LSAD 5.1.2: "Password123".

@@ -175,6 +175,8 @@ function RetentionBody() {
 /** Whether the stores are made to follow the settings, as far as the answer tells. */
 function Enforcement({ view }: { view: RetentionView }) {
   const refused = useNotConfigured('replaceRetention') !== null;
+  // The server's own reasons, when the answer carries them.
+  const said = view.not_enforced ?? [];
   return (
     <Card title="Applied to the stores">
       <div className={styles.stack}>
@@ -194,14 +196,27 @@ function Enforcement({ view }: { view: RetentionView }) {
               The server does not report these settings as carried out: do not count on the stores
               following them.
             </p>
-            <ul aria-label="What this answer shows" style={{ margin: 0 }}>
-              {enforcementReasons(view, refused).map((r) => (
-                <li key={r}>{r}</li>
-              ))}
-            </ul>
-            <p className={styles.muted} style={{ margin: 0 }}>
-              The server writes its reasons to its log; this answer does not carry them.
-            </p>
+            {said.length > 0 ? (
+              <ul aria-label="What the server says" style={{ margin: 0 }}>
+                {said.map((r, i) => (
+                  <li key={i}>
+                    {r.detail}
+                    <span className={styles.muted}> ({r.reason})</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <>
+                <ul aria-label="What this answer shows" style={{ margin: 0 }}>
+                  {enforcementReasons(view, refused).map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+                <p className={styles.muted} style={{ margin: 0 }}>
+                  This answer names no reason; the server writes its reasons to its log.
+                </p>
+              </>
+            )}
           </>
         )}
         <NotConfiguredNotice

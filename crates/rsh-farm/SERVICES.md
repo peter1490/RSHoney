@@ -131,7 +131,7 @@ under the names its services already used and adds what only that family needs.
 | `state`, `handlers` | per-actor state store; WASM handler host |
 | `sqlcommon` | PostgreSQL and MySQL: database, command, file and anomaly events, `BridgeLimits` with `cancel_grace_ms`, 4096-byte statement text |
 | `dbcommon` | Redis and TDS: descriptor loading with facts, anomaly, outbound and file events, 2048-byte text |
-| `mail` | SMTP, IMAP, POP3: descriptor with surface overrides, TLS per surface, line events, message capture and head parsing, `check_hostname` |
+| `mail` | SMTP, IMAP, POP3: descriptor with surface overrides, TLS per surface, line events, message capture and head parsing, `check_hostname`; `PasswordScan` (a persona password in a stream) and `MarkedBody` (an attacker's bytes stored with the `access=credential` mark), also used by FTP and SSH |
 | `windows` | SMB and RDP: descriptor parsing, `Budget`, anomaly events, stored objects, 1024-byte text |
 
 **Events are large** (`Event` is about 14 KiB) **and a worker's stack is 2 MiB.** A debug build
@@ -139,7 +139,10 @@ keeps a stack slot for every temporary of every branch, so a `match` with many a
 build an event by value needs megabytes: the SMB telemetry overflowed this way. Where a
 function has many branches, hold `Box<Event>` and build it with `shared::boxed`, whose
 functions are never inlined. `svc_windows::sessions_fit_in_a_small_part_of_a_worker_stack`
-runs SMB and RDP sessions on 768 KiB stacks.
+runs SMB and RDP sessions on 768 KiB stacks. Trees of the virtual file system are also freed
+recursively: an SMB persona that lets a share grow deeper than 512 levels (`rules.max_depth`,
+at most 2049, what the captured server takes) is served and freed on threads of its own with
+8 MiB stacks (`services::smb::deep`).
 
 Helpers that look alike but stay apart, and why:
 
@@ -161,6 +164,64 @@ Helpers that look alike but stay apart, and why:
   theirs (CredSSP public-key capture; the HTTP stack's own TLS acceptor).
 * The SSH shell world keeps `ssh::actorfs` (a whole-tree copy the shell edits, saved at the
   end), but its store is `shared::overlay::StateOverlayStore` like FTP's and SMB's.
+
+## Content from a generated world
+
+A persona names a world (`world.id`, or a `world:<id>/…` content root). The control plane
+delivers that one frozen world, `crate::catalog::world::DecoyWorld` reads it, and each
+service takes from it what a `world` section of its descriptor asks for, so that one host
+does not contradict itself across protocols. Without a `world` section a service serves only
+what its own documents say.
+
+| Where | Section | Collections `roots` may name | What it becomes |
+|---|---|---|---|
+| `ssh`, `telnet` | `filesystem.world` | `file_trees`, `shells`, `log_streams` | home and share trees, account lines in `/etc/passwd`, shell histories, log files |
+| `ftp` | `filesystem.world` | `file_trees`, `shells`, `log_streams` | the same, in the tree FTP serves |
+| `smb` | `shares.<name>.world`, `homes.world` | `file_trees`, `log_streams` | files of the share; `homes` holds the connecting account's own trees |
+| `smb` | `world_shares` | `file_trees` | one disk share per share tree, holding that tree, with the persona settings of the share `like` |
+| mailbox seed (`imap`, `pop3`) | `world` | `mailboxes` | mailboxes, folders and messages of the persona's mail accounts |
+| `smtp` | `world` | `mailboxes` | which recipients are local |
+| `ldap` | `world` | `directory` | the directory entries, under the descriptor's attribute and class names |
+| `kerberos` | `world` | `principals` | user, service and computer principals |
+
+* `roots` names content roots of the persona (`finance`, `mailboxes`, `shell`) or a whole
+  collection. A root the persona does not have, a collection the service does not serve, a
+  world the node does not hold, or a text that still holds a `{{token:…}}` slot fails the
+  build, so `--check` says which. Worlds come only from the control plane: `--check` reads
+  what the node stored of the delivery.
+* What the descriptor writes itself wins: a manifest entry, a share, a mail folder, a
+  directory entry or a principal of the same name is never replaced.
+* The persona also gets the accounts the world gives its host (its own win), so the honey
+  passwords of the world work on every service that lists them.
+* In a shell or FTP tree every entry of a person's files carries that account's name and
+  group, so an FTP listing and `ls -l` name the same owner. Every account that has a line in
+  `/etc/passwd` has its home directory, empty when the world gives it no files (its mode is
+  `accounts.home_mode`, its date the hiring or creation date of the account).
+* An account number the manifest's own `/etc/passwd` or `/etc/group` already gives someone
+  else fails the build: set `accounts.uid_base` above them.
+* What a session creates belongs to the account that logged in (SSH, and FTP with
+  `filesystem.world`; over FTP an anonymous login gets the descriptor's `new_entries`
+  owner). On SSH a moved file or directory is saved as a rename.
+* The same file is the same bytes over SSH (SFTP, SCP and the shell), FTP and SMB only while
+  each section leaves `max_file_bytes` and `filler` alone (files without text are generated
+  from the world's seed, the file's tree and path, and its size). A shell command's own output
+  stops at the engine's `limits.max_output_bytes` (1 MiB): `ssh host cat FILE` of a larger
+  file gives its start, while `wc`, `sha256sum` and a file transfer see all of it.
+* Layout choices are the descriptor's (mount points, account and log line formats, folder
+  and attribute names). The content is the generator's: none of it was observed on a real
+  system.
+* A changed world changes the persona's digest, so the next reconcile rebuilds the decoys that
+  live in it. A session keeps the instance, and so the version, it started on.
+* Planted values served from a world are reported as `rshoney.honeytoken` like a
+  descriptor's: files (SSH, Telnet, FTP, SMB), messages (IMAP, POP3), directory entries
+  (LDAP).
+* Bounds: `world.max_file_bytes` (16 MiB), `max_total_bytes` (1 GiB of files, 128 MiB of
+  mail), `max_entries` (50 000), 64 roots, 100 000 directory entries or principals.
+* Memory: the world's files are not held. A file without text is made when it is read, and the
+  bytes made last are kept for the node (64 MiB, `catalog::world::content`). A shell, SFTP or
+  SCP session copies names and metadata (the whole finished tree has to fit
+  `filesystem.load.max_nodes`, or the build fails) and only the bytes of what it changes
+  (`load.max_bytes`): the bytes of an unchanged file are shared by every session.
 
 ## Credentials: `HoneyAuth`
 
@@ -284,6 +345,49 @@ token bucket. Services do nothing for this.
 | `tds` | `svc-tds` | `tds`, `mssql` (TCP) | rsh-proto-tds | pre-login and strict TLS through the farm's TLS personas; LOGIN7 and NTLM through `HoneyAuth`; recorded and captured answers; host statements stored, linked servers denied; see `src/services/tds/README.md` |
 | `postgres` | `svc-postgres` | `postgres`, `postgresql` (TCP; SSLRequest and TLS, GSSENC per descriptor) | rsh-proto-postgres | MD5 and SCRAM verified by `HoneyAuth`; host statements captured, never run; tables per actor; see `src/services/postgres/README.md` |
 | `mysql` | `svc-mysql` | `mysql` (TCP; SSL request and TLS) | rsh-proto-mysql | native and caching_sha2 verified by `HoneyAuth`; LOCAL INFILE never requested; OUTFILE, UDF and plugin statements captured; see `src/services/mysql/README.md` |
+
+### The `http` service: HTTP/2, request views and bounds
+
+- **HTTP/2** (ALPN `h2`, the profile's `h2_by_profile` persona). Requests are answered by the
+  same routes as HTTP/1.1: an HTTP/2 request takes the forms and `version` conditions of an
+  HTTP/1.1 request on a kept connection, class rules and the miss answer included
+  (rsh-profile `FORMAT.md` §4.4). The answer is the route's status, header fields (lower
+  case, without `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`,
+  `Upgrade` and `TE`) and body; no body for a `HEAD`. Assumed: no bundle was captured over
+  HTTP/2, so that a product answers it as HTTP/1.1 is not established.
+- **Anomaly names** reach profile conditions in one spelling (`rsh_profile::anomaly_name`,
+  kebab case). Bytes the HTTP/1 engine cannot delimit are shown as bundles are compiled
+  against (`unparseable`, the cause, the engine's anomalies), so their routes (413/414, the
+  reference's own 408) answer. The `anomalies` of an `rshoney.http` event have the same
+  spelling (`bare-lf`); events stored by an earlier version have the old one (`bare_lf`).
+- **Held bytes.** A connection holds at most `limits.max_session_held_bytes` of the profile
+  bundle (default 8 MiB) of HTTP/2 request views, upload bodies and requests kept until the
+  session ends. Past it a body is cut in what is held (it is still stored as it streams) or a
+  request is not held. Cut bytes are reported as `rshoney.anomaly` `held_bytes_dropped`,
+  requests that were not recorded as `unanswered_requests_dropped`. Replay history and the
+  publication queue have their own byte bounds.
+  Requests kept until the session ends (reset, abandoned, never answered) are not given back
+  before then and take at most half of the budget. Streams still open can fill all of it:
+  the body of a further request is then cut or empty in its view, so that profile rules and
+  credential extractors do not see it and its credential event has no password.
+
+`tests/it/svc_http.rs` has a test for each of these (two published bundles compared over
+HTTP/1.1 keep-alive and HTTP/2, two anomaly routes of the published phpMyAdmin bundle, the
+byte bound under reset and unfinished requests, and a login that follows reset uploads).
+
+Known gaps:
+
+- No node configuration for the held-bytes bound: only the bundle sets it.
+- Requests without a body are not charged: the h2 engine bounds what it holds of them by
+  concurrent streams and header list size.
+- Trailers of a profile's chunked answer are not sent over HTTP/2.
+- No HTTP/2 persona for the WordPress, phpMyAdmin and Tomcat profiles.
+- Interim responses of the profile are not sent to an HTTP/2 request without a body.
+- The captured Apache TLS persona offers only `http/1.1` in ALPN: a decoy with it does not
+  speak HTTP/2. The comparison test uses an illustrative TLS persona.
+- The published Apache bundle has no `miss.tls_fallback`: over TLS, a request form that was
+  not captured (a plain HTTP/1.1 GET of an unknown path without `Connection`) gets the error
+  page that names port 80.
 
 ## Engine hooks wired by the farm
 

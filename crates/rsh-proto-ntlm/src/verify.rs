@@ -134,6 +134,9 @@ pub enum VerifyFailure {
     ChannelBindingMissing,
     /// `MsvAvSingleHost` carries the decoy's own machine identifier.
     SingleHostLocalMachine,
+    /// The persona refuses this response scheme for the account
+    /// ([`crate::Strictness::ntlmv1_known_account`]).
+    SchemeRefused,
 }
 
 /// The three messages of the exchange, for the MIC.

@@ -6,7 +6,10 @@ use rsh_cluster::{ActorId, CampaignId, Change, ChangeEvent, Clusterer, EvidenceC
 use rsh_core::Severity;
 use serde_json::{Value, json};
 
-use crate::records::{Derived, DerivedRecord, FindingRecord, FindingSubject, LinkRecord};
+use crate::alias::{ALIAS_RECORD_KIND, AliasKind, AliasNote};
+use crate::records::{
+    CustomRecord, Derived, DerivedRecord, FindingRecord, FindingSubject, LinkRecord,
+};
 
 /// Change types that may become findings (`link_established` becomes a link record).
 pub const FINDING_TYPES: &[&str] = &[
@@ -157,6 +160,67 @@ fn campaign_states(change: &Change, engine: &Clusterer) -> Option<Value> {
     ))
 }
 
+/// Most identifiers one change says something new of.
+const MAX_ALIASES: usize = 4096;
+
+/// What `change` says of identifiers: which stopped being used and what took them in, and
+/// which are their own again. Independent of the findings the descriptor lists: an old
+/// identifier has to stay followable.
+fn alias_notes(change: &Change, engine: &Clusterer, at: u64, seq: u64) -> Vec<AliasNote> {
+    let note = |kind, from: &str, to: Option<&str>| AliasNote {
+        kind,
+        from: from.to_owned(),
+        to: to.map(str::to_owned),
+        at,
+        seq,
+    };
+    let mut out = Vec::new();
+    match change {
+        Change::ActorsMerged {
+            survivor, absorbed, ..
+        } => out.extend(
+            absorbed
+                .iter()
+                .map(|a| note(AliasKind::Actor, a.as_str(), Some(survivor.as_str()))),
+        ),
+        Change::ActorRevived { actor, .. } => {
+            out.push(note(AliasKind::Actor, actor.as_str(), None));
+        }
+        Change::CampaignEnded { campaign, .. } => {
+            if let Some(survivor) = engine.resolve_campaign(campaign)
+                && survivor != *campaign
+            {
+                out.push(note(
+                    AliasKind::Campaign,
+                    campaign.as_str(),
+                    Some(survivor.as_str()),
+                ));
+            }
+        }
+        // A split gives earlier identifiers back, and moves others with them.
+        Change::CampaignSplit {
+            campaign,
+            split_off,
+            ..
+        } => {
+            for id in std::iter::once(campaign).chain(split_off) {
+                let Some(v) = engine.campaign(id).filter(|v| v.id == *id) else {
+                    continue;
+                };
+                out.push(note(AliasKind::Campaign, id.as_str(), None));
+                out.extend(
+                    v.merged_from
+                        .iter()
+                        .map(|m| note(AliasKind::Campaign, m.as_str(), Some(id.as_str()))),
+                );
+            }
+        }
+        _ => {}
+    }
+    out.truncate(MAX_ALIASES);
+    out
+}
+
 fn state_of(engine: &Clusterer, id: &CampaignId) -> Option<Value> {
     let v = engine.campaign(id)?;
     if v.id != *id {
@@ -251,6 +315,21 @@ impl Output {
         for ev in changes {
             let kind = ev.change.kind();
             let key = format!("cluster:{}:{kind}", ev.seq);
+            // Ahead of the change's own records: whoever writes them follows what is said.
+            for note in alias_notes(&ev.change, engine, ev.at.millis(), ev.seq) {
+                let Ok(body) = serde_json::to_value(&note) else {
+                    continue;
+                };
+                out.push(Derived {
+                    revision: None,
+                    key: format!("cluster:{}:alias:{}", ev.seq, note.from),
+                    publish: false,
+                    record: DerivedRecord::Custom(CustomRecord {
+                        kind: ALIAS_RECORD_KIND.into(),
+                        body,
+                    }),
+                });
+            }
             match &ev.change {
                 Change::LinkEstablished {
                     a,
@@ -282,6 +361,7 @@ impl Output {
                         evidence: refs.into_iter().collect(),
                     });
                     out.push(Derived {
+                        revision: None,
                         key,
                         publish: self.publish_links,
                         record: rec,
@@ -322,6 +402,7 @@ impl Output {
                         o.insert("campaigns".into(), states);
                     }
                     out.push(Derived {
+                        revision: None,
                         key,
                         publish: self.publish_findings,
                         record: DerivedRecord::Finding(FindingRecord {

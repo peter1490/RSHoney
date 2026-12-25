@@ -20,8 +20,11 @@
 //! (`data.max_frame_size`). HTTP/2 has no chunks: a timing plan's first-byte delay goes
 //! before HEADERS and the rest of its time (chunk gaps and last-byte pause) is spread
 //! evenly over the DATA frames of the body (the engine has one delay for every DATA frame).
-//! Interim responses are not sent over HTTP/2 (the engine's plans have no 1xx HEADERS); the
-//! answer keeps its whole delay.
+//! Interim responses go over HTTP/2 through a request's writer, which the engine gives for
+//! a request with a body: [`interim_h2`] is what to write, each after its pause, and the
+//! answer then follows after what remains of its delay. The engine takes only a plan for a
+//! request without a body and its plans have no 1xx HEADERS: those interim responses are not
+//! sent (the event says how many), and the answer keeps its whole delay.
 //!
 //! Twin answers (and raw profile answers) are read with rsh-http's response parser
 //! ([`rsh_http::parse_response`]): its framing rules (HEAD, 1xx, 204/304, CONNECT tunnels,
@@ -321,9 +324,36 @@ fn data_delay(timing: &TimingPlan, body_len: usize, max_frame: u32) -> u64 {
 /// A status code, header fields and body, as [`to_h2`] reads them from a planned answer.
 type H2Parts = (u16, Vec<(Bytes, Bytes)>, Bytes);
 
+/// What a request's writer of the HTTP/2 engine sends for interim responses of the profile:
+/// for each, the pause before it, its status and its fields. A status outside 1xx, and `101`,
+/// which HTTP/2 does not have, are left out.
+pub fn interim_h2(interim: &[InterimResponse]) -> Vec<(Duration, u16, Vec<ResponseField>)> {
+    interim
+        .iter()
+        .filter_map(|i| {
+            let status = i
+                .message
+                .status_code
+                .filter(|s| (100..200).contains(s) && *s != 101)?;
+            let headers: Vec<(Bytes, Bytes)> = i
+                .message
+                .headers
+                .iter()
+                .filter_map(|h| match h {
+                    PlannedHeader::Pair { name, value, .. } => Some((name.clone(), value.clone())),
+                    PlannedHeader::Raw(raw) => split_raw_header(raw),
+                })
+                .collect();
+            let fields = h2_fields(headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())));
+            Some((i.delay, status, fields))
+        })
+        .collect()
+}
+
 /// The HTTP/2 plan for a profile answer; `max_frame` is the persona's
-/// `data.max_frame_size` (to spread a timing plan over the DATA frames).
-pub fn to_h2(plan: &ResponsePlan, max_frame: u32) -> H2Plan {
+/// `data.max_frame_size` (to spread a timing plan over the DATA frames), `head_request`
+/// whether it answers a `HEAD` (which never gets a body).
+pub fn to_h2(plan: &ResponsePlan, max_frame: u32, head_request: bool) -> H2Plan {
     let delay_ms = ceil_ms(plan.delay);
     match plan.connection {
         ConnectionDisposition::Reset => {
@@ -352,10 +382,14 @@ pub fn to_h2(plan: &ResponsePlan, max_frame: u32) -> H2Plan {
                         PlannedHeader::Raw(raw) => split_raw_header(raw),
                     })
                     .collect(),
-                m.body.clone(),
+                if head_request || m.framing == Framing::NoBody {
+                    Bytes::new()
+                } else {
+                    m.body.clone()
+                },
             )
         }),
-        Some(PlannedMessage::Raw(b)) => read_response(b, false).and_then(|p| {
+        Some(PlannedMessage::Raw(b)) => read_response(b, head_request).and_then(|p| {
             p.head
                 .status_code
                 .map(|s| (s, head_fields(&p.head), p.body.data.into_bytes()))

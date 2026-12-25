@@ -1,9 +1,11 @@
 //! What survives a crash of the delivery process: the log after a half-written line, the
-//! dead-letter journal, and the order of the two. A crash is simulated by leaving the files as
-//! a killed process would, or by a log that panics where the process would die.
+//! dead-letter journal, and the order of the two. A crash is a real process killed while it
+//! writes, files left as a killed process would leave them, or a log that panics where the
+//! process would die.
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -435,4 +437,192 @@ async fn requeueing_loses_nothing_that_does_not_fit() {
         ]
     );
     drop(e);
+}
+
+/// The directory the writer process of [`killed_while_writing`] works in.
+const WRITER_DIR: &str = "RSH_PUBLISH_CRASH_WRITER";
+/// The number its first record has.
+const WRITER_FROM: &str = "RSH_PUBLISH_CRASH_FROM";
+/// Every so many letters, the ones for `drain` are taken back out of the journal.
+const TAKE_EVERY: u64 = 50;
+
+fn log_config(dir: &Path) -> FileLogConfig {
+    let mut c = FileLogConfig::new(dir);
+    // Rotated often, and every file kept.
+    c.max_file_bytes = 16 * 1024;
+    c.max_files = 1_000;
+    c
+}
+
+fn letter_config(dir: &Path) -> FileDeadLetterConfig {
+    let mut c = FileDeadLetterConfig::new(dir);
+    // Compacted often.
+    c.compact_after_bytes = 8 * 1024;
+    c
+}
+
+/// Not a test: the process that [`killed_while_writing`] kills. It records an attempt and a
+/// dead letter after another for ever and says so after each, once both calls returned.
+#[test]
+fn crash_writer_process() {
+    let Ok(dir) = std::env::var(WRITER_DIR) else {
+        return;
+    };
+    let from: u64 = std::env::var(WRITER_FROM).unwrap().parse().unwrap();
+    let dir = Path::new(&dir);
+    let log = FileDeliveryLog::open(log_config(dir)).unwrap();
+    let letters = FileDeadLetters::open(letter_config(dir)).unwrap();
+    let mut out = std::io::stdout().lock();
+    for n in from.. {
+        log.record(record(&format!("bt-{n}")));
+        // One destination keeps its letters; the other is drained now and then.
+        let destination = if n % 2 == 0 { "keep" } else { "drain" };
+        let id = format!("item-{n}");
+        letters.put(letter(destination, &format!("bt-{n}"), &[&id]));
+        writeln!(out, "wrote {n}").unwrap();
+        if n % TAKE_EVERY == TAKE_EVERY - 1 {
+            writeln!(out, "taking {n}").unwrap();
+            letters.take(Some("drain"));
+            writeln!(out, "took {n}").unwrap();
+        }
+        out.flush().unwrap();
+    }
+}
+
+/// What the writer said before it was killed.
+#[derive(Default)]
+struct Said {
+    /// Last number whose record and letter were written.
+    wrote: u64,
+    /// The last take that returned.
+    took: Option<u64>,
+    /// The last take that was started.
+    taking: Option<u64>,
+}
+
+impl Said {
+    fn line(&mut self, line: &str) {
+        let Some((what, n)) = line.split_once(' ') else {
+            return;
+        };
+        let Ok(n) = n.trim().parse::<u64>() else {
+            return;
+        };
+        match what {
+            "wrote" => self.wrote = n,
+            "taking" => self.taking = Some(n),
+            "took" => self.took = Some(n),
+            _ => {}
+        }
+    }
+}
+
+/// Runs the writer until it has written `count` records from `from`, then kills it.
+fn run_and_kill(dir: &Path, from: u64, count: u64, said: &mut Said) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "crash_writer_process",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(WRITER_DIR, dir)
+        .env(WRITER_FROM, from.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for line in &mut lines {
+        said.line(&line.unwrap());
+        if said.wrote >= from + count - 1 {
+            break;
+        }
+    }
+    // SIGKILL: no destructor runs, nothing is flushed.
+    child.kill().unwrap();
+    // What it had said when it died counts too.
+    for line in lines.map_while(Result::ok) {
+        said.line(&line);
+    }
+    child.wait().unwrap();
+}
+
+#[test]
+fn killed_while_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut said = Said::default();
+    let mut from = 0;
+    // Numbers whose record was written but never reported: their letter may not exist.
+    let mut unreported = BTreeSet::new();
+    // Killed at different points; each process goes on from the files the last one left.
+    for (round, count) in [3, 120, 401, 57, 333].into_iter().enumerate() {
+        run_and_kill(dir.path(), from, count, &mut said);
+        assert!(
+            said.wrote >= from + count - 1,
+            "round {round}: the writer stopped"
+        );
+
+        let log = FileDeliveryLog::open(log_config(dir.path())).unwrap();
+        let logged: Vec<u64> = log
+            .read_records(usize::MAX)
+            .unwrap()
+            .iter()
+            .map(|r| r.batch_id.trim_start_matches("bt-").parse().unwrap())
+            .collect();
+        // Every record the writer reported, once each and in order; at most one more, written
+        // and not reported.
+        let complete: Vec<u64> = (0..logged.len() as u64).collect();
+        assert_eq!(logged, complete, "round {round}");
+        assert!(
+            (said.wrote + 1..=said.wrote + 2).contains(&(logged.len() as u64)),
+            "round {round}: {} of {}",
+            logged.len(),
+            said.wrote
+        );
+        unreported.extend(said.wrote + 1..logged.len() as u64);
+
+        let letters = FileDeadLetters::open(letter_config(dir.path())).unwrap();
+        assert_eq!(letters.corrupt_lines(), 0, "round {round}");
+        let mut kept = BTreeSet::new();
+        let mut drained = BTreeSet::new();
+        for l in letters.snapshot() {
+            let n: u64 = l.batch.id.trim_start_matches("bt-").parse().unwrap();
+            assert_eq!(l.batch.items.len(), 1);
+            assert_eq!(l.batch.items[0].id, format!("item-{n}"));
+            let new = if l.destination == "keep" {
+                kept.insert(n)
+            } else {
+                drained.insert(n)
+            };
+            assert!(new, "round {round}: letter {n} is there twice");
+        }
+        // Every letter reported is there, unless it was taken.
+        let missing: Vec<u64> = (0..=said.wrote)
+            .step_by(2)
+            .filter(|n| !kept.contains(n) && !unreported.contains(n))
+            .collect();
+        assert!(missing.is_empty(), "round {round}: {missing:?}");
+        // Nothing taken comes back; what was written after the last take is there, unless
+        // the process died in the middle of the next one.
+        if let Some(took) = said.took {
+            assert!(
+                drained.iter().all(|&n| n > took),
+                "round {round}: {drained:?}"
+            );
+        }
+        if said.taking == said.took {
+            let after = said.took.map_or(1, |t| t + 2);
+            let missing: Vec<u64> = (after..=said.wrote)
+                .step_by(2)
+                .filter(|n| !drained.contains(n) && !unreported.contains(n))
+                .collect();
+            assert!(missing.is_empty(), "round {round}: {missing:?}");
+        }
+        from = logged.len() as u64;
+    }
+    assert!(said.took.is_some(), "no take was exercised");
 }

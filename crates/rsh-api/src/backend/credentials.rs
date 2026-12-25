@@ -195,7 +195,8 @@ impl EventCredentialStore {
             .max_range_days
             .min(self.limits.max_session_range_days);
         let max = Duration::from_secs(u64::from(days).saturating_mul(86_400));
-        if to.duration_since(from).unwrap_or_default() > max {
+        // `from` is before `to`: no difference means one too long for a `Duration`.
+        if to.duration_since(from).is_none_or(|d| d > max) {
             return Err(StoreError::InvalidTimeRange(format!(
                 "credential attempts are searched over at most {days} days; bound `at`"
             )));

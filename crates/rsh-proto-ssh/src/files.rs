@@ -357,6 +357,19 @@ pub trait SshFileSystem: Send + Sync + 'static {
         Box::pin(async { Err(FsError::PermissionDenied) })
     }
 
+    /// Creates the socket file a granted socket forward listens on at the absolute `path`
+    /// ([`crate::persona::StreamlocalForward::check_path`]). The context names SFTP, as a
+    /// forward has no file protocol of its own. `Unsupported` (the default): nothing is
+    /// created and the engine judges the path from [`SshFileSystem::stat`]: nothing is
+    /// there, and its directory exists and is writable by the owner of the home directory.
+    fn bind_socket<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        _path: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
     /// Creates a hard link `link` to the existing `target`. Default: refused.
     fn hard_link<'a>(
         &'a self,

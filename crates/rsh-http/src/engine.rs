@@ -25,13 +25,14 @@ use crate::edit::edit_response_head;
 use crate::event::{EndReason, HttpEvent, HttpSummary, PlanSource};
 use crate::exchange::{
     Exchange, ExchangeInput, HeadState, HeadStep, Request, RequestTiming, UnparseableCause,
-    leftover_anomaly, parse_complete_head, unparseable,
+    leftover_anomaly, parse_complete_head, unparseable, unread_body,
 };
 use crate::handler::{BodyAction, BodyInfo, HttpHandler, TakenStream};
+use crate::pace::{Pace, head_counted, line_end_after};
 use crate::plan::{After, Payload, ResponsePlan};
 use crate::policy::{
-    ConnPolicy, FramingErrorAction, HeaderTimerStart, LeftoverAction, LingerOnClose, MinRate,
-    OnEof, OnHalfClose, OnLimit, OnTimeout, PolicyError, TimeoutRule,
+    ConnPolicy, ContinueWhenBodyArrived, FramingErrorAction, HeaderTimerStart, LeftoverAction,
+    LingerOnClose, MinRate, OnEof, OnHalfClose, OnLimit, OnTimeout, PolicyError, TimeoutRule,
 };
 
 /// Failure to serve a connection at all. Peer behaviour (resets, timeouts, garbage) is not an
@@ -161,6 +162,13 @@ fn phase_deadline(
         None => r.after_ms,
     };
     start.checked_add(Duration::from_millis(ms))
+}
+
+/// Whether an interim payload is a `100 Continue`.
+fn is_continue(payload: &Payload) -> bool {
+    let bytes = payload.to_bytes();
+    let mut tokens = bytes.splitn(3, |&b| b == b' ' || b == b'\r' || b == b'\n');
+    tokens.next().is_some_and(|v| v.starts_with(b"HTTP/")) && tokens.next() == Some(b"100")
 }
 
 /// The earlier of two optional deadlines, and whether it is the second one.
@@ -488,7 +496,8 @@ impl<I: Io> Engine<'_, I> {
             HeaderTimerStart::WaitStart => Some(wait_start),
         };
 
-        if self.buf.is_empty() {
+        let fresh = self.buf.is_empty();
+        if fresh {
             let idle_rule = if index == 0 {
                 p.timeouts.initial_idle.as_ref()
             } else {
@@ -532,19 +541,59 @@ impl<I: Io> Engine<'_, I> {
         let first_byte_us = self.now_us();
         let head_start = early_start.unwrap_or_else(Instant::now);
         let mut hs = HeadState::new();
+        let pace = rule.map(|r| Pace::new(r.after_ms, header_rate));
+        // What had arrived before the latest read, and where the last complete line ends: a
+        // head that began with that read had nothing before it.
+        let mut before_latest = if fresh { 0 } else { self.buf.len() };
+        let mut last_line_end = line_end_after(&self.buf, 0, 0);
         let end = loop {
             let step = hs.step(&self.buf, p);
             if step != HeadStep::NeedMore {
                 break HeadEnd::Step(step);
             }
-            let received = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
-            let until = phase_deadline(head_start, rule, header_rate, received);
-            // Checked between reads too: a read with data ready never reaches the timer.
-            if self.gone.is_none() && overdue(until) {
-                break HeadEnd::Timeout;
+            let mut until = None;
+            if let Some(pace) = pace {
+                let counted = head_counted(
+                    self.buf.len(),
+                    last_line_end,
+                    before_latest,
+                    pace.holds_back(),
+                );
+                // Checked between reads too: a read with data ready never reaches the timer.
+                if self.gone.is_none()
+                    && !pace.reads_past_deadline()
+                    && overdue(head_start.checked_add(pace.deadline(counted)))
+                {
+                    break HeadEnd::Timeout;
+                }
+                let now = Instant::now().saturating_duration_since(head_start);
+                until = head_start.checked_add(pace.wait_until(counted, now));
             }
+            let had = self.buf.len();
             match self.read_more(until, stats).await {
-                ReadResult::Data => {}
+                ReadResult::Data => {
+                    before_latest = had;
+                    last_line_end = line_end_after(&self.buf, had, last_line_end);
+                    // A read that ran past the deadline: what it brought is too late, even
+                    // when it completes the head.
+                    if self.gone.is_none()
+                        && let Some(pace) = pace
+                        && pace.reads_past_deadline()
+                    {
+                        let counted = head_counted(
+                            self.buf.len(),
+                            last_line_end,
+                            before_latest,
+                            pace.holds_back(),
+                        );
+                        if head_start
+                            .checked_add(pace.deadline(counted))
+                            .is_some_and(|d| Instant::now() > d)
+                        {
+                            break HeadEnd::Timeout;
+                        }
+                    }
+                }
                 ReadResult::Eof => break HeadEnd::Eof,
                 ReadResult::Timeout => break HeadEnd::Timeout,
             }
@@ -567,6 +616,10 @@ impl<I: Io> Engine<'_, I> {
                     stats,
                 )
                 .await
+            }
+            HeadEnd::Step(HeadStep::Decided { end }) => {
+                self.decided(index, last_allowed, end, early, first_byte_us, stats)
+                    .await
             }
             HeadEnd::Step(HeadStep::NeedMore) => Flow::End(EndReason::ClientClosed),
             HeadEnd::Step(HeadStep::NonHttp) => {
@@ -638,6 +691,44 @@ impl<I: Io> Engine<'_, I> {
         }
     }
 
+    /// A request answered on its version (`parse.version.answer_on_deciding_byte`): what
+    /// has arrived of its head goes to the handler, no body is read and the framing is lost.
+    async fn decided(
+        &mut self,
+        index: u64,
+        last_allowed: bool,
+        end: usize,
+        early: Vec<Anomaly>,
+        first_byte_us: u64,
+        stats: &mut Stats,
+    ) -> Flow {
+        stats.requests = stats.requests.saturating_add(1);
+        let raw = self.buf.split_to(end.min(self.buf.len())).freeze();
+        let timing = RequestTiming {
+            first_byte_us,
+            head_done_us: self.now_us(),
+            body_done_us: None,
+        };
+        let mut ph = parse_complete_head(raw, false, early, self.policy);
+        if let Some(a) = leftover_anomaly(&self.buf) {
+            ph.sink.push(a);
+        }
+        let request = Request {
+            head: ph.head,
+            body: unread_body(ph.framing),
+            anomalies: ph.sink.finish(),
+            timing,
+            expect_continue: ph.expect_continue,
+        };
+        let flags = PostFlags {
+            framing_lost: true,
+            ..PostFlags::default()
+        };
+        let ex = Exchange::Request(Box::new(request));
+        self.answer(index, last_allowed, ex, How::Handler, flags, stats)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn request(
         &mut self,
@@ -676,7 +767,7 @@ impl<I: Io> Engine<'_, I> {
             let early = match action {
                 BodyAction::Read { interim } => {
                     let ip = &p.interim;
-                    let interim = if interim.is_empty()
+                    let mut interim = if interim.is_empty()
                         && ph.expect_continue
                         && !ip.expect_continue.is_empty()
                         && (wants_body || !ip.only_with_body)
@@ -688,6 +779,9 @@ impl<I: Io> Engine<'_, I> {
                     } else {
                         interim
                     };
+                    if ph.expect_continue && wants_body && self.body_arrived(framing) {
+                        interim.retain(|i| !is_continue(&i.payload));
+                    }
                     if !interim.is_empty() {
                         let mut plan = ResponsePlan {
                             interim,
@@ -823,6 +917,23 @@ impl<I: Io> Engine<'_, I> {
         }
     }
 
+    /// Whether the body counts as having arrived with the head, so that no `100 Continue` is
+    /// written (`continue_when_body_arrived`).
+    fn body_arrived(&self, framing: BodyFraming) -> bool {
+        match self.policy.continue_when_body_arrived {
+            ContinueWhenBodyArrived::Send => false,
+            ContinueWhenBodyArrived::SkipIfAny => !self.buf.is_empty(),
+            ContinueWhenBodyArrived::SkipIfComplete => {
+                let limits = &self.policy.limits;
+                let mut sink = AnomalySink::new(limits.max_anomalies);
+                matches!(
+                    BodyReader::new(framing, limits).advance(&self.buf, &mut sink),
+                    BodyProgress::Done
+                )
+            }
+        }
+    }
+
     fn split_consumed(&mut self, n: usize) -> Bytes {
         self.buf.split_to(n.min(self.buf.len())).freeze()
     }
@@ -833,23 +944,43 @@ impl<I: Io> Engine<'_, I> {
         sink: &mut AnomalySink,
         stats: &mut Stats,
     ) -> BodyEnd {
-        let rule = self.policy.timeouts.body.as_ref();
         let rate = self.policy.timeouts.body_min_rate.as_ref();
+        let pace = self
+            .policy
+            .timeouts
+            .body
+            .as_ref()
+            .map(|r| Pace::new(r.after_ms, rate));
         let start = Instant::now();
+        // Body bytes that came with the head count like those read now.
+        let buffered = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
         let before = stats.bytes_in;
+        let mut latest = false;
         loop {
             match reader.advance(&self.buf, sink) {
                 BodyProgress::Done => return BodyEnd::Done,
                 BodyProgress::Failed => return BodyEnd::Failed,
                 BodyProgress::NeedMore => {}
             }
-            let received = stats.bytes_in.saturating_sub(before);
-            let until = phase_deadline(start, rule, rate, received);
-            if self.gone.is_none() && received > 0 && overdue(until) {
-                return BodyEnd::Timeout;
+            let mut until = None;
+            if let Some(pace) = pace {
+                let new = stats.bytes_in.saturating_sub(before);
+                let counted = buffered.saturating_add(new);
+                let deadline = start.checked_add(pace.deadline(counted));
+                let overrun = if pace.reads_past_deadline() {
+                    // Only what a late read brought is judged: the wait runs on otherwise.
+                    latest && deadline.is_some_and(|d| Instant::now() > d)
+                } else {
+                    new > 0 && overdue(deadline)
+                };
+                if self.gone.is_none() && overrun {
+                    return BodyEnd::Timeout;
+                }
+                let now = Instant::now().saturating_duration_since(start);
+                until = start.checked_add(pace.wait_until(counted, now));
             }
             match self.read_more(until, stats).await {
-                ReadResult::Data => {}
+                ReadResult::Data => latest = true,
                 ReadResult::Eof => return BodyEnd::Eof,
                 ReadResult::Timeout => return BodyEnd::Timeout,
             }

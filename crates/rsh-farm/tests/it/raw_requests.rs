@@ -555,3 +555,629 @@ async fn a_request_that_never_became_whole_is_recorded_with_its_password() {
     assert_eq!(str_at(credentials[0], "/user/name"), Some("admin"));
     farm.stop().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// HTTP/2: what the engine does not hand over whole, or at all
+// ---------------------------------------------------------------------------------------------
+
+/// A TLS connection to the farm's HTTPS decoy speaking HTTP/2 through the `h2` client, and the
+/// task that drives it.
+async fn h2_client(
+    farm: &Farm,
+) -> (
+    h2::client::SendRequest<bytes::Bytes>,
+    tokio::task::JoinHandle<Result<(), h2::Error>>,
+) {
+    let tls = tls_connect(farm.https_addr(), &[b"h2"]).await;
+    let (client, conn) = h2::client::handshake(tls)
+        .await
+        .unwrap_or_else(|e| panic!("h2 handshake: {e}"));
+    let driver = tokio::spawn(conn);
+    let client = client.ready().await.unwrap_or_else(|e| panic!("{e}"));
+    (client, driver)
+}
+
+fn h2_request(method: &str, path: &str, headers: &[(&str, &str)]) -> http::Request<()> {
+    let mut req = http::Request::builder()
+        .method(method)
+        .uri(format!("https://{HOST}{path}"));
+    for (n, v) in headers {
+        req = req.header(*n, *v);
+    }
+    req.body(()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Reads an HTTP/2 answer to its end.
+async fn drain(resp: http::Response<h2::RecvStream>) -> Vec<u8> {
+    let mut body = resp.into_body();
+    let mut got = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        let _ = body.flow_control().release_capacity(chunk.len());
+        got.extend_from_slice(&chunk);
+    }
+    got
+}
+
+fn request_events(events: &[Value]) -> Vec<&Value> {
+    of_dataset(events, "rshoney.http")
+}
+
+fn flag(e: &Value, pointer: &str) -> Option<bool> {
+    e.pointer(pointer).and_then(Value::as_bool)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_request_with_trailers_says_what_was_dropped() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let (mut client, driver) = h2_client(&farm).await;
+    let req = h2_request("POST", "/api/upload", &[("content-type", "text/plain")]);
+    let (resp, mut stream) = client
+        .send_request(req, false)
+        .unwrap_or_else(|e| panic!("{e}"));
+    stream
+        .send_data(bytes::Bytes::from_static(b"hello upload"), false)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-checksum", http::HeaderValue::from_static("9f9f9f"));
+    trailers.insert(
+        "authorization",
+        http::HeaderValue::from_static("Basic dHI6QXRrLVRyYWlsZXI="),
+    );
+    stream
+        .send_trailers(trailers)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let resp = resp.await.unwrap_or_else(|e| panic!("{e}"));
+    let _ = drain(resp).await;
+    drop(stream);
+    // A request without trailers on the same connection is still the whole of it.
+    let req = h2_request("POST", "/api/upload", &[("content-type", "text/plain")]);
+    let (resp, mut stream) = client
+        .send_request(req, false)
+        .unwrap_or_else(|e| panic!("{e}"));
+    stream
+        .send_data(bytes::Bytes::from_static(b"plain upload"), true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let resp = resp.await.unwrap_or_else(|e| panic!("{e}"));
+    let _ = drain(resp).await;
+    drop(stream);
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), driver).await;
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let http = request_events(&events);
+    assert_eq!(http.len(), 2, "{http:?}");
+    let (with, without) = (http[0], http[1]);
+    assert_eq!(
+        flag(with, "/rshoney/capture/request_truncated"),
+        Some(true),
+        "{with}"
+    );
+    assert_eq!(
+        flag(with, "/rshoney/capture/request_trailers_dropped"),
+        Some(true),
+        "{with}"
+    );
+    let listed = with
+        .pointer("/rshoney/http/request_trailers")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("no trailers in {with}"));
+    let value_of = |name: &str| {
+        listed
+            .iter()
+            .find(|f| str_at(f, "/name") == Some(name))
+            .and_then(|f| str_at(f, "/value"))
+            .map(str::to_owned)
+    };
+    assert_eq!(value_of("x-checksum").as_deref(), Some("9f9f9f"), "{with}");
+    // A credential in a trailer is cut from the event as one in a header is, and reported.
+    assert!(value_of("authorization").is_some(), "{with}");
+    for e in &events {
+        let text = e.to_string();
+        if dataset(e) != "rshoney.credential" {
+            assert!(!text.contains("dHI6QXRrLVRyYWlsZXI="), "{e}");
+            assert!(!text.contains("Atk-Trailer"), "{e}");
+        }
+    }
+    assert_eq!(
+        of_dataset(&events, "rshoney.credential")
+            .iter()
+            .filter(|c| c.to_string().contains("Atk-Trailer"))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    // The rebuilt request has no trailers: it ends with the body.
+    let bytes = stored(&farm, with);
+    assert!(bytes.ends_with(b"hello upload"), "{bytes:?}");
+    assert_eq!(
+        flag(without, "/rshoney/capture/request_truncated"),
+        Some(false),
+        "{without}"
+    );
+    assert!(
+        capture(without, "request_trailers_dropped").is_none()
+            && without.pointer("/rshoney/http/request_trailers").is_none(),
+        "{without}"
+    );
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_upload_reset_midway_is_recorded() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let (mut client, driver) = h2_client(&farm).await;
+    let sent = b"username=admin&password=Atk-Reset-Midway&rest=";
+    let req = h2_request(
+        "POST",
+        "/api/login",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("content-length", "4096"),
+        ],
+    );
+    let (resp, mut stream) = client
+        .send_request(req, false)
+        .unwrap_or_else(|e| panic!("{e}"));
+    stream
+        .send_data(bytes::Bytes::from_static(sent), false)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The server reads what was sent before the reset reaches it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stream.send_reset(h2::Reason::CANCEL);
+    assert!(resp.await.is_err(), "a reset stream has no answer");
+    // The connection goes on: a second request is answered.
+    let (resp, _) = client
+        .send_request(h2_request("GET", "/favicon.ico", &[]), true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let resp = resp.await.unwrap_or_else(|e| panic!("{e}"));
+    let _ = drain(resp).await;
+    drop(stream);
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), driver).await;
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let http = request_events(&events);
+    assert_eq!(http.len(), 2, "{http:?}");
+    let cut = http
+        .iter()
+        .find(|e| str_at(e, "/url/path") == Some("/api/login"))
+        .unwrap_or_else(|| panic!("the reset upload is not recorded: {http:?}"));
+    assert_eq!(
+        flag(cut, "/rshoney/response/answered"),
+        Some(false),
+        "{cut}"
+    );
+    assert_eq!(
+        str_at(cut, "/rshoney/response/cause"),
+        Some("client_reset"),
+        "{cut}"
+    );
+    assert_eq!(
+        flag(cut, "/rshoney/capture/request_truncated"),
+        Some(true),
+        "{cut}"
+    );
+    let bytes = stored(&farm, cut);
+    assert!(
+        bytes.starts_with(b"POST /api/login HTTP/1.1\r\n") && bytes.ends_with(sent),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        capture(cut, "request_access").and_then(Value::as_str),
+        Some("credential"),
+        "{cut}"
+    );
+    // The password it held is in a credential event, and only there.
+    let credentials = of_dataset(&events, "rshoney.credential");
+    assert!(
+        credentials
+            .iter()
+            .any(|c| c.to_string().contains("Atk-Reset-Midway")),
+        "{events:?}"
+    );
+    for e in &events {
+        if dataset(e) != "rshoney.credential" {
+            assert!(!e.to_string().contains("Atk-Reset-Midway"), "{e}");
+        }
+    }
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_upload_of_a_client_that_leaves_is_recorded() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let (mut client, driver) = h2_client(&farm).await;
+    let req = h2_request(
+        "POST",
+        "/api/upload",
+        &[
+            ("content-type", "application/octet-stream"),
+            ("content-length", "100000"),
+        ],
+    );
+    let (_resp, mut stream) = client
+        .send_request(req, false)
+        .unwrap_or_else(|e| panic!("{e}"));
+    stream
+        .send_data(bytes::Bytes::from_static(b"MZ-first-part-of-a-tool"), false)
+        .unwrap_or_else(|e| panic!("{e}"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The TCP connection goes away with the stream open: no reset, no GOAWAY.
+    driver.abort();
+    let _ = driver.await;
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let http = request_events(&events);
+    assert_eq!(http.len(), 1, "{events:?}");
+    let cut = http[0];
+    assert_eq!(
+        flag(cut, "/rshoney/response/answered"),
+        Some(false),
+        "{cut}"
+    );
+    let cause = str_at(cut, "/rshoney/response/cause").unwrap_or_default();
+    assert!(
+        matches!(cause, "client_closed" | "client_reset"),
+        "{cause}: {cut}"
+    );
+    let bytes = stored(&farm, cut);
+    assert!(
+        bytes.ends_with(b"MZ-first-part-of-a-tool"),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    drop(stream);
+    farm.stop().await;
+}
+
+/// An HTTP/2 frame.
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(payload.len())
+        .unwrap_or(u32::MAX)
+        .to_be_bytes();
+    let mut f = vec![len[1], len[2], len[3], kind, flags];
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+/// A request reset in the packet that carries it is either handled and recorded or counted:
+/// never silently gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_request_reset_before_it_is_read_is_accounted_for() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let mut tls = tls_connect(farm.https_addr(), &[b"h2"]).await;
+    // HPACK: :method GET, :scheme https (indexed), :path and :authority as literals.
+    let mut block = vec![0x82, 0x87, 0x04];
+    let path = "/rapid-reset-probe";
+    block.push(u8::try_from(path.len()).unwrap_or(0));
+    block.extend_from_slice(path.as_bytes());
+    block.push(0x01);
+    block.push(u8::try_from(HOST.len()).unwrap_or(0));
+    block.extend_from_slice(HOST.as_bytes());
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(frame(4, 0, 0, &[]));
+    out.extend(frame(1, 0x5, 1, &block));
+    out.extend(frame(3, 0, 1, &8u32.to_be_bytes()));
+    tls.write_all(&out).await.unwrap_or_else(|e| panic!("{e}"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = tls.shutdown().await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut answer)).await;
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let recorded = request_events(&events)
+        .iter()
+        .any(|e| str_at(e, "/url/path") == Some(path));
+    let counted = events
+        .iter()
+        .any(|e| e.to_string().contains("requests_not_handled"));
+    assert!(recorded || counted, "{events:?}");
+    farm.stop().await;
+}
+
+/// The bytes of an HTTP/2 connection that asks for `path` once.
+fn h2_get_bytes(path: &str) -> Vec<u8> {
+    // HPACK: :method GET, :scheme https (indexed), :path and :authority as literals.
+    let mut block = vec![0x82, 0x87, 0x04];
+    block.push(u8::try_from(path.len()).unwrap_or(0));
+    block.extend_from_slice(path.as_bytes());
+    block.push(0x01);
+    block.push(u8::try_from(HOST.len()).unwrap_or(0));
+    block.extend_from_slice(HOST.as_bytes());
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(frame(4, 0, 0, &[]));
+    out.extend(frame(1, 0x5, 1, &block));
+    out
+}
+
+/// A client that sends its request and is gone before any answer (one shot of a scanner or
+/// an exploit) has it recorded, over HTTP/2 as over HTTP/1.1. The decoy writes first over
+/// HTTP/2, finds the connection reset, and has to read what arrived all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_of_a_client_that_leaves_at_once_is_recorded() {
+    const CLIENTS: usize = 10;
+    for alpn in ["h2", "http/1.1"] {
+        let mut farm = Farm::start(FarmOpts::default()).await;
+        for i in 0..CLIENTS {
+            let path = format!("/left-at-once-{i}");
+            let mut tls = tls_connect(farm.https_addr(), &[alpn.as_bytes()]).await;
+            let out = if alpn == "h2" {
+                h2_get_bytes(&path)
+            } else {
+                format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n\r\n").into_bytes()
+            };
+            tls.write_all(&out).await.unwrap_or_else(|e| panic!("{e}"));
+            tls.flush().await.unwrap_or_else(|e| panic!("{e}"));
+            drop(tls);
+        }
+        let events = farm.wait_summaries(CLIENTS).await;
+        assert_events_valid(&events);
+        // A connection that broke in its TLS handshake never carried its request here.
+        let carried = summaries(&events)
+            .iter()
+            .filter(|e| str_at(e, "/rshoney/connection/close_reason") != Some("tls_failed"))
+            .count();
+        assert!(carried > 0, "{alpn}: {events:?}");
+        let recorded: std::collections::BTreeSet<&str> = request_events(&events)
+            .iter()
+            .filter_map(|e| str_at(e, "/url/path"))
+            .collect();
+        assert_eq!(recorded.len(), carried, "{alpn}: {events:?}");
+        farm.stop().await;
+    }
+}
+
+/// The illustrative bundle with `interim` as its `interim/test.yaml`, in `dir`.
+fn bundle_with_interim(dir: &std::path::Path, interim: &str) -> std::path::PathBuf {
+    let out = dir.join("interim-bundle");
+    let mut todo = vec![(bundle_dir(), out.clone())];
+    while let Some((from, to)) = todo.pop() {
+        std::fs::create_dir_all(&to).unwrap_or_else(|e| panic!("{e}"));
+        for entry in std::fs::read_dir(&from)
+            .unwrap_or_else(|e| panic!("{}: {e}", from.display()))
+            .flatten()
+        {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                todo.push((entry.path(), target));
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+    }
+    std::fs::create_dir_all(out.join("interim")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(out.join("interim/test.yaml"), interim).unwrap_or_else(|e| panic!("{e}"));
+    let manifest = out.join("manifest.yaml");
+    let text = std::fs::read_to_string(&manifest).unwrap_or_else(|e| panic!("{e}"));
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(interim.as_bytes()));
+    let line = format!(
+        "  - {{ path: \"interim/test.yaml\", sha256: {digest}, size: {} }}",
+        interim.len()
+    );
+    // The manifest's entries are sorted by path, and each starts with it.
+    let (head, entries) = text
+        .split_once("files:\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    let mut entries: Vec<&str> = entries.lines().chain([line.as_str()]).collect();
+    entries.sort_unstable();
+    let text = format!("{head}files:\n{}\n", entries.join("\n"));
+    std::fs::write(&manifest, text).unwrap_or_else(|e| panic!("{e}"));
+    out
+}
+
+/// Sends `req` and returns the statuses of the interim answers, then the final one.
+async fn statuses(
+    client: &mut h2::client::SendRequest<bytes::Bytes>,
+    req: http::Request<()>,
+    body: Option<&'static [u8]>,
+) -> (Vec<u16>, u16) {
+    let (mut resp, stream) = client
+        .send_request(req, body.is_none())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut stream = stream;
+    if let Some(body) = body {
+        stream
+            .send_data(bytes::Bytes::from_static(body), true)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let mut interim = Vec::new();
+    while let Some(next) = std::future::poll_fn(|cx| resp.poll_informational(cx)).await {
+        let next = next.unwrap_or_else(|e| panic!("{e}"));
+        interim.push(next.status().as_u16());
+    }
+    let last = resp.await.unwrap_or_else(|e| panic!("{e}"));
+    let status = last.status().as_u16();
+    let _ = drain(last).await;
+    (interim, status)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_answer_sends_its_interim_responses_where_the_engine_can() {
+    const INTERIM: &str = r#"# UNVERIFIED — not captured from a reference system
+interim:
+  - route: api-upload
+    before: body
+    status: HTTP/1.1 103 Early Hints
+    headers:
+      - [Link, "</style.css>; rel=preload"]
+  - route: api-upload
+    status: HTTP/1.1 102 Processing
+  - route: favicon
+    status: HTTP/1.1 103 Early Hints
+"#;
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut rsh_farm::config::NodeConfig, dir| {
+            let bundle = bundle_with_interim(dir, INTERIM);
+            c.catalog.bundles.insert(
+                PROFILE.into(),
+                rsh_farm::config::BundleLocation::Path(bundle),
+            );
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let (mut client, driver) = h2_client(&farm).await;
+    let form = &[("content-type", "text/plain"), ("content-length", "5")];
+    let upload = h2_request("POST", "/api/upload", form);
+    let (interim, status) = statuses(&mut client, upload, Some(b"hello")).await;
+    assert_eq!((interim, status), (vec![103, 102], 415));
+    // A request without a body has no way to be sent an interim answer.
+    let favicon = h2_request("GET", "/favicon.ico", &[]);
+    let (interim, status) = statuses(&mut client, favicon, None).await;
+    assert_eq!((interim, status), (Vec::new(), 200));
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), driver).await;
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let http = request_events(&events);
+    assert_eq!(http.len(), 2, "{http:?}");
+    let not_sent = |path: &str| {
+        http.iter()
+            .find(|e| str_at(e, "/url/path") == Some(path))
+            .and_then(|e| e.pointer("/rshoney/response/interim_not_sent"))
+            .and_then(Value::as_u64)
+    };
+    assert_eq!(not_sent("/api/upload"), None);
+    assert_eq!(not_sent("/favicon.ico"), Some(1));
+    farm.stop().await;
+}
+
+/// A literal header field without indexing, name and value as they are (both short).
+fn literal_field(block: &mut Vec<u8>, name: &str, value: &str) {
+    block.push(0);
+    for s in [name, value] {
+        block.push(u8::try_from(s.len()).unwrap_or(0));
+        block.extend_from_slice(s.as_bytes());
+    }
+}
+
+/// Sends `out` over a new h2 connection, waits, closes and returns the events.
+async fn h2_raw(farm: &Farm, out: &[u8]) -> Vec<Value> {
+    let mut tls = tls_connect(farm.https_addr(), &[b"h2"]).await;
+    tls.write_all(out).await.unwrap_or_else(|e| panic!("{e}"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = tls.shutdown().await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut answer)).await;
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    events
+}
+
+/// A request the engine answers with its persona's own 400 page is an event all the same,
+/// with the status sent and what its fields hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_request_the_engine_answers_itself_is_recorded() {
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut rsh_farm::config::NodeConfig, _| {
+            c.catalog.h2_personas.insert(
+                "illustrative-alpha".into(),
+                crate_dir().join("../../profiles/h2/nginx/1.30.9/persona.yaml"),
+            );
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    // :method GET, :scheme https (indexed), :authority and :path as literals.
+    let block = |path: Option<&str>, fields: &[(&str, &str)]| {
+        let mut b = vec![0x82, 0x87, 0x01];
+        b.push(u8::try_from(HOST.len()).unwrap_or(0));
+        b.extend_from_slice(HOST.as_bytes());
+        if let Some(path) = path {
+            b.push(0x04);
+            b.push(u8::try_from(path.len()).unwrap_or(0));
+            b.extend_from_slice(path.as_bytes());
+        }
+        for (n, v) in fields {
+            literal_field(&mut b, n, v);
+        }
+        b
+    };
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(frame(4, 0, 0, &[]));
+    // admin:hunter2
+    let auth = ("authorization", "Basic YWRtaW46aHVudGVyMg==");
+    out.extend(frame(
+        1,
+        0x5,
+        1,
+        &block(Some("/upper"), &[("X-A", "1"), auth]),
+    ));
+    out.extend(frame(1, 0x5, 3, &block(None, &[])));
+    out.extend(frame(1, 0x5, 5, &block(Some("/plain"), &[])));
+    // A name no server reads, with a password all the same: admin:swordfish
+    let spaced = ("authorization ", "Basic YWRtaW46c3dvcmRmaXNo");
+    out.extend(frame(1, 0x5, 7, &block(Some("/spaced"), &[spaced])));
+    let events = h2_raw(&farm, &out).await;
+    let http = request_events(&events);
+    assert_eq!(http.len(), 4, "{events:?}");
+    assert!(
+        http.iter()
+            .all(|e| !e.to_string().contains("YWRtaW46c3dvcmRmaXNo")),
+        "{http:?}"
+    );
+    let refused: Vec<&&Value> = http
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/response/cause") == Some("policy"))
+        .collect();
+    assert_eq!(refused.len(), 3, "{http:?}");
+    for e in &refused {
+        assert_eq!(flag(e, "/rshoney/response/answered"), Some(true), "{e}");
+        let status = e.pointer("/http/response/status_code");
+        assert_eq!(status.and_then(Value::as_u64), Some(400), "{e}");
+    }
+    assert!(
+        refused
+            .iter()
+            .any(|e| str_at(e, "/url/path") == Some("/upper")),
+        "{http:?}"
+    );
+    let credentials = of_dataset(&events, "rshoney.credential");
+    assert_eq!(credentials.len(), 2, "{events:?}");
+    assert!(
+        credentials
+            .iter()
+            .all(|c| c.to_string().contains("\"admin\"")),
+        "{events:?}"
+    );
+    farm.stop().await;
+}
+
+/// Streams over the concurrency limit are reset before the decoy sees them: their number is
+/// reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http2_streams_over_the_limit_are_counted() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(frame(4, 0, 0, &[]));
+    // Eight uploads whose bodies never come; the persona allows four streams at once.
+    for i in 0..8u32 {
+        let mut block = vec![0x83, 0x87, 0x04, 2, b'/', b'u', 0x01];
+        block.push(u8::try_from(HOST.len()).unwrap_or(0));
+        block.extend_from_slice(HOST.as_bytes());
+        out.extend(frame(1, 0x4, i * 2 + 1, &block));
+    }
+    let events = h2_raw(&farm, &out).await;
+    assert_eq!(request_events(&events).len(), 4, "{events:?}");
+    let anomaly = of_dataset(&events, "rshoney.anomaly")
+        .into_iter()
+        .find(|e| str_at(e, "/rshoney/anomaly/code") == Some("streams_refused"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    let detail = str_at(anomaly, "/rshoney/anomaly/detail").unwrap_or_default();
+    assert!(detail.starts_with("4 "), "{detail}");
+    assert!(
+        detail.contains("concurrent-streams-exceeded: 4"),
+        "{detail}"
+    );
+    farm.stop().await;
+}

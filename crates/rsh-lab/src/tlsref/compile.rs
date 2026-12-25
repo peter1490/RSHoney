@@ -3,26 +3,31 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use indexmap::IndexMap;
 use rsh_base::Env;
 use rsh_tls::identity::IdentityEntry;
+use rsh_tls::persona::Limits;
 use rsh_tls::{AcceptOptions, ServerIdentity, SessionCache, TlsPersona, accept_with};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use super::certificate;
+use super::compile_strict;
 use super::{
-    Difference, Extension, ObserveOptions, Order, Reply, SessionId, TlsObservation, compare,
-    observe,
+    AnonymousDh, Dh, Difference, Extension, ObserveOptions, Order, Patience, Reply, SessionId,
+    Timeouts, TlsObservation, compare, observe,
 };
 use crate::error::LabError;
 
 /// Extensions whose body the server computes; the others are sent as observed.
 const COMPUTED: &[u16] = &[0, 1, 5, 16, 23, 35, 41, 43, 44, 51, 0xff01];
-/// `encrypt_then_mac`, which a persona cannot claim.
+const MAX_FRAGMENT_LENGTH: u16 = 1;
+/// Acknowledged only where the suite is a CBC suite, which most probes do not negotiate.
 const ENCRYPT_THEN_MAC: u16 = 22;
 const PRE_SHARED_KEY: u16 = 41;
 
@@ -38,14 +43,16 @@ pub struct CompiledTls {
     pub warnings: Vec<String>,
 }
 
-struct Build {
-    persona: Map<String, Value>,
+pub(super) struct Build {
+    pub(super) persona: Map<String, Value>,
     provenance: IndexMap<String, String>,
-    unknown: Vec<String>,
+    pub(super) unknown: Vec<String>,
+    /// The observation's text after alerts, by probe.
+    trailers: IndexMap<String, String>,
 }
 
 impl Build {
-    fn put(&mut self, section: &str, key: &str, value: Value, from: &str) {
+    pub(super) fn put(&mut self, section: &str, key: &str, value: Value, from: &str) {
         let path = if section.is_empty() {
             key.to_owned()
         } else {
@@ -76,16 +83,9 @@ impl Build {
         }
     }
 
-    fn rules(&mut self, name: &str, list: &[Extension]) -> Vec<Value> {
+    fn rules(list: &[Extension]) -> Vec<Value> {
         let mut out = Vec::new();
         for e in list {
-            if e.ext_type == ENCRYPT_THEN_MAC {
-                self.unknown.push(format!(
-                    "{name}: the reference acknowledged encrypt_then_mac, which the engine \
-                     does not implement"
-                ));
-                continue;
-            }
             let mut rule = Map::new();
             rule.insert("type".into(), json!(e.ext_type));
             if let Some(data) = &e.data
@@ -101,13 +101,22 @@ impl Build {
         out
     }
 
-    /// The reaction a persona can express for `reply`.
-    fn reaction(&mut self, name: &str, reply: &Reply, may_continue: bool) -> Option<Value> {
+    /// The reaction a persona can express for `reply`, drawn by the probe `probe`.
+    pub(super) fn reaction(
+        &mut self,
+        name: &str,
+        probe: &str,
+        reply: &Reply,
+        may_continue: bool,
+    ) -> Option<Value> {
         let why = match reply {
             Reply::Alert { level, description } => {
-                return Some(
-                    json!({"action": "alert", "level": level, "description": description}),
-                );
+                let mut alert =
+                    json!({"action": "alert", "level": level, "description": description});
+                if let (Some(text), Value::Object(m)) = (self.trailers.get(probe), &mut alert) {
+                    m.insert("then_text".into(), json!(text));
+                }
+                return Some(alert);
             }
             Reply::Closed => return Some(json!({"action": "close"})),
             Reply::Hello { .. } | Reply::Retry { .. } if may_continue => {
@@ -137,9 +146,9 @@ fn session_id(s: SessionId) -> Value {
     json!(s)
 }
 
-/// The bytes of a plain HTTP answer, its `Date` value made the time of sending; `None` for
-/// anything else.
-fn http_answer(reply: &Reply) -> Option<Vec<u8>> {
+/// The bytes of a complete answer outside TLS, an HTTP page's `Date` value made the time of
+/// sending; `None` for anything else.
+pub(super) fn plain_answer(reply: &Reply) -> Option<Vec<u8>> {
     let Reply::Other {
         data: Some(data), ..
     } = reply
@@ -148,7 +157,8 @@ fn http_answer(reply: &Reply) -> Option<Vec<u8>> {
     };
     let mut bytes = hex::decode(data).ok()?;
     if !bytes.starts_with(b"HTTP/") {
-        return None;
+        bytes.truncate(first_reply(&bytes));
+        return Some(bytes);
     }
     let head = crate::util::find(&bytes, b"\r\n\r\n").unwrap_or(bytes.len());
     if let Some(at) = crate::util::find(bytes.get(..head)?, b"\r\nDate: ") {
@@ -159,7 +169,18 @@ fn http_answer(reply: &Reply) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn respond(bytes: &[u8]) -> Value {
+/// The length of `bytes` that answers: of a line protocol's numbered reply (`500 …`), its
+/// first line. vsftpd writes a second line after some, by a race between its processes.
+fn first_reply(bytes: &[u8]) -> usize {
+    let numbered =
+        matches!(bytes, [a, b, c, b' ', ..] if [a, b, c].iter().all(|d| d.is_ascii_digit()));
+    match crate::util::find(bytes, b"\r\n") {
+        Some(at) if numbered => at.saturating_add(2),
+        _ => bytes.len(),
+    }
+}
+
+pub(super) fn respond(bytes: &[u8]) -> Value {
     json!({"action": "respond", "data": hex::encode(bytes)})
 }
 
@@ -171,14 +192,14 @@ fn plain_bytes(b: &mut Build, obs: &TlsObservation) -> BTreeSet<&'static str> {
     let Some(garbage) = obs.reactions.get("not_tls_garbage") else {
         return done;
     };
-    // What bytes that are no request get: an HTTP answer, a closed connection or an alert.
-    let fallback = http_answer(garbage);
+    // What bytes that are no request get: bytes, a closed connection or an alert.
+    let fallback = plain_answer(garbage);
     let default = match (&fallback, garbage) {
         (Some(bytes), _) => Some(respond(bytes)),
         (None, Reply::Alert { .. } | Reply::Closed) => {
-            b.reaction("reactions.not_tls", garbage, false)
+            b.reaction("reactions.not_tls", "not_tls_garbage", garbage, false)
         }
-        // Not an HTTP server: `not_tls` is what the first probe showed, as compiled below.
+        // Nothing complete: `not_tls` is what the first probe showed, as compiled below.
         (None, _) => None,
     };
     let Some(default) = default else {
@@ -197,11 +218,14 @@ fn plain_bytes(b: &mut Build, obs: &TlsObservation) -> BTreeSet<&'static str> {
         ("not_tls_head", "HEAD "),
         ("not_tls_post", "POST "),
         ("not_tls_options", "OPTIO"),
+        ("not_tls_put", "PUT "),
+        ("not_tls_delete", "DELET"),
+        ("not_tls_connect", "CONNE"),
     ] {
         let Some(reply) = obs.reactions.get(name) else {
             continue;
         };
-        match http_answer(reply) {
+        match plain_answer(reply) {
             Some(answer) if fallback.as_ref() != Some(&answer) => {
                 match rules.iter_mut().find(|(a, _)| *a == answer) {
                     Some((_, prefixes)) => prefixes.push(prefix),
@@ -211,7 +235,7 @@ fn plain_bytes(b: &mut Build, obs: &TlsObservation) -> BTreeSet<&'static str> {
             Some(_) => {}
             None if fallback.is_none() && reply == garbage => {}
             None => b.unknown.push(format!(
-                "reactions.{name}: the answer to plain `{}` was not a complete HTTP response",
+                "reactions.{name}: the answer to plain `{}` was not a complete response",
                 prefix.trim_end()
             )),
         }
@@ -228,7 +252,7 @@ fn plain_bytes(b: &mut Build, obs: &TlsObservation) -> BTreeSet<&'static str> {
             "a plain request of each method",
         );
     }
-    if let Some(answer) = obs.reactions.get("bad_record").and_then(http_answer) {
+    if let Some(answer) = obs.reactions.get("bad_record").and_then(plain_answer) {
         done.insert("bad_record");
         if fallback.as_ref() != Some(&answer) {
             b.put(
@@ -244,13 +268,257 @@ fn plain_bytes(b: &mut Build, obs: &TlsObservation) -> BTreeSet<&'static str> {
     done
 }
 
+/// The reactions the probes of broken input, and of hellos a server may or may not take, show.
+fn probe_reactions(b: &mut Build, obs: &TlsObservation, plain: &BTreeSet<&'static str>) {
+    for (name, reply) in &obs.reactions {
+        // A server that writes a line after its alerts does so after this one too.
+        let trailed = name == "inappropriate_fallback" && b.trailers.contains_key(name);
+        if (name == "inappropriate_fallback" && !trailed)
+            || name.starts_with("not_tls_")
+            || plain.contains(name.as_str())
+        {
+            // Covered by honor_fallback_scsv, or by the rules for plain bytes.
+            continue;
+        }
+        let (field, from) = match name.as_str() {
+            "unlisted_key_share_after" => {
+                let before = obs.reactions.get("unlisted_key_share");
+                if before.is_some_and(|r| matches!(r, Reply::Alert { .. }))
+                    != matches!(reply, Reply::Alert { .. })
+                {
+                    b.unknown.push(
+                        "reactions.unlisted_key_share: a share for an unlisted group is refused \
+                         only on one side of a usable one, which the persona cannot express"
+                            .into(),
+                    );
+                }
+                continue;
+            }
+            // The probe is a record of unknown type at the start of the connection.
+            "bad_record" => (
+                "first_record_unknown_type",
+                "a first record of a type TLS does not define".to_owned(),
+            ),
+            "unlisted_key_share" => (
+                "unlisted_key_share",
+                "a key share for a group the hello does not list".to_owned(),
+            ),
+            "unknown_record_type" => (
+                "unknown_record_type",
+                "a record of unknown type after the server's flight".to_owned(),
+            ),
+            other => (other, format!("the answer to a {other} probe")),
+        };
+        if matches!(reply, Reply::Hello { .. } | Reply::Retry { .. }) {
+            // Not broken for this server; an SSL 2 framed hello needs to be said to be.
+            if name == "sslv2_hello" {
+                b.put(
+                    "reactions",
+                    "sslv2_hello",
+                    json!({"action": "continue"}),
+                    "a ClientHello in SSL 2.0 framing was answered with a ServerHello",
+                );
+            }
+            continue;
+        }
+        let path = format!("reactions.{field}");
+        // Before a hello, a server may answer outside TLS; there is no alert of its own due.
+        let answer = matches!(name.as_str(), "alert_before_hello" | "sslv2_hello")
+            .then(|| plain_answer(reply))
+            .flatten();
+        let reaction = match answer {
+            Some(bytes) => Some(respond(&bytes)),
+            None => b.reaction(&path, name, reply, false),
+        };
+        if let Some(r) = reaction {
+            b.put("reactions", field, r, &from);
+        }
+    }
+    let legacy = &obs.legacy_hello;
+    for (field, reply, probe, from) in [
+        (
+            "hello_without_extensions",
+            &legacy.no_extensions_hello,
+            "hello_without_extensions",
+            "a hello without an extensions block",
+        ),
+        (
+            "hello_empty_extensions_block",
+            &legacy.bare_hello,
+            "hello_empty_extensions_block",
+            "a hello with an empty extensions block",
+        ),
+    ] {
+        match reply {
+            Some(Reply::Hello { .. } | Reply::Retry { .. }) | None => {}
+            Some(reply) => {
+                if let Some(r) = b.reaction(&format!("reactions.{field}"), probe, reply, false) {
+                    b.put("reactions", field, r, from);
+                }
+            }
+        }
+    }
+}
+
+/// `reactions.peer_alert`: a rule for every answer the client's alerts drew.
+fn peer_alerts(b: &mut Build, obs: &TlsObservation) {
+    let mut rules: Vec<(Value, Vec<u8>)> = Vec::new();
+    for (description, reply) in &obs.peer_alerts {
+        let Ok(description) = description.parse::<u8>() else {
+            continue;
+        };
+        let reaction = match (reply, plain_answer(reply)) {
+            (_, Some(bytes)) => respond(&bytes),
+            (Reply::Closed, _) => continue,
+            (Reply::Alert { .. }, _) => {
+                let name = format!("reactions.peer_alert.{description}");
+                match b.reaction(&name, &name, reply, false) {
+                    Some(r) => r,
+                    None => continue,
+                }
+            }
+            _ => {
+                b.unknown.push(format!(
+                    "reactions.peer_alert: what an alert {description} of the client drew was \
+                     not a complete answer"
+                ));
+                continue;
+            }
+        };
+        match rules.iter_mut().find(|(r, _)| *r == reaction) {
+            Some((_, list)) => list.push(description),
+            None => rules.push((reaction, vec![description])),
+        }
+    }
+    if !rules.is_empty() {
+        let rules: Vec<Value> = rules
+            .into_iter()
+            .map(|(reaction, descriptions)| {
+                json!({"descriptions": descriptions, "reaction": reaction})
+            })
+            .collect();
+        b.put(
+            "reactions",
+            "peer_alert",
+            Value::Array(rules),
+            "an alert of the client after the server's TLS 1.2 flight, each description",
+        );
+    }
+}
+
+/// The handshake's time limits, from how long the server waited for a silent client, one that
+/// stopped after a few bytes and one that kept sending a byte a second.
+fn timeouts(b: &mut Build, t: &Timeouts) {
+    const SAME: u64 = 2;
+    const UNSEEN_MARGIN_S: u64 = 60;
+    let waited = t.waited_s;
+    let (silent, partial, trickle) = (
+        t.silent.closed_after_s,
+        t.partial.closed_after_s,
+        t.trickle.closed_after_s,
+    );
+    let near = |a: u64, b: u64| a.abs_diff(b) <= SAME;
+    // The whole handshake: what closed a client that never stopped sending.
+    let total = trickle;
+    let defaults = Limits::default().handshake_timeout_ms;
+    // Not closed while we waited: past the wait by a margin, so that the served persona is
+    // seen to outlast it too.
+    let at_least = waited.saturating_add(UNSEEN_MARGIN_S).saturating_mul(1000);
+    let total_ms = match total {
+        Some(s) => s.saturating_mul(1000),
+        None => at_least.max(defaults),
+    };
+    let from = match total {
+        Some(_) => "a client sending a byte a second was closed after this long",
+        None => {
+            b.unknown.push(format!(
+                "limits.handshake_timeout_ms: a client sending a byte a second was not closed \
+                 in {waited} s; the handshake's bound is at least that"
+            ));
+            "inferred: the time waited and a margin, for a bound that was not reached"
+        }
+    };
+    if total.is_some() || at_least > defaults {
+        b.put("limits", "handshake_timeout_ms", json!(total_ms), from);
+    }
+    // A bound of its own for silence between bytes.
+    let idle = partial.filter(|&p| trickle.is_none_or(|t| t > p.saturating_add(SAME)));
+    if let Some(p) = idle {
+        b.put(
+            "limits",
+            "handshake_idle_timeout_ms",
+            json!(p.saturating_mul(1000)),
+            "a client that stopped after a few bytes was closed this long after",
+        );
+    }
+    let usual = idle.or(total);
+    match (silent, usual) {
+        (Some(s), Some(u)) if !near(s, u) => b.put(
+            "limits",
+            "first_byte_timeout_ms",
+            json!(s.saturating_mul(1000)),
+            "a client that sent nothing was closed after this long",
+        ),
+        (None, Some(u)) if u.saturating_add(SAME) < waited => b.unknown.push(format!(
+            "limits.first_byte_timeout_ms: a silent client was not closed in {waited} s"
+        )),
+        _ => {}
+    }
+    // What the server says when it gives up.
+    let answers: Vec<&Reply> = [&t.partial, &t.silent, &t.trickle]
+        .iter()
+        .filter_map(|p| p.closed_after_s.and(p.answer.as_ref()))
+        .collect();
+    let closed_any = [&t.partial, &t.silent, &t.trickle]
+        .iter()
+        .any(|p: &&Patience| p.closed_after_s.is_some());
+    if !closed_any {
+        b.unknown.push(format!(
+            "reactions.timeout: nothing was closed in {waited} s"
+        ));
+        return;
+    }
+    // Plain bytes are one answer when their first reply is (see [`first_reply`]).
+    let reaction = match answers.first() {
+        None => Some(json!({"action": "close"})),
+        Some(first)
+            if answers.iter().all(|a| {
+                a == first || plain_answer(a).is_some_and(|x| plain_answer(first) == Some(x))
+            }) =>
+        {
+            match plain_answer(first) {
+                Some(bytes) => Some(respond(&bytes)),
+                None => b.reaction("reactions.timeout", "timeout", first, false),
+            }
+        }
+        Some(_) => {
+            b.unknown
+                .push("reactions.timeout: the answers on giving up differed".into());
+            None
+        }
+    };
+    if let Some(r) = reaction {
+        b.put(
+            "reactions",
+            "timeout",
+            r,
+            "what was sent on giving up a handshake that was not finished",
+        );
+    }
+}
+
 /// Compiles `obs` into a persona named `name`. Fails when the observation does not hold
 /// enough for a persona that loads (for instance no signature scheme at all).
 pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError> {
+    let mut trailers = obs.trailers.clone();
+    for (name, text) in obs.strict.iter().flat_map(|s| &s.trailers) {
+        trailers.entry(name.clone()).or_insert_with(|| text.clone());
+    }
     let mut b = Build {
         persona: Map::new(),
         provenance: IndexMap::new(),
         unknown: obs.unknown.clone(),
+        trailers,
     };
     b.put("", "name", json!(name), "given to the compiler");
     b.put(
@@ -347,19 +615,58 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         );
         b.unknown
             .push("dhe.exponent_bits, dhe.on_no_common_ffdhe: not observable".into());
+        if let Some(entries) = anonymous_groups(dh) {
+            b.put(
+                "dhe",
+                "anonymous",
+                json!(entries),
+                "the ServerKeyExchange of anonymous suites, asked for one cipher strength at a \
+                 time",
+            );
+        }
     }
 
     // ServerHello.
     let legacy = &obs.legacy_hello;
-    let tls12 = b.rules("server_hello.tls12_extensions", &legacy.extensions);
+    // What a CBC suite adds is placed where the server put it among the others.
+    let full = merged(
+        &legacy.extensions,
+        legacy.cbc_extensions.as_deref().unwrap_or_default(),
+        &[ENCRYPT_THEN_MAC],
+    );
+    let tls12 = Build::rules(&full);
     b.put(
         "server_hello",
         "tls12_extensions",
         json!(tls12),
-        "the ServerHello of TLS 1.2 or below, to a hello offering the usual extensions",
+        if full.len() == legacy.extensions.len() {
+            "the ServerHello of TLS 1.2 or below, to a hello offering the usual extensions"
+        } else {
+            "the ServerHello of TLS 1.2 or below, to a hello offering the usual extensions; \
+             encrypt_then_mac from the one to CBC suites alone"
+        },
     );
+    if let Some(resumed) = &obs.sessions.tls12_resumption_extensions {
+        // The resumption asked about offers no max_fragment_length (the session was made
+        // without it) and resumes an AEAD suite where the server has one: both are taken
+        // from the full handshake, as OpenSSL repeats them.
+        let list = merged(resumed, &full, &[MAX_FRAGMENT_LENGTH, ENCRYPT_THEN_MAC]);
+        let rules = Build::rules(&list);
+        b.put(
+            "server_hello",
+            "tls12_resumption_extensions",
+            json!(rules),
+            if list.len() == resumed.len() {
+                "the ServerHello resuming a TLS 1.2 session, to the same offer"
+            } else {
+                "the ServerHello resuming a TLS 1.2 session, to the same offer; \
+                 max_fragment_length and encrypt_then_mac, which that could not show, as in the \
+                 full handshake"
+            },
+        );
+    }
     if !obs.tls13_hello.is_empty() {
-        let mut tls13 = b.rules("server_hello.tls13_extensions", &obs.tls13_hello);
+        let mut tls13 = Build::rules(&obs.tls13_hello);
         if obs.sessions.tls13_resumption == Some(true) {
             tls13.push(json!({"type": PRE_SHARED_KEY}));
             b.unknown.push(
@@ -406,8 +713,8 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
             .map(|e| if e { "empty" } else { "omit" }),
         "a hello without extensions",
     );
-    if let Some(ee) = &obs.encrypted_extensions {
-        let rules = b.rules("encrypted_extensions", ee);
+    if let Some(ee) = compile_strict::encrypted_extensions(obs) {
+        let rules = Build::rules(&ee);
         b.put(
             "",
             "encrypted_extensions",
@@ -416,7 +723,7 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         );
     }
     if let Some(retry) = &obs.retry {
-        let rules = b.rules("hello_retry.extensions", &retry.extensions);
+        let rules = Build::rules(&retry.extensions);
         b.put(
             "hello_retry",
             "extensions",
@@ -456,11 +763,29 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         "two names offered in both orders",
     );
     if let Some(reply) = &obs.alpn.no_overlap
-        && let Some(r) = b.reaction("alpn.on_no_overlap", reply, true)
+        && let Some(r) = b.reaction("alpn.on_no_overlap", "alpn.on_no_overlap", reply, true)
     {
         b.put("alpn", "on_no_overlap", r, "an unknown protocol offered");
     }
-    if let Some(r) = b.reaction("sni.on_unknown", &obs.names.unknown, true) {
+    if let Some(protocol) = &obs.alpn.no_overlap_selected
+        && !obs.alpn.protocols.is_empty()
+    {
+        b.put(
+            "alpn",
+            "fallback",
+            json!(protocol),
+            "named in the ServerHello to a client that offered only an unknown protocol",
+        );
+    }
+    if let Some(Reply::Alert { .. }) = &obs.alpn.no_overlap_before_retry {
+        b.put(
+            "alpn",
+            "before_hello_retry",
+            json!(true),
+            "an unknown protocol offered by a hello that would be asked to retry",
+        );
+    }
+    if let Some(r) = b.reaction("sni.on_unknown", "sni.on_unknown", &obs.names.unknown, true) {
         b.put(
             "sni",
             "on_unknown",
@@ -520,24 +845,12 @@ pub fn compile(obs: &TlsObservation, name: &str) -> Result<CompiledTls, LabError
         "TLS_FALLBACK_SCSV with an older version",
     );
     let plain = plain_bytes(&mut b, obs);
-    for (name, reply) in &obs.reactions {
-        if name == "inappropriate_fallback"
-            || matches!(reply, Reply::Hello { .. } | Reply::Retry { .. })
-            || name.starts_with("not_tls_")
-            || plain.contains(name.as_str())
-        {
-            // Covered by honor_fallback_scsv, or not broken for this server.
-            continue;
-        }
-        if let Some(r) = b.reaction(&format!("reactions.{name}"), reply, false) {
-            b.put(
-                "reactions",
-                name,
-                r,
-                &format!("the answer to a {name} probe"),
-            );
-        }
+    probe_reactions(&mut b, obs, &plain);
+    peer_alerts(&mut b, obs);
+    if let Some(t) = &obs.timeouts {
+        timeouts(&mut b, t);
     }
+    compile_strict::strictness(&mut b, obs);
 
     let persona: TlsPersona = serde_json::from_value(Value::Object(b.persona))
         .map_err(|e| LabError::Invalid(format!("the observation makes no persona: {e}")))?;
@@ -667,16 +980,30 @@ fn sessions(b: &mut Build, obs: &TlsObservation) {
         b.put("sessions", "tls13_ticket_nonce_len", json!(v), "the ticket");
     }
     let lens = (s.tls13_ticket_len, s.tls12_ticket_len);
+    if let Some(len) = lens.0.or(lens.1) {
+        b.put("sessions", "ticket_len", json!(len), "the ticket");
+    }
     if let (Some(a), Some(c)) = lens
         && a != c
     {
-        b.unknown.push(format!(
-            "sessions.ticket_len: {a} bytes in TLS 1.3, {c} in TLS 1.2; the persona has one, \
-             taken from 1.3"
-        ));
+        b.put(
+            "sessions",
+            "tls12_ticket_len",
+            json!(c),
+            "the ticket of a TLS 1.2 handshake",
+        );
     }
-    if let Some(len) = lens.0.or(lens.1) {
-        b.put("sessions", "ticket_len", json!(len), "the ticket");
+    if let Some(n) = s.ticket_key_name_len {
+        // Every ticket must keep 16 random bytes beside the name.
+        let shortest = [lens.0, lens.1].into_iter().flatten().min();
+        if shortest.is_some_and(|len| len >= u16::from(n) + 16) {
+            b.put(
+                "sessions",
+                "ticket_key_name_len",
+                json!(n),
+                "the bytes tickets of separate handshakes all began with",
+            );
+        }
     }
     // Resumption needs the ServerHello's extension list to name pre_shared_key.
     if obs.tls13_hello.is_empty() {
@@ -711,6 +1038,15 @@ fn sessions(b: &mut Build, obs: &TlsObservation) {
             "the ticket offered under another server name",
         );
     }
+    if s.tls13_resumption_lifetime_lowered == Some(true) {
+        b.put(
+            "sessions",
+            "tls13_resumption_lifetime_remaining",
+            json!(true),
+            "a ticket issued on resumption two seconds after the full handshake had a shorter \
+             lifetime than the first",
+        );
+    }
     if s.tls13_chain_bounded == Some(false) {
         b.put(
             "sessions",
@@ -722,9 +1058,71 @@ fn sessions(b: &mut Build, obs: &TlsObservation) {
     }
 }
 
-/// An identity for serving a compiled persona: a self-signed certificate for the observed
-/// name, with the key type of the observed leaf. Not a copy of the reference's chain.
+/// `base`, with each of `types` that only `other` has, after the extension that precedes it
+/// there.
+fn merged(base: &[Extension], other: &[Extension], types: &[u16]) -> Vec<Extension> {
+    let mut out = base.to_vec();
+    let mut after = 0;
+    for e in other {
+        match out.iter().position(|o| o.ext_type == e.ext_type) {
+            Some(at) => after = at + 1,
+            None if types.contains(&e.ext_type) => {
+                out.insert(after.min(out.len()), e.clone());
+                after += 1;
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// `dhe.anonymous`: one entry for each run of strengths with one group, the last without a
+/// bound. `None` when every anonymous suite takes the parameters of the others.
+fn anonymous_groups(dh: &Dh) -> Option<Vec<Value>> {
+    let mut sorted: Vec<&AnonymousDh> = dh.anonymous.iter().collect();
+    sorted.sort_by_key(|a| a.key_bits);
+    let mut runs: Vec<&AnonymousDh> = Vec::new();
+    for a in sorted {
+        match runs.last_mut() {
+            Some(last) if (&last.p, &last.g) == (&a.p, &a.g) => *last = a,
+            _ => runs.push(a),
+        }
+    }
+    if runs.iter().all(|a| (&a.p, &a.g) == (&dh.p, &dh.g)) {
+        return None;
+    }
+    let last = runs.len().saturating_sub(1);
+    Some(
+        runs.iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let params = json!({"mode": "explicit", "p": a.p, "g": a.g});
+                if i == last {
+                    json!({"params": params})
+                } else {
+                    json!({"max_key_bits": a.key_bits, "params": params})
+                }
+            })
+            .collect(),
+    )
+}
+
+/// An identity for serving a compiled persona: a chain of the observed one's shape with keys of
+/// its own ([`certificate::identity_of`]), or, where no shape can be read from it, a
+/// self-signed certificate for the observed name with the key type of the observed leaf.
 fn identity(obs: &TlsObservation, env: &dyn Env) -> Result<ServerIdentity, LabError> {
+    let chain: Vec<Vec<u8>> = obs
+        .certificates
+        .iter()
+        .filter_map(|c| base64::engine::general_purpose::STANDARD.decode(c).ok())
+        .collect();
+    match certificate::identity_of(&chain, vec![obs.sni.clone()], env) {
+        Ok(identity) => Ok(identity),
+        Err(_) => self_signed(obs, env),
+    }
+}
+
+fn self_signed(obs: &TlsObservation, env: &dyn Env) -> Result<ServerIdentity, LabError> {
     // id-ecPublicKey, as it appears in a SubjectPublicKeyInfo.
     const EC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
     let leaf = obs
@@ -768,8 +1166,8 @@ fn identity(obs: &TlsObservation, env: &dyn Env) -> Result<ServerIdentity, LabEr
 }
 
 /// Serves `persona` on a loopback port, observes it as `obs` was observed, and lists the
-/// differences. The certificate is not the reference's, so `certificates` always differs
-/// unless the reference's was generated the same way.
+/// differences. The certificate is of the reference's shape where that can be made, and is
+/// never the reference's own.
 pub async fn check(
     persona: &TlsPersona,
     obs: &TlsObservation,
@@ -795,15 +1193,25 @@ pub async fn check(
                     accept_with(stream, &persona, &identity, env.as_ref(), &options).await
                 {
                     let mut buf = [0u8; 1024];
-                    while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                    // Whatever is sent is answered, as a service behind TLS answers: some
+                    // probes look at what comes before the answer.
+                    while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {
+                        if tls.write_all(b"\r\n").await.is_err() || tls.flush().await.is_err() {
+                            break;
+                        }
+                    }
                     let _ = tls.shutdown().await;
                 }
             });
         }
     });
-    // The persona is served as TLS from the first byte.
+    // The persona is served as TLS from the first byte, and waited for as long as the
+    // reference was.
     let direct = ObserveOptions {
         starttls: None,
+        handshake_wait: Some(Duration::from_secs(
+            obs.timeouts.as_ref().map_or(0, |t| t.waited_s),
+        )),
         ..opts.clone()
     };
     let observed = observe(addr, &direct, env).await;

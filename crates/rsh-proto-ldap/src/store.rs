@@ -53,6 +53,14 @@ pub struct Attribute {
     pub values: Vec<Value>,
 }
 
+impl Attribute {
+    /// Its part of [`Entry::approx_bytes`].
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let values: usize = self.values.iter().map(|v| v.bytes.len() + 32).sum();
+        self.name.len() + 48 + values
+    }
+}
+
 /// A directory entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -78,14 +86,8 @@ impl Entry {
 
     /// Approximate heap footprint, for overlay accounting.
     pub fn approx_bytes(&self) -> usize {
-        let mut n = self.dn.len() + self.ndn.len() + 64;
-        for a in &self.attributes {
-            n += a.name.len() + 48;
-            for v in &a.values {
-                n += v.bytes.len() + 32;
-            }
-        }
-        n
+        let attributes: usize = self.attributes.iter().map(Attribute::approx_bytes).sum();
+        self.dn.len() + self.ndn.len() + 64 + attributes
     }
 }
 
@@ -261,6 +263,10 @@ pub struct DirectoryDescriptor {
     /// Additional entries as LDIF text, loaded after `entries`.
     #[serde(default)]
     pub ldif: Option<String>,
+    /// Entries may come before their parent. The order of the entries is the order the
+    /// server returns them in, which need not be the order of the tree.
+    #[serde(default)]
+    pub any_order: bool,
 }
 
 /// Builds a [`MemDirectory`] entry by entry.
@@ -273,6 +279,10 @@ pub struct MemDirectoryBuilder {
     interner: HashMap<String, Arc<str>>,
     constructed: Vec<ConstructedRule>,
     index_keys: Vec<String>,
+    /// Whether an entry may come before its parent.
+    any_order: bool,
+    /// Entries waiting for their parent, and its DN.
+    pending: Vec<(u32, String)>,
 }
 
 const NO_PARENT: u32 = u32::MAX;
@@ -301,7 +311,15 @@ impl MemDirectoryBuilder {
             interner: HashMap::new(),
             constructed: Vec::new(),
             index_keys: Vec::new(),
+            any_order: false,
+            pending: Vec::new(),
         })
+    }
+
+    /// Lets entries come before their parent; [`build`](Self::build) checks that every
+    /// parent is there.
+    pub fn any_order(&mut self) {
+        self.any_order = true;
     }
 
     /// The schema.
@@ -318,7 +336,8 @@ impl MemDirectoryBuilder {
         a
     }
 
-    /// Adds an entry. Its parent must already exist unless it is a naming context.
+    /// Adds an entry. Unless it is a naming context, its parent must already exist (or,
+    /// after [`any_order`](Self::any_order), be added later).
     pub fn add_entry(
         &mut self,
         dn_text: &str,
@@ -341,21 +360,34 @@ impl MemDirectoryBuilder {
         if !self.naming_contexts.iter().any(|nc| dn::is_under(&ndn, nc)) {
             return Err(entry_err(dn_text, "outside every naming context"));
         }
+        let mut waits = None;
         let parent = if self.naming_contexts.contains(&ndn) {
             NO_PARENT
         } else {
             let (_, p) = dn::split_first(&ndn);
-            *self
-                .by_ndn
-                .get(p)
-                .ok_or_else(|| entry_err(dn_text, "parent entry missing"))?
+            match self.by_ndn.get(p) {
+                Some(&id) => id,
+                None if self.any_order => {
+                    waits = Some(p.to_owned());
+                    NO_PARENT
+                }
+                None => return Err(entry_err(dn_text, "parent entry missing")),
+            }
         };
         let mut attrs: Vec<Attribute> = Vec::with_capacity(attributes.len());
         for (name, values) in attributes {
-            if name.is_empty() || name.contains(';') {
+            // A type, then its options (`description;lang-fr`): the variant is an
+            // attribute of its own.
+            let well_formed = name.split(';').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            });
+            if !well_formed {
                 return Err(entry_err(dn_text, format!("bad attribute name {name:?}")));
             }
-            let key = self.schema.canonical(&name);
+            let key = self.schema.variant_key(&name);
             if let Some(existing) = attrs.iter_mut().find(|a| *a.key == *key) {
                 existing.values.extend(values);
                 continue;
@@ -373,6 +405,9 @@ impl MemDirectoryBuilder {
         });
         self.parent.push(parent);
         self.by_ndn.insert(ndn.into(), id);
+        if let Some(p) = waits {
+            self.pending.push((id, p));
+        }
         Ok(id)
     }
 
@@ -402,7 +437,7 @@ impl MemDirectoryBuilder {
             .schema
             .normalize_dn(dn_text.as_bytes())
             .map_err(|e| entry_err(dn_text, e.to_string()))?;
-        let key = self.schema.canonical(attribute);
+        let key = self.schema.variant_key(attribute);
         let id = *self
             .by_ndn
             .get(ndn.as_str())
@@ -442,7 +477,20 @@ impl MemDirectoryBuilder {
     }
 
     /// Finishes the directory: builds child lists, back-links and indexes.
-    pub fn build(self) -> Result<MemDirectory, StoreError> {
+    pub fn build(mut self) -> Result<MemDirectory, StoreError> {
+        for (id, p) in std::mem::take(&mut self.pending) {
+            let parent = self.by_ndn.get(p.as_str()).copied().ok_or_else(|| {
+                let dn = self
+                    .entries
+                    .get(id as usize)
+                    .map(|e| e.dn.to_string())
+                    .unwrap_or_default();
+                entry_err(&dn, "parent entry missing")
+            })?;
+            if let Some(slot) = self.parent.get_mut(id as usize) {
+                *slot = parent;
+            }
+        }
         for nc in &self.naming_contexts {
             if !self.by_ndn.contains_key(nc.as_str()) {
                 return Err(StoreError::Descriptor(format!(
@@ -521,7 +569,13 @@ impl MemDirectoryBuilder {
             }
             let mut idx: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
             for (i, e) in dir.entries.iter().enumerate() {
-                if let Some(a) = e.get(&key) {
+                // A type is looked for in the variants holding its options as well.
+                let of_type = |a: &&Attribute| {
+                    a.key
+                        .strip_prefix(key.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(';'))
+                };
+                for a in e.attributes.iter().filter(of_type) {
                     let listed: Vec<&[u8]> = a.values.iter().map(|v| &*v.bytes).collect();
                     // An entry has the superclasses of its classes, listed or not.
                     let implied = if key == OBJECT_CLASS_KEY {
@@ -591,6 +645,9 @@ impl MemDirectory {
     pub fn from_descriptor(d: &DirectoryDescriptor) -> Result<MemDirectory, StoreError> {
         let schema = Schema::from_descriptor(&d.schema)?;
         let mut b = MemDirectoryBuilder::new(schema, &d.naming_contexts)?;
+        if d.any_order {
+            b.any_order();
+        }
         for r in &d.constructed {
             b.constructed(r.clone());
         }

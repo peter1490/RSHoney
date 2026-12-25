@@ -17,6 +17,7 @@ use rsh_store::state::model::{CampaignStatus, kind as model};
 use serde_json::Value;
 
 use super::docs::{DocKind, DocMode};
+use crate::alias::{ALIAS_RECORD_KIND, AliasNote};
 use crate::records::{
     AlertAction, AlertState, CloseReason, Derived, DerivedRecord, FindingRecord,
     PublicationDecision,
@@ -139,6 +140,8 @@ pub struct AlertSpec {
     pub reasons: Vec<String>,
     /// Deduplication key.
     pub dedup_key: Option<String>,
+    /// [`Derived::revision`], 0 when unset.
+    pub revision: u64,
 }
 
 /// A `published_indicators` row.
@@ -328,6 +331,8 @@ pub enum Projection {
     /// The `actor_links` of a campaign that another one took in, removed: its members are the
     /// other's. Its row stays.
     CampaignAbsorbed(String),
+    /// An identifier was taken into another, or is its own again.
+    Alias(AliasNote),
     /// `actor_links`.
     ActorLink(LinkSpec),
     /// `objects`.
@@ -360,6 +365,7 @@ impl Projection {
             | Projection::CampaignState(_)
             | Projection::CampaignAbsorbed(_) => "campaigns",
             Projection::ActorLink(_) => "actor_links",
+            Projection::Alias(_) => "aliases",
             Projection::Object(_) => "objects",
             Projection::Session(_) => "sessions",
             Projection::Visit(_) => "visits",
@@ -372,10 +378,30 @@ impl Projection {
     }
 }
 
-/// The typed writes of `d`, in the order they must be applied.
+/// What an alias record says ([`ALIAS_RECORD_KIND`]); `None` for any other record.
+pub fn alias_note(d: &Derived) -> Option<AliasNote> {
+    match &d.record {
+        DerivedRecord::Custom(c) if c.kind == ALIAS_RECORD_KIND => {
+            serde_json::from_value(c.body.clone()).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The typed writes of `d`, the rows a record is also written to, in the order they must be
+/// applied.
 pub fn projections(d: &Derived) -> Vec<Projection> {
     match &d.record {
-        DerivedRecord::Alert(a) => alert(a).into_iter().map(Projection::Alert).collect(),
+        DerivedRecord::Custom(c) if c.kind == ALIAS_RECORD_KIND => {
+            alias_note(d).map(Projection::Alias).into_iter().collect()
+        }
+        DerivedRecord::Alert(a) => alert(a)
+            .into_iter()
+            .map(|mut s| {
+                s.revision = d.revision.unwrap_or(0);
+                Projection::Alert(s)
+            })
+            .collect(),
         DerivedRecord::Indicator(i) => indicator(
             FeedRef::Observed,
             &i.indicator_type,
@@ -497,6 +523,7 @@ fn alert(a: &crate::records::AlertRecord) -> Option<AlertSpec> {
         alert_id,
         rule: bounded(&a.rule, MAX_IDENT),
         severity: a.severity,
+        revision: 0,
         closed: a.status == AlertState::Closed || a.action == AlertAction::Closed,
         title: bounded(&a.title, MAX_TEXT),
         summary: a.summary.as_deref().map(|s| bounded(s, MAX_TEXT)),
@@ -592,6 +619,10 @@ fn malware(f: &FindingRecord) -> Option<ObjectSpec> {
 /// Prefix of the actor-row tag carrying the cluster engine's revision of the actor. A row
 /// carries at most one (the highest seen).
 pub const CLUSTER_REVISION_TAG: &str = "cluster_revision:";
+/// Tag of an actor or campaign row that was taken into another (`merged_into:<id>`).
+pub const MERGED_INTO_TAG: &str = "merged_into:";
+/// Tag of an actor row a split left without sources.
+pub const RETIRED_TAG: &str = "retired";
 
 /// Address prefix of cluster source identifiers.
 const SOURCE_PREFIX: &str = "source:";
@@ -668,7 +699,7 @@ fn cluster(f: &FindingRecord, key: &str) -> Vec<Projection> {
                 for absorbed in list("absorbed") {
                     out.push(actor(
                         absorbed.clone(),
-                        vec![bounded(&format!("merged_into:{survivor}"), MAX_IDENT)],
+                        vec![bounded(&format!("{MERGED_INTO_TAG}{survivor}"), MAX_IDENT)],
                     ));
                     out.push(link(&absorbed, "actor", survivor.clone(), "merged_into"));
                 }
@@ -681,7 +712,7 @@ fn cluster(f: &FindingRecord, key: &str) -> Vec<Projection> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let tags = if retired {
-                    vec!["retired".to_owned()]
+                    vec![RETIRED_TAG.to_owned()]
                 } else {
                     Vec::new()
                 };

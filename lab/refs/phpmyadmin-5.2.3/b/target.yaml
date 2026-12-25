@@ -1,0 +1,43 @@
+# Lab target (phpmyadmin-5.2.3, variant B) in lab/corpus/FORMAT.md v1 form: the second
+# installation, another identity. See lab/refs/phpmyadmin-5.2.3/README.md.
+ref: phpmyadmin-5.2.3
+variant: B
+description: "phpMyAdmin 5.2.3 with MariaDB 11.8.10, persona kestrel (https://portal.kestrel.test)"
+product:
+  name: phpmyadmin
+  version: "5.2.3"
+  version_env: VERSION
+  server_header: "Apache/2.4.72 (Debian)"
+  x_powered_by: "PHP/8.3.38"
+  image: phpmyadmin:5.2.3-apache@sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65
+  database: "mariadb:11.8.10-noble@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8"
+  config: "image defaults (cookie authentication, one server); TLS virtual host and ServerName added by conf/tls.conf"
+  deployment:
+    compose: lab/refs/phpmyadmin-5.2.3/compose.yaml
+    service: web-b
+    restart: [docker, restart, rshlab-phpmyadmin-5-2-3-web-b-1]
+    restart_settle_ms: 3000
+    network: rshlab-phpmyadmin-5-2-3_lab
+    internal_http: web-b:80
+    internal_https: web-b:443
+    certificate_file: lab/out/certs/kestrel/www/cert.pem
+    init_sql: lab/refs/phpmyadmin-5.2.3/initdb/kestrel/10-seed.sql
+    published_via: "socat gateway; the server sees every client as the gateway address"
+host: portal.kestrel.test
+services:
+  http: { host: "127.0.0.1", port: 18312 }
+  https: { host: "127.0.0.1", port: 18313, sni: portal.kestrel.test }
+facts:
+  hostname: kes-dbadmin-1
+  fqdn: kes-dbadmin-1.kestrel.test
+  domain: kestrel.test
+  server_name: portal.kestrel.test
+  organisation: "Kestrel Analytics SAS"
+  database_host: db02.kestrel.test
+  addresses: { server: "10.231.31.11", client_seen_by_server: "10.231.31.2", database: "10.231.31.21" }
+  tls:
+    cn: portal.kestrel.test
+    san: [portal.kestrel.test, www.kestrel.test]
+    o: "Kestrel Analytics SAS"
+    l: Lyon
+    c: FR

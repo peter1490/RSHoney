@@ -234,9 +234,8 @@ type R = Result<i64, ArithError>;
 
 impl P<'_, '_> {
     fn err_here(&self) -> ArithError {
-        let at = self.toks.get(self.i).map_or(self.src.len(), |t| t.at);
         ArithError::Syntax {
-            token: self.src.get(at..).unwrap_or_default().to_owned(),
+            token: self.token_from(self.i),
         }
     }
 
@@ -488,7 +487,12 @@ impl P<'_, '_> {
     }
 
     fn token_from(&self, i: usize) -> String {
-        let at = self.toks.get(i).map_or(self.src.len(), |t| t.at);
+        // Past the end, the last token read is the one in error.
+        let at = self
+            .toks
+            .get(i)
+            .or_else(|| self.toks.last())
+            .map_or(self.src.len(), |t| t.at);
         self.src.get(at..).unwrap_or_default().to_owned()
     }
 

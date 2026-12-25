@@ -16,8 +16,10 @@
 //! per event. The digest of an event is its object reference's, else `file.hash.sha256`, as the
 //! malware stage reads it. One artifact reads at most [`MAX_FILE_EVENTS`] events (matched on
 //! `file.hash.sha256` or on its sessions); a list reads at most [`MAX_LIST_FILE_EVENTS`] rows
-//! matched on `file.hash.sha256`, in batches. Every value is attacker text: bounded, served as
-//! data.
+//! matched on `file.hash.sha256`, in batches. Events are looked for from a day before the first
+//! sighting on. A list counts the sightings of each file from at most [`MAX_LIST_SESSIONS`]
+//! session rows, as the page of one artifact does, and gives no total when the catalogue holds
+//! more artifacts than it scans. Every value is attacker text: bounded, served as data.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -63,6 +65,16 @@ const MAX_NAME_BYTES: usize = 255;
 const MAX_DETAIL_BYTES: usize = 512;
 /// Rows per events page.
 const EVENT_PAGE: u32 = 500;
+/// Most session rows a list reads to count sightings.
+pub const MAX_LIST_SESSIONS: usize = 20_000;
+/// Longest stretch of file events asked for at once, days (the store's range limit is 400
+/// days by default; a shorter one it names is honoured).
+const SLICE_DAYS: u64 = 365;
+/// Most stretches one lookup asks for.
+const MAX_SLICES: usize = 64;
+/// How long after the first sighting file events are still looked for, at least: a later name
+/// can come with an event that no session or object record dates.
+const LOOKAHEAD: Duration = Duration::from_secs(2 * 365 * 86_400);
 /// Margin around the sightings when reading their file events.
 const EVENT_SKEW: Duration = Duration::from_secs(24 * 3600);
 const DATASET_COLUMN: &str = "event_dataset";
@@ -262,13 +274,25 @@ fn hex64(s: &str) -> Option<String> {
     (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_ascii_lowercase())
 }
 
-/// Where the file events of sightings between `from` and `to` lie.
+/// Where the file events of a file first seen at `from` and last at `to` lie: everything from
+/// just before the first sighting, since events that carry the digest come after the content
+/// was seen.
 fn window(from: Timestamp, to: Timestamp) -> TimeRange {
     let (from, to) = if from <= to { (from, to) } else { (to, from) };
-    TimeRange::new(
-        from.checked_sub(EVENT_SKEW).unwrap_or(from),
-        to.checked_add(EVENT_SKEW).unwrap_or(to),
-    )
+    let from = from.checked_sub(EVENT_SKEW).unwrap_or(from);
+    let to = to.checked_add(EVENT_SKEW).unwrap_or(to);
+    let ahead = from.checked_add(LOOKAHEAD).unwrap_or(to);
+    TimeRange::new(from, to.max(ahead))
+}
+
+/// The sessions that carried a file.
+#[derive(Default)]
+struct Carried {
+    /// The newest, at most [`MAX_SIGHTINGS`].
+    newest: Vec<SessionRow>,
+    /// The first start and the last activity of any of them.
+    first: Option<Timestamp>,
+    last: Option<Timestamp>,
 }
 
 /// The arrival channel of an artifact event.
@@ -367,6 +391,16 @@ fn apply_files(a: &mut Artifact, files: &[FileSeen]) {
         if a.mime.is_none() {
             a.mime.clone_from(&f.mime);
         }
+    }
+}
+
+/// The first and last sighting, widened by what the newest sessions do not show.
+fn widen(a: &mut Artifact, first: Option<Timestamp>, last: Option<Timestamp>) {
+    if let Some(t) = first {
+        a.first_seen = a.first_seen.min(t);
+    }
+    if let Some(t) = last {
+        a.last_seen = a.last_seen.max(t);
     }
 }
 
@@ -507,7 +541,8 @@ impl StoreArtifactCatalog {
 
     /// Every `rshoney.file` row matching `filter` in `range` (newest first), at most `budget`;
     /// none without the events store. An events error is logged and reads as no rows (the
-    /// rows of the state store still answer).
+    /// rows of the state store still answer). A long range is asked for in stretches the store
+    /// takes.
     async fn file_events(
         &self,
         range: TimeRange,
@@ -528,10 +563,16 @@ impl StoreArtifactCatalog {
         };
         let mut out = Vec::new();
         let mut read = 0usize;
+        let mut slice = Duration::from_secs(SLICE_DAYS * 86_400);
+        let mut to = range.to;
         let mut after = None;
-        loop {
+        let mut slices = 0usize;
+        while to > range.from && slices < MAX_SLICES {
+            let from = to
+                .checked_sub(slice)
+                .map_or(range.from, |f| f.max(range.from));
             let q = SearchQuery {
-                range,
+                range: TimeRange::new(from, to),
                 filter: filter.clone(),
                 columns: Some(vec![EVENT_COLUMN.to_owned()]),
                 order: Order::NewestFirst,
@@ -540,6 +581,13 @@ impl StoreArtifactCatalog {
             };
             let page = match events.search(&q).await {
                 Ok(p) => p,
+                // The store takes shorter ranges than asked: ask by its limit.
+                Err(rsh_store::StoreError::LimitExceeded { limit, .. })
+                    if limit > 0 && Duration::from_secs(limit.saturating_mul(86_400)) < slice =>
+                {
+                    slice = Duration::from_secs(limit.saturating_mul(86_400));
+                    continue;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "file events unavailable for artifacts");
                     return out;
@@ -553,9 +601,13 @@ impl StoreArtifactCatalog {
             }
             match page.next {
                 Some(c) if !page.rows.is_empty() => after = Some(c),
-                _ => return out,
+                _ => {
+                    to = from;
+                    slices = slices.saturating_add(1);
+                }
             }
         }
+        out
     }
 
     /// The file events of one artifact: those naming its digest, and those of its sessions
@@ -744,6 +796,65 @@ impl StoreArtifactCatalog {
             .collect()
     }
 
+    /// The sessions that carried each of `digests`, read newest first, at most
+    /// [`MAX_LIST_SESSIONS`] in all.
+    async fn carried(
+        &self,
+        digests: &BTreeSet<String>,
+    ) -> Result<HashMap<String, Carried>, StoreError> {
+        let mut out: HashMap<String, Carried> = HashMap::new();
+        let all: Vec<&String> = digests.iter().collect();
+        let mut read = 0usize;
+        let page_size = self.state.limits().max_list_rows.min(500);
+        for chunk in all.chunks(BATCH) {
+            let wanted: BTreeSet<&str> = chunk.iter().map(|d| d.as_str()).collect();
+            let mut q = RowQuery::new(page_size);
+            q.filter = RowFilter::Or(
+                chunk
+                    .iter()
+                    .map(|d| RowFilter::text("file_digests", TextOp::Equals, d.as_str()))
+                    .collect(),
+            );
+            q.sort = vec![RowSort::new("started_at", true)];
+            loop {
+                if read >= MAX_LIST_SESSIONS {
+                    tracing::warn!("artifact list: not every session was counted");
+                    return Ok(out);
+                }
+                let page = self
+                    .state
+                    .query_rows(SessionRow::TABLE, &q)
+                    .await
+                    .map_err(store_error)?;
+                read = read.saturating_add(page.rows.len());
+                for r in &page.rows {
+                    let id = SessionId::from_uuid(r.id)
+                        .map_err(|e| StoreError::Unavailable(format!("session id: {e}")))?;
+                    let row = SessionRow::from_row(id, r.values.clone())
+                        .map_err(|e| StoreError::Unavailable(format!("session row: {e}")))?;
+                    let named: BTreeSet<&str> = row
+                        .file_digests
+                        .iter()
+                        .filter_map(|d| wanted.get(d.to_ascii_lowercase().as_str()).copied())
+                        .collect();
+                    for d in named {
+                        let c = out.entry(d.to_owned()).or_default();
+                        c.first = c.first.into_iter().chain([row.started_at]).min();
+                        c.last = c.last.into_iter().chain([row.last_seen]).max();
+                        if c.newest.len() < MAX_SIGHTINGS as usize {
+                            c.newest.push(row.clone());
+                        }
+                    }
+                }
+                match page.next {
+                    Some(c) if !page.rows.is_empty() => q.after = Some(c),
+                    _ => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
     async fn held(&self, sha256: &str) -> bool {
         match sha256.parse::<Sha256Digest>() {
             Ok(d) => self.bucket.exists(&d).await.unwrap_or(false),
@@ -765,6 +876,8 @@ impl ArtifactCatalog for StoreArtifactCatalog {
                     SqlValue::Text(ObjectKind::Artifact.as_str().to_owned()),
                 ));
             q.descending = true;
+            // Whether objects beyond the scan exist, which the total then does not count.
+            let mut more = false;
             while objects.len() < self.max_scan {
                 let page = self
                     .state
@@ -774,10 +887,14 @@ impl ArtifactCatalog for StoreArtifactCatalog {
                 let n = page.items.len();
                 objects.extend(page.items);
                 match page.next {
-                    Some(after) if n > 0 => q.after = Some(after),
+                    Some(after) if n > 0 => {
+                        q.after = Some(after);
+                        more = objects.len() >= self.max_scan;
+                    }
                     _ => break,
                 }
             }
+            more |= objects.len() > self.max_scan;
             objects.truncate(self.max_scan);
             let digests: BTreeSet<String> =
                 objects.iter().map(|o| o.record.sha256.clone()).collect();
@@ -787,8 +904,17 @@ impl ArtifactCatalog for StoreArtifactCatalog {
                 .filter_map(|o| o.record.session_id.as_deref().and_then(|s| s.parse().ok()))
                 .collect();
             let sessions = self.sessions(&session_ids).await?;
-            let from = objects.iter().map(|o| o.meta.created_at).min();
-            let to = objects.iter().map(|o| o.meta.updated_at).max();
+            let mut carried = self.carried(&digests).await?;
+            let from = objects
+                .iter()
+                .map(|o| o.meta.created_at)
+                .chain(carried.values().filter_map(|c| c.first))
+                .min();
+            let to = objects
+                .iter()
+                .map(|o| o.meta.updated_at)
+                .chain(carried.values().filter_map(|c| c.last))
+                .max();
             let mut files = match (from, to) {
                 (Some(from), Some(to)) => self.files_of_list(&digests, from, to).await,
                 _ => HashMap::new(),
@@ -796,15 +922,22 @@ impl ArtifactCatalog for StoreArtifactCatalog {
             let mut rows = Vec::with_capacity(objects.len());
             for o in objects {
                 let sha = o.record.sha256.clone();
-                let sess: Vec<SessionRow> = o
+                let c = carried.remove(&sha).unwrap_or_default();
+                let (first, last) = (c.first, c.last);
+                let mut sess = c.newest;
+                // The session on the object record, as the page of the artifact counts it.
+                if let Some(own) = o
                     .record
                     .session_id
                     .as_deref()
                     .and_then(|s| s.parse::<SessionId>().ok())
-                    .and_then(|i| sessions.get(&i).cloned())
-                    .into_iter()
-                    .collect();
+                    .and_then(|i| sessions.get(&i))
+                    && !sess.iter().any(|s| s.id == own.id)
+                {
+                    sess.push(own.clone());
+                }
                 let held = self.held(&sha).await;
+                let first = first.map(|f| f.min(o.meta.created_at));
                 let parts = Parts {
                     analysis: analyses.get(&sha).cloned(),
                     object: o,
@@ -812,11 +945,16 @@ impl ArtifactCatalog for StoreArtifactCatalog {
                     held,
                     files: files.remove(&sha).unwrap_or_default(),
                 };
-                if let Some(a) = artifact_of(&parts) {
+                if let Some(mut a) = artifact_of(&parts) {
+                    widen(&mut a.artifact, first, last);
                     rows.push((sha, a.artifact));
                 }
             }
-            Ok(select_rows(rows, query))
+            let mut page = select_rows(rows, query);
+            if more {
+                page.total = None;
+            }
+            Ok(page)
         })
     }
 
@@ -839,13 +977,13 @@ impl ArtifactCatalog for StoreArtifactCatalog {
             };
             let analysis = self.analysis(&hex).await?;
             let mut sessions = self.sightings(&hex).await?;
-            let (first, last) = if sessions.len() < MAX_SIGHTINGS as usize {
+            let (oldest, last) = if sessions.len() < MAX_SIGHTINGS as usize {
                 (None, None)
             } else {
                 self.seen_between(&hex).await?
             };
             // A file held is a file seen, whatever the sessions list of it.
-            let first = first
+            let first = oldest
                 .into_iter()
                 .chain([object.meta.created_at])
                 .min()
@@ -871,13 +1009,14 @@ impl ArtifactCatalog for StoreArtifactCatalog {
             let from = sessions
                 .iter()
                 .map(|s| s.started_at)
-                .chain([object.meta.created_at])
+                .chain([first])
                 .min()
-                .unwrap_or(object.meta.created_at);
+                .unwrap_or(first);
             let to = sessions
                 .iter()
                 .map(|s| s.last_seen)
                 .chain([object.meta.updated_at])
+                .chain(last)
                 .max()
                 .unwrap_or(object.meta.updated_at);
             let files = self.files_of(&hex, &sessions, from, to).await;
@@ -889,9 +1028,7 @@ impl ArtifactCatalog for StoreArtifactCatalog {
                 files,
             };
             Ok(artifact_of(&parts).map(|mut value| {
-                let seen = &mut value.artifact;
-                seen.first_seen = seen.first_seen.min(first);
-                seen.last_seen = last.map_or(seen.last_seen, |t| seen.last_seen.max(t));
+                widen(&mut value.artifact, Some(first), last);
                 Versioned { revision, value }
             }))
         })

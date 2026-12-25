@@ -13,6 +13,7 @@ import {
   SkeletonText,
   TabPanel,
   Tabs,
+  ScrollRegion,
 } from '@/components';
 import { DataTable, EntityLink, type ColumnDef, type SortState } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
@@ -46,38 +47,40 @@ function Placements({ token }: { token: TokenDetail }) {
     );
   return (
     <div className={styles.panel}>
-      <table className={styles.table} aria-label="Placements">
-        <thead>
-          <tr>
-            <th scope="col">Location</th>
-            <th scope="col">How</th>
-            <th scope="col">Decoy</th>
-            <th scope="col">Taken by session</th>
-            <th scope="col">From</th>
-            <th scope="col">When (UTC)</th>
-          </tr>
-        </thead>
-        <tbody>
-          {token.placements.map((p) => (
-            <tr key={p.id}>
-              <td className="mono">{p.location}</td>
-              <td>
-                {p.method === 'emitted' ? (
-                  <Badge tone="warning" title="Handed to an attacker's session by a decoy">
-                    Emitted
-                  </Badge>
-                ) : (
-                  <Badge>Planted</Badge>
-                )}
-              </td>
-              <td>{p.decoy_id ? <EntityLink kind="decoy" id={p.decoy_id} /> : '—'}</td>
-              <td>{p.session_id ? <EntityLink kind="session" id={p.session_id} /> : '—'}</td>
-              <td>{p.source_ip ? <EntityLink kind="ip" id={p.source_ip} /> : '—'}</td>
-              <td className="num">{formatTimestamp(p.planted_at)}</td>
+      <ScrollRegion label="Placements, scrolls sideways">
+        <table className={styles.table} aria-label="Placements">
+          <thead>
+            <tr>
+              <th scope="col">Location</th>
+              <th scope="col">How</th>
+              <th scope="col">Decoy</th>
+              <th scope="col">Taken by session</th>
+              <th scope="col">From</th>
+              <th scope="col">When (UTC)</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {token.placements.map((p) => (
+              <tr key={p.id}>
+                <td className="mono">{p.location}</td>
+                <td>
+                  {p.method === 'emitted' ? (
+                    <Badge tone="warning" title="Handed to an attacker's session by a decoy">
+                      Emitted
+                    </Badge>
+                  ) : (
+                    <Badge>Planted</Badge>
+                  )}
+                </td>
+                <td>{p.decoy_id ? <EntityLink kind="decoy" id={p.decoy_id} /> : '—'}</td>
+                <td>{p.session_id ? <EntityLink kind="session" id={p.session_id} /> : '—'}</td>
+                <td>{p.source_ip ? <EntityLink kind="ip" id={p.source_ip} /> : '—'}</td>
+                <td className="num">{formatTimestamp(p.planted_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </ScrollRegion>
       {token.placements_truncated && (
         <p className={styles.muted}>More placements exist than the API returns (first 200).</p>
       )}

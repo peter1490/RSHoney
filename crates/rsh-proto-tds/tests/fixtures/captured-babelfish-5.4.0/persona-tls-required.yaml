@@ -1,0 +1,438 @@
+# Written by compile.py from persona.yaml: only the encryption section differs.
+# Babelfish for PostgreSQL 5.4.0 (PostgreSQL 17.7), no TLS configured: the image's default.
+# Captured from a lab reference; PROVENANCE.md says which capture each value comes from and
+# which values are not captured. persona-tls.yaml and persona-tls-required.yaml are written
+# by lab/refs/babelfish-5.4.0/capture/compile.py from this file: edit this one.
+identity:
+  server_name: BABELFISH
+  instance: MSSQLSERVER
+  machine_name: BABELFISH
+
+framing:
+  initial_packet_size: 4096
+  spid_min: 60
+  spid_max: 700
+  prelogin_spid: zero
+  login_spid: zero
+  session_spid: zero
+  packet_id: constant
+  first_packet_id: 0
+  # A packet of another type (an attention too) sent before the end of a message is appended
+  # to it and the message goes on under its first type.
+  any_type_continues: true
+
+prelogin:
+  # The options come back in the order the client sent them; what the server does not know is
+  # answered empty, FEDAUTHREQUIRED is left out.
+  order: client
+  unlisted: empty
+  response:
+    - { token: 0, value: { hex: "0c0007d00000" } }
+    - { token: 1, value: encryption }
+    - { token: 2, value: { hex: "00" } }
+    - { token: 3, value: { hex: "" } }
+    - { token: 4, value: { hex: "00" } }
+    - { token: 6, value: omit }
+  max_options: 32
+  on_empty: { close: true }
+  on_empty_payload: { close: false }
+  on_unterminated: { close: false, then: close_on_next }
+  on_malformed: { close: false, then: swallow }
+  on_repeat: { close: true }
+  without_prelogin: { close: false, then: swallow }
+  legacy_login: { close: false, then: swallow }
+  unexpected: { close: false, then: swallow }
+  before_prelogin:
+    - { types: [6], reaction: { close: false } }
+  before_login:
+    - { types: [6], reaction: { close: false } }
+    - { types: [1, 2, 3], reaction: { close: true } }
+    - { types: [], reaction: { close: false, then: close_on_next } }
+
+encryption:
+  # TLS forced: every session is encrypted whole.
+  answers:
+    - { client: 0, answer: 3, mode: full }
+    - { client: 1, answer: 1, mode: full }
+    - { client: 2, answer: 3, mode: full }
+    - { client: 3, answer: 1, mode: full }
+  otherwise: { answer: 0, mode: close, reply: false }
+  missing: { answer: 3, mode: full }
+  mask_client_cert_bit: false
+
+tls:
+  handshake_packet_type: 0x12
+  handshake_packet_size: 4096
+  strict: disabled
+  strict_violation: { close: true }
+
+login:
+  malformed: { close: false, then: swallow }
+  malformed_short: { close: false, then: close_on_next }
+  malformed_empty: { close: false }
+  # A name or password over 128 characters closes without an answer.
+  field_limit: { max_chars: 128, reaction: { close: true } }
+  # A NUL character in a name, a password, the application or the server name closes the
+  # connection without a word.
+  embedded_nul: { close: true }
+  versions:
+    - { min_client: 0x74000004, max_client: 0x74000004, answer: 0x74000004 }
+    - { min_client: 0x730B0003, max_client: 0x730B0003, answer: 0x730B0003 }
+    - { min_client: 0x730A0003, max_client: 0x730A0003, answer: 0x730A0003 }
+    - { min_client: 0x72090002, max_client: 0x72090002, answer: 0x72090002 }
+    - { min_client: 0x71000001, max_client: 0x71000001, answer: 0x71000001 }
+    - { min_client: 0x71000000, max_client: 0x71000000, answer: 0x71000000 }
+  login_ack: { interface: 1, prog_name: "Microsoft SQL Server", prog_version: "0c0007d0" }
+  success:
+    - when:
+        if: { requested_packet_size_not: 4096 }
+        tokens:
+          - env_change: { type: 4, new: "{packet_size}", old: "4096" }
+    - env_change: { type: 1, new: "{database}", old: "" }
+    - info: { number: 0, state: 1, class: 0, message: "Changed database context to '{database}'.", server: "{server}", procedure: "", line: 0 }
+    - when:
+        if: language_requested
+        tokens:
+          - env_change: { type: 2, new: "us_english", old: "us_english" }
+          - info: { number: 5703, state: 1, class: 10, message: "Changed language setting to 'us_english'", server: "{server}", procedure: "", line: 1 }
+    - env_change_bytes: { type: 7, new: { hex: "0904d00034" }, old: empty }
+    - login_ack
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  default_database: master
+  databases: [master, tempdb, msdb, northwind]
+  database_case_insensitive: true
+  language: us_english
+  packet_size: { min: 512, max: 32767, zero_means: 4096, clamp: false, multiple_of: 4 }
+  failures:
+    unknown_user: &login_failed
+      tokens:
+        - error: { number: 18456, state: 1, class: 14, message: "Login failed for user \"{user_lower}\"", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    wrong_password: *login_failed
+    empty_user: &silent_close
+      tokens: []
+      close: true
+    integrated_rejected: &no_gssapi
+      tokens:
+        - error: { number: 33557097, state: 1, class: 16, message: "invalid authentication method \"GSSAPI\": not supported by this build", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    integrated_unavailable: *no_gssapi
+    fedauth_rejected: *login_failed
+    fedauth_unavailable: *login_failed
+    unknown_database:
+      tokens:
+        - error: { number: 911, state: 1, class: 16, message: "database \"{requested_database_lower}\" does not exist", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    unsupported_version: *silent_close
+    bad_packet_size: *silent_close
+    empty_password:
+      tokens:
+        - error: { number: 33557097, state: 1, class: 16, message: "invalid TDS authentication request for host \"{client_ip}\", user \"{user_lower}\", database \"babelfish_db\"", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    password_change:
+      tokens:
+        - error: { number: 33557097, state: 1, class: 16, message: "Password change request is not supported", server: "{server}", procedure: "", line: 0 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+  sspi: { enabled: false, max_legs: 1, ignore_empty: true }
+  ignore_fedauth: true
+
+session:
+  use_database:
+    - env_change: { type: 1, new: "{database}", old: "{old_database}" }
+    - info: { number: 0, state: 1, class: 0, message: "Changed database context to '{database}'.", server: "{server}", procedure: "", line: 0 }
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  use_unknown_database:
+    - error: { number: 911, state: 1, class: 16, message: "database \"{requested_database_lower}\" does not exist", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  set_batch:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  set_batch_more:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+  set_language:
+    - env_change: { type: 2, new: "us_english", old: "us_english" }
+    - info: { number: 5703, state: 1, class: 10, message: "Changed language setting to 'us_english'", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  set_language_any: true
+  set_options:
+    known: [ANSI_DEFAULTS, ANSI_NULL_DFLT_OFF, ANSI_NULL_DFLT_ON, ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, ARITHIGNORE, BABELFISH_SHOWPLAN_ALL, BABELFISH_STATISTICS, CONCAT_NULL_YIELDS_NULL, CONTEXT_INFO, CURSOR_CLOSE_ON_COMMIT, DATEFIRST, DATEFORMAT, DEADLOCK_PRIORITY, FIPS_FLAGGER, FMTONLY, FORCEPLAN, IDENTITY_INSERT, IMPLICIT_TRANSACTIONS, LANGUAGE, LOCK_TIMEOUT, NOCOUNT, NOEXEC, NO_BROWSETABLE, NUMERIC_ROUNDABORT, OFFSETS, PARSEONLY, QUERY_GOVERNOR_COST_LIMIT, QUOTED_IDENTIFIER, REMOTE_PROC_TRANSACTIONS, ROWCOUNT, SHOWPLAN_ALL, SHOWPLAN_TEXT, SHOWPLAN_XML, STATISTICS, TEXTSIZE, TRANSACTION, XACT_ABORT]
+    isolation_levels: ["READ UNCOMMITTED", "READ COMMITTED", "SNAPSHOT"]
+    unknown:
+      - error: { number: 33557097, state: 1, class: 16, message: "unrecognized configuration parameter: {option}", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    switches: [ANSI_DEFAULTS, ANSI_NULL_DFLT_OFF, ANSI_NULL_DFLT_ON, ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, ARITHIGNORE, BABELFISH_SHOWPLAN_ALL, CONCAT_NULL_YIELDS_NULL, CURSOR_CLOSE_ON_COMMIT, FIPS_FLAGGER, FMTONLY, FORCEPLAN, IMPLICIT_TRANSACTIONS, NOCOUNT, NOEXEC, NO_BROWSETABLE, NUMERIC_ROUNDABORT, PARSEONLY, QUOTED_IDENTIFIER, REMOTE_PROC_TRANSACTIONS, SHOWPLAN_ALL, SHOWPLAN_TEXT, SHOWPLAN_XML, XACT_ABORT]
+    counts: [ROWCOUNT, TEXTSIZE]
+    count_max: 2147483647
+    answers:
+      OFFSETS: [ { done: { status: 0, curcmd: 253, rowcount: 0 } } ]
+      STATISTICS: [ { done: { status: 0, curcmd: 253, rowcount: 0 } } ]
+  honour_nocount: true
+  honour_rowcount: true
+  rollback_consumes_savepoint: true
+  batch_transaction_names:
+    max_length: 32
+    too_long:
+      - error: { number: 33557097, state: 1, class: 16, message: "Transaction name length {name_length} above limit 32", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    variable:
+      - error: { number: 33557097, state: 1, class: 16, message: "column \"{savepoint}\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    save:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+    save_without_transaction:
+      - error: { number: 628, state: 1, class: 16, message: "SAVEPOINT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    rollback_savepoint:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+    unknown_savepoint:
+      - error: { number: 6401, state: 1, class: 16, message: "savepoint \"{savepoint}\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    rollback_name_without_transaction:
+      - error: { number: 3903, state: 1, class: 16, message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    max_savepoints: 64
+  begin_transaction:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  commit_transaction:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  commit_without_transaction:
+    - error: { number: 3902, state: 1, class: 16, message: "COMMIT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  rollback_transaction:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  rollback_without_transaction:
+    - error: { number: 3903, state: 1, class: 16, message: "ROLLBACK can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  tm_begin:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 212, rowcount: 0 }
+  tm_begin_isolation:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 212, rowcount: 0 }
+  tm_commit:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 9, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 213, rowcount: 0 }
+  tm_rollback:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 10, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 210, rowcount: 0 }
+  batch_odd_length:
+    - error: { number: 33557097, state: 1, class: 16, message: "invalid UTF16 byte sequence - input data has odd number of bytes", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  rpc_unknown_type:
+    - error: { number: 8009, state: 1, class: 16, message: "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream is incorrect. Parameter {param_number} (\"{param_name}\"): Data type 0x{param_type} is unknown.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  tm_save:
+    - error: { number: 33557097, state: 1, class: 16, message: "Savepoint request with empty name", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  tm_unknown:
+    - error: { number: 33557097, state: 1, class: 16, message: "Transaction management request {request_type} not supported", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  transaction_manager:
+    commit_without_transaction:
+      - error: { number: 3902, state: 1, class: 16, message: "COMMIT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 3, curcmd: 2, rowcount: 0 }
+      - env_change_bytes: { type: 9, new: empty, old: transaction }
+      - done: { status: 0, curcmd: 213, rowcount: 0 }
+    rollback_without_transaction:
+      - error: { number: 3903, state: 1, class: 16, message: "ROLLBACK can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 3, curcmd: 2, rowcount: 0 }
+      - env_change_bytes: { type: 10, new: empty, old: transaction }
+      - done: { status: 0, curcmd: 210, rowcount: 0 }
+    commit_and_begin:
+      end:
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+        - env_change_bytes: { type: 9, new: empty, old: transaction }
+      begin:
+        - env_change_bytes: { type: 8, new: transaction, old: empty }
+        - done: { status: 0, curcmd: 213, rowcount: 0 }
+    rollback_and_begin:
+      end:
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+      begin:
+        - env_change_bytes: { type: 8, new: transaction, old: empty }
+        - done: { status: 0, curcmd: 210, rowcount: 0 }
+    commit_without_and_begin:
+      end:
+        - error: { number: 3902, state: 1, class: 16, message: "COMMIT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 3, curcmd: 2, rowcount: 0 }
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+        - env_change_bytes: { type: 9, new: empty, old: transaction }
+      begin:
+        - env_change_bytes: { type: 8, new: transaction, old: empty }
+        - done: { status: 0, curcmd: 213, rowcount: 0 }
+    # Not captured: built like the commit above.
+    rollback_without_and_begin:
+      end:
+        - error: { number: 3903, state: 1, class: 16, message: "ROLLBACK can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 3, curcmd: 2, rowcount: 0 }
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+      begin:
+        - env_change_bytes: { type: 8, new: transaction, old: empty }
+        - done: { status: 0, curcmd: 210, rowcount: 0 }
+    isolation_prefix:
+      - done: { status: 1, curcmd: 2, rowcount: 0 }
+    refused_isolation:
+      3:
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+        - env_change_bytes: { type: 10, new: empty, old: transaction }
+        - error: { number: 33557097, state: 1, class: 16, message: "Isolation level 'REPEATABLE READ' is not currently supported in Babelfish. Set 'babelfishpg_tsql.isolation_level_repeatable_read' config option to 'pg_isolation' to get PG repeatable read isolation level.", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 2, rowcount: 0 }
+      4:
+        - done: { status: 1, curcmd: 2, rowcount: 0 }
+        - env_change_bytes: { type: 10, new: empty, old: transaction }
+        - error: { number: 33557097, state: 1, class: 16, message: "Isolation level 'SERIALIZABLE' is not currently supported in Babelfish. Set 'babelfishpg_tsql.isolation_level_serializable' config option to 'pg_isolation' to get PG serializable isolation level.", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 2, rowcount: 0 }
+    max_isolation: 5
+    invalid_isolation:
+      - error: { number: 33557097, state: 1, class: 16, message: "Invalid isolation level {isolation} for transaction request", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    save:
+      - done: { status: 1, curcmd: 2, rowcount: 0 }
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+    save_without_transaction:
+      - error: { number: 628, state: 1, class: 16, message: "SAVEPOINT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    rollback_savepoint:
+      - done: { status: 1, curcmd: 2, rowcount: 0 }
+      - done: { status: 0, curcmd: 210, rowcount: 0 }
+    unknown_savepoint:
+      - error: { number: 6401, state: 1, class: 16, message: "savepoint \"{savepoint}\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 3, curcmd: 2, rowcount: 0 }
+      - done: { status: 0, curcmd: 210, rowcount: 0 }
+    odd_name:
+      - error: { number: 33557097, state: 1, class: 16, message: "invalid UTF16 byte sequence - input data has odd number of bytes", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    short_request: { close: true }
+    max_savepoints: 64
+    # 32 characters. A begin with a longer name begins nothing; after any other request with
+    # one the reference closes on the next request.
+    max_name_bytes: 64
+    name_too_long:
+      - error: { number: 33557097, state: 1, class: 16, message: "Transaction name length {name_length} above limit 64", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    long_name_closes: true
+  error_in_transaction:
+    keep_on_miss: true
+    keep: [628, 3902, 3903, 6401, 6615, 8134, 50000, 50001]
+    silent: ["syntax error", "is not currently supported", "unrecognized configuration parameter"]
+    notice:
+      - env_change_bytes: { type: 10, new: empty, old: transaction }
+    # A procedure call refused before anything runs leaves the transaction open: by the
+    # server's own checks of the request, and by the name of a database or a schema.
+    checks_keep: true
+    keep_rules: ["procedure:unknown-database", "procedure:unknown-schema", "procedure:empty-name"]
+    # After these, inside a transaction, the next request finds the connection closed.
+    close: [8004, 8009, 16901, 16902, 16903]
+  reset_skip_transaction:
+    tokens:
+      - error: { number: 33557097, state: 1, class: 16, message: "RESETCONSKIPTRAN is not supported", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    close_next_in_transaction: true
+  rpc_statement:
+    qualifiers: ["sys.", "dbo.", "master..", "master.dbo."]
+    success:
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+    success_with_handle:
+      - return_status: 0
+      # Before TDS 7.2 the ordinal of the handle is 13.
+      - when:
+          if: tds72
+          tokens:
+            - return_value: { status: 1, flags: 9, sql_type: { intn: { len: 4 } }, value: "{handle}" }
+      - when:
+          if: before_tds72
+          tokens:
+            - return_value: { ordinal: 13, status: 1, flags: 9, sql_type: { intn: { len: 4 } }, value: "{handle}" }
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+    statement_errors: [3902, 3903, 6401, 8134, 50000]
+    # The cursor procedures count only when called by their identifier.
+    minimum_parameters: { sp_cursor: 4, sp_cursoropen: 2, sp_cursorprepare: 4, sp_cursorexecute: 2, sp_cursorprepexec: 3, sp_cursorunprepare: 1, sp_cursorfetch: 1, sp_cursoroption: 3, sp_cursorclose: 1, sp_executesql: 1, sp_prepare: 2, sp_prepexec: 2, sp_execute: 1, sp_unprepare: 1 }
+    too_few_parameters:
+      - error: { number: 16903, state: 1, class: 16, message: "The minimum number of parameters should be {minimum}", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    not_text:
+      - error: { number: 16902, state: 1, class: 16, message: "Query parameter should be of NVARCHAR or NTEXT type", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  attention:
+    - done: { status: 32, curcmd: 253, rowcount: 0 }
+  reset_ack:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 18, new: empty, old: empty }
+  miss:
+    - error: { number: 33557097, state: 1, class: 16, message: "syntax error near '<EOF>' at line 1 and character position 0", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  # A call of a procedure the server has that was not recorded with these parameters: what
+  # it lacks is named by the `procedures` block of exchanges.yaml instead.
+  rpc_miss:
+    - error: { number: 33557097, state: 1, class: 16, message: "syntax error near '<EOF>' at line 1 and character position 0", server: "{server}", procedure: "", line: 1 }
+    - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  # The data types a parameter may have; another one is refused.
+  rpc_parameter_types: [34, 35, 36, 38, 40, 41, 42, 43, 98, 99, 104, 106, 108, 109, 110, 111, 165, 167, 173, 175, 231, 239, 240, 241, 243]
+  # Identifiers that exist and answer the same whatever their parameters.
+  proc_id_answers:
+    14:
+      - error: { number: 16901, state: 1, class: 16, message: "SP_PREPEXECRPC not supported yet", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    16:
+      - error: { number: 33557097, state: 1, class: 16, message: "syntax error at end of input", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  unknown_proc_id:
+    - error: { number: 8004, state: 1, class: 16, message: "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream is incorrect. The RPC name is invalid.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  prepared:
+    max_statements: 64
+    dropped_on_reset: true
+    unknown_handle:
+      - error: { number: 8179, state: 1, class: 16, message: "Prepared statement not found: {handle}", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+    handle_not_int:
+      - error: { number: 16902, state: 1, class: 16, message: "Handle parameter should be of INT type", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  malformed: { close: true }
+  unexpected:
+    tokens:
+      - error: { number: 33557097, state: 1, class: 16, message: "TDSRequest: ignoring request type 0x{request_first_byte}", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    close: false
+  honour_ignore_status: false
+  transaction_ids: { first: 10, step: 2 }
+
+bulk_load:
+  response: &bulk_refused
+    - error: { number: 33557097, state: 1, class: 16, message: "The incoming tabular data stream (TDS) Bulk Load Request (BulkLoadBCP) protocol stream is incorrect. unexpected token encountered processing the request.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  malformed: *bulk_refused
+
+limits:
+  max_packet_len: 32767
+  packet_len_is_packet_size: true
+  max_message_bytes: 1048576
+  max_messages: 10000
+  max_input_bytes: 16777216
+  max_rpc_calls: 32
+  max_rpc_params: 1024
+  max_value_bytes: 65536
+  max_headers: 8
+  max_features: 32
+  max_event_text: 4096
+
+timeouts:
+  login_secs: 60
+  idle_secs: 3600
+  session_secs: 86400
+  write_secs: 30
+  tls_handshake_secs: 60
+
+pacing: {}

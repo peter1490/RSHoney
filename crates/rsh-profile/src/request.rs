@@ -6,7 +6,32 @@ use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::spec::NormaliseSpec;
+use crate::spec::{CanonicalSpec, CanonicalStep, NormaliseSpec};
+
+/// The anomaly of a view whose bytes the engine could not delimit as a request.
+pub const UNPARSEABLE: &str = "unparseable";
+/// Longest method token taken from such bytes.
+const MAX_TOKEN_METHOD: usize = 32;
+/// Longest target token taken from them.
+const MAX_TOKEN_TARGET: usize = 1024;
+/// Most engine anomalies carried into their view.
+const MAX_UNPARSEABLE_ANOMALIES: usize = 64;
+
+/// The one spelling of an anomaly in a request view, and so in `anomaly` conditions: the
+/// engine's serde tag (`kind`, or `cause` for why bytes could not be delimited), or the
+/// name of a unit variant, in kebab case (`bare_lf` is `bare-lf`).
+pub fn anomaly_name<T: Serialize>(anomaly: &T) -> String {
+    let tag = match serde_json::to_value(anomaly) {
+        Ok(serde_json::Value::String(s)) => Some(s),
+        Ok(serde_json::Value::Object(m)) => ["kind", "cause", "type"]
+            .iter()
+            .find_map(|k| m.get(*k).and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .or_else(|| m.keys().next().cloned()),
+        _ => None,
+    };
+    tag.map_or_else(|| "unknown".to_owned(), |t| t.replace('_', "-"))
+}
 
 /// A parsed HTTP request, raw bytes preserved. Built by the HTTP engine (or the farm).
 ///
@@ -70,6 +95,65 @@ impl HttpRequestView {
         self
     }
 
+    /// Whether this is the view of an HTTP/2 request. An HTTP/1 request line that names
+    /// `HTTP/2` is not one: the engine reports its version as an anomaly.
+    pub fn is_http2(&self) -> bool {
+        self.version.as_ref() == b"HTTP/2"
+            && !self.anomalies.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    UNPARSEABLE | "bad-version" | "non-canonical-version"
+                )
+            })
+    }
+
+    /// The view of bytes an HTTP/1 engine could not delimit as a request: the first two
+    /// tokens of the first line as method and target, no version, header or body, and the
+    /// anomalies `unparseable`, the cause, then the engine's own. Profile bundles are
+    /// compiled against this shape.
+    ///
+    /// `cause` and `anomalies` are the engine's serde values ([`anomaly_name`]).
+    pub fn unparseable<C: Serialize, A: Serialize>(
+        raw: &Bytes,
+        cause: &C,
+        anomalies: &[A],
+    ) -> Self {
+        let line = raw
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+            .and_then(|end| raw.get(..end))
+            .unwrap_or(raw);
+        let blank = |b: &u8| *b == b' ' || *b == b'\t';
+        let method_end = line
+            .iter()
+            .position(blank)
+            .unwrap_or(line.len())
+            .min(MAX_TOKEN_METHOD);
+        let mut at = method_end;
+        while line.get(at).is_some_and(blank) {
+            at = at.saturating_add(1);
+        }
+        let rest = line.get(at..).unwrap_or_default();
+        let target_len = rest
+            .iter()
+            .position(blank)
+            .unwrap_or(rest.len())
+            .min(MAX_TOKEN_TARGET);
+        let mut names = vec![UNPARSEABLE.to_owned(), anomaly_name(cause)];
+        for a in anomalies.iter().take(MAX_UNPARSEABLE_ANOMALIES) {
+            let name = anomaly_name(a);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Self {
+            method: raw.slice(..method_end),
+            target: Bytes::copy_from_slice(rest.get(..target_len).unwrap_or_default()),
+            anomalies: names,
+            ..Self::default()
+        }
+    }
+
     /// The view of an HTTP/2 (or HTTP/3) request, from its decoded field list in arrival
     /// order, pseudo-header fields included. Names are kept as received.
     ///
@@ -95,7 +179,10 @@ impl HttpRequestView {
         let mut scheme = false;
         let mut regular_seen = false;
         let mut headers: Vec<(Bytes, Bytes)> = Vec::with_capacity(fields.len());
+        // Where the joined cookie stands, and its value once there is more than one field: built
+        // once, so that the work grows with what was sent and not with the square of it.
         let mut cookie_at: Option<usize> = None;
+        let mut cookies: Vec<u8> = Vec::new();
         for (name, value) in fields {
             if let Some(pseudo) = name.strip_prefix(b":") {
                 if regular_seen {
@@ -139,19 +226,24 @@ impl HttpRequestView {
                 _ => {}
             }
             if lower == b"cookie" {
-                if let Some(at) = cookie_at
-                    && let Some((_, v)) = headers.get_mut(at)
-                {
-                    let mut joined = Vec::with_capacity(v.len() + 2 + value.len());
-                    joined.extend_from_slice(v);
-                    joined.extend_from_slice(b"; ");
-                    joined.extend_from_slice(value);
-                    *v = Bytes::from(joined);
+                if let Some(at) = cookie_at {
+                    if cookies.is_empty()
+                        && let Some((_, first)) = headers.get(at)
+                    {
+                        cookies.extend_from_slice(first);
+                    }
+                    cookies.extend_from_slice(b"; ");
+                    cookies.extend_from_slice(value);
                     continue;
                 }
                 cookie_at = Some(headers.len());
             }
             headers.push((name.clone(), value.clone()));
+        }
+        if !cookies.is_empty()
+            && let Some((_, v)) = cookie_at.and_then(|at| headers.get_mut(at))
+        {
+            *v = Bytes::from(cookies);
         }
         let connect = method.as_deref() == Some(b"CONNECT");
         if method.is_none() {
@@ -328,6 +420,130 @@ pub(crate) fn normalise(steps: &[NormaliseSpec], input: &[u8]) -> Vec<u8> {
     cur
 }
 
+/// The path of `path` after every step of `steps`, or `None` when the steps refuse it: a
+/// malformed percent escape, a decoded control character, `?`, `#` or `%`, or dot segments
+/// that climb above the root. A refused spelling is never treated as another one.
+fn canonical_path(steps: &[CanonicalStep], path: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = path.to_vec();
+    for s in steps {
+        cur = match s {
+            CanonicalStep::PercentDecodeUnreserved => {
+                well_formed_escapes(&cur)?;
+                percent_decode(&cur, true, false)
+            }
+            CanonicalStep::PercentDecode => {
+                well_formed_escapes(&cur)?;
+                let out = percent_decode(&cur, false, false);
+                // A decoded `%` would read as an escape where the target is looked up.
+                if out
+                    .iter()
+                    .any(|&b| b < 0x20 || b == 0x7f || b == b'?' || b == b'#' || b == b'%')
+                {
+                    return None;
+                }
+                out
+            }
+            CanonicalStep::MergeSlashes => merge_slashes(&cur),
+            CanonicalStep::DotSegments => {
+                if climbs_above_root(&cur) {
+                    return None;
+                }
+                remove_dot_segments(&cur)
+            }
+            CanonicalStep::BackslashToSlash => cur
+                .iter()
+                .map(|&b| if b == b'\\' { b'/' } else { b })
+                .collect(),
+            CanonicalStep::Lowercase => cur.to_ascii_lowercase(),
+            CanonicalStep::TrailingSlash => {
+                let mut out = cur;
+                if out.len() > 1 && out.last() == Some(&b'/') {
+                    out.pop();
+                }
+                out
+            }
+        };
+    }
+    cur.starts_with(b"/").then_some(cur)
+}
+
+fn well_formed_escapes(path: &[u8]) -> Option<()> {
+    let mut rest = path;
+    while let Some(at) = rest.iter().position(|&b| b == b'%') {
+        let digits = rest.get(at.saturating_add(1)..at.saturating_add(3))?;
+        if !digits.iter().all(|&d| hex_val(d).is_some()) {
+            return None;
+        }
+        rest = rest.get(at.saturating_add(3)..).unwrap_or(&[]);
+    }
+    Some(())
+}
+
+/// Whether a `..` segment of an absolute path has no segment to remove.
+fn climbs_above_root(path: &[u8]) -> bool {
+    let mut depth = 0usize;
+    for seg in path.split(|&b| b == b'/') {
+        match seg {
+            // The empty segment before the leading slash, and repeated slashes.
+            b"" | b"." => {}
+            b".." => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return true,
+            },
+            _ => depth = depth.saturating_add(1),
+        }
+    }
+    false
+}
+
+/// A `Host` value without its port: `a.example:8080` is `a.example`, `[::1]:80` is `[::1]`. A
+/// value with no port is returned as it is. This is what `req.host_name` renders.
+pub fn host_name(value: &[u8]) -> &[u8] {
+    let after = value
+        .iter()
+        .rposition(|&b| b == b':')
+        .unwrap_or(value.len());
+    let port = value.get(after.saturating_add(1)..).unwrap_or_default();
+    let bracketed_after = value.iter().rposition(|&b| b == b']');
+    // A colon inside `[..]` is part of the address.
+    if bracketed_after.is_some_and(|b| b > after) || !port.iter().all(u8::is_ascii_digit) {
+        return value;
+    }
+    value.get(..after).unwrap_or(value)
+}
+
+/// The target that `spec` treats `target` as, when that is another one: what the profile looks
+/// up when no route answers the request as it was spelled. `None` when nothing changes or the
+/// steps refuse the spelling. The query is kept as it was sent.
+pub fn canonical_target(spec: &CanonicalSpec, target: &[u8]) -> Option<Vec<u8>> {
+    if spec.is_empty() {
+        return None;
+    }
+    let absolute = [&b"http://"[..], b"https://"].iter().any(|s| {
+        target
+            .get(..s.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(s))
+    });
+    if absolute && !spec.absolute_form {
+        return None;
+    }
+    let (path, query) = split_target(target);
+    let path: &[u8] = if absolute && path.is_empty() {
+        b"/"
+    } else {
+        path
+    };
+    if !path.starts_with(b"/") {
+        return None;
+    }
+    let mut out = canonical_path(&spec.path, path)?;
+    if let Some(q) = query {
+        out.push(b'?');
+        out.extend_from_slice(q);
+    }
+    (out != target).then_some(out)
+}
+
 /// Parses `a=b&c=d` (form or query), decoding `%XX` and `+`. At most `max` pairs.
 pub(crate) fn parse_urlencoded(input: &[u8], max: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
     input
@@ -345,6 +561,30 @@ pub(crate) fn parse_urlencoded(input: &[u8], max: usize) -> Vec<(Vec<u8>, Vec<u8
             )
         })
         .collect()
+}
+
+/// The first position of `needle` in `hay`.
+fn position(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Text of the first leaf element called `name` in `body`: one of that name that holds another
+/// element is passed over. One pass over the body.
+pub(crate) fn element_text<'b>(body: &'b [u8], name: &[u8]) -> Option<&'b [u8]> {
+    let open = [b"<", name, b">"].concat();
+    let close = [b"</", name, b">"].concat();
+    let mut rest = body;
+    loop {
+        let start = position(rest, &open)?.checked_add(open.len())?;
+        rest = rest.get(start..)?;
+        let end = rest.iter().position(|&c| c == b'<')?;
+        if rest.get(end..)?.starts_with(&close) {
+            return rest.get(..end);
+        }
+    }
 }
 
 /// Parses `Cookie` header values (`a=b; c=d`). Values are kept raw. At most `max` pairs.
@@ -472,6 +712,12 @@ impl<'a> RequestParts<'a> {
             .get_or_init(|| parse_cookies(self.header_values(b"cookie"), self.max_fields))
     }
 
+    /// Text of the first `<name>…</name>` element of the body that holds no element, as it
+    /// was sent (entity references are not resolved). `None` without one.
+    pub(crate) fn xml_text(&self, name: &[u8]) -> Option<&'a [u8]> {
+        element_text(self.body, name)
+    }
+
     /// Top-level string (or scalar) member of a JSON object body.
     pub(crate) fn json_member(&self, name: &str) -> Option<Vec<u8>> {
         let obj = self
@@ -496,6 +742,85 @@ impl<'a> RequestParts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookie_fields_of_an_http2_request_are_joined_in_order() {
+        let field = |n: &str, v: &str| {
+            (
+                Bytes::copy_from_slice(n.as_bytes()),
+                Bytes::copy_from_slice(v.as_bytes()),
+            )
+        };
+        let joined = |values: &[&str]| {
+            let mut fields = vec![field(":method", "GET"), field(":path", "/")];
+            for v in values {
+                fields.push(field("cookie", v));
+                fields.push(field("x-between", "1"));
+            }
+            let view = HttpRequestView::from_h2(&fields, Bytes::new(), 0);
+            let cookies: Vec<Bytes> = view
+                .headers
+                .iter()
+                .filter(|(n, _)| n.as_ref() == b"cookie")
+                .map(|(_, v)| v.clone())
+                .collect();
+            assert!(cookies.len() <= 1);
+            cookies.into_iter().next()
+        };
+        assert_eq!(joined(&[]), None);
+        assert_eq!(joined(&["a=1"]).as_deref(), Some(&b"a=1"[..]));
+        assert_eq!(
+            joined(&["a=1", "b=2", "c=3"]).as_deref(),
+            Some(&b"a=1; b=2; c=3"[..])
+        );
+        assert_eq!(joined(&["", "", "c"]).as_deref(), Some(&b"; ; c"[..]));
+        // Many fields cost what they hold: joined one by one, these are 20 GB of copies.
+        let many = vec!["0123456789"; 60_000];
+        assert_eq!(joined(&many).map(|v| v.len()), Some(60_000 * 12 - 2));
+    }
+
+    #[test]
+    fn a_host_without_its_port() {
+        for (host, name) in [
+            ("a.example", "a.example"),
+            ("a.example:8080", "a.example"),
+            ("a.example:", "a.example"),
+            ("192.0.2.1:80", "192.0.2.1"),
+            ("[::1]", "[::1]"),
+            ("[::1]:80", "[::1]"),
+            ("a.example:abc", "a.example:abc"),
+            (":80", ""),
+            ("", ""),
+        ] {
+            assert_eq!(host_name(host.as_bytes()), name.as_bytes(), "{host}");
+        }
+    }
+
+    #[test]
+    fn an_element_is_the_first_leaf_of_its_name() {
+        for (body, want) in [
+            ("<r><name>a</name><name>b</name></r>", Some("a")),
+            (
+                "<r><name><first>q</first></name><name>v</name></r>",
+                Some("v"),
+            ),
+            ("<name><name>inner</name></name>", Some("inner")),
+            ("<r><name></name></r>", Some("")),
+            ("<name><first>q</first></name>", None),
+            ("<name>unclosed", None),
+            ("<name>a</other>", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                element_text(body.as_bytes(), b"name"),
+                want.map(str::as_bytes),
+                "{body}"
+            );
+        }
+        // Many openings that lead nowhere, at the size of an inspected body.
+        let hostile = "<name><x>".repeat(8192);
+        assert_eq!(element_text(hostile.as_bytes(), b"name"), None);
+    }
 
     #[test]
     fn target_split() {

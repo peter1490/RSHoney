@@ -138,6 +138,43 @@ pub(crate) fn braces(word: &[Quotable], room: usize, work: &mut u64) -> Option<V
     }
 }
 
+/// Whether a quoted `c` needs a backslash in a pattern: it would mean something there.
+pub(crate) fn special(c: char) -> bool {
+    matches!(
+        c,
+        '*' | '?' | '[' | ']' | '-' | '!' | '^' | ':' | '=' | '.' | '\\'
+    )
+}
+
+/// The characters of a pattern, each with whether a backslash made it stand for itself
+/// (`escapes`: the pattern is written so).
+fn read_escapes(pattern: &str, escapes: bool) -> Vec<Quotable> {
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if escapes => out.push(chars.next().map_or((c, false), |n| (n, true))),
+            _ => out.push((c, false)),
+        }
+    }
+    out
+}
+
+/// Whether part of a path holds a wildcard that is not escaped.
+pub(crate) fn has_wildcard(part: &str, escapes: bool) -> bool {
+    read_escapes(part, escapes)
+        .iter()
+        .any(|&(c, quoted)| !quoted && matches!(c, '*' | '?' | '['))
+}
+
+/// Part of a path without its escapes: the name it stands for.
+pub(crate) fn unescaped(part: &str, escapes: bool) -> String {
+    read_escapes(part, escapes)
+        .iter()
+        .map(|(c, _)| *c)
+        .collect()
+}
+
 /// One element of a pattern.
 #[derive(Clone, Debug)]
 enum Token {
@@ -165,65 +202,278 @@ pub(crate) struct Pattern {
     open_ended: bool,
 }
 
-/// The `[…]` that starts at `p[open]`, and what follows it; `None` when it is not closed.
-/// `close` gives, for each place, where the next `]` is.
-fn class(p: &[char], open: usize, close: &[Option<usize>]) -> Option<(Token, usize)> {
-    let negated = matches!(p.get(open.saturating_add(1)), Some('!' | '^'));
-    let first = open.saturating_add(1).saturating_add(usize::from(negated));
-    // The first character of the set may be `]` itself.
-    let end = close.get(first.saturating_add(1)).copied().flatten()?;
-    let set = p.get(first..end)?;
-    let mut ranges = Vec::new();
-    let mut i = 0usize;
-    while let Some(&low) = set.get(i) {
-        let high = set.get(i.saturating_add(2));
-        match (set.get(i.saturating_add(1)), high) {
-            (Some('-'), Some(&high)) => {
-                if low <= high {
-                    ranges.push((low, high));
-                }
-                i = i.saturating_add(3);
-            }
-            _ => {
-                ranges.push((low, low));
-                i = i.saturating_add(1);
-            }
+/// One element of a `[…]`.
+enum Item {
+    /// The characters from the first to the second.
+    Range(char, char),
+    /// `[=c=]`.
+    Equivalent(char),
+    /// `[:name:]`, the name between these places.
+    Class(usize, usize),
+    /// Stands for no character: a reversed range, a collating symbol nobody knows, or the
+    /// `[` of a `[:` that nothing closes.
+    Nothing,
+}
+
+/// A pattern read for its `[…]`. Where each construct ends is found once for the whole
+/// pattern, so that a `[` that nothing closes costs no second look. A character that was
+/// quoted is never part of the syntax.
+struct Brackets<'a> {
+    p: &'a [Quotable],
+    /// For each place: where the next `:]`, and the next `.]`, starts at or after it.
+    colon: Vec<Option<usize>>,
+    dot: Vec<Option<usize>>,
+    /// For each place an element could start: where the `]` that closes the set is.
+    close: Vec<Option<usize>>,
+}
+
+/// Whether `p[i]` is `c` as part of the syntax.
+fn is(p: &[Quotable], i: usize, c: char) -> bool {
+    p.get(i) == Some(&(c, false))
+}
+
+/// For each place of `p`, the next place at or after it where `mark` is followed by `]`.
+fn closers(p: &[Quotable], mark: char) -> Vec<Option<usize>> {
+    let mut out = vec![None; p.len()];
+    let mut next = None;
+    for (i, slot) in out.iter_mut().enumerate().rev() {
+        if is(p, i, mark) && is(p, i.saturating_add(1), ']') {
+            next = Some(i);
         }
+        *slot = next;
     }
-    ranges.sort_unstable();
-    ranges.dedup_by(|next, kept| {
-        let touches = u32::from(next.0) <= u32::from(kept.1).saturating_add(1);
-        if touches {
-            kept.1 = kept.1.max(next.1);
+    out
+}
+
+impl<'a> Brackets<'a> {
+    fn new(p: &'a [Quotable]) -> Self {
+        let mut brackets = Self {
+            p,
+            colon: closers(p, ':'),
+            dot: closers(p, '.'),
+            close: vec![None; p.len()],
+        };
+        for i in (0..p.len()).rev() {
+            let end = if is(p, i, ']') {
+                Some(i)
+            } else {
+                brackets
+                    .element(i)
+                    .and_then(|(_, next)| brackets.close.get(next).copied().flatten())
+            };
+            if let Some(slot) = brackets.close.get_mut(i) {
+                *slot = end;
+            }
         }
-        touches
-    });
-    Some((Token::Class { negated, ranges }, end.saturating_add(1)))
+        brackets
+    }
+
+    /// A character, or the collating symbol `[.name.]` that stands for one, and what follows.
+    /// `None` also for a `[.` that nothing closes: what holds it is then no set.
+    fn symbol(&self, i: usize) -> Option<(Option<char>, usize)> {
+        let (c, _) = *self.p.get(i)?;
+        let inner = i.saturating_add(2);
+        if is(self.p, i, '[') && is(self.p, i.saturating_add(1), '.') {
+            let end = self.dot.get(inner).copied().flatten()?;
+            let name: Vec<char> = self.p.get(inner..end)?.iter().map(|(c, _)| *c).collect();
+            return Some((collating_symbol(&name), end.saturating_add(2)));
+        }
+        Some((Some(c), i.saturating_add(1)))
+    }
+
+    /// The element that starts at `i`, and where the next one does; `None` when the pattern
+    /// ends inside it.
+    fn element(&self, i: usize) -> Option<(Item, usize)> {
+        let at = |k: usize| i.saturating_add(k);
+        self.p.get(i)?;
+        if is(self.p, i, '[') {
+            // `[=c=]`, one character only; no locale here makes two equivalent.
+            if is(self.p, at(1), '=') && is(self.p, at(3), '=') && is(self.p, at(4), ']') {
+                let (c, _) = *self.p.get(at(2))?;
+                return Some((Item::Equivalent(c), at(5)));
+            }
+            if is(self.p, at(1), ':') {
+                let name = at(2);
+                return Some(match self.colon.get(name).copied().flatten() {
+                    Some(end) => (Item::Class(name, end), end.saturating_add(2)),
+                    None => (Item::Nothing, at(1)),
+                });
+            }
+        }
+        let (low, next) = self.symbol(i)?;
+        // A range, unless the `-` is the last character of the set.
+        let high_at = next.saturating_add(1);
+        if is(self.p, next, '-') && self.p.get(high_at).is_some() && !is(self.p, high_at, ']') {
+            let (high, after) = self.symbol(high_at)?;
+            return Some(match (low, high) {
+                (Some(low), Some(high)) if low <= high => (Item::Range(low, high), after),
+                _ => (Item::Nothing, after),
+            });
+        }
+        Some((low.map_or(Item::Nothing, |c| Item::Range(c, c)), next))
+    }
+
+    /// The `[…]` that starts at `p[open]`, and what follows it; `None` when it is not
+    /// closed.
+    fn set(&self, open: usize) -> Option<(Token, usize)> {
+        let after_open = open.saturating_add(1);
+        let negated = is(self.p, after_open, '!') || is(self.p, after_open, '^');
+        let first = after_open.saturating_add(usize::from(negated));
+        // The first element may be `]` itself.
+        let (mut item, mut next) = self.element(first)?;
+        let end = self.close.get(next).copied().flatten()?;
+        let mut ranges = Vec::new();
+        let ends_on_equivalence = loop {
+            let equivalence = matches!(item, Item::Equivalent(_));
+            match item {
+                Item::Range(low, high) => ranges.push((low, high)),
+                Item::Equivalent(c) => ranges.push((c, c)),
+                Item::Class(from, to) => {
+                    let name: Vec<char> = self.p.get(from..to)?.iter().map(|(c, _)| *c).collect();
+                    ranges.extend_from_slice(named_class(&name));
+                }
+                Item::Nothing => {}
+            }
+            if next >= end {
+                break equivalence;
+            }
+            (item, next) = self.element(next)?;
+        };
+        // bash matches nothing with a negated set whose last element is an equivalence
+        // class, whatever it holds: that is the empty set.
+        if negated && ends_on_equivalence {
+            let nothing = Token::Class {
+                negated: false,
+                ranges: Vec::new(),
+            };
+            return Some((nothing, end.saturating_add(1)));
+        }
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, kept| {
+            let touches = u32::from(next.0) <= u32::from(kept.1).saturating_add(1);
+            if touches {
+                kept.1 = kept.1.max(next.1);
+            }
+            touches
+        });
+        Some((Token::Class { negated, ranges }, end.saturating_add(1)))
+    }
+}
+
+/// The characters of the class `name` in the POSIX locale; none for a name that is no class.
+fn named_class(name: &[char]) -> &'static [(char, char)] {
+    const CLASSES: &[(&str, &[(char, char)])] = &[
+        ("alnum", &[('0', '9'), ('A', 'Z'), ('a', 'z')]),
+        ("alpha", &[('A', 'Z'), ('a', 'z')]),
+        ("ascii", &[('\0', '\x7f')]),
+        ("blank", &[('\t', '\t'), (' ', ' ')]),
+        ("cntrl", &[('\0', '\x1f'), ('\x7f', '\x7f')]),
+        ("digit", &[('0', '9')]),
+        ("graph", &[('!', '~')]),
+        ("lower", &[('a', 'z')]),
+        ("print", &[(' ', '~')]),
+        ("punct", &[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')]),
+        ("space", &[('\t', '\r'), (' ', ' ')]),
+        ("upper", &[('A', 'Z')]),
+        ("word", &[('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]),
+        ("xdigit", &[('0', '9'), ('A', 'F'), ('a', 'f')]),
+    ];
+    CLASSES
+        .iter()
+        .find(|(known, _)| known.chars().eq(name.iter().copied()))
+        .map_or(&[], |(_, ranges)| ranges)
+}
+
+/// The character a collating symbol stands for: itself, or its name in the POSIX portable
+/// character set.
+fn collating_symbol(name: &[char]) -> Option<char> {
+    const NAMES: &[(&str, char)] = &[
+        ("NUL", '\0'),
+        ("alert", '\x07'),
+        ("backspace", '\x08'),
+        ("tab", '\t'),
+        ("newline", '\n'),
+        ("vertical-tab", '\x0b'),
+        ("form-feed", '\x0c'),
+        ("carriage-return", '\r'),
+        ("space", ' '),
+        ("exclamation-mark", '!'),
+        ("quotation-mark", '"'),
+        ("number-sign", '#'),
+        ("dollar-sign", '$'),
+        ("percent-sign", '%'),
+        ("ampersand", '&'),
+        ("apostrophe", '\''),
+        ("left-parenthesis", '('),
+        ("right-parenthesis", ')'),
+        ("asterisk", '*'),
+        ("plus-sign", '+'),
+        ("comma", ','),
+        ("hyphen", '-'),
+        ("hyphen-minus", '-'),
+        ("period", '.'),
+        ("full-stop", '.'),
+        ("slash", '/'),
+        ("solidus", '/'),
+        ("zero", '0'),
+        ("one", '1'),
+        ("two", '2'),
+        ("three", '3'),
+        ("four", '4'),
+        ("five", '5'),
+        ("six", '6'),
+        ("seven", '7'),
+        ("eight", '8'),
+        ("nine", '9'),
+        ("colon", ':'),
+        ("semicolon", ';'),
+        ("less-than-sign", '<'),
+        ("equals-sign", '='),
+        ("greater-than-sign", '>'),
+        ("question-mark", '?'),
+        ("commercial-at", '@'),
+        ("left-square-bracket", '['),
+        ("backslash", '\\'),
+        ("reverse-solidus", '\\'),
+        ("right-square-bracket", ']'),
+        ("circumflex", '^'),
+        ("circumflex-accent", '^'),
+        ("underscore", '_'),
+        ("low-line", '_'),
+        ("grave-accent", '`'),
+        ("left-brace", '{'),
+        ("left-curly-bracket", '{'),
+        ("vertical-line", '|'),
+        ("right-brace", '}'),
+        ("right-curly-bracket", '}'),
+        ("tilde", '~'),
+        ("DEL", '\x7f'),
+    ];
+    if let [c] = name {
+        return Some(*c);
+    }
+    NAMES
+        .iter()
+        .find(|(known, _)| known.chars().eq(name.iter().copied()))
+        .map(|(_, c)| *c)
 }
 
 impl Pattern {
-    /// `classes`: `[…]` is a set of characters, as to the shell; otherwise it stands for
-    /// itself.
+    /// `classes`: the pattern is the shell's, where `[…]` is a set of characters and a
+    /// backslash makes the next one stand for itself; otherwise both stand for themselves.
     pub(crate) fn new(pattern: &str, classes: bool) -> Self {
-        let p: Vec<char> = pattern.chars().collect();
-        // Found once, so that many a `[` without a `]` is not looked through again each.
-        let mut close = vec![None; p.len()];
-        let mut next = None;
-        for (i, (c, slot)) in p.iter().zip(close.iter_mut()).enumerate().rev() {
-            if *c == ']' {
-                next = Some(i);
-            }
-            *slot = next;
-        }
+        let p = read_escapes(pattern, classes);
+        let brackets = (classes && p.contains(&('[', false))).then(|| Brackets::new(&p));
         let mut tokens = Vec::new();
         let (mut least, mut open_ended) = (0usize, false);
         let mut i = 0usize;
-        while let Some(&c) = p.get(i) {
+        while let Some(&(c, quoted)) = p.get(i) {
             let mut after = i.saturating_add(1);
             let token = match c {
+                _ if quoted => Token::One(c),
                 '*' => Token::Star,
                 '?' => Token::Any,
-                '[' if classes => match class(&p, i, &close) {
+                '[' if classes => match brackets.as_ref().and_then(|b| b.set(i)) {
                     Some((token, end)) => {
                         after = end;
                         token
@@ -365,6 +615,43 @@ mod tests {
             ("[a-mc-z]", "n", true),
             ("[ab", "[ab", true),
             ("[]", "[]", true),
+            ("[[:digit:]]", "7", true),
+            ("[![:alpha:]]", "7", true),
+            ("[[:bogus:]]", "b", false),
+            ("[[:alpha]", "a", true),
+            ("[[:alpha]", "[", false),
+            ("[[:alpha:]", "[a", true),
+            ("[[=a=]]", "a", true),
+            ("[[.hyphen.]]", "-", true),
+            ("[a-[.c.]]", "b", true),
+            ("[[:digit:]-z]", "z", true),
+            ("[[:digit:]-z]", "y", false),
+            ("[^][.]", "=", false),
+            ("[[:digit:]-z]", "-", true),
+            ("[a-[:digit:]]", "d]", true),
+            ("[a-[:digit:]]", "d", false),
+            ("[[=ab=]]", "a]", true),
+            // A quoted character is never part of the syntax.
+            ("[a\\-z]", "-", true),
+            ("[a\\-z]", "b", false),
+            ("[\\!a]", "!", true),
+            ("[a\\]]", "]", true),
+            ("[\\^a]", "a", true),
+            ("[[\\:digit:]]", "7", false),
+            ("[a-\\z]", "c", true),
+            ("[\\--z]", ":", true),
+            ("\\*", "*", true),
+            ("\\*", "a", false),
+            // A negated set that ends in an equivalence class matches nothing.
+            ("[![=a=]]", "b", false),
+            ("[^:[=a=]]", "b", false),
+            ("[!b[=a=]]", "c", false),
+            ("[![=a=][=b=]]", "c", false),
+            ("[![=a=]b]", "c", true),
+            ("[![=a=]b]", "a", false),
+            ("[![=a=]-z]", "c", true),
+            ("[![=a=][:digit:]]", "c", true),
+            ("[![:digit:][=a=]]", "c", false),
             ("*[0-9].l*g", "a1b2.long", true),
             ("**a**", "a", true),
             ("*", "", true),
@@ -530,7 +817,7 @@ mod tests {
         }
 
         #[test]
-        fn words_never_panic(word in "[a{},\\[\\]*?-]{0,64}", room in 0usize..64, budget in 0u64..4096) {
+        fn words_never_panic(word in "[a{},.:=!\\[\\]*?-]{0,64}", room in 0usize..64, budget in 0u64..4096) {
             let mut work = budget;
             if let Some(words) = expanded(&word, room, &mut work) {
                 prop_assert!(words.len() <= room.max(1));

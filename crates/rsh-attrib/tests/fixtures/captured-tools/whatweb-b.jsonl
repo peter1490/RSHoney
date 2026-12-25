@@ -1,0 +1,2 @@
+{"ja4": "t13d301200_1d37bd780c83_89ab6efea773", "kind": "tls", "run": "whatweb-b", "t_ms": 0}
+{"body": "", "head": "GET /item?id=1 HTTP/1.1\r\nUser-Agent: WhatWeb/0.6.4\r\nAccept-Encoding: gzip;q=1.0,deflate;q=0.6,identity;q=0.3\r\nAccept: */*\r\nConnection: close\r\nHost: 10.237.77.13\r\n\r\n", "kind": "http", "run": "whatweb-b", "t_ms": 824}

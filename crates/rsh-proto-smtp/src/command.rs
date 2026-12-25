@@ -443,6 +443,8 @@ mod tests {
             nested_brackets: false,
             envelope: EnvelopeSyntax::Literal,
             refuse_leading_hyphen: false,
+            echo_control_bytes: false,
+            reject_at_before_domain: false,
         }
     }
 

@@ -230,6 +230,17 @@ pub struct RpcCall {
     pub complete: bool,
 }
 
+/// An RPC parameter of a data type the parser does not know.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownType {
+    /// Its position in the call, counted from one.
+    pub parameter: usize,
+    /// Its name as sent.
+    pub name: String,
+    /// The data type byte.
+    pub data_type: u8,
+}
+
 /// A remote procedure call request (possibly several calls).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -242,6 +253,9 @@ pub struct RpcRequest {
     pub unparsed: Vec<u8>,
     /// Why decoding stopped early.
     pub stop_reason: Option<String>,
+    /// The parameter whose data type the parser does not know, if that is why it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_type: Option<UnknownType>,
 }
 
 /// Limits for RPC parsing.
@@ -255,6 +269,31 @@ pub struct RpcLimits {
     pub max_value: usize,
     /// `ALL_HEADERS` entries.
     pub max_headers: usize,
+}
+
+/// Reads the head of the parameter after the decoded ones again: its name and type byte.
+fn unknown_type_at(payload: &[u8], call: &RpcCall, param_start: usize) -> Option<UnknownType> {
+    let mut c = Cursor::new(payload.get(param_start..)?);
+    let limits = RpcLimits {
+        max_calls: 1,
+        max_params: call.params.len(),
+        max_headers: 0,
+        max_value: payload.len(),
+    };
+    for _ in 0..limits.max_params {
+        let n = usize::from(c.u8().ok()?);
+        c.take(n * 2 + 1).ok()?;
+        let type_info = parse_type_info(&mut c).ok()?;
+        parse_value(&mut c, &type_info, ValueContext::Param, limits.max_value).ok()?;
+    }
+    let n = usize::from(c.u8().ok()?);
+    let name = ucs2::decode_lossy(c.take(n * 2).ok()?);
+    let _status = c.u8().ok()?;
+    Some(UnknownType {
+        parameter: call.params.len().checked_add(1)?,
+        name,
+        data_type: c.u8().ok()?,
+    })
 }
 
 fn rpc_call(c: &mut Cursor<'_>, limits: RpcLimits, call: &mut RpcCall) -> Result<(), CodecError> {
@@ -300,6 +339,7 @@ pub fn parse_rpc(
         calls: Vec::new(),
         unparsed: Vec::new(),
         stop_reason: None,
+        unknown_type: None,
     };
     while !c.is_empty() {
         if req.calls.len() >= limits.max_calls {
@@ -339,6 +379,9 @@ pub fn parse_rpc(
             Ok(()) => c = probe,
             Err(e) => {
                 call.complete = false;
+                if matches!(e, CodecError::Unsupported { .. }) {
+                    req.unknown_type = unknown_type_at(payload, &call, param_start);
+                }
                 req.stop_reason = Some(e.to_string());
                 // Keep what was decoded; the undecodable remainder stays raw.
                 let decoded_up_to = param_start;

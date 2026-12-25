@@ -34,13 +34,7 @@ FARM_DATA_WAIT = float(E.get("DEMO_E2E_WAIT_SECS", "120"))
 WEB_DECOY = "dcy_01m9ytw77he23s75kdrpbnnnv8"
 PROTOCOLS = ["http", "ssh", "ftp", "redis", "smtp", "postgresql", "mysql"]
 # Known gaps: check name -> reason. A check listed here that fails is reported as GAP.
-KNOWN_GAPS = {
-    "credentials.one_record_per_attempt": (
-        "rsh-proto-mysql records the response a client sends before an AuthSwitchRequest as an "
-        "attempt of its own (session.rs, capture_initial), so one MySQL login that switches "
-        "plugin counts twice. Both secrets are kept on purpose; only the count is doubled"
-    ),
-}
+KNOWN_GAPS = {}
 
 results = []
 

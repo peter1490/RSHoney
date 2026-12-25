@@ -2054,6 +2054,8 @@ async fn farm_to_api_on_real_backends() {
     let mem_xml = format!(
         "{root}/crates/rsh-store/tests/fixtures/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-api-test.xml:ro"
     );
+    let mut ch_args = vec!["--memory", "768m", "-v", &dev_xml, "-v", &mem_xml];
+    ch_args.extend_from_slice(dk::clickhouse_files());
     let Some(ch) = dk::start(
         "e2e-ch",
         dk::CLICKHOUSE_IMAGE,
@@ -2063,16 +2065,7 @@ async fn farm_to_api_on_real_backends() {
             ("CLICKHOUSE_PASSWORD", CH_PASSWORD),
             ("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1"),
         ],
-        &[
-            "--memory",
-            "768m",
-            "--ulimit",
-            "nofile=262144:262144",
-            "-v",
-            &dev_xml,
-            "-v",
-            &mem_xml,
-        ],
+        &ch_args,
         8123,
     ) else {
         return;

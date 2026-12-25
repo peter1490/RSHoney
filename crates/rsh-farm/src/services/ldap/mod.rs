@@ -23,10 +23,12 @@ use std::sync::Arc;
 use rsh_base::{AuthPolicy, BoxFuture, BoxedIo, TlsUpgrader, TokenExchangeFactory, Transport};
 use rsh_proto_ldap::persona::{ExtendedKind, OtherAuthRole, SaslBehaviour, WriteMode};
 use rsh_proto_ldap::{
-    CldapResponder, DirectoryStore, EnumerationShapes, LdapEvent, LdapHandler, LdapPersona,
-    MemDirectory, WriteOverlay,
+    CldapResponder, DirectoryDescriptor, DirectoryStore, EnumerationShapes, LdapEvent, LdapHandler,
+    LdapPersona, MemDirectory, WriteOverlay,
 };
 
+use crate::catalog::world::DecoyWorld;
+use crate::catalog::world::directory as world_directory;
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::descriptor::load_text as load;
 use crate::shared::facts::{
@@ -165,10 +167,26 @@ fn prepare(ctx: &DecoyContext<'_>) -> Result<Built, String> {
 
     let directory_name = descriptor.directory_for(port);
     let directory_text = load_with_facts(ctx, DIRECTORY_KIND, directory_name, &facts)?;
-    let directory: Arc<dyn DirectoryStore> = Arc::new(
-        MemDirectory::from_yaml(&directory_text)
-            .map_err(|e| format!("{DIRECTORY_KIND}/{directory_name}: {e}"))?,
-    );
+    let in_directory = |e: String| format!("{DIRECTORY_KIND}/{directory_name}: {e}");
+    let mut password_tokens = BTreeMap::new();
+    let store = match &descriptor.world {
+        None => MemDirectory::from_yaml(&directory_text),
+        Some(spec) => {
+            let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)
+                .map_err(|e| format!("{KIND}/{name}: {e}"))?;
+            let mut own: DirectoryDescriptor =
+                serde_yaml_ng::with::singleton_map_recursive::deserialize(
+                    serde_yaml_ng::Deserializer::from_str(&directory_text),
+                )
+                .map_err(|e: serde_yaml_ng::Error| in_directory(e.to_string()))?;
+            world_directory::merge(&view, spec, &mut own)
+                .map_err(|e| format!("{KIND}/{name}: world: {e}"))?;
+            password_tokens = view.password_tokens();
+            MemDirectory::from_descriptor(&own)
+        }
+    };
+    let directory: Arc<dyn DirectoryStore> =
+        Arc::new(store.map_err(|e| in_directory(e.to_string()))?);
     check_naming_contexts(ctx, directory.as_ref(), &mut warnings);
 
     let mut domains = BTreeMap::new();
@@ -204,11 +222,15 @@ fn prepare(ctx: &DecoyContext<'_>) -> Result<Built, String> {
         },
         honeytokens: ctx.shared.honeytokens.clone(),
         basis: descriptor.basis.basis(),
-        account_tokens: descriptor
-            .accounts
-            .tokens
-            .iter()
-            .map(|(k, v)| (k.to_lowercase(), v.clone()))
+        account_tokens: password_tokens
+            .into_iter()
+            .chain(
+                descriptor
+                    .accounts
+                    .tokens
+                    .iter()
+                    .map(|(k, v)| (k.to_lowercase(), v.clone())),
+            )
             .collect(),
     });
     Ok(Built {

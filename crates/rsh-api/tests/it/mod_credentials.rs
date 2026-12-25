@@ -847,3 +847,98 @@ fn arbitrary_inputs_never_fail_inside_or_leak_secrets() {
     }
     assert_eq!(sbox.opens.load(Ordering::SeqCst), 0, "a secret was opened");
 }
+
+#[tokio::test]
+async fn a_check_rejected_or_withdrawn_through_the_approvals_is_closed_at_once() {
+    let checker = Arc::new(FakeChecker::default());
+    let Fx { h, attempts, .. } = setup(Some(approved()), Some(checker.clone())).await;
+    grant(&h, "ivy").await;
+    grant(&h, "ian").await;
+    let ivy = h.token("ivy", &["intel"]);
+    let ian = h.token("ian", &["intel"]);
+
+    let filed = |who: CredentialAttemptId| {
+        let (h, ivy) = (&h, &ivy);
+        async move {
+            let r = request(
+                h,
+                ivy,
+                who,
+                json!({"reason": "INC-7: identity team request"}),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+            (
+                r.json["id"].as_str().unwrap().to_owned(),
+                r.json["approval_id"].as_str().unwrap().to_owned(),
+                r.etag(),
+            )
+        }
+    };
+    let (rejected, apv, etag) = filed(attempts[0]).await;
+    let (withdrawn, apv_withdrawn, _) = filed(attempts[1]).await;
+
+    // Decided on the generic approval routes, which know nothing of the module's record.
+    let r = h
+        .post(
+            &format!("/api/v1/approvals/{apv}/reject"),
+            &ian,
+            json!({"comment": "not needed"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h
+        .post(
+            &format!("/api/v1/approvals/{apv_withdrawn}/cancel"),
+            &ivy,
+            json!({}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let list = |q: &str| {
+        let path = format!("/api/v1/credentials/validity-checks?q={}", enc(q));
+        let (h, ivy) = (&h, &ivy);
+        async move {
+            let r = h.get(&path, ivy).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            h.contract().check("listValidityChecks", &r);
+            r
+        }
+    };
+    let r = list("status:pending").await;
+    assert_eq!(r.json["items"].as_array().unwrap().len(), 0, "{}", r.text());
+    let r = list("status:rejected").await;
+    assert_eq!(r.json["items"][0]["id"], rejected.as_str(), "{}", r.text());
+    assert_eq!(r.json["items"][0]["decided_by"], "user:ian");
+    assert_eq!(r.json["items"][0]["decision_comment"], "not needed");
+    let r = h
+        .get(
+            &format!("/api/v1/credentials/validity-checks/{withdrawn}"),
+            &ivy,
+        )
+        .await;
+    assert_eq!(r.json["status"], "cancelled", "{}", r.text());
+    assert_eq!(r.json["effective_status"], "cancelled");
+
+    // Neither can be decided any more, and nothing was checked.
+    let r = h
+        .get(
+            &format!("/api/v1/credentials/validity-checks/{rejected}"),
+            &ivy,
+        )
+        .await;
+    let current = r.etag();
+    assert_ne!(current, etag, "the record changed");
+    let r = decide(&h, &ian, &rejected, "approve", Some(&current)).await;
+    assert_eq!(r.code(), "approval_not_pending", "{}", r.text());
+    assert_eq!(checker.calls.load(Ordering::SeqCst), 0);
+    let settled: Vec<_> = h
+        .audit
+        .records()
+        .into_iter()
+        .filter(|a| a.action == "credentials.validity_check.settle")
+        .collect();
+    assert_eq!(settled.len(), 2, "once each: {settled:?}");
+    assert!(settled.iter().all(|a| a.actor.id == "system:approvals"));
+}

@@ -1,0 +1,50 @@
+# Who is here: accounts, sessions and login history.
+group: survey_users
+cases:
+  - whoami
+  - id
+  - id -u
+  - id -un
+  - id -g
+  - id -gn
+  - id -G
+  - id -Gn
+  - id root
+  - id nobody
+  - id nosuchuser
+  - groups
+  - groups root
+  - logname
+  - who
+  - who am i
+  - w
+  - w -h
+  - last
+  - last -n 5
+  - lastlog
+  - users
+  - cat /etc/passwd
+  - 'cat /etc/passwd | cut -d: -f1'
+  - cat /etc/passwd | grep -c bash
+  - "awk -F: '$3 >= 1000 {print $1}' /etc/passwd"
+  - "awk -F: '$7 !~ /nologin|false/ {print $1 \":\" $7}' /etc/passwd"
+  - cat /etc/group | head -n 5
+  - cat /etc/shadow | head -n 2
+  - ls /home
+  - ls -la /root
+  - ls -la ~
+  - getent passwd root
+  - getent group sudo
+  - getent passwd 0
+  - getent passwd nosuchuser; echo $?
+  - sudo -l
+  - sudo id
+  - sudo -u nobody whoami
+  - su -c id
+  - cat /etc/sudoers | grep -v '^#' | grep .
+  - cat ~/.ssh/authorized_keys
+  - cat ~/.ssh/known_hosts
+  - cat ~/.bash_history
+  - tail -n 3 ~/.bashrc
+  - ls /var/spool/cron/crontabs
+  - find /home -name '*.ssh'

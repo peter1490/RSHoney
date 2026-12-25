@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret};
 use rsh_core::event::{CommandDetail, CommandExecution, DatabaseDetail, Event, Payload, Process};
 use rsh_proto_tds::codec::login7::{Feature, feature};
+use rsh_proto_tds::codec::ucs2;
 use rsh_proto_tds::{
     AnswerInfo, BulkLoad, CallSummary, Fact, MissRequest, ResponseSource, TdsEvent, TdsEventKind,
     TlsOutcome, TokenSpec,
@@ -805,6 +806,16 @@ impl Bridge {
         }
     }
 
+    /// Whether a login record holds a persona password (typed into a field other than the
+    /// password, which is zeroed): the strings of the record are UTF-16, at either alignment.
+    fn record_holds_password(&self, raw: &[u8]) -> bool {
+        let auth = self.guard.auth();
+        auth.contains_password(raw)
+            || [raw, raw.get(1..).unwrap_or_default()]
+                .iter()
+                .any(|bytes| auth.contains_password(ucs2::decode_lossy(bytes).as_bytes()))
+    }
+
     fn login(&self, login: &rsh_proto_tds::codec::login7::Login7, raw: &[u8]) {
         let mut d = self.db("Login7");
         d.client_version = Some(format!("{:#010x}", login.client_prog_ver));
@@ -851,7 +862,7 @@ impl Bridge {
         let ctx = self.ctx.clone();
         // The record's passwords are zeroed; a federated token in it is not.
         let holds = login.features.iter().any(|f| f.fed_auth().is_some())
-            || self.guard.auth().contains_password(raw);
+            || self.record_holds_password(raw);
         self.pump.store(
             body_meta(
                 &access::label("tds-login7", holds),

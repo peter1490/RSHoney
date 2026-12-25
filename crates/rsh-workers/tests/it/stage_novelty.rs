@@ -19,7 +19,7 @@ use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore};
 use rsh_workers::harness::{Harness, HarnessBuilder};
 use rsh_workers::sinks::{MemoryDerivedStore, MemoryEventStore, MemoryPublisher};
 use rsh_workers::stage::Services;
-use rsh_workers::stages::novelty::{NoveltyVerdictStore, VERDICTS_NAMESPACE};
+use rsh_workers::stages::novelty::{NoveltyVerdictStore, REVERTS_NAMESPACE, VERDICTS_NAMESPACE};
 use rsh_workers::state::MemoryStateBackend;
 use serde_json::json;
 
@@ -425,6 +425,93 @@ async fn analyst_verdicts_are_applied_once_and_every_document_is_reached() {
         "verdicts_duplicate",
         "verdicts_not_held",
         "verdicts_store_errors",
+    ] {
+        assert_eq!(counter(&h, name), 0, "{name}");
+    }
+    h.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revert_takes_a_verdict_back_once() {
+    let env = support::test_env(31);
+    let docs: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(env.clone()));
+    let state = MemoryStateBackend::new();
+    let mut config = novelty_config();
+    config["verdicts"] = json!({ "poll_interval_ms": 1000, "unknown_retry_secs": 30 });
+    let harness = || {
+        builder(config.clone())
+            .env(env.clone())
+            .state(state.clone())
+            .services(services().with(NoveltyVerdictStore(docs.clone())))
+            .configure(|c| c.lanes = 1)
+    };
+    let mut h = harness().start().await.unwrap();
+    let sid = support::session_id(&env);
+    let decoy = support::decoy_id(&env);
+    h.send_event(
+        &answered("/remote/login", &sid, "203.0.113.41", &decoy, 1, 1),
+        "farm-1",
+    )
+    .await
+    .unwrap();
+    h.send_event(&missed(PROBE, &sid, "203.0.113.41", &decoy, 2, 2), "farm-1")
+        .await
+        .unwrap();
+    h.settle().await.unwrap();
+    let findings = findings_of(&h.derived(), "novelty");
+    let candidate = findings[0].2["candidate"].as_str().unwrap().to_owned();
+    // `c1-<template>-<payload>`.
+    assert_eq!(candidate.split('-').count(), 3, "{candidate}");
+
+    let put = async |ns: &str, key: &str, value: serde_json::Value| {
+        docs.put(ns, key, serde_json::to_vec(&value).unwrap().into(), None)
+            .await
+            .unwrap();
+    };
+    let poll = async |h: &Harness| {
+        env.advance(Duration::from_secs(2));
+        h.tick().await.unwrap();
+        h.checkpoint().await.unwrap();
+    };
+    put(
+        VERDICTS_NAMESPACE,
+        "nvd_1",
+        json!({
+            "id": "nvd_1", "candidate": candidate, "analyst": "analyst-1",
+            "at": 1_797_218_400_000_u64, "label": "dismissed",
+        }),
+    )
+    .await;
+    poll(&h).await;
+    assert_eq!(counter(&h, "verdicts_applied"), 1);
+
+    let revert = |verdict: &str| json!({ "verdict": verdict, "analyst": "analyst-1", "at": 1_797_218_500_000_u64 });
+    put(REVERTS_NAMESPACE, "nvd_1", revert("nvd_1")).await;
+    put(REVERTS_NAMESPACE, "nvd_absent", revert("nvd_absent")).await;
+    put(REVERTS_NAMESPACE, "nvd_misfiled", revert("nvd_other")).await;
+    for _ in 0..3 {
+        poll(&h).await;
+    }
+    assert_eq!(counter(&h, "verdicts_reverted"), 1);
+    assert_eq!(counter(&h, "verdicts_malformed"), 1);
+    assert_eq!(counter(&h, "verdicts_not_held"), 0, "still waiting");
+    env.advance(Duration::from_secs(30));
+    poll(&h).await;
+    assert_eq!(counter(&h, "verdicts_not_held"), 1);
+    assert_eq!(counter(&h, "verdicts_reverted"), 1);
+    h.finish().await.unwrap();
+
+    // Nothing is taken back twice after a restart.
+    let h = harness().start().await.unwrap();
+    for _ in 0..3 {
+        poll(&h).await;
+    }
+    for name in [
+        "verdicts_applied",
+        "verdicts_reverted",
+        "verdicts_skipped",
+        "verdicts_duplicate",
+        "verdicts_not_held",
     ] {
         assert_eq!(counter(&h, name), 0, "{name}");
     }

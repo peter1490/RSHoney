@@ -22,6 +22,7 @@
 //!
 //! [`common`] also holds the building blocks of the RDP service.
 
+mod deep;
 pub mod descriptor;
 mod scopes;
 mod shares;
@@ -33,12 +34,14 @@ use std::sync::Arc;
 use rsh_base::{BoxFuture, BoxedIo, TokenExchangeFactory, Transport};
 use rsh_proto_smb::persona::{ShareKind, SharePersona};
 use rsh_proto_smb::{SmbHandler, SmbPersona};
-use rsh_vfs::Actor;
+use rsh_vfs::{Actor, BlobStore, Manifest};
+use rsh_world::model::TreeKind;
 
-use self::descriptor::{MANIFEST_KIND, PERSONA_KIND, ShareSpec, SmbDescriptor};
+use self::descriptor::{MANIFEST_KIND, PERSONA_KIND, ShareSpec, SmbDescriptor, WorldShares};
 use self::scopes::Scopes;
 use self::shares::{OpenFiles, Router, ShareWorld, TokenHits};
 use self::telemetry::{QUEUE, SessionHandler, Shares, Telemetry, TelemetryDeps, Work};
+use crate::catalog::world::{Collection, DecoyWorld, files};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::overlay::{StateOverlayStore, actor_quota_warning, externalised_warning};
 use crate::shared::windows::{any_account_for, label, load_descriptor, ntlm_factory};
@@ -83,6 +86,8 @@ pub struct SmbInstance {
     deps: TelemetryDeps,
     router: Arc<Router>,
     scopes: Scopes,
+    /// Where sessions run when a share takes trees too deep for a worker's stack.
+    deep: Option<&'static tokio::runtime::Runtime>,
     warnings: Vec<String>,
 }
 
@@ -118,6 +123,81 @@ fn share_warnings(
     }
 }
 
+/// Most accounts a per-user home share with world content is built for.
+const MAX_WORLD_HOMES: usize = 256;
+/// Most shares made from the world's share trees.
+const MAX_WORLD_SHARES: usize = 64;
+/// Largest world file kept whole in a share's blob cache.
+const MAX_WORLD_BLOB_CACHE: u64 = 32 << 20;
+
+/// Whether `name` can be a share name.
+fn share_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 80
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "\\/:*?\"<>|+=;,[]".contains(c))
+}
+
+/// Adds to `persona` a disk share for each share tree of the world that `spec` selects, with
+/// the settings of the share `spec.like`, and returns each one's filesystem.
+fn add_world_shares(
+    ctx: &DecoyContext<'_>,
+    spec: &WorldShares,
+    persona: &mut SmbPersona,
+    desc: &SmbDescriptor,
+) -> Result<Vec<(String, ShareSpec)>, String> {
+    let Some(files) = &spec.spec.world else {
+        return Err("spec.world is needed: it names the share trees".into());
+    };
+    let at = persona
+        .shares
+        .iter()
+        .position(|s| s.kind == ShareKind::Disk && s.name.eq_ignore_ascii_case(&spec.like))
+        .ok_or_else(|| format!("like: {} is not a disk share of the persona", spec.like))?;
+    let Some(like) = persona.shares.get(at).cloned() else {
+        return Err("like: no such share".into());
+    };
+    let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)?;
+    let selection = view.select(&files.roots, &[Collection::FileTrees])?;
+    let mut out: Vec<(String, ShareSpec)> = Vec::new();
+    let mut at = at;
+    for tree in selection.trees.iter().filter(|t| t.kind == TreeKind::Share) {
+        let name = tree.name.as_str();
+        if !share_name_ok(name) {
+            return Err(format!("`{name}` (tree {}) is not a share name", tree.id));
+        }
+        // An explicit share of the persona or of the descriptor wins.
+        if persona
+            .shares
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(name))
+            || desc.shares.keys().any(|n| n.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if out.len() >= MAX_WORLD_SHARES {
+            return Err(format!("more than {MAX_WORLD_SHARES} share trees selected"));
+        }
+        let mut share = like.clone();
+        share.name = name.to_owned();
+        share.remark = spec.remark.replace("{name}", name);
+        if !spec.path.is_empty() {
+            share.path = spec.path.replace("{name}", name);
+        }
+        at = at.saturating_add(1).min(persona.shares.len());
+        persona.shares.insert(at, share);
+        let mut one = spec.spec.clone();
+        one.config.fs_id = format!("{}-{}", one.config.fs_id, name.to_lowercase());
+        // The share holds its own tree and no other, however the roots name the trees.
+        if let Some(files) = &mut one.world {
+            files.only_tree = Some(tree.id.clone());
+        }
+        out.push((name.to_owned(), one));
+    }
+    Ok(out)
+}
+
 impl SmbInstance {
     /// Builds the instance for one surface. A missing or invalid document is an error naming
     /// it; nothing falls back to a default.
@@ -133,6 +213,19 @@ impl SmbInstance {
         // SMB runs over plain TCP: its channel has no TLS bindings to check (the NTLM
         // engine reports them as not checked).
         let ntlm = ntlm_factory(ctx, &desc.ntlm_persona, auth.clone(), None)?;
+
+        // Shares made from the world's share trees join the persona's own.
+        let mut persona = persona;
+        let world_shares = match &desc.world_shares {
+            Some(spec) => add_world_shares(ctx, spec, &mut persona, &desc)
+                .map_err(|e| format!("SMB descriptor {profile}: world_shares: {e}"))?,
+            None => Vec::new(),
+        };
+        if !world_shares.is_empty() {
+            persona.validate().map_err(|e| {
+                format!("SMB persona {} with the world's shares: {e}", desc.persona)
+            })?;
+        }
 
         // Every disk share a session can reach has a filesystem, and every filesystem is a
         // disk share of the persona.
@@ -150,15 +243,45 @@ impl SmbInstance {
         }
         let router = Arc::new(Router::default());
         let mut shares: Shares = BTreeMap::new();
-        let build = |name: &str, spec: &ShareSpec| {
-            let manifest = ctx
+        let mut view: Option<DecoyWorld> = None;
+        let mut world_warnings = Vec::new();
+        // `owner`: a home share holds only that account's home trees of the world.
+        let mut build = |name: &str, spec: &ShareSpec, owner: Option<&str>| {
+            let text = ctx
                 .catalog
                 .descriptor(MANIFEST_KIND, &spec.manifest)
                 .map_err(|e| e.to_string())?;
-            ShareWorld::build(
+            let mut manifest =
+                Manifest::from_yaml(&text).map_err(|e| format!("share {name}: manifest: {e}"))?;
+            let mut spec = spec.clone();
+            let mut blobs: Option<Arc<dyn BlobStore>> = None;
+            if let Some(world) = spec.world.clone() {
+                if view.is_none() {
+                    view = Some(DecoyWorld::open(&ctx.persona.persona, ctx.catalog)?);
+                }
+                if let Some(view) = &view {
+                    let merged = files::merge(
+                        view,
+                        &world,
+                        &[Collection::FileTrees, Collection::LogStreams],
+                        &mut manifest,
+                        owner,
+                    )
+                    .map_err(|e| format!("share {name}: world: {e}"))?;
+                    spec.config.limits.blob_cache_bytes = spec
+                        .config
+                        .limits
+                        .blob_cache_bytes
+                        .max(merged.largest.min(MAX_WORLD_BLOB_CACHE));
+                    world_warnings.extend(merged.warnings);
+                    blobs = Some(merged.blobs);
+                }
+            }
+            ShareWorld::from_manifest(
                 name,
-                spec,
-                &manifest,
+                &spec,
+                manifest,
+                blobs,
                 desc.errors,
                 ctx.shared.env.clone(),
                 router.clone(),
@@ -171,11 +294,16 @@ impl SmbInstance {
             )
         };
         for s in persona.shares.iter().filter(|s| s.kind == ShareKind::Disk) {
-            let spec = desc
-                .shares
+            let spec = world_shares
                 .iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case(&s.name))
-                .map(|(_, spec)| spec);
+                .map(|(_, spec)| spec)
+                .or_else(|| {
+                    desc.shares
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(&s.name))
+                        .map(|(_, spec)| spec)
+                });
             let Some(spec) = spec else {
                 if reachable(s) {
                     return Err(format!(
@@ -185,7 +313,7 @@ impl SmbInstance {
                 }
                 continue;
             };
-            let world = build(&s.name, spec)?;
+            let world = build(&s.name, spec, None)?;
             share_warnings(&s.name, spec, &world, s.writable, &mut warnings);
             shares.insert(s.name.to_uppercase(), Arc::new(world));
         }
@@ -201,6 +329,15 @@ impl SmbInstance {
                 if homes.access.anonymous.is_some() || homes.access.guest.is_some() {
                     names.push(&homes.guest_name);
                 }
+                if spec.world.is_some() && names.len() > MAX_WORLD_HOMES {
+                    return Err(format!(
+                        "SMB descriptor {profile}: homes.world builds one filesystem per account, \
+                         and persona {} has {} accounts accepting smb (at most {MAX_WORLD_HOMES}): \
+                         limit the services of some accounts",
+                        ctx.persona.persona.persona,
+                        names.len()
+                    ));
+                }
                 for name in names {
                     // A listed share of the same name wins, as in the engine.
                     let key = name.to_uppercase();
@@ -209,7 +346,7 @@ impl SmbInstance {
                     }
                     let mut spec = spec.clone();
                     spec.config.fs_id = format!("{}-{}", spec.config.fs_id, name.to_lowercase());
-                    let world = build(name, &spec)?;
+                    let world = build(name, &spec, Some(name))?;
                     share_warnings(name, &spec, &world, homes.writable, &mut warnings);
                     shares.insert(key, Arc::new(world));
                 }
@@ -226,6 +363,9 @@ impl SmbInstance {
             )),
             (None, None) => {}
         }
+        world_warnings.sort();
+        world_warnings.dedup();
+        warnings.append(&mut world_warnings);
 
         let s = &persona.session;
         if !any_account_for(ctx, ENGINE) && !s.allow_anonymous && !s.guest_fallback {
@@ -252,7 +392,13 @@ impl SmbInstance {
             && shares
                 .values()
                 .all(|w| w.vfs().config().world_mode == rsh_vfs::WorldMode::Shared);
+        let deep = if shares.values().any(|w| w.is_deep()) {
+            Some(deep::runtime()?)
+        } else {
+            None
+        };
         Ok(Self {
+            deep,
             scopes: Scopes::new(shared),
             persona: Arc::new(persona),
             ntlm,
@@ -362,7 +508,24 @@ impl ServiceInstance for SmbInstance {
     }
 
     fn serve(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
-        Box::pin(self.serve_session(io, ctx))
+        let Some(runtime) = self.deep else {
+            return Box::pin(self.serve_session(io, ctx));
+        };
+        let session = tracing::Instrument::in_current_span(self.serve_session(io, ctx));
+        Box::pin(async move {
+            deep::run(runtime, session)
+                .await
+                .unwrap_or_else(|| SessionEnd::reason("cancelled"))
+        })
+    }
+}
+
+impl Drop for SmbInstance {
+    fn drop(&mut self) {
+        // The actors' trees go with the shares: freeing a deep one takes a deep stack.
+        if self.deep.is_some() {
+            deep::free(std::mem::take(&mut self.deps.shares));
+        }
     }
 }
 

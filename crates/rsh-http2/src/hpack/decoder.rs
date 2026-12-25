@@ -108,6 +108,8 @@ pub struct Decoder {
     table: DynamicTable,
     /// Our advertised SETTINGS_HEADER_TABLE_SIZE: the largest size update the peer may send.
     max_allowed: usize,
+    long_huffman_padding: bool,
+    late_size_update: bool,
 }
 
 impl Decoder {
@@ -116,6 +118,8 @@ impl Decoder {
         Self {
             table: DynamicTable::new(max_allowed),
             max_allowed,
+            long_huffman_padding: false,
+            late_size_update: false,
         }
     }
 
@@ -126,7 +130,16 @@ impl Decoder {
         Self {
             table: DynamicTable::new(super::encoder::DEFAULT_TABLE_SIZE.min(max_allowed)),
             max_allowed,
+            long_huffman_padding: false,
+            late_size_update: false,
         }
+    }
+
+    /// Relaxes two rules of RFC 7541 as some decoders do: all-one Huffman padding longer
+    /// than 7 bits, and a dynamic table size update after a header field.
+    pub fn set_leniency(&mut self, long_huffman_padding: bool, late_size_update: bool) {
+        self.long_huffman_padding = long_huffman_padding;
+        self.late_size_update = late_size_update;
     }
 
     /// Current dynamic table.
@@ -161,7 +174,7 @@ impl Decoder {
                 );
                 seen_field = true;
             } else if b & 0xe0 == 0x20 {
-                if seen_field {
+                if seen_field && !self.late_size_update {
                     return Err(DecodeError::SizeUpdateNotAtStart);
                 }
                 let size = decode_int(block, &mut pos, 5)?;
@@ -182,13 +195,14 @@ impl Decoder {
                 };
                 let idx = decode_int(block, &mut pos, prefix)?;
                 let (name, huffman_name, index) = if idx == 0 {
-                    let (s, h) = read_string(block, &mut pos)?;
+                    let (s, h) = read_string(block, &mut pos, self.long_huffman_padding)?;
                     (s, h, None)
                 } else {
                     let (n, _) = self.lookup(idx)?;
                     (n, false, u32::try_from(idx).ok())
                 };
-                let (value, huffman_value) = read_string(block, &mut pos)?;
+                let (value, huffman_value) =
+                    read_string(block, &mut pos, self.long_huffman_padding)?;
                 if repr == FieldRepresentation::IncrementalIndexing {
                     self.table.insert(name.clone(), value.clone());
                 }
@@ -243,7 +257,11 @@ impl Decoder {
 }
 
 /// Reads a string literal (RFC 7541 §5.2).
-fn read_string(block: &[u8], pos: &mut usize) -> Result<(Bytes, bool), DecodeError> {
+fn read_string(
+    block: &[u8],
+    pos: &mut usize,
+    long_padding: bool,
+) -> Result<(Bytes, bool), DecodeError> {
     let huff = block.get(*pos).ok_or(DecodeError::Truncated)? & 0x80 != 0;
     let len = decode_int(block, pos, 7)?;
     let len = usize::try_from(len).map_err(|_| DecodeError::Truncated)?;
@@ -253,7 +271,7 @@ fn read_string(block: &[u8], pos: &mut usize) -> Result<(Bytes, bool), DecodeErr
     if huff {
         let mut out = Vec::with_capacity(len.saturating_mul(8) / 5 + 1);
         let cap = len.saturating_mul(8) / 5 + 1;
-        huffman::decode(raw, &mut out, cap)?;
+        huffman::decode_with(raw, &mut out, cap, long_padding)?;
         Ok((Bytes::from(out), true))
     } else {
         Ok((Bytes::copy_from_slice(raw), false))

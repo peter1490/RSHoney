@@ -110,6 +110,10 @@ pub struct ApiSection {
     pub cors_origins: Vec<String>,
     /// Send `Strict-Transport-Security` (behind a TLS-terminating proxy).
     pub hsts: bool,
+    /// The public routes do not say what answers (`RSH_API_NEUTRAL_PUBLIC`): problem types are
+    /// `about:blank`, `/healthz` and `/readyz` have no body and `/api/v1/openapi.json` answers
+    /// `404`. Set it where the listener can be reached by others than the platform's users.
+    pub neutral_public: bool,
     /// Largest request body, bytes.
     pub max_body_bytes: usize,
     /// Request time limit, seconds.
@@ -117,6 +121,10 @@ pub struct ApiSection {
     /// Days for which what a report author held last stands for a scheduled report that keeps
     /// internals (1 to 400).
     pub report_standing_days: u32,
+    /// Honeytoken reports per second one caller of the intake may send, sustained.
+    pub intake_reports_per_second: u32,
+    /// And at once (at least 100, the largest batch).
+    pub intake_burst: u32,
     /// Log format: `json` or `text`.
     pub log_format: String,
 }
@@ -127,9 +135,12 @@ impl Default for ApiSection {
             listen: SocketAddr::from(([127, 0, 0, 1], 8081)),
             cors_origins: Vec::new(),
             hsts: false,
+            neutral_public: false,
             max_body_bytes: 1024 * 1024,
             request_timeout_secs: 30,
             report_standing_days: 30,
+            intake_reports_per_second: 20,
+            intake_burst: 500,
             log_format: "json".into(),
         }
     }
@@ -842,6 +853,11 @@ impl RetentionSection {
 /// `TaxiiWriteConfig`; the API's defaults are smaller: 10 000 objects per collection, 64 KiB
 /// per object). `[[taxii.collections]]` names the permission that reads (`read`, default
 /// `data.read`) and the one that writes (`write`, default none) each collection.
+/// `fingerprint_object_type` names the custom STIX object type of client fingerprints (default:
+/// `x-client-fingerprint` on a new installation; an installation that had feeds keeps
+/// `x-rshoney-client-fingerprint`). `amber_strict_marking` is the identifier of the marking
+/// definition of TLP:AMBER+STRICT; without it such indicators are marked TLP:RED. Every
+/// indicator leaves marked: `default_tlp` marks what neither its entry nor its feed does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaxiiSection {
@@ -851,6 +867,12 @@ pub struct TaxiiSection {
     pub write: rsh_publish::taxii::TaxiiWriteConfig,
     /// Per-collection permissions.
     pub collections: Vec<crate::modules::sharing::taxii::CollectionPermission>,
+    /// Object type of client fingerprints.
+    pub fingerprint_object_type: Option<String>,
+    /// Marking definition of TLP:AMBER+STRICT.
+    pub amber_strict_marking: Option<String>,
+    /// TLP of an indicator that neither its entry nor its feed marks (default `amber`).
+    pub default_tlp: Option<crate::modules::artifacts::model::Tlp>,
 }
 
 impl Default for TaxiiSection {
@@ -865,6 +887,9 @@ impl Default for TaxiiSection {
                 max_status_details: 1_000,
             },
             collections: Vec::new(),
+            fingerprint_object_type: None,
+            amber_strict_marking: None,
+            default_tlp: None,
         }
     }
 }
@@ -884,6 +909,13 @@ impl TaxiiSection {
             self.collections.clone(),
             max_body_bytes,
         )
+        .and_then(|m| {
+            m.with_partner_names(
+                self.fingerprint_object_type.clone(),
+                self.amber_strict_marking.clone(),
+            )
+        })
+        .map(|m| m.with_default_tlp(self.default_tlp))
         .map(Some)
         .map_err(|e| invalid("taxii", e.0))
     }
@@ -1249,6 +1281,7 @@ pub const ENV_VARS: &[&str] = &[
     "RSH_API_LISTEN",
     "RSH_API_CORS_ORIGINS",
     "RSH_API_HSTS",
+    "RSH_API_NEUTRAL_PUBLIC",
     "RSH_API_MAX_BODY_BYTES",
     "RSH_API_REQUEST_TIMEOUT_SECS",
     "RSH_LOG_FORMAT",
@@ -1344,6 +1377,9 @@ impl DeployConfig {
         }
         if let Some(v) = get("RSH_API_HSTS") {
             self.api.hsts = flag("RSH_API_HSTS", v)?;
+        }
+        if let Some(v) = get("RSH_API_NEUTRAL_PUBLIC") {
+            self.api.neutral_public = flag("RSH_API_NEUTRAL_PUBLIC", v)?;
         }
         if let Some(v) = get("RSH_API_MAX_BODY_BYTES") {
             self.api.max_body_bytes = number("RSH_API_MAX_BODY_BYTES", v)?;
@@ -1509,6 +1545,12 @@ impl DeployConfig {
         if self.api.max_body_bytes == 0 {
             return Err(invalid("api.max_body_bytes", "must be positive"));
         }
+        if !(1..=10_000).contains(&self.api.intake_reports_per_second) {
+            return Err(invalid("api.intake_reports_per_second", "1 to 10000"));
+        }
+        if !(100..=100_000).contains(&self.api.intake_burst) {
+            return Err(invalid("api.intake_burst", "100 to 100000"));
+        }
         if !(1..=400).contains(&self.api.report_standing_days) {
             return Err(invalid("api.report_standing_days", "1 to 400"));
         }
@@ -1619,8 +1661,11 @@ impl DeployConfig {
         crate::ApiConfig {
             cors_origins: self.api.cors_origins.clone(),
             hsts: self.api.hsts,
+            neutral_public: self.api.neutral_public,
             max_body_bytes: self.api.max_body_bytes,
             request_timeout: Duration::from_secs(self.api.request_timeout_secs.max(1)),
+            intake_rate: f64::from(self.api.intake_reports_per_second),
+            intake_burst: self.api.intake_burst,
             report_standing_max_age: Duration::from_secs(
                 u64::from(self.api.report_standing_days) * 86_400,
             ),

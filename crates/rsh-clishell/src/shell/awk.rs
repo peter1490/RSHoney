@@ -4,10 +4,12 @@
 //! associative arrays, arithmetic, string, comparison, match and `in` operators, `if`,
 //! `while`, `do`, `for`, `for … in`, `break`, `continue`, `next`, `exit`, `delete`, `print`,
 //! `printf`, user functions (`function`, `return`; scalars by value, arrays by reference),
-//! `getline` from the input or from a file, `close` and the common built-in functions.
+//! `getline` from the input, a file or a command, output redirection to files and pipes,
+//! `system`, `close`, `nextfile` and the common built-in functions.
 //!
-//! Not implemented (the program is refused, the caller reports a miss): output redirection
-//! and pipes (`cmd | getline` too), `system`, `nextfile`.
+//! The interpreter runs no command and writes no file itself: `system`, `|` and
+//! `cmd | getline` ask a [`CommandRunner`] for what a command gave, and redirected output is
+//! returned in [`AwkRun::files`] for the caller to write.
 //!
 //! Everything is bounded: a step budget covers every statement, expression and record;
 //! strings, arrays, fields, output and recursion have explicit limits. Input is bytes (the
@@ -52,6 +54,37 @@ pub enum AwkError {
     Runtime(String),
     /// An input file could not be read; `key` is the filesystem error key.
     Unreadable { name: String, key: &'static str },
+    /// The program needs what a command gives before it can go on; the caller runs it and
+    /// starts the program again.
+    NeedCommand(AwkCommand),
+}
+
+/// A command `system`, `print | "cmd"` or `"cmd" | getline` asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwkCommand {
+    pub line: Vec<u8>,
+    /// What was printed into the pipe.
+    pub stdin: Option<Vec<u8>>,
+}
+
+/// What a command gave.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AwkResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: i32,
+}
+
+/// Gives the result of a command, or `None` when it has not been run yet.
+pub type CommandRunner<'a> = dyn FnMut(&AwkCommand) -> Option<AwkResult> + 'a;
+
+/// Output redirected to a file, in the order the files were opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwkFile {
+    pub name: Vec<u8>,
+    pub data: Vec<u8>,
+    /// Opened with `>>`.
+    pub append: bool,
 }
 
 /// One command-line operand after the program.
@@ -74,6 +107,10 @@ pub struct AwkRun {
     pub steps: u64,
     /// Set when the run stopped early; `stdout` holds the output until then.
     pub error: Option<AwkError>,
+    /// What the commands and `/dev/stderr` gave.
+    pub stderr: Vec<u8>,
+    /// What was printed into files.
+    pub files: Vec<AwkFile>,
 }
 
 /// Everything a run needs besides the program.
@@ -87,8 +124,25 @@ pub struct AwkEnv {
     pub assigns: Vec<(String, Vec<u8>)>,
     /// `-F` value, as given.
     pub field_sep: Option<Vec<u8>>,
+    /// Division by zero gives an infinity (mawk) instead of stopping the program.
+    pub ieee_division: bool,
     /// Seconds since the epoch (`srand()` without argument).
     pub now: i64,
+    /// Which `awk` answers, where they differ.
+    pub style: AwkStyle,
+}
+
+/// Where the implementations differ: a `substr` that starts below 1, a number of arguments
+/// that is no whole number, and an `exit` status out of range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AwkStyle {
+    /// As POSIX words it.
+    #[default]
+    Posix,
+    /// mawk: a start below 1 lengthens what is taken by as much.
+    Mawk,
+    /// BusyBox: a start below 1 is 1, and the length stays.
+    Busybox,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -115,7 +169,7 @@ enum Kw {
     Function,
     Return,
     Getline,
-    Unsupported,
+    NextFile,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +218,7 @@ enum Builtin {
     Toupper,
     Fflush,
     Close,
+    System,
 }
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -189,6 +244,7 @@ fn builtin(name: &str) -> Option<Builtin> {
         "toupper" => Builtin::Toupper,
         "fflush" => Builtin::Fflush,
         "close" => Builtin::Close,
+        "system" => Builtin::System,
         _ => return None,
     })
 }
@@ -213,7 +269,7 @@ fn keyword(name: &str) -> Option<Kw> {
         "function" | "func" => Kw::Function,
         "return" => Kw::Return,
         "getline" => Kw::Getline,
-        "nextfile" | "system" => Kw::Unsupported,
+        "nextfile" => Kw::NextFile,
         _ => return None,
     })
 }
@@ -410,9 +466,6 @@ fn lex(src: &str) -> Result<Vec<Tok>, AwkError> {
                 }
                 let name = src.get(start..i).unwrap_or_default();
                 if let Some(k) = keyword(name) {
-                    if k == Kw::Unsupported {
-                        return unsupported(name.to_owned());
-                    }
                     toks.push(Tok::Kw(k));
                 } else if let Some(f) = builtin(name) {
                     toks.push(Tok::Builtin(f));
@@ -570,15 +623,31 @@ enum Expr {
     User(usize, Vec<Expr>),
     /// `getline [var] [< file]`.
     Getline(Option<LValue>, Option<Box<Expr>>),
+    /// `cmd | getline [var]`.
+    PipeGetline(Box<Expr>, Option<LValue>),
     /// `(a, b)` outside `in` and `print`: invalid unless consumed.
     Group(Vec<Expr>),
+}
+
+/// Where `print` sends its output besides the standard one.
+#[derive(Clone, Debug)]
+struct Redirect {
+    to: To,
+    name: Expr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum To {
+    Truncate,
+    Append,
+    Pipe,
 }
 
 #[derive(Clone, Debug)]
 enum Stmt {
     Expr(Expr),
-    Print(Vec<Expr>),
-    Printf(Vec<Expr>),
+    Print(Vec<Expr>, Option<Box<Redirect>>),
+    Printf(Vec<Expr>, Option<Box<Redirect>>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
     Do(Box<Stmt>, Expr),
@@ -591,6 +660,7 @@ enum Stmt {
     ForIn(String, String, Box<Stmt>),
     Block(Vec<Stmt>),
     Next,
+    NextFile,
     Exit(Option<Expr>),
     Return(Option<Expr>),
     Break,
@@ -1012,7 +1082,9 @@ impl Parser {
         match self.peek().clone() {
             Tok::Kw(Kw::Print) => {
                 self.bump();
-                Ok(Stmt::Print(self.print_args()?))
+                let args = self.print_args()?;
+                let redirect = self.redirect()?;
+                Ok(Stmt::Print(args, redirect))
             }
             Tok::Kw(Kw::Printf) => {
                 self.bump();
@@ -1020,11 +1092,16 @@ impl Parser {
                 if args.is_empty() {
                     return unsupported("printf without format");
                 }
-                Ok(Stmt::Printf(args))
+                let redirect = self.redirect()?;
+                Ok(Stmt::Printf(args, redirect))
             }
             Tok::Kw(Kw::Next) => {
                 self.bump();
                 Ok(Stmt::Next)
+            }
+            Tok::Kw(Kw::NextFile) => {
+                self.bump();
+                Ok(Stmt::NextFile)
             }
             Tok::Kw(Kw::Return) => {
                 if !self.in_function {
@@ -1092,7 +1169,6 @@ impl Parser {
             if let Ok(list) = list
                 && (ends(self.peek()) || matches!(self.peek(), Tok::Op(">" | ">>" | "|")))
             {
-                self.check_no_redirect()?;
                 return Ok(list);
             }
             self.pos = save;
@@ -1105,15 +1181,22 @@ impl Parser {
             v.push(self.expr()?);
         }
         self.no_gt = saved;
-        self.check_no_redirect()?;
         Ok(v)
     }
 
-    fn check_no_redirect(&self) -> PResult<()> {
-        if matches!(self.peek(), Tok::Op(">" | ">>" | "|")) {
-            return unsupported("output redirection");
-        }
-        Ok(())
+    /// `> file`, `>> file` or `| cmd` after the arguments of `print`.
+    fn redirect(&mut self) -> PResult<Option<Box<Redirect>>> {
+        let to = match self.peek() {
+            Tok::Op(">") => To::Truncate,
+            Tok::Op(">>") => To::Append,
+            Tok::Op("|") => To::Pipe,
+            _ => return Ok(None),
+        };
+        self.bump();
+        self.enter()?;
+        let name = self.ternary()?;
+        self.leave();
+        Ok(Some(Box::new(Redirect { to, name })))
     }
 
     /// Expressions separated by commas up to `close` (consumed).
@@ -1136,10 +1219,29 @@ impl Parser {
 
     fn expr(&mut self) -> PResult<Expr> {
         self.enter()?;
-        let e = self.assignment()?;
+        let mut e = self.assignment()?;
         self.leave();
         if let Expr::Group(_) = e {
             return unsupported("grouping list outside `in` or print");
+        }
+        e = self.pipe_getlines(e)?;
+        Ok(e)
+    }
+
+    /// `cmd | getline [var]`, as often as it follows.
+    fn pipe_getlines(&mut self, mut e: Expr) -> PResult<Expr> {
+        while self.is_op("|") && matches!(self.peek_at(1), Tok::Kw(Kw::Getline)) {
+            self.bump();
+            self.bump();
+            self.link()?;
+            let target = match self.peek() {
+                Tok::Name(_) | Tok::Op("$") => match self.primary()? {
+                    Expr::Lv(lv) => Some(lv),
+                    _ => return unsupported("getline needs a variable"),
+                },
+                _ => None,
+            };
+            e = Expr::PipeGetline(Box::new(e), target);
         }
         Ok(e)
     }
@@ -1488,6 +1590,8 @@ impl Parser {
     fn expr_list_group(&mut self) -> PResult<Expr> {
         self.skip_newlines();
         let first = self.assignment()?;
+        // `("cmd" | getline line) > 0`
+        let first = self.pipe_getlines(first)?;
         self.skip_newlines();
         if self.eat(&Tok::RParen) {
             return Ok(first);
@@ -1939,6 +2043,7 @@ enum Flow {
     Break,
     Continue,
     Return,
+    NextFile,
 }
 
 type RResult<T> = Result<T, AwkError>;
@@ -1963,7 +2068,14 @@ struct Interp<'p> {
     input: Option<(Vec<u8>, usize)>,
     /// Files `getline <` has open, with the position in each.
     streams: HashMap<Vec<u8>, (Vec<u8>, usize)>,
+    /// What `cmd | getline` reads, by command.
+    pipes: HashMap<Vec<u8>, (Vec<u8>, usize)>,
+    /// Files and commands `print` has open, in the order opened.
+    writers: IndexMap<(bool, Vec<u8>), (To, Vec<u8>)>,
+    finished: Vec<AwkFile>,
+    stderr: Vec<u8>,
     reader: &'p mut FileReader<'p>,
+    runner: &'p mut CommandRunner<'p>,
     record: Vec<u8>,
     fields: Vec<Vec<u8>>,
     /// `$0` must be rebuilt from the fields (a field or `NF` was assigned).
@@ -1975,6 +2087,8 @@ struct Interp<'p> {
     depth: usize,
     status: i32,
     now: i64,
+    ieee_division: bool,
+    style: AwkStyle,
     in_end: bool,
     /// Bytes charged against `max_memory`.
     held: usize,
@@ -2563,7 +2677,7 @@ impl<'p> Interp<'p> {
                     },
                     Some(op) => {
                         let cur = self.get_place(&place)?;
-                        Val::Num(arith(*op, cur.num(), r.num())?)
+                        Val::Num(arith(*op, cur.num(), r.num(), self.ieee_division)?)
                     }
                 };
                 self.set_place(&place, v.clone())?;
@@ -2643,7 +2757,7 @@ impl<'p> Interp<'p> {
             Expr::Bin(op, a, b) => {
                 let x = self.eval(a)?.num();
                 let y = self.eval(b)?.num();
-                Ok(Val::Num(arith(*op, x, y)?))
+                Ok(Val::Num(arith(*op, x, y, self.ieee_division)?))
             }
             Expr::Neg(a) => Ok(Val::Num(-self.eval(a)?.num())),
             Expr::Plus(a) => Ok(Val::Num(self.eval(a)?.num())),
@@ -2658,6 +2772,7 @@ impl<'p> Interp<'p> {
             Expr::Call(f, args) => self.call(*f, args),
             Expr::User(f, args) => self.call_user(*f, args),
             Expr::Getline(target, from) => self.getline(target.as_ref(), from.as_deref()),
+            Expr::PipeGetline(command, target) => self.pipe_getline(command, target.as_ref()),
         }
     }
 
@@ -2739,7 +2854,7 @@ impl<'p> Interp<'p> {
                 .saturating_sub(held.saturating_add(p.len()).saturating_add(ENTRY_COST));
         }
         match flow {
-            Flow::Next | Flow::Exit => {
+            Flow::Next | Flow::NextFile | Flow::Exit => {
                 self.unwind = Some(flow);
                 Ok(Val::Uninit)
             }
@@ -2801,6 +2916,133 @@ impl<'p> Interp<'p> {
         let rec = self.next_record(&data, &mut pos)?;
         self.streams.insert(name, (data, pos));
         Ok(Ok(rec))
+    }
+
+    /// Runs a command, or stops the program for the caller to run it.
+    fn command(&mut self, line: &[u8], stdin: Option<Vec<u8>>) -> RResult<AwkResult> {
+        let command = AwkCommand {
+            line: line.to_vec(),
+            stdin,
+        };
+        self.work(line.len().saturating_add(1 << 12))?;
+        let Some(result) = (self.runner)(&command) else {
+            return Err(AwkError::NeedCommand(command));
+        };
+        self.work(result.stdout.len().saturating_add(result.stderr.len()))?;
+        if self.stderr.len().saturating_add(result.stderr.len()) <= self.lim.max_output {
+            self.stderr.extend_from_slice(&result.stderr);
+        }
+        Ok(result)
+    }
+
+    fn pipe_getline(&mut self, command: &Expr, target: Option<&LValue>) -> RResult<Val> {
+        let v = self.eval(command)?;
+        let line = self.to_str(&v);
+        if !self.pipes.contains_key(&line) {
+            if self.pipes.len() >= MAX_STREAMS {
+                return Err(AwkError::Limit("open files"));
+            }
+            let data = self.command(&line, None)?.stdout;
+            self.charge(
+                data.len()
+                    .saturating_add(line.len())
+                    .saturating_add(ENTRY_COST),
+                0,
+            )?;
+            self.pipes.insert(line.clone(), (data, 0));
+        }
+        let Some((data, mut pos)) = self.pipes.remove(&line) else {
+            return Ok(Val::Num(-1.0));
+        };
+        let rec = self.next_record(&data, &mut pos)?;
+        self.pipes.insert(line, (data, pos));
+        let Some(rec) = rec else {
+            return Ok(Val::Num(0.0));
+        };
+        self.check_len(&rec)?;
+        match target {
+            None => self.set_record(rec)?,
+            Some(lv) => {
+                let place = self.resolve_lv(lv)?;
+                self.set_place(&place, Val::input(rec))?;
+                self.incr_var("NR")?;
+            }
+        }
+        Ok(Val::Num(1.0))
+    }
+
+    /// `print` and `printf` to where the statement names.
+    fn output(&mut self, redirect: Option<&Redirect>, data: &[u8]) -> RResult<()> {
+        let Some(redirect) = redirect else {
+            return self.emit(data);
+        };
+        let v = self.eval(&redirect.name)?;
+        let name = self.to_str(&v);
+        if redirect.to != To::Pipe {
+            match name.as_slice() {
+                b"/dev/stdout" | b"-" => return self.emit(data),
+                b"/dev/stderr" => {
+                    if self.stderr.len().saturating_add(data.len()) > self.lim.max_output {
+                        return Err(AwkError::Limit("output size"));
+                    }
+                    self.stderr.extend_from_slice(data);
+                    return Ok(());
+                }
+                b"/dev/null" => return Ok(()),
+                _ => {}
+            }
+        }
+        let key = (redirect.to == To::Pipe, name);
+        if !self.writers.contains_key(&key) && self.writers.len() >= MAX_STREAMS {
+            return Err(AwkError::Limit("open files"));
+        }
+        self.work(data.len())?;
+        self.charge(data.len().saturating_add(ENTRY_COST), 0)?;
+        let writer = self
+            .writers
+            .entry(key)
+            .or_insert_with(|| (redirect.to, Vec::new()));
+        writer.1.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Closes the writer `name`: a pipe's command runs now.
+    fn close_writer(&mut self, pipe: bool, name: &[u8]) -> RResult<Option<i32>> {
+        let Some((to, data)) = self.writers.shift_remove(&(pipe, name.to_vec())) else {
+            return Ok(None);
+        };
+        if pipe {
+            let result = self.command(name, Some(data))?;
+            self.emit(&result.stdout)?;
+            return Ok(Some(result.status));
+        }
+        self.finished.push(AwkFile {
+            name: name.to_vec(),
+            data,
+            append: to == To::Append,
+        });
+        Ok(Some(0))
+    }
+
+    fn close_all(&mut self) -> RResult<()> {
+        let open: Vec<(bool, Vec<u8>)> = self.writers.keys().cloned().collect();
+        for (pipe, name) in open {
+            self.close_writer(pipe, &name)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps what was printed to files when the program stops early.
+    fn finish_files(&mut self) {
+        for ((pipe, name), (to, data)) in std::mem::take(&mut self.writers) {
+            if !pipe {
+                self.finished.push(AwkFile {
+                    name,
+                    data,
+                    append: to == To::Append,
+                });
+            }
+        }
     }
 
     fn getline(&mut self, target: Option<&LValue>, from: Option<&Expr>) -> RResult<Val> {
@@ -2880,6 +3122,13 @@ impl<'p> Interp<'p> {
                 let s = self.arg_str(args, 0)?.unwrap_or_default();
                 let m = self.arg_num(args, 1)?.unwrap_or(0.0);
                 let n = self.arg_num(args, 2)?;
+                let (m, n) = match self.style {
+                    AwkStyle::Posix => (m, n),
+                    // Both take whole numbers by cutting the fraction off.
+                    AwkStyle::Mawk if m.trunc() < 1.0 => (1.0, n.map(|n| n.trunc() - m.trunc())),
+                    AwkStyle::Busybox if m.trunc() < 1.0 => (1.0, n.map(f64::trunc)),
+                    AwkStyle::Mawk | AwkStyle::Busybox => (m.trunc(), n.map(f64::trunc)),
+                };
                 let r = substr(&s, m, n);
                 self.work(r.len())?;
                 Ok(Val::Str(r))
@@ -3074,6 +3323,15 @@ impl<'p> Interp<'p> {
             Builtin::Close => {
                 arity(1, 1)?;
                 let name = self.arg_str(args, 0)?.unwrap_or_default();
+                if let Some(status) = self.close_writer(true, &name)? {
+                    return Ok(Val::Num(f64::from(status)));
+                }
+                if self.close_writer(false, &name)?.is_some() {
+                    return Ok(Val::Num(0.0));
+                }
+                if self.pipes.remove(&name).is_some() {
+                    return Ok(Val::Num(0.0));
+                }
                 Ok(Val::Num(match self.streams.remove(&name) {
                     Some((data, _)) => {
                         let freed = data
@@ -3092,6 +3350,13 @@ impl<'p> Interp<'p> {
                     self.eval(a)?;
                 }
                 Ok(Val::Num(0.0))
+            }
+            Builtin::System => {
+                arity(1, 1)?;
+                let line = self.arg_str(args, 0)?.unwrap_or_default();
+                let result = self.command(&line, None)?;
+                self.emit(&result.stdout)?;
+                Ok(Val::Num(f64::from(result.status)))
             }
         }
     }
@@ -3143,7 +3408,7 @@ impl<'p> Interp<'p> {
                 self.eval(e)?;
                 Ok(Flow::Normal)
             }
-            Stmt::Print(args) => {
+            Stmt::Print(args, redirect) => {
                 let mut line = Vec::new();
                 if args.is_empty() {
                     line = self.record()?;
@@ -3160,10 +3425,10 @@ impl<'p> Interp<'p> {
                     }
                 }
                 line.extend_from_slice(&self.str_var("ORS")?);
-                self.emit(&line)?;
+                self.output(redirect.as_deref(), &line)?;
                 Ok(Flow::Normal)
             }
-            Stmt::Printf(args) => {
+            Stmt::Printf(args, redirect) => {
                 let mut vals = Vec::new();
                 for a in args {
                     vals.push(self.eval(a)?);
@@ -3172,7 +3437,7 @@ impl<'p> Interp<'p> {
                 let s =
                     format_values(&fmt, vals.get(1..).unwrap_or_default(), self.lim.max_string)?;
                 self.work(s.len().saturating_add(fmt.len()))?;
-                self.emit(&s)?;
+                self.output(redirect.as_deref(), &s)?;
                 Ok(Flow::Normal)
             }
             Stmt::If(c, a, b) => {
@@ -3256,6 +3521,12 @@ impl<'p> Interp<'p> {
                 }
                 Ok(Flow::Next)
             }
+            Stmt::NextFile => {
+                if self.in_end {
+                    return Err(AwkError::Unsupported("nextfile in END".into()));
+                }
+                Ok(Flow::NextFile)
+            }
             Stmt::Return(e) => {
                 self.returned = match e {
                     Some(e) => self.eval(e)?,
@@ -3266,7 +3537,12 @@ impl<'p> Interp<'p> {
             Stmt::Exit(e) => {
                 if let Some(e) = e {
                     let n = self.eval(e)?.num();
-                    self.status = if n.is_finite() { n as i64 as i32 } else { 0 };
+                    // The status a process leaves is its low byte.
+                    let whole = if n.is_finite() { n } else { 0.0 };
+                    self.status = match self.style {
+                        AwkStyle::Busybox if whole.abs() > f64::from(i32::MAX) => 0,
+                        _ => i32::from(whole as i32 as u8),
+                    };
                 }
                 Ok(Flow::Exit)
             }
@@ -3346,7 +3622,9 @@ impl<'p> Interp<'p> {
                 }
             };
             // `break`/`continue` outside a loop end the action.
-            if let flow @ (Flow::Next | Flow::Exit) = self.unwind.take().unwrap_or(flow) {
+            if let flow @ (Flow::Next | Flow::NextFile | Flow::Exit) =
+                self.unwind.take().unwrap_or(flow)
+            {
                 return Ok(flow);
             }
         }
@@ -3429,19 +3707,19 @@ enum Place {
     Elem(String, Vec<u8>),
 }
 
-fn arith(op: BinOp, x: f64, y: f64) -> RResult<f64> {
+fn arith(op: BinOp, x: f64, y: f64, ieee: bool) -> RResult<f64> {
     Ok(match op {
         BinOp::Add => x + y,
         BinOp::Sub => x - y,
         BinOp::Mul => x * y,
         BinOp::Div => {
-            if y == 0.0 {
+            if y == 0.0 && !ieee {
                 return Err(AwkError::DivisionByZero);
             }
             x / y
         }
         BinOp::Mod => {
-            if y == 0.0 {
+            if y == 0.0 && !ieee {
                 return Err(AwkError::DivisionByZero);
             }
             x % y
@@ -3536,13 +3814,28 @@ pub fn run(prog: &Program, sources: Vec<AwkSource>, env: &AwkEnv, lim: AwkLimits
     run_with_reader(prog, sources, env, lim, &mut |_| None)
 }
 
-/// Runs `prog` over `sources`, reading the files `getline <` names through `reader`.
+/// Runs `prog` over `sources`, reading the files `getline <` names through `reader`. A
+/// program that needs a command stops with [`AwkError::NeedCommand`].
 pub fn run_with_reader<'p>(
     prog: &'p Program,
     sources: Vec<AwkSource>,
     env: &AwkEnv,
     lim: AwkLimits,
     reader: &'p mut FileReader<'p>,
+) -> AwkRun {
+    // Nothing is ever run.
+    let none: &'p mut CommandRunner<'p> = Box::leak(Box::new(|_: &AwkCommand| None));
+    run_with(prog, sources, env, lim, reader, none)
+}
+
+/// [`run_with_reader`] with the results of commands.
+pub fn run_with<'p>(
+    prog: &'p Program,
+    sources: Vec<AwkSource>,
+    env: &AwkEnv,
+    lim: AwkLimits,
+    reader: &'p mut FileReader<'p>,
+    runner: &'p mut CommandRunner<'p>,
 ) -> AwkRun {
     let mut it = Interp {
         prog,
@@ -3558,7 +3851,12 @@ pub fn run_with_reader<'p>(
         sources: VecDeque::from(sources),
         input: None,
         streams: HashMap::new(),
+        pipes: HashMap::new(),
+        writers: IndexMap::new(),
+        finished: Vec::new(),
+        stderr: Vec::new(),
         reader,
+        runner,
         record: Vec::new(),
         fields: Vec::new(),
         record_stale: false,
@@ -3569,16 +3867,26 @@ pub fn run_with_reader<'p>(
         depth: 0,
         status: 0,
         now: env.now,
+        ieee_division: env.ieee_division,
+        style: env.style,
         in_end: false,
         held: 0,
         fields_bytes: 0,
     };
-    let error = run_inner(&mut it, env).err();
+    let mut error = run_inner(&mut it, env).err();
+    // What is still open is closed, pipes first run.
+    if error.is_none() {
+        error = it.close_all().err();
+    } else {
+        it.finish_files();
+    }
     AwkRun {
         stdout: it.out,
         status: it.status,
         steps: it.steps,
         error,
+        stderr: it.stderr,
+        files: it.finished,
     }
 }
 
@@ -3645,8 +3953,12 @@ fn run_inner(it: &mut Interp<'_>, env: &AwkEnv) -> RResult<()> {
             it.incr_var("NR")?;
             it.incr_var("FNR")?;
             it.set_record(rec)?;
-            if has_main && it.run_rules(true, false)? == Flow::Exit {
-                break;
+            if has_main {
+                match it.run_rules(true, false)? {
+                    Flow::Exit => break,
+                    Flow::NextFile => it.input = None,
+                    _ => {}
+                }
             }
         }
     }

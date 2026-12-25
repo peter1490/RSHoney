@@ -31,6 +31,11 @@ rebuilding it needs no change on sensors, farm or twins.
    second holds switches a node keeps besides that list. No such file: the node
    runs a release that does not store its kill list; take the switches from the
    exported audit log and the case notes.
+   **Then, before the restored control plane starts, stop what those lists hold
+   with the infrastructure switches** ([kill-switches.md](kill-switches.md)):
+   they are what the restored control plane cannot release. When in doubt:
+   `ansible-playbook playbooks/kill-switch.yml -e kill_scope=zone` (the decoy
+   plane is then down until step 8).
 3. `tofu/roots/control-plane`: plan; if the cluster is lost, apply recreates it
    (same VPC connector, same internal load-balancer addresses 10.66.3.10–13 —
    the farm's rulesets and configuration stay valid).
@@ -41,16 +46,19 @@ rebuilding it needs no change on sensors, farm or twins.
 6. **Engage again every switch made after the backup was taken** (the list of
    step 2 against `rsh kill-switch ls`):
    `rsh kill-switch engage --scope <scope> --target <target> --reason "re-engaged after restore"`.
-   Do this before step 7: publishing the restored list releases on the nodes
-   whatever it does not contain.
-7. A restored control plane holds an older generation than the nodes, which
-   refuse it and keep every switch they have. Two people raise the generation:
+   Do not wait: the control plane signs its list again about every 30 s, and
+   once its generation passes a node's, the node drops whatever it does not
+   list.
+7. If a node still reports a newer list than the control plane (`ahead`), two
+   people raise the generation:
    `rsh approvals request --kind killswitch.release --object generation --reason "restore"`,
    the second `rsh approvals approve <approval id>`, then
    `rsh approvals execute <approval id>`. It is refused while no node reports a
    newer list.
 8. Check: every node shows the switches as applied
-   (`GET /api/v1/kill-switches/{id}`, field `nodes`); the farm reconnects to NATS
+   (`GET /api/v1/kill-switches/{id}`, field `nodes`), then two people lift the
+   infrastructure switches of step 2
+   (`ansible-playbook playbooks/kill-switch.yml -e kill_scope=clear`); the farm reconnects to NATS
    and drains its spool; host telemetry flows again (6514/4317);
    `zonectl.py check-rendered` on the live manifests.
 9. Do not run `site.yml` against the farm, twins or sensors as part of this

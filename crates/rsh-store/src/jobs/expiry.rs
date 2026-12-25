@@ -12,8 +12,8 @@ use rsh_core::{ExposureClass, Severity};
 
 use super::{
     CaptureExpiryReport, CredentialExpiryReport, DownsampleReport, ExpiryPreview, Jobs,
-    MAX_RECORDS_PER_RUN, RollupPruned, Scope, before, ceil_day, days, erasure, floor_day,
-    min_timestamp, text,
+    MAX_RECORDS_PER_RUN, RollupPruned, Scope, Sink, before, ceil_day, days, erasure, floor_day,
+    min_timestamp, names, text,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::events::{
@@ -212,8 +212,7 @@ impl Jobs<'_> {
     async fn spare(&self, scope: RefScope) -> StoreResult<Spare> {
         // The mark first: a case recorded while the cases are read is spared by it.
         let since = self.events.reference_mark().await?;
-        let held = self.refs(Scope::Retention).await?;
-        self.events.set_references(&scope, &held.references).await?;
+        self.refs(Scope::Retention, Sink::Set(&scope)).await?;
         Ok(Spare { scope, since })
     }
 
@@ -223,11 +222,8 @@ impl Jobs<'_> {
         &self,
         case: rsh_core::ids::Id<rsh_core::ids::kind::Case>,
     ) -> StoreResult<()> {
-        let held = self.case_protection(case).await?;
-        if held.is_empty() {
-            return Ok(());
-        }
-        self.events.add_protected(&held).await
+        self.refs(Scope::One(case), Sink::Protect).await?;
+        Ok(())
     }
 
     /// What [`Jobs::protect_case`] protects, for a caller that says which half of it failed.
@@ -235,7 +231,7 @@ impl Jobs<'_> {
         &self,
         case: rsh_core::ids::Id<rsh_core::ids::kind::Case>,
     ) -> StoreResult<References> {
-        Ok(self.refs(Scope::One(case)).await?.references)
+        Ok(self.refs(Scope::One(case), Sink::Memory).await?.references)
     }
 
     /// The days that hold events of `class` to delete, oldest first. Reads the cases; deletes
@@ -327,18 +323,16 @@ impl Jobs<'_> {
     /// protected case.
     pub async fn expire_credential_rows(&self, walk: &mut CredentialWalk) -> StoreResult<()> {
         let cutoff = before(self.state.now(), days(self.policy.credentials_days));
-        let held = self.refs(Scope::Retention).await?;
+        let held = self.refs(Scope::Retention, Sink::Rows).await?;
         let mut ignored = erasure::Known::default();
         let mut position = walk.position.clone();
         let rows = self
             .erase_rows::<CredentialRow>(
                 vec![Cond::Lt("observed_at".into(), SqlValue::Timestamp(cutoff))],
                 ("expire", "EventStore", "credentials"),
-                &|r| {
-                    r.session_id
-                        .as_ref()
-                        .is_some_and(|s| held.references.sessions.contains(s))
-                },
+                (&names::Names::Memory(&held.references), &|r| {
+                    r.session_id.iter().cloned().collect()
+                }),
                 &|_| None,
                 &mut ignored,
                 (&mut position, CREDENTIAL_ROWS_PER_STEP),
@@ -479,7 +473,7 @@ impl Jobs<'_> {
             Cond::Eq("legal_hold".into(), SqlValue::Bool(false)),
         ];
         q.after = walk.after;
-        let cases = self.refs(Scope::Any).await?;
+        let cases = self.refs(Scope::Any, Sink::Rows).await?;
         let page = self.state.list::<ObjectRecord>(&q).await?;
         let (listed, at_start) = (walk.listed, walk.report.clone());
         for v in page.items {
@@ -606,7 +600,7 @@ impl Jobs<'_> {
             let n = self.events.count_sparing(&req, &spare).await?;
             preview.events = preview.events.saturating_add(n);
         }
-        let held = self.refs(Scope::Retention).await?;
+        let held = self.refs(Scope::Retention, Sink::Rows).await?;
         let old = Cond::Lt(
             "observed_at".into(),
             SqlValue::Timestamp(before(now, days(p.credentials_days))),

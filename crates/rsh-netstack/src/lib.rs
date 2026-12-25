@@ -28,6 +28,7 @@ pub mod bridge;
 pub mod events;
 mod generators;
 pub mod limits;
+pub mod observe;
 pub mod osprobe;
 pub mod persona;
 pub mod stack;

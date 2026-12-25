@@ -1,0 +1,22 @@
+id: rsh-reader-paths2
+info:
+  name: rsh-reader-paths2
+  author: rsh-attrib
+  severity: info
+variables:
+  w: "a b"
+http:
+    - method: GET
+      path:
+        - "{{BaseURL}}/rsh/t01?b=2&a=1&b=3&a=4"
+        - "{{BaseURL}}/rsh/t02?k%20y=1&k+y=2&x=3"
+        - "{{BaseURL}}/rsh/t03?q={{url_encode(w)}}"
+        - "{{BaseURL}}/rsh/t04"
+        - "{{BaseURL}}/rsh/t05?{{'a'}}"
+        - "{{BaseURL}}/rsh/t06?q=a|b^c`d{e}"
+        - "{{BaseURL}}/rsh/t07/a|b^c`d{e}"
+        - "{{BaseURL}}/rsh/t08?&&x=1&&"
+        - "{{BaseURL}}/rsh/t09?x=1&y=a=b=c"
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

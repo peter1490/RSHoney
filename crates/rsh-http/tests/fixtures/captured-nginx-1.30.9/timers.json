@@ -1,0 +1,146 @@
+{
+ "product": "nginx",
+ "captured_utc": "2026-12-23T19:23:47Z",
+ "cases": [
+  {
+   "id": "silent-connection",
+   "send": [],
+   "end": "fin",
+   "end_ms": 60032,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-partial-request-line",
+   "send": [
+    [
+     0,
+     [
+      "GET / HT"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 60005,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-request-line-and-host",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 60007,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-first-byte-at-30s",
+   "send": [
+    [
+     30000,
+     [
+      "GET / HT"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 60031,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-header-every-10s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\n"
+     ]
+    ],
+    [
+     10000,
+     [
+      "X-1: a\r\n"
+     ]
+    ],
+    [
+     20000,
+     [
+      "X-2: a\r\n"
+     ]
+    ],
+    [
+     30000,
+     [
+      "X-3: a\r\n"
+     ]
+    ],
+    [
+     40000,
+     [
+      "X-4: a\r\n"
+     ]
+    ],
+    [
+     50000,
+     [
+      "X-5: a\r\n"
+     ]
+    ],
+    [
+     60000,
+     [
+      "X-6: a\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 60002,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-second-request-partial-at-3s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n\r\n"
+     ]
+    ],
+    [
+     3000,
+     [
+      "GET / HT"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 63007,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 200 OK\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:42 GMT\r\nContent-Type: text/html\r\nContent-Length: 1380\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nConnection: keep-alive\r\nETag: \"69b529dd-564\"\r\nAccept-Ranges: bytes\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "keep-alive-idle",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 65004,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 200 OK\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:42 GMT\r\nContent-Type: text/html\r\nContent-Length: 1380\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nConnection: keep-alive\r\nETag: \"69b529dd-564\"\r\nAccept-Ranges: bytes\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  }
+ ]
+}

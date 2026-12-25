@@ -15,6 +15,7 @@ import {
   PageHeader,
   Skeleton,
   useToast,
+  cx,
 } from '@/components';
 import { ApprovalNeeded } from '@/components/approval';
 import { formatInt, formatTimestamp } from '@/lib/format';
@@ -176,7 +177,7 @@ export function DesiredStatePage() {
         {since && changed === 0 && !decoys.isPending ? (
           <p className={styles.muted}>No change since the publication.</p>
         ) : (
-          <ul className={styles.list} aria-label="Changed objects">
+          <ul className={cx(styles.list, 'linked-text')} aria-label="Changed objects">
             {(decoys.data?.items ?? []).map((d) => (
               <li key={d.id}>
                 Decoy <Link to={link(paths.decoy(d.id))}>{d.spec.name ?? d.id}</Link>{' '}

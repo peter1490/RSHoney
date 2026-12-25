@@ -111,11 +111,15 @@ pub enum ReplyClass {
     Udp,
     /// SYN of an active open.
     ActiveOpen,
+    /// Segments other than the SYN-ACK of a connection that is half-open or in TIME-WAIT,
+    /// which real stacks send without a socket. Takes the `established` override when the
+    /// persona names none for it.
+    Minisocket,
 }
 
 impl ReplyClass {
     /// Every class, in declaration order.
-    pub const ALL: [ReplyClass; 9] = [
+    pub const ALL: [ReplyClass; 10] = [
         ReplyClass::SynAck,
         ReplyClass::Established,
         ReplyClass::OpenPortReset,
@@ -125,6 +129,7 @@ impl ReplyClass {
         ReplyClass::IcmpInfoReply,
         ReplyClass::Udp,
         ReplyClass::ActiveOpen,
+        ReplyClass::Minisocket,
     ];
 
     /// Index into per-class tables.
@@ -166,6 +171,16 @@ pub struct IpBehaviour {
     /// Absent: that of the reply class.
     #[serde(default)]
     pub fragment_ip_id: Option<String>,
+    /// Drop a datagram whose options ask for a source route (Linux with
+    /// `accept_source_route` off). An option refused after the source route is then not
+    /// reported either: the error would be sent back along the route.
+    #[serde(default)]
+    pub drop_source_routed: bool,
+    /// Answer a datagram with a malformed option by a parameter problem that points at it.
+    /// Options are not looked at when neither this nor `drop_source_routed` is set, and are
+    /// never repeated in replies.
+    #[serde(default)]
+    pub report_bad_options: bool,
 }
 
 /// Per-class override of IP-level fields.
@@ -208,8 +223,14 @@ pub enum TosRule {
     Zero,
     /// Copied from the packet being answered.
     Echo,
+    /// Copied from the packet being answered with its two ECN bits cleared, as Linux does in
+    /// its resets.
+    EchoDscp,
     /// A fixed value.
     Fixed(u8),
+    /// The type-of-service bits of the packet being answered under the "internetwork control"
+    /// precedence: `(tos & 0x1e) | 0xc0`, as Linux builds its ICMP errors.
+    InternetControl,
 }
 
 /// How an IP ID generator produces values.
@@ -257,6 +278,22 @@ pub enum IpIdMode {
     },
     /// Copies the IP ID of the packet being answered (zero when there is none).
     Echo,
+    /// A counter per destination bucket that grows by one, plus a random number of up to as
+    /// many clock ticks as have passed since the bucket was last used (Linux).
+    PerDestinationTicks {
+        /// Ticks per second of the clock that bounds the random part.
+        hz: u32,
+        /// Number of hash buckets (bounded memory).
+        buckets: u16,
+    },
+    /// A counter per flow (destination address and ports), each starting at a random value,
+    /// as a stack that keeps the counter in the socket shows it.
+    PerFlow {
+        /// Increment per packet.
+        step: u16,
+        /// Number of hash buckets (bounded memory).
+        buckets: u16,
+    },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -275,6 +312,10 @@ pub struct TcpBehaviour {
     pub syn_ack: SynAckSpec,
     /// How odd SYNs to open ports are treated.
     pub syn_validation: SynValidation,
+    /// Segments dropped for their options before the port or the connection is looked at
+    /// (default: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_filter: Option<OptionFilter>,
     /// Replies to non-SYN probes on open (listening) ports.
     pub open_port: OpenPortProbes,
     /// Replies to probes on closed ports.
@@ -378,7 +419,7 @@ pub struct SynAckSpec {
 }
 
 /// Window field of the SYN-ACK.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WindowRule {
     /// A fixed value.
@@ -395,6 +436,13 @@ pub enum WindowRule {
         /// Value when the SYN carried no MSS.
         fallback: u16,
     },
+    /// The largest whole number of full segments that does not exceed `limit`: the segment
+    /// is the advertised MSS, less the 12 bytes of the timestamp option when the SYN offered
+    /// timestamps.
+    WholeSegments {
+        /// Upper bound in bytes (Linux: 65535).
+        limit: u16,
+    },
     /// The first case whose condition matches the SYN, else `default`.
     Table {
         /// Cases in order.
@@ -405,7 +453,7 @@ pub enum WindowRule {
 }
 
 /// One case of [`WindowRule::Table`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowCase {
     /// Condition on the SYN.
@@ -454,6 +502,24 @@ pub struct EcnSpec {
     /// Mark data segments ECT(0) when ECN was negotiated.
     #[serde(default)]
     pub mark_data_ect: bool,
+    /// An ECN-setup SYN whose IP header already carries an ECN codepoint gets no ECN.
+    #[serde(default)]
+    pub refuse_ect_syn: bool,
+    /// Data marked CE is answered with ECE on every segment until the peer sends CWR
+    /// (RFC 3168 §6.1.3). Off: congestion marks are ignored.
+    #[serde(default)]
+    pub echo_congestion: bool,
+    /// A CWR on data that arrives a second time, ending where the last acknowledgment did or
+    /// later, ends that echo as one on new data does (Linux). Off: it says nothing.
+    #[serde(default)]
+    pub cwr_on_repeated_data: bool,
+    /// An ECE from the peer cuts the congestion window to this percentage, once per window,
+    /// and the next new data carries CWR (RFC 3168 §6.1.2). Absent: ECE is ignored.
+    #[serde(default)]
+    pub window_on_echo_percent: Option<u8>,
+    /// Retransmitted data leaves without ECT (RFC 3168 §6.1.5).
+    #[serde(default)]
+    pub retransmissions_not_ect: bool,
 }
 
 /// Oddities of an emitted TCP header.
@@ -509,12 +575,70 @@ pub enum Exhausted {
 pub struct SynValidation {
     /// SYN whose options area is malformed (bad length byte).
     pub malformed_options: MalformedPolicy,
+    /// A known option of the wrong size is passed over rather than making the SYN malformed:
+    /// `malformed_options` then applies only to a length byte that cannot be followed.
+    #[serde(default)]
+    pub ignore_wrong_sized_options: bool,
     /// Largest window-scale shift honoured (RFC 7323: 14).
     pub max_window_scale: u8,
     /// Peer MSS values below this are raised to it.
     pub min_peer_mss: u16,
     /// MSS assumed when the SYN carries none.
     pub default_peer_mss: u16,
+    /// An MSS option of value 0 counts as none (Linux); off, it is raised to
+    /// `min_peer_mss` like any small value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_mss_is_absent: bool,
+}
+
+impl SynValidation {
+    /// The MSS a peer's option of value `offered` stands for.
+    pub(crate) fn offered_mss(&self, offered: Option<u16>) -> Option<u16> {
+        offered.filter(|&mss| mss != 0 || !self.zero_mss_is_absent)
+    }
+}
+
+/// A pass over the options of every segment before it reaches a port or a connection: what it
+/// refuses gets no answer of any kind, not even a reset. Linux makes it looking for the
+/// authentication options when no key is configured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionFilter {
+    /// The pass ends when fewer bytes than this are left, counted from an option's kind byte.
+    pub min_remaining: u8,
+    /// Option kinds that get the segment dropped (19: MD5 signature, 29: authentication).
+    #[serde(default)]
+    pub drop_kinds: Vec<u8>,
+    /// Drop a segment with an option whose length is below two or runs past the header.
+    #[serde(default)]
+    pub drop_bad_length: bool,
+}
+
+impl OptionFilter {
+    /// Whether a segment with this options area is dropped.
+    pub fn refuses(&self, options: &[u8]) -> bool {
+        let mut rest = options;
+        while rest.len() >= usize::from(self.min_remaining).max(1) {
+            let Some((&kind, after)) = rest.split_first() else {
+                break;
+            };
+            match kind {
+                0 => break,
+                1 => rest = after,
+                _ => {
+                    let length = after.first().map_or(0, |&n| usize::from(n));
+                    let Some(next) = (length >= 2).then(|| rest.get(length..)).flatten() else {
+                        return self.drop_bad_length;
+                    };
+                    if self.drop_kinds.contains(&kind) {
+                        return true;
+                    }
+                    rest = next;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Treatment of a SYN with malformed options.
@@ -735,6 +859,31 @@ impl ClosedPortProbes {
     }
 }
 
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+/// How the receive window of a scaled connection grows while data arrives (Linux's
+/// `rcv_ssthresh` and receive memory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowGrowth {
+    /// Each full segment received raises the limit by this many of its lengths.
+    pub per_segment: u8,
+    /// The limit's maximum in bytes.
+    pub ceiling: u32,
+    /// Room for data the application has not read, in bytes: the window is never larger than
+    /// what is left of it.
+    pub capacity: u32,
+    /// Shorter segments leave the limit as it is.
+    #[serde(default)]
+    pub min_segment: u16,
+    /// Each full segment is acknowledged at once, however many quick acknowledgments have
+    /// been used up (Linux, while its window may still grow).
+    #[serde(default)]
+    pub quick_ack: bool,
+}
+
 /// Behaviour of synchronised connections.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -743,6 +892,10 @@ pub struct ConnectionSpec {
     pub rcv_buffer: u32,
     /// Send buffer in bytes.
     pub snd_buffer: u32,
+    /// Growth of the advertised window beyond the SYN-ACK's (default: the window is what is
+    /// left of `rcv_buffer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_growth: Option<WindowGrowth>,
     /// Initial congestion window in segments.
     pub initial_cwnd_segments: u16,
     /// Retransmission timeout bounds.
@@ -790,6 +943,15 @@ pub struct ConnectionSpec {
     /// (default off: data is sent as soon as windows allow).
     #[serde(default)]
     pub nagle: bool,
+    /// Under `nagle`, a short segment is held only while an earlier short one is
+    /// unacknowledged (Minshall's variant, Linux), not while anything at all is.
+    #[serde(default)]
+    pub nagle_minshall: bool,
+    /// Window of a connection without window scaling: it starts from the SYN-ACK's, never
+    /// grows past it, keeps its value until it can grow by a whole segment, and is a whole
+    /// number of the peer's segments when it does change (Linux).
+    #[serde(default)]
+    pub unscaled_window_in_segments: bool,
     /// Urgent data.
     #[serde(default)]
     pub urgent: UrgentSpec,
@@ -819,6 +981,127 @@ pub struct ConnectionSpec {
     /// MSS bounds a segment.
     #[serde(default)]
     pub half_window_segments_above: Option<u32>,
+    /// Data segments acknowledged at once when a connection starts, and again after it has
+    /// been idle for longer than the retransmission timeout ("quick ACK" mode); afterwards
+    /// the delayed-ACK rules apply. 0 (the default): they apply from the start.
+    #[serde(default)]
+    pub quick_acks: u8,
+    /// A segment with PSH that is shorter than the peer's full segment (the longest it has
+    /// sent, at least 536 bytes), whose data the application has read is acknowledged at once rather
+    /// than when the delayed-ACK timer fires.
+    #[serde(default)]
+    pub ack_on_read: bool,
+    /// Once the application sends within `delayed_ack_ms` of data arriving, acknowledgments
+    /// wait for the delayed-ACK timer, to ride on the replies; a timer that fires ends this.
+    #[serde(default)]
+    pub interactive_ack: bool,
+    /// At most one acknowledgment per this many milliseconds answers segments that are out of
+    /// the window and carry neither data nor a FIN, an RST or SYN inside the window, or an impossible
+    /// acknowledgment number; a SYN-ACK is resent to a repeated SYN no more often either.
+    /// 0 (the default): no limit.
+    #[serde(default)]
+    pub invalid_ack_interval_ms: u32,
+    /// A segment acknowledging data never sent is dropped without a reply (default: it is
+    /// answered with an ACK).
+    #[serde(default)]
+    pub ignore_unsent_ack: bool,
+    /// On SACK connections the first timeout of a flight only sends the newest segment again,
+    /// without backing off (a tail loss probe).
+    #[serde(default)]
+    pub tail_loss_probe: bool,
+    /// Added to the two round trips before a tail loss probe while more than one segment is
+    /// in flight (timer granularity).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub probe_floor_ms: u32,
+    /// Set PSH on every this many full segments of a long write, the number also bounded by
+    /// half the largest window the peer has offered. 0 (the default): only the segment that
+    /// ends the queued data carries PSH.
+    #[serde(default)]
+    pub push_every_segments: u8,
+    /// Report data received twice in the first SACK block (RFC 2883).
+    #[serde(default)]
+    pub dsack: bool,
+    /// The reset of an abort carries the current receive window instead of `reset_window`.
+    #[serde(default)]
+    pub reset_window_current: bool,
+    /// The reset an application causes (abort, or close with unread data) carries the
+    /// options of the connection's segments, as does the one of a keep-alive timeout.
+    #[serde(default)]
+    pub reset_with_options: bool,
+    /// Giving up on unanswered keep-alive probes sends a reset even when
+    /// `on_retransmit_exhausted` says nothing is sent.
+    #[serde(default)]
+    pub keepalive_timeout_resets: bool,
+    /// The peer's FIN on an established connection is not acknowledged at once: the
+    /// acknowledgment waits for the delayed-ACK timer, so that the application's own FIN or
+    /// data usually carries it.
+    #[serde(default)]
+    pub delay_fin_ack: bool,
+    /// ICMP errors, as `[type, code]`, that remove a half-open connection when they quote its
+    /// SYN-ACK (none: errors leave it alone).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub half_open_icmp_aborts: Vec<[u8; 2]>,
+    /// The same for ICMPv6 errors over IPv6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub half_open_icmp6_aborts: Vec<[u8; 2]>,
+    /// Data in flight when the peer closes its window is retransmitted on timeout, as it
+    /// stands, rather than replaced by window probes.
+    #[serde(default)]
+    pub retransmit_into_zero_window: bool,
+    /// Recovery is undone when an acknowledgment echoes a timestamp older than the first
+    /// retransmission: the original arrived after all (RFC 3522, Linux).
+    #[serde(default)]
+    pub undo_spurious_recovery: bool,
+    /// The congestion window grows by what an acknowledgment newly covers (Linux), in slow
+    /// start and in congestion avoidance, not once for each acknowledgment (RFC 5681).
+    #[serde(default)]
+    pub window_grows_by_acked: bool,
+    /// A segment that starts inside the receive window is taken whole, even where it ends
+    /// past it (Linux).
+    #[serde(default)]
+    pub accept_straddling_window: bool,
+    /// Data written after the connection sent nothing for longer than its retransmission
+    /// timeout starts from the initial congestion window again: the window is halved once for
+    /// each timeout of silence, down to the initial one (Linux `tcp_slow_start_after_idle`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow_start_after_idle: bool,
+    /// A reset at the right edge of the out-of-order data held (the end of the last SACK
+    /// block) closes the connection as an exact one does (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_at_sack_edge: bool,
+    /// Once the peer's FIN has been taken and until the connection closes, a reset one byte
+    /// before the byte expected closes it too (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_after_peer_fin: bool,
+    /// A FIN counts in the SACK block of data held ahead of a hole, and a FIN received again
+    /// is reported as a duplicate (RFC 2883).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sack_covers_fin: bool,
+    /// Queued data is not cut to fit what is left of the peer's window, even with nothing in
+    /// flight: it waits until a whole segment fits, or for the persist timer, which then sends
+    /// what fits (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_window_limited: bool,
+    /// The FIN travels on the last data segment when data is still unsent as the application
+    /// closes and the peer's window takes both; off, it always leaves alone. An application
+    /// closing right after it wrote behaves as one that wrote earlier: what could be sent at
+    /// once went without the FIN (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fin_on_last_data: bool,
+    /// A retransmission sends segments as they were first sent, never with data not sent
+    /// before, one for each timeout, and the loss probe repeats the last segment sent; off,
+    /// what is unacknowledged is cut again into full segments (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retransmit_as_sent: bool,
+    /// With `retransmit_as_sent`: a retransmitted segment shorter than the MSS takes the
+    /// following ones, and the FIN, with it while all of them fit (Linux
+    /// `tcp_retrans_collapse`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retransmit_collapse: bool,
+    /// A segment received before whose data or FIN ends where the last acknowledgment did
+    /// moves the timestamp to echo, unless the connection is in TIME-WAIT (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ts_recent_from_duplicates: bool,
 }
 
 /// Retransmission timeout bounds (RFC 6298).
@@ -831,6 +1114,15 @@ pub struct RtoSpec {
     pub min_ms: u32,
     /// Upper bound.
     pub max_ms: u32,
+    /// The variance term of the timeout (four times RTTVAR) is at least this many
+    /// milliseconds; Linux uses its minimum RTO here, so the timeout never comes closer than
+    /// that to the smoothed round-trip time.
+    #[serde(default)]
+    pub variance_min_ms: u32,
+    /// The handshake gives the first round-trip time sample (unless the SYN or SYN-ACK was
+    /// sent again), so the first data already has a measured timeout.
+    #[serde(default)]
+    pub sample_handshake: bool,
 }
 
 /// Keep-alive probes.
@@ -863,6 +1155,11 @@ pub enum CloseAction {
 pub struct ActiveOpenSpec {
     /// Window field.
     pub window: u16,
+    /// Rule for the window field instead of `window`, evaluated with the advertised MSS and
+    /// without the deduction for timestamps (Linux offers whole segments of the MSS of its
+    /// SYN, which differs between IPv4 and IPv6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_rule: Option<WindowRule>,
     /// Options in order (MSS and window scale take the SYN-ACK spec's values).
     pub options: Vec<OptionSlot>,
     /// Padding.
@@ -895,6 +1192,9 @@ pub struct IcmpBehaviour {
     pub address_mask_reply: Option<Ipv4Addr>,
     /// Answer packets of an unhandled IP protocol with ICMP protocol unreachable.
     pub protocol_unreachable: bool,
+    /// Protocol numbers that are taken without a word, however `protocol_unreachable` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent_protocols: Vec<u8>,
 }
 
 /// Echo replies.
@@ -1088,6 +1388,29 @@ pub struct PersonaError {
 }
 
 impl NetPersona {
+    /// The MSS assumed for a peer at `peer` that names none.
+    pub(crate) fn default_peer_mss(&self, peer: std::net::IpAddr) -> u16 {
+        let six = self
+            .ipv6
+            .as_ref()
+            .filter(|_| peer.is_ipv6())
+            .and_then(|v| v.default_peer_mss);
+        six.unwrap_or(self.tcp.syn_validation.default_peer_mss)
+    }
+
+    /// The MSS values a SYN cookie sent to `peer` encodes.
+    pub(crate) fn cookie_mss_table<'a>(
+        &'a self,
+        peer: std::net::IpAddr,
+        spec: &'a SynCookieSpec,
+    ) -> &'a [u16] {
+        self.ipv6
+            .as_ref()
+            .filter(|_| peer.is_ipv6())
+            .and_then(|v| v.cookie_mss_table.as_deref())
+            .unwrap_or(&spec.mss_table)
+    }
+
     /// Checks internal consistency and bounds. The stack refuses unvalidated personas.
     pub fn validate(&self) -> Result<(), PersonaError> {
         let err = |problem: String| PersonaError {
@@ -1111,6 +1434,17 @@ impl NetPersona {
                 && (*buckets == 0 || *buckets > 16_384)
             {
                 return Err(err(format!("generator {name}: buckets must be 1..=16384")));
+            }
+            if let IpIdMode::PerDestinationTicks { buckets, .. } | IpIdMode::PerFlow { buckets, .. } =
+                mode
+                && (*buckets == 0 || *buckets > 16_384)
+            {
+                return Err(err(format!("generator {name}: buckets must be 1..=16384")));
+            }
+            if let IpIdMode::PerDestinationTicks { hz, .. } = mode
+                && *hz > 1_000_000
+            {
+                return Err(err(format!("generator {name}: hz above 1 MHz")));
             }
             if let IpIdMode::RandomIncrement { max: 0 } = mode {
                 return Err(err(format!("generator {name}: max must be positive")));
@@ -1147,6 +1481,13 @@ impl NetPersona {
         }
         if sa.ecn.setup_reply.0 & !(TcpFlags::ECE | TcpFlags::CWR) != 0 {
             return Err(err("syn_ack.ecn.setup_reply may only hold C and E".into()));
+        }
+        if sa
+            .ecn
+            .window_on_echo_percent
+            .is_some_and(|p| !(1..=100).contains(&p))
+        {
+            return Err(err("syn_ack.ecn.window_on_echo_percent is 1..=100".into()));
         }
         if let WindowRule::Table { cases, .. } = &sa.window
             && cases.len() > 64
@@ -1209,6 +1550,17 @@ impl NetPersona {
         if c.snd_buffer > MAX_BUFFER {
             return Err(err("connection.snd_buffer above 16 MiB".into()));
         }
+        if c.window_growth
+            .is_some_and(|g| g.capacity > MAX_BUFFER || g.ceiling > MAX_BUFFER)
+        {
+            return Err(err("connection.window_growth above 16 MiB".into()));
+        }
+        if c.probe_floor_ms > MAX_TIMER_MS {
+            return Err(err("connection.probe_floor_ms too large".into()));
+        }
+        if c.invalid_ack_interval_ms > MAX_TIMER_MS {
+            return Err(err("connection timer above one hour".into()));
+        }
         if c.initial_cwnd_segments == 0 || c.ack_every_segments == 0 {
             return Err(err("connection: cwnd and ack_every must be positive".into()));
         }
@@ -1256,6 +1608,14 @@ impl NetPersona {
         }
         if let Some(v) = &self.ipv6 {
             extended::check_ipv6(v).map_err(|p| err(format!("ipv6: {p}")))?;
+            if let (Some(c), Some(t)) = (&tcp.syn_cookies, &v.cookie_mss_table)
+                && (1usize << c.mss_bits.min(4)) < t.len()
+            {
+                return Err(err(
+                    "ipv6.cookie_mss_table has more entries than tcp.syn_cookies.mss_bits can index"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }

@@ -595,13 +595,14 @@ function VersionCard({
           disabled={!access.allowed}
           title={!access.allowed ? access.reason : undefined}
           onClick={() => row.channel && onPromote({ ref: row.ref, from: row.channel, to: next })}
-          aria-label={`Promote ${row.ref} to ${next}`}
         >
           {check.hard.length > 0
             ? `Promote to ${next} (blocked)`
             : check.soft.length > 0
               ? `Promote to ${next} (gate not passed)`
               : `Promote to ${next}`}
+          {/* The name starts with what is shown, and says which version. */}
+          <span className="visually-hidden">: {row.ref}</span>
         </Button>
       )}
     </li>
@@ -648,36 +649,33 @@ export function ReleaseTab({
           onDone={() => setParams({ override: null, to: null }, false)}
         />
       )}
-      <div className={styles.pipeline} role="list" aria-label="Release pipeline">
+      <ol className={styles.pipeline} aria-label="Release pipeline">
         {STAGES.map((stage) => {
           const list = byChannel(stage.channel);
           return (
-            <section
-              key={stage.channel}
-              className={styles.stage}
-              role="listitem"
-              aria-label={`${stage.title} channel`}
-            >
-              <h3>
-                <ChannelBadge channel={stage.channel} /> {stage.title}
-              </h3>
-              <p className={styles.muted}>{stage.hint}</p>
-              {list.length === 0 ? (
-                <p className={styles.muted}>No version on this channel.</p>
-              ) : (
-                <ul className={styles.list}>
-                  {list.map((r) => (
-                    <VersionCard key={r.ref} row={r} name={name} onPromote={setTarget} />
-                  ))}
-                </ul>
-              )}
-            </section>
+            <li key={stage.channel}>
+              <section className={styles.stage} aria-label={`${stage.title} channel`}>
+                <h2>
+                  <ChannelBadge channel={stage.channel} /> {stage.title}
+                </h2>
+                <p className={styles.muted}>{stage.hint}</p>
+                {list.length === 0 ? (
+                  <p className={styles.muted}>No version on this channel.</p>
+                ) : (
+                  <ul className={styles.list}>
+                    {list.map((r) => (
+                      <VersionCard key={r.ref} row={r} name={name} onPromote={setTarget} />
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </li>
           );
         })}
-      </div>
+      </ol>
       {byChannel('withdrawn').length > 0 && (
         <section aria-label="Withdrawn versions">
-          <h3>Withdrawn</h3>
+          <h2>Withdrawn</h2>
           <ul className={styles.list}>
             {byChannel('withdrawn').map((r) => (
               <VersionCard key={r.ref} row={r} name={name} onPromote={setTarget} />
@@ -687,7 +685,7 @@ export function ReleaseTab({
       )}
       {byChannel(null).length > 0 && (
         <section aria-label="Versions in the registry only">
-          <h3>In the registry only</h3>
+          <h2>In the registry only</h2>
           <p className={styles.muted}>
             Bundles the profile registry holds that are not registered for deployment (the fleet
             module registers them).

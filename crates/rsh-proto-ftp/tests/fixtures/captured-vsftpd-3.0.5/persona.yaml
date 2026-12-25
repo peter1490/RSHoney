@@ -7,6 +7,8 @@
 identity:
   hostname: nwt-ftp01
 wire:
+  # T-close: the blank line after `GET` is unread at the close, and a reset follows the FIN.
+  unread_input_resets: true
   verbs_case_insensitive: true
   line_ending: lf_accepted
   reply_line_ending: crlf
@@ -106,6 +108,10 @@ tls:
   data_handshake_after_mark: true
   data_not_resumed: { code: 522, text: "SSL connection failed: session reuse required", close: true }
   pipelined_after_auth: discard
+  bad_hello:
+    reply: { code: 500, text: "OOPS: error:0A00010B:SSL routines::wrong version number" }
+    http: { code: 500, text: "OOPS: error:0A00009C:SSL routines::http request" }
+    proxy: { code: 500, text: "OOPS: error:0A00009B:SSL routines::https proxy request" }
   implicit_private: false
   close_notify: false
 paths:
@@ -113,6 +119,11 @@ paths:
   empty_argument: invalid
   dotdot_above_root: clamp
   tilde_home: true
+  # The argument is expanded before the command sees it, so replies name the result; MDTM
+  # takes `~` as a name, and there is no `~user`.
+  tilde:
+    ignored_by: [MDTM]
+    rewrites_argument: true
 listing:
   line: "{mode} {nlink:>4} {uid:<8} {gid:<8} {size:>8} {mtime} {name}{link}"
   recent_date: "[month repr:short] [day] [hour]:[minute]"
@@ -164,6 +175,7 @@ active:
   eprt_refused: { code: 500, text: "Illegal EPRT command." }
   clear_setup_first: true
 transfer:
+  ascii_resume_refused: { code: 550, text: "No support for resume of ASCII transfer." }
   list:
     opening_ascii: { code: 150, text: "Here comes the directory listing." }
     opening_binary: { code: 150, text: "Here comes the directory listing." }
@@ -278,6 +290,8 @@ commands:
     bad: { code: 350, text: "Restart position accepted ({offset})." }
     lenient_max_digits: 15
   type:
+    # Exactly one space before the second word.
+    exact_spacing: true
     ascii: { code: 200, text: "Switching to ASCII mode." }
     image: { code: 200, text: "Switching to Binary mode." }
     local8: { code: 200, text: "Switching to Binary mode." }

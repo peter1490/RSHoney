@@ -1,0 +1,19 @@
+id: rsh-reader-unsafe
+info:
+  name: rsh-reader-unsafe
+  author: rsh-attrib
+  severity: info
+http:
+    - raw:
+      - |
+        GET /rsh/u01?q=1#frag HTTP/1.1
+        Host: {{Hostname}}
+
+      - |
+        GET /rsh/u02/a b c HTTP/1.1
+        Host: {{Hostname}}
+
+      unsafe: true
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

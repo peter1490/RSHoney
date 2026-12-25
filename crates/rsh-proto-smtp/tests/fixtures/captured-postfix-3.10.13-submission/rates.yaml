@@ -1,0 +1,44 @@
+# `limits.client_rates` for a server run with `smtpd_client_connection_rate_limit = 6`,
+# `smtpd_client_message_rate_limit = 3`, `smtpd_client_recipient_rate_limit = 3`,
+# `smtpd_client_auth_rate_limit = 3`, `smtpd_client_new_tls_session_rate_limit = 4` and
+# `anvil_rate_time_unit = 300s`. All rates are off (0) by default, so the personas beside
+# this file do not have the block. Captured replies: `rates-transcripts.json`.
+window_secs: 300
+connections:
+  max: 6
+  reply:
+    code: 421
+    enhanced: "4.7.0"
+    text: "{hostname} Error: too many connections from {client_ip}"
+    close: true
+auth:
+  max: 3
+  reply:
+    code: 450
+    enhanced: "4.7.1"
+    text: "Error: too many AUTH commands from {client_ip}"
+mail:
+  max: 3
+  reply:
+    code: 450
+    enhanced: "4.7.1"
+    text: "Error: too much mail from {client_ip}"
+recipients:
+  max: 3
+  reply:
+    code: 450
+    enhanced: "4.7.1"
+    text: "Error: too many recipients from {client_ip}"
+new_tls_sessions:
+  max: 4
+  # "unknown" is the name the reference found for the client's address; the engine looks
+  # none up.
+  refused:
+    code: 454
+    enhanced: "4.7.0"
+    text: "Error: too many new TLS sessions from unknown[{client_ip}]"
+  closed:
+    code: 421
+    enhanced: "4.7.0"
+    text: "{hostname} Error: too many new TLS sessions from unknown[{client_ip}]"
+    close: true

@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use super::SmtpInstance;
 use super::descriptor::DeliveryDescriptor;
 use crate::services::SessionCtx;
+use crate::shared::auth::HoneyAuth;
 use crate::shared::mail::{
     CapturedMessage, EventPump, MessageCapture, ObjectSlot, StartTls, aborted_credential,
     anomaly_event, count_request, credential_event, file_event, jsonify, label, line_event,
@@ -179,6 +180,7 @@ pub(crate) struct SessionSink {
     ctx: SessionCtx,
     slot: Arc<ObjectSlot>,
     delivery: Option<Arc<Delivery>>,
+    auth: Arc<HoneyAuth>,
 }
 
 struct SessionMessage {
@@ -199,7 +201,7 @@ impl MailSink for SessionSink {
         envelope: &'a Envelope,
     ) -> BoxFuture<'a, Result<Box<dyn MessageWriter>, SinkError>> {
         Box::pin(async move {
-            let capture = MessageCapture::open(&self.ctx, "smtp-message").await;
+            let capture = MessageCapture::new(&self.ctx, "smtp-message", self.auth.clone());
             let local = self.delivery.as_ref().filter(|d| {
                 envelope
                     .rcpt_to
@@ -242,7 +244,7 @@ impl MessageWriter for SessionMessage {
     ) -> BoxFuture<'static, Result<(), SinkError>> {
         let me = *self;
         Box::pin(async move {
-            let (object, head) = me.capture.finish().await;
+            let (object, holds_password, head) = me.capture.finish().await;
             let mut delivered = Vec::new();
             if let (Some(delivery), Some(full)) = (&me.delivery, &me.full)
                 && outcome.will_accept
@@ -262,6 +264,7 @@ impl MessageWriter for SessionMessage {
             me.slot.put(CapturedMessage {
                 key: outcome.sha256,
                 object,
+                holds_password,
                 head,
                 delivered,
             });
@@ -290,6 +293,7 @@ impl SmtpSession {
         upgrader: Option<StartTls>,
     ) -> Self {
         let sink = SessionSink {
+            auth: inst.auth.clone(),
             ctx: ctx.clone(),
             slot: Arc::new(ObjectSlot::default()),
             delivery: inst.delivery.clone(),
@@ -450,6 +454,9 @@ impl SmtpSession {
                 })),
             }),
         );
+        if captured.holds_password {
+            extra.insert("access".into(), json!("credential"));
+        }
         let mut event = line_event(&self.ctx, line, Some(email));
         if let Some(o) = &captured.object {
             event
@@ -460,7 +467,13 @@ impl SmtpSession {
         }
         self.pump.push(event);
         if let Some(o) = &captured.object {
-            self.pump.push(file_event(&self.ctx, SERVICE, o, None));
+            self.pump.push(file_event(
+                &self.ctx,
+                SERVICE,
+                o,
+                None,
+                captured.holds_password,
+            ));
         }
     }
 

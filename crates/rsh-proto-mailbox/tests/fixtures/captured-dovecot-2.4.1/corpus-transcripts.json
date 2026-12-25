@@ -1,0 +1,2395 @@
+{
+  "transcripts": [
+    {
+      "id": "corpus-imap-greeting",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 29,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na1 OK Logout completed.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-capability",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 19,
+          "eof": false
+        },
+        {
+          "sent": "a1 CAPABILITY\r\n",
+          "recv": "* CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED\r\na1 OK Pre-login capabilities listed, post-login capabilities have more.\r\n",
+          "ms": 8,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-noop",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 25,
+          "eof": false
+        },
+        {
+          "sent": "a1 NOOP\r\n",
+          "recv": "a1 OK NOOP completed.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-id-nil",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 42,
+          "eof": false
+        },
+        {
+          "sent": "a1 ID NIL\r\n",
+          "recv": "* ID (\"name\" \"Dovecot\")\r\na1 OK ID completed.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-id-client",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 22,
+          "eof": false
+        },
+        {
+          "sent": "a1 ID (\"name\" \"probe\" \"version\" \"1\")\r\n",
+          "recv": "* ID (\"name\" \"Dovecot\")\r\na1 OK ID completed.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-login-plain",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 26,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "* BAD [ALERT] cleartext authentication not allowed without SSL/TLS, but your client did it anyway. If anyone was listening, the password was exposed.\r\na1 NO [PRIVACYREQUIRED] Cleartext authentication disallowed on non-secure (SSL/TLS) connections.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-authenticate-plain-clear",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 32,
+          "eof": false
+        },
+        {
+          "sent": "a1 AUTHENTICATE PLAIN\r\n",
+          "recv": "* BAD [ALERT] cleartext authentication not allowed without SSL/TLS, but your client did it anyway. If anyone was listening, the password was exposed.\r\na1 NO [PRIVACYREQUIRED] Cleartext authentication disallowed on non-secure (SSL/TLS) connections.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "*\r\n",
+          "recv": "* BAD Error in IMAP command received by server.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-starttls",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 40,
+          "eof": false
+        },
+        {
+          "sent": "a1 STARTTLS\r\n",
+          "recv": "a1 OK Begin TLS negotiation now.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "a2 CAPABILITY\r\n",
+          "recv": "* CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN\r\na2 OK Pre-login capabilities listed, post-login capabilities have more.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 7,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-starttls-pipelined",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 48,
+          "eof": false
+        },
+        {
+          "sent": "a1 STARTTLS\r\na2 NOOP\r\n",
+          "recv": "a1 OK Begin TLS negotiation now.\r\n\u0015\u0003\u0003\u0000\u0002\u0002P",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-starttls-argument",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 31,
+          "eof": false
+        },
+        {
+          "sent": "a1 STARTTLS now\r\n",
+          "recv": "a1 OK Begin TLS negotiation now.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "\u0015\u0003\u0003\u0000\u0002\u0002P",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-select-before-login",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 52,
+          "eof": false
+        },
+        {
+          "sent": "a1 SELECT INBOX\r\n",
+          "recv": "a1 BAD Error in IMAP command received by server.\r\n",
+          "ms": 9,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-unknown-command",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 45,
+          "eof": false
+        },
+        {
+          "sent": "a1 FOOBAR\r\n",
+          "recv": "a1 BAD Error in IMAP command received by server.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 13,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-empty-line",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 25,
+          "eof": false
+        },
+        {
+          "sent": "\r\n",
+          "recv": "* BAD Error in IMAP command received by server.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 6,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-tag-only",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 9,
+          "eof": false
+        },
+        {
+          "sent": "a1\r\n",
+          "recv": "a1 BAD Error in IMAP command received by server.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-bad-tag",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 13,
+          "eof": false
+        },
+        {
+          "sent": "* NOOP\r\n",
+          "recv": "* BAD Error in IMAP command received by server.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-lowercase",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 41,
+          "eof": false
+        },
+        {
+          "sent": "a1 capability\r\n",
+          "recv": "* CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED\r\na1 OK Pre-login capabilities listed, post-login capabilities have more.\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-bare-lf",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 46,
+          "eof": false
+        },
+        {
+          "sent": "a1 NOOP\n",
+          "recv": "a1 OK NOOP completed.\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 4,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-unterminated-quote",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 41,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN \"x\r\n",
+          "recv": "a1 BAD Missing '\"'\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 6,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-literal-small",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 74,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN {6}\r\n",
+          "recv": "+ OK\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "jsmith Northwind2026!\r\n",
+          "recv": "* BAD [ALERT] cleartext authentication not allowed without SSL/TLS, but your client did it anyway. If anyone was listening, the password was exposed.\r\na1 NO [PRIVACYREQUIRED] Cleartext authentication disallowed on non-secure (SSL/TLS) connections.\r\n",
+          "ms": 10,
+          "eof": false
+        },
+        {
+          "sent": "a9 LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\na9 OK Logout completed.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-literal-huge",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 46,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN {100000}\r\n",
+          "recv": "* BYE Literal size too large\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-three-bad-commands",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 23,
+          "eof": false
+        },
+        {
+          "sent": "a1 X\r\n",
+          "recv": "a1 BAD Error in IMAP command received by server.\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "a2 X\r\n",
+          "recv": "a2 BAD Error in IMAP command received by server.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a3 X\r\n",
+          "recv": "* BYE Too many invalid IMAP commands.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-long-line",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 23,
+          "eof": false
+        },
+        {
+          "sent": "a1 NOOP aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+          "recv": "* BYE Input buffer full, aborting\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-tls-on-clear-port",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 19,
+          "eof": false
+        },
+        {
+          "sent": "\u0016\u0003\u0001\u0000\u0005\u0001\u0000\u0000\u0001\u0003\u0003",
+          "recv": "* BAD Error in IMAP command received by server.\r\n",
+          "ms": 0,
+          "eof": false
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-http-request",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.\r\n",
+          "ms": 33,
+          "eof": false
+        },
+        {
+          "sent": "GET / HTTP/1.1\r\nHost: mail.northwind-trading.example\r\n\r\n",
+          "recv": "GET BAD Error in IMAP command received by server.\r\nHost: BAD Error in IMAP command received by server.\r\n* BYE Too many invalid IMAP commands.\r\n",
+          "ms": 4,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-tls-greeting",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 8,
+          "eof": false
+        },
+        {
+          "sent": "a1 CAPABILITY\r\n",
+          "recv": "* CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN\r\na1 OK Pre-login capabilities listed, post-login capabilities have more.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-auth-plain-wrong",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 AUTHENTICATE PLAIN AG5vYm9keQB3cm9uZw==\r\n",
+          "recv": "a1 NO [AUTHENTICATIONFAILED] Authentication failed.\r\n",
+          "ms": 3467,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-auth-login",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "a1 AUTHENTICATE LOGIN\r\n",
+          "recv": "a1 NO [ALERT] Unsupported authentication mechanism.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-auth-cram-md5",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 AUTHENTICATE CRAM-MD5\r\n",
+          "recv": "a1 NO [ALERT] Unsupported authentication mechanism.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-login-wrong",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN nobody wrong\r\n",
+          "recv": "a1 NO [AUTHENTICATIONFAILED] Authentication failed.\r\n",
+          "ms": 4652,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed.\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-login",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 211,
+          "eof": false
+        },
+        {
+          "sent": "a2 CAPABILITY\r\n",
+          "recv": "* CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+\r\na2 OK Capability completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-namespace",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 186,
+          "eof": false
+        },
+        {
+          "sent": "a2 NAMESPACE\r\n",
+          "recv": "* NAMESPACE ((\"\" \".\")) NIL NIL\r\na2 OK Namespace completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-id",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 7,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 84,
+          "eof": false
+        },
+        {
+          "sent": "a2 ID NIL\r\n",
+          "recv": "* ID (\"name\" \"Dovecot\")\r\na2 OK ID completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-list-all",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 130,
+          "eof": false
+        },
+        {
+          "sent": "a2 LIST \"\" \"*\"\r\n",
+          "recv": "* LIST (\\HasNoChildren \\Trash) \".\" Trash\r\n* LIST (\\HasChildren) \".\" Archive\r\n* LIST (\\HasNoChildren) \".\" Archive.2025\r\n* LIST (\\HasNoChildren \\Sent) \".\" Sent\r\n* LIST (\\HasNoChildren \\Drafts) \".\" Drafts\r\n* LIST (\\HasNoChildren \\Junk) \".\" Junk\r\n* LIST (\\HasNoChildren) \".\" INBOX\r\na2 OK List completed (0.004 + 0.000 + 0.003 secs).\r\n",
+          "ms": 11,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-list-root",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 8,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 219,
+          "eof": false
+        },
+        {
+          "sent": "a2 LIST \"\" \"\"\r\n",
+          "recv": "* LIST (\\Noselect) \".\" \"\"\r\na2 OK List completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-list-special-use",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 203,
+          "eof": false
+        },
+        {
+          "sent": "a2 LIST (SPECIAL-USE) \"\" \"*\"\r\n",
+          "recv": "* LIST (\\Trash) \".\" Trash\r\n* LIST (\\Sent) \".\" Sent\r\n* LIST (\\Drafts) \".\" Drafts\r\n* LIST (\\Junk) \".\" Junk\r\na2 OK List completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-lsub",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 148,
+          "eof": false
+        },
+        {
+          "sent": "a2 LSUB \"\" \"*\"\r\n",
+          "recv": "* LSUB () \".\" INBOX\r\n* LSUB (\\Sent) \".\" Sent\r\n* LSUB (\\Drafts) \".\" Drafts\r\n* LSUB (\\Trash) \".\" Trash\r\n* LSUB () \".\" Archive\r\n* LSUB () \".\" Archive.2025\r\na2 OK Lsub completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-status",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 147,
+          "eof": false
+        },
+        {
+          "sent": "a2 STATUS INBOX (MESSAGES RECENT UIDNEXT UIDVALIDITY UNSEEN)\r\n",
+          "recv": "* STATUS INBOX (MESSAGES 6 RECENT 1 UIDNEXT 8 UIDVALIDITY 1773650001 UNSEEN 2)\r\na2 OK Status completed (0.002 + 0.000 + 0.002 secs).\r\n",
+          "ms": 14,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-status-missing",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 142,
+          "eof": false
+        },
+        {
+          "sent": "a2 STATUS NoSuch (MESSAGES)\r\n",
+          "recv": "a2 NO [NONEXISTENT] Mailbox doesn't exist: NoSuch (0.005 + 0.000 + 0.004 secs).\r\n",
+          "ms": 13,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-select",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 158,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 3,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-examine",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 149,
+          "eof": false
+        },
+        {
+          "sent": "a2 EXAMINE INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS ()] Read-only mailbox.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-ONLY] Examine completed (0.007 + 0.000 + 0.006 secs).\r\n",
+          "ms": 9,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 3,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-select-missing",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 139,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT NoSuch\r\n",
+          "recv": "a2 NO [NONEXISTENT] Mailbox doesn't exist: NoSuch (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-fetch-fast",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 139,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 30,
+          "eof": false
+        },
+        {
+          "sent": "a3 FETCH 1:* ALL\r\n",
+          "recv": "* 1 FETCH (FLAGS (\\Seen) INTERNALDATE \"16-Mar-2026 09:14:05 +0000\" RFC822.SIZE 587 ENVELOPE (\"Mon, 16 Mar 2026 09:14:02 +0000\" \"Welcome to the new mail server\" ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"John Smith\" NIL \"jsmith\" \"northwind-trading.example\")) NIL NIL NIL \"<20260316091402.A1B2@northwind-trading.example>\"))\r\n* 2 FETCH (FLAGS (\\Answered \\Seen) INTERNALDATE \"17-Mar-2026 14:02:55 +0000\" RFC822.SIZE 992 ENVELOPE (\"Tue, 17 Mar 2026 14:02:51 +0000\" \"Q3 shipping schedule\" ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"John Smith\" NIL \"jsmith\" \"northwind-trading.example\")) ((\"Logistics\" NIL \"logistics\" \"northwind-trading.example\")(NIL NIL \"ops\" \"northwind-trading.example\")) NIL NIL \"<20260317140251.C3D4@northwind-trading.example>\"))\r\n* 3 FETCH (FLAGS () INTERNALDATE \"18-Mar-2026 07:45:14 +0000\" RFC822.SIZE 966 ENVELOPE (\"Wed, 18 Mar 2026 08:45:10 +0100\" \"Invoice 2026-118\" ((\"Fabrikam Accounts\" NIL \"accounts\" \"fabrikam.example\")) ((NIL NIL \"billing\" \"fabrikam.example\")) ((NIL NIL \"accounts\" \"fabrikam.example\")) ((NIL NIL \"jsmith\" \"northwind-trading.example\")) NIL NIL NIL \"<20260318074510.99F1@fabrikam.example>\"))\r\n* 4 FETCH (FLAGS (\\Flagged \\Seen) INTERNALDATE \"19-Mar-2026 16:30:04 +0000\" RFC822.SIZE 973 ENVELOPE (\"Thu, 19 Mar 2026 16:30:00 +0000\" \"Fwd: supplier quote\" ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"Maria Lopez\" NIL \"mlopez\" \"northwind-trading.example\")) ((\"John Smith\" NIL \"jsmith\" \"northwind-trading.example\")) NIL NIL NIL \"<20260319163000.E5F6@northwind-trading.example>\"))\r\n* 5 FETCH (FLAGS (\\Seen $Forwarded) INTERNALDATE \"20-Mar-2026 10:05:37 +0000\" RFC822.SIZE 495 ENVELOPE (\"Fri, 20 Mar 2026 11:05:33 +0100\" \"=?UTF-8?B?UsOpdW5pb24gZGUgbOKAmcOpcXVpcGU=?=\" ((\"=?UTF-8?Q?Jos=C3=A9_Dupont?=\" NIL \"jdupont\" \"contoso.example\")) ((\"=?UTF-8?Q?Jos=C3=A9_Dupont?=\" NIL \"jdupont\" \"contoso.example\")) ((\"=?UTF-8?Q?Jos=C3=A9_Dupont?=\" NIL \"jdupont\" \"contoso.example\")) ((\"=?utf-8?B?Sm9obiBTbWl0aA==?=\" NIL \"jsmith\" \"northwind-trading.example\")) NIL NIL NIL \"<20260320100533.0a0b@contoso.example>\"))\r\n* 6 FETCH (FLAGS (\\Recent) INTERNALDATE \"23-Mar-2026 07:58:44 +0000\" RFC822.SIZE 527 ENVELOPE (\"Mon, 23 Mar 2026 07:58:41 +0000\" \"Re: Q3 shipping schedule\" ((\"Operations\" NIL \"ops\" \"northwind-trading.example\")) ((\"Operations\" NIL \"ops\" \"northwind-trading.example\")) ((\"Operations\" NIL \"ops\" \"northwind-trading.example\")) ((\"John Smith\" NIL \"jsmith\" \"northwind-trading.example\")) NIL NIL \"<20260317140251.C3D4@northwind-trading.example>\" \"<20260323075841.1122@northwind-trading.example>\"))\r\na3 OK Fetch completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-fetch-headers",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 232,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a3 FETCH 1:3 (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])\r\n",
+          "recv": "* 1 FETCH (BODY[HEADER.FIELDS (FROM SUBJECT)] {97}\r\nFrom: Maria Lopez <mlopez@northwind-trading.example>\r\nSubject: Welcome to the new mail server\r\n\r\n)\r\n* 2 FETCH (BODY[HEADER.FIELDS (FROM SUBJECT)] {87}\r\nFrom: Maria Lopez <mlopez@northwind-trading.example>\r\nSubject: Q3 shipping schedule\r\n\r\n)\r\n* 3 FETCH (BODY[HEADER.FIELDS (FROM SUBJECT)] {84}\r\nFrom: \"Fabrikam Accounts\" <accounts@fabrikam.example>\r\nSubject: Invoice 2026-118\r\n\r\n)\r\na3 OK Fetch completed (0.001 + 0.000 secs).\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-fetch-structure",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 167,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a3 FETCH 3 (ENVELOPE BODYSTRUCTURE)\r\n",
+          "recv": "* 3 FETCH (ENVELOPE (\"Wed, 18 Mar 2026 08:45:10 +0100\" \"Invoice 2026-118\" ((\"Fabrikam Accounts\" NIL \"accounts\" \"fabrikam.example\")) ((NIL NIL \"billing\" \"fabrikam.example\")) ((NIL NIL \"accounts\" \"fabrikam.example\")) ((NIL NIL \"jsmith\" \"northwind-trading.example\")) NIL NIL NIL \"<20260318074510.99F1@fabrikam.example>\") BODYSTRUCTURE ((\"text\" \"plain\" (\"charset\" \"us-ascii\") NIL NIL \"7bit\" 81 3 NIL (\"inline\" NIL) NIL NIL)(\"application\" \"pdf\" (\"name\" \"invoice-2026-118.pdf\") NIL NIL \"base64\" 174 NIL (\"attachment\" (\"filename\" \"invoice-2026-118.pdf\" \"size\" \"190\")) NIL NIL) \"mixed\" (\"boundary\" \"----=_Part_118\") NIL NIL NIL))\r\na3 OK Fetch completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-fetch-partial",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 141,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a3 FETCH 2 (BODY.PEEK[1]<0.20>)\r\n",
+          "recv": "* 2 FETCH (BODY[1]<0> {20}\r\nJohn,\r\n\r\nPlease chec)\r\na3 OK Fetch completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-fetch-preview",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 243,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "a3 FETCH 1:* (PREVIEW)\r\n",
+          "recv": "* 1 FETCH (PREVIEW \"Hi John, The mail migration finished over the weekend. Your folders should look the same as before. Tell me if anything is missing. Maria\")\r\n* 2 FETCH (PREVIEW {93}\r\nJohn, Please check the Q3 shipping schedule before Friday \u00e2\u0080\u0093 the Rotterdam slot moved. Maria)\r\n* 3 FETCH (PREVIEW \"Dear Mr Smith, Please find attached invoice 2026-118 for the March delivery.\")\r\n* 4 FETCH (PREVIEW \"FYI, the quote we talked about is attached.\")\r\n* 5 FETCH (PREVIEW {76}\r\nBonjour John, La r\u00c3\u00a9union est d\u00c3\u00a9plac\u00c3\u00a9e \u00c3\u00a0 mardi. Merci de confirmer. Jos\u00c3\u00a9)\r\n* 6 FETCH (PREVIEW \"Confirmed with the haulier: Rotterdam loads on the 6th.\")\r\na3 OK Fetch completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 3,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-fetch-bad",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 177,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "a3 FETCH 1 (NOPE)\r\n",
+          "recv": "a3 BAD Error in IMAP command FETCH: Unknown parameter: NOPE (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-search",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 175,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "a3 SEARCH UNSEEN\r\n",
+          "recv": "* SEARCH 3 6\r\na3 OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a4 UID SEARCH ALL\r\n",
+          "recv": "* SEARCH 1 2 3 5 6 7\r\na4 OK Search completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-sort-thread",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 150,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a3 SORT (REVERSE DATE) UTF-8 ALL\r\n",
+          "recv": "* SORT 6 5 4 3 2 1\r\na3 OK Sort completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "a4 THREAD REFERENCES UTF-8 ALL\r\n",
+          "recv": "* THREAD (1)(2 6)(3)(4)(5)\r\na4 OK Thread completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-store",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 186,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 14,
+          "eof": false
+        },
+        {
+          "sent": "a3 STORE 1 +FLAGS (\\Flagged)\r\n",
+          "recv": "* 1 FETCH (FLAGS (\\Flagged \\Seen))\r\na3 OK Store completed (0.001 + 0.000 secs).\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "a4 STORE 1 -FLAGS.SILENT (\\Flagged)\r\n",
+          "recv": "a4 OK Store completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-append",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 201,
+          "eof": false
+        },
+        {
+          "sent": "a2 APPEND Drafts {20+}\r\nSubject: x\r\n\r\nbody\r\n\r\n",
+          "recv": "a2 OK [APPENDUID 1773650003 2] Append completed (0.007 + 0.000 + 0.006 secs).\r\n",
+          "ms": 7,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-idle",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 255,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT INBOX\r\n",
+          "recv": "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)\r\n* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded \\*)] Flags permitted.\r\n* 6 EXISTS\r\n* 1 RECENT\r\n* OK [UNSEEN 3] First unseen.\r\n* OK [UIDVALIDITY 1773650001] UIDs valid\r\n* OK [UIDNEXT 8] Predicted next UID\r\na2 OK [READ-WRITE] Select completed (0.002 + 0.000 + 0.001 secs).\r\n",
+          "ms": 6,
+          "eof": false
+        },
+        {
+          "sent": "a3 IDLE\r\n",
+          "recv": "+ idling\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "DONE\r\n",
+          "recv": "a3 OK Idle completed (0.403 + 0.403 + 0.402 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 3,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-enable",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 11,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 173,
+          "eof": false
+        },
+        {
+          "sent": "a2 ENABLE CONDSTORE QRESYNC\r\n",
+          "recv": "* ENABLED CONDSTORE QRESYNC\r\na2 OK Enabled (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-compress",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 172,
+          "eof": false
+        },
+        {
+          "sent": "a2 COMPRESS GZIP\r\n",
+          "recv": "a2 NO Unknown compression mechanism (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-getquota",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 131,
+          "eof": false
+        },
+        {
+          "sent": "a2 GETQUOTAROOT INBOX\r\n",
+          "recv": "a2 BAD Error in IMAP command GETQUOTAROOT: Unknown command (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-unknown-after-login",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 194,
+          "eof": false
+        },
+        {
+          "sent": "a2 FOOBAR\r\n",
+          "recv": "a2 BAD Error in IMAP command FOOBAR: Unknown command (0.001 + 0.000 secs).\r\n",
+          "ms": 13,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-imap-select-no-args",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.\r\n",
+          "ms": 5,
+          "eof": false
+        },
+        {
+          "sent": "a1 LOGIN jsmith Northwind2026!\r\n",
+          "recv": "a1 OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+] Logged in\r\n",
+          "ms": 145,
+          "eof": false
+        },
+        {
+          "sent": "a2 SELECT\r\n",
+          "recv": "a2 BAD Error in IMAP command SELECT: Invalid arguments (0.001 + 0.000 secs).\r\n",
+          "ms": 12,
+          "eof": false
+        },
+        {
+          "sent": "z LOGOUT\r\n",
+          "recv": "* BYE Logging out\r\nz OK Logout completed (0.001 + 0.000 secs).\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-greeting",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 11,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-capa",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 22,
+          "eof": false
+        },
+        {
+          "sent": "CAPA\r\n",
+          "recv": "+OK\r\nCAPA\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nPIPELINING\r\nAUTH-RESP-CODE\r\nSTLS\r\nSASL\r\n.\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 4,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-stls",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 29,
+          "eof": false
+        },
+        {
+          "sent": "STLS\r\n",
+          "recv": "+OK Begin TLS negotiation now.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "CAPA\r\n",
+          "recv": "+OK\r\nCAPA\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nPIPELINING\r\nAUTH-RESP-CODE\r\nUSER\r\nSASL PLAIN\r\n.\r\n",
+          "ms": 5,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 4,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-stls-pipelined",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 14,
+          "eof": false
+        },
+        {
+          "sent": "STLS\r\nNOOP\r\n",
+          "recv": "+OK Begin TLS negotiation now.\r\n\u0015\u0003\u0003\u0000\u0002\u0002P",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-user-clear",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 12,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "-ERR [AUTH] Cleartext authentication disallowed on non-secure (SSL/TLS) connections.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-auth-list",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 36,
+          "eof": false
+        },
+        {
+          "sent": "AUTH\r\n",
+          "recv": "+OK\r\n.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-auth-plain-clear",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 42,
+          "eof": false
+        },
+        {
+          "sent": "AUTH PLAIN\r\n",
+          "recv": "-ERR [AUTH] Cleartext authentication disallowed on non-secure (SSL/TLS) connections.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "*\r\n",
+          "recv": "-ERR Unknown command.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 8,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-apop",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 59,
+          "eof": false
+        },
+        {
+          "sent": "APOP nobody 00000000000000000000000000000000\r\n",
+          "recv": "-ERR APOP not enabled.\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-unknown-command",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 29,
+          "eof": false
+        },
+        {
+          "sent": "FOOBAR\r\n",
+          "recv": "-ERR Unknown command.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-empty-line",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 35,
+          "eof": false
+        },
+        {
+          "sent": "\r\n",
+          "recv": "-ERR Unknown command.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 10,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-lowercase",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 91,
+          "eof": false
+        },
+        {
+          "sent": "capa\r\n",
+          "recv": "+OK\r\nCAPA\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nPIPELINING\r\nAUTH-RESP-CODE\r\nSTLS\r\nSASL\r\n.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 10,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-stat-before-login",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 59,
+          "eof": false
+        },
+        {
+          "sent": "STAT\r\n",
+          "recv": "-ERR Unknown command.\r\n",
+          "ms": 14,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 6,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-three-bad-commands",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 35,
+          "eof": false
+        },
+        {
+          "sent": "X\r\n",
+          "recv": "-ERR Unknown command.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "X\r\n",
+          "recv": "-ERR Unknown command.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "X\r\n",
+          "recv": "-ERR Unknown command.\r\n-ERR Too many invalid bad commands.\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-long-line",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 26,
+          "eof": false
+        },
+        {
+          "sent": "USER aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+          "recv": "-ERR Input buffer full, aborting\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-http-request",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 32,
+          "eof": false
+        },
+        {
+          "sent": "GET / HTTP/1.1\r\nHost: mail.northwind-trading.example\r\n\r\n",
+          "recv": "-ERR Unknown command.\r\n-ERR Unknown command.\r\n-ERR Unknown command.\r\n-ERR Too many invalid bad commands.\r\n",
+          "ms": 5,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-tls-capa",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "CAPA\r\n",
+          "recv": "+OK\r\nCAPA\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nPIPELINING\r\nAUTH-RESP-CODE\r\nUSER\r\nSASL PLAIN\r\n.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-wrong-password",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "USER nobody\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "PASS wrong\r\n",
+          "recv": "-ERR [AUTH] Authentication failed.\r\n",
+          "ms": 3793,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-pass-without-user",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "PASS x\r\n",
+          "recv": "-ERR No username given.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 12,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-auth-plain-wrong",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "AUTH PLAIN AG5vYm9keQB3cm9uZw==\r\n",
+          "recv": "-ERR [AUTH] Authentication failed.\r\n",
+          "ms": 4183,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-auth-bad-base64",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "AUTH PLAIN !!!\r\n",
+          "recv": "-ERR [AUTH] Invalid base64 data in initial response\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 1,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-auth-login",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "AUTH LOGIN\r\n",
+          "recv": "-ERR [AUTH] Unsupported authentication mechanism.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-stat",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 203,
+          "eof": false
+        },
+        {
+          "sent": "STAT\r\n",
+          "recv": "+OK 6 4540\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 0,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-list",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 2,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 1,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 110,
+          "eof": false
+        },
+        {
+          "sent": "LIST\r\n",
+          "recv": "+OK 6 messages:\r\n1 587\r\n2 992\r\n3 966\r\n4 973\r\n5 495\r\n6 527\r\n.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "LIST 2\r\n",
+          "recv": "+OK 2 992\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-uidl",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 212,
+          "eof": false
+        },
+        {
+          "sent": "UIDL\r\n",
+          "recv": "+OK\r\n1 0000000169b7c051\r\n2 0000000269b7c051\r\n3 0000000369b7c051\r\n4 0000000569b7c051\r\n5 0000000669b7c051\r\n6 0000000769b7c051\r\n.\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "UIDL 1\r\n",
+          "recv": "+OK 1 0000000169b7c051\r\n",
+          "ms": 3,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-retr",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 144,
+          "eof": false
+        },
+        {
+          "sent": "RETR 1\r\n",
+          "recv": "+OK 587 octets\r\nReturn-Path: <mlopez@northwind-trading.example>\r\nDelivered-To: jsmith@northwind-trading.example\r\nDate: Mon, 16 Mar 2026 09:14:02 +0000\r\nFrom: Maria Lopez <mlopez@northwind-trading.example>\r\nTo: John Smith <jsmith@northwind-trading.example>\r\nSubject: Welcome to the new mail server\r\nMessage-ID: <20260316091402.A1B2@northwind-trading.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHi John,\r\n\r\nThe mail migration finished over the weekend. Your folders should look the\r\nsame as before. Tell me if anything is missing.\r\n\r\nMaria\r\n.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 10,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-top",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 175,
+          "eof": false
+        },
+        {
+          "sent": "TOP 1 0\r\n",
+          "recv": "+OK\r\nReturn-Path: <mlopez@northwind-trading.example>\r\nDelivered-To: jsmith@northwind-trading.example\r\nDate: Mon, 16 Mar 2026 09:14:02 +0000\r\nFrom: Maria Lopez <mlopez@northwind-trading.example>\r\nTo: John Smith <jsmith@northwind-trading.example>\r\nSubject: Welcome to the new mail server\r\nMessage-ID: <20260316091402.A1B2@northwind-trading.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii\r\nContent-Transfer-Encoding: 7bit\r\n\r\n.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "TOP 3 2\r\n",
+          "recv": "+OK\r\nReturn-Path: <accounts@fabrikam.example>\r\nDate: Wed, 18 Mar 2026 08:45:10 +0100\r\nFrom: \"Fabrikam Accounts\" <accounts@fabrikam.example>\r\nSender: billing@fabrikam.example\r\nReply-To: accounts@fabrikam.example\r\nTo: jsmith@northwind-trading.example\r\nSubject: Invoice 2026-118\r\nMessage-ID: <20260318074510.99F1@fabrikam.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"----=_Part_118\"\r\n\r\n------=_Part_118\r\nContent-Type: text/plain; charset=us-ascii\r\n.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-dele-rset",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 153,
+          "eof": false
+        },
+        {
+          "sent": "DELE 1\r\n",
+          "recv": "+OK Marked to be deleted.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "STAT\r\n",
+          "recv": "+OK 5 3953\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "RSET\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 10,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-noop",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 100,
+          "eof": false
+        },
+        {
+          "sent": "NOOP\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 4,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-bad-number",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 4,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 147,
+          "eof": false
+        },
+        {
+          "sent": "RETR 0\r\n",
+          "recv": "-ERR There's no message 0.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "RETR abc\r\n",
+          "recv": "-ERR Invalid message number: abc\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "RETR 99\r\n",
+          "recv": "-ERR There's no message 99.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 6,
+          "eof": true
+        }
+      ]
+    },
+    {
+      "id": "corpus-pop3-unknown-after-login",
+      "exchanges": [
+        {
+          "sent": null,
+          "recv": "+OK Dovecot ready.\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "USER jsmith\r\n",
+          "recv": "+OK\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "PASS Northwind2026!\r\n",
+          "recv": "+OK Logged in.\r\n",
+          "ms": 216,
+          "eof": false
+        },
+        {
+          "sent": "FOOBAR\r\n",
+          "recv": "-ERR Unknown command: FOOBAR\r\n",
+          "ms": 0,
+          "eof": false
+        },
+        {
+          "sent": "QUIT\r\n",
+          "recv": "+OK Logging out.\r\n",
+          "ms": 2,
+          "eof": true
+        }
+      ]
+    }
+  ]
+}

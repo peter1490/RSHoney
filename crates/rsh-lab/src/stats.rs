@@ -118,6 +118,23 @@ pub fn ks_two_sample(a: &[f64], b: &[f64]) -> Option<KsResult> {
     x.sort_by(f64::total_cmp);
     y.sort_by(f64::total_cmp);
     let (n, m) = (x.len(), y.len());
+    let d = ks_distance(&x, &y)?;
+    let (p_value, exact) = ks_p_value(d, n, m);
+    Some(KsResult {
+        d,
+        p_value,
+        n,
+        m,
+        exact,
+    })
+}
+
+/// The KS statistic of two samples sorted in ascending order. `None` when one is empty.
+pub fn ks_distance(x: &[f64], y: &[f64]) -> Option<f64> {
+    let (n, m) = (x.len(), y.len());
+    if n == 0 || m == 0 {
+        return None;
+    }
     let (mut i, mut j) = (0usize, 0usize);
     let mut d = 0.0f64;
     while i < n && j < m {
@@ -133,14 +150,7 @@ pub fn ks_two_sample(a: &[f64], b: &[f64]) -> Option<KsResult> {
         let fb = j as f64 / m as f64;
         d = d.max((fa - fb).abs());
     }
-    let (p_value, exact) = ks_p_value(d, n, m);
-    Some(KsResult {
-        d,
-        p_value,
-        n,
-        m,
-        exact,
-    })
+    Some(d)
 }
 
 /// Smallest p-value the KS test can produce for sizes `n`, `m` (at `D = 1`).
@@ -388,9 +398,28 @@ pub fn median_u64(v: &[u64]) -> u64 {
     }
 }
 
+/// The `q` quantile (0..=1) of a sample, by nearest rank (0 when empty).
+pub fn quantile_u64(v: &[u64], q: f64) -> u64 {
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    let last = s.len().saturating_sub(1);
+    let at = (q.clamp(0.0, 1.0) * last as f64).round() as usize;
+    s.get(at.min(last)).copied().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantiles_take_the_nearest_rank() {
+        let v = [5, 1, 4, 2, 3];
+        assert_eq!(quantile_u64(&v, 0.0), 1);
+        assert_eq!(quantile_u64(&v, 0.25), 2);
+        assert_eq!(quantile_u64(&v, 0.75), 4);
+        assert_eq!(quantile_u64(&v, 2.0), 5);
+        assert_eq!(quantile_u64(&[], 0.5), 0);
+    }
 
     #[test]
     fn identical_samples_pass() {

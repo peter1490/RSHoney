@@ -1,0 +1,4 @@
+{"body": "", "head": "HEAD /robots.txt HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 zgrab/0.x\r\nAccept: */*\r\n\r\n", "kind": "http", "run": "zgrab2-h1", "t_ms": 0}
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible)\r\nAccept: */*\r\nAccept-Encoding: gzip\r\n\r\n", "kind": "http", "run": "zgrab2-h1", "t_ms": 36}
+{"ja4": "t13i190800_9dc949149365_97f8aa674fd9", "kind": "tls", "run": "zgrab2-h1", "t_ms": 77}
+{"hassh": "e54ef3ec27fe1fea7ab64d3fa05359fd", "ident": "SSH-2.0-Go", "kind": "ssh", "run": "zgrab2-h1", "t_ms": 315}

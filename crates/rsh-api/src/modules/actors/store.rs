@@ -1386,6 +1386,7 @@ fn campaign_view(st: &State, c: &CampaignRec) -> Campaign {
     Campaign {
         summary: CampaignSummary {
             id: c.id,
+            merged_into: None,
             ongoing: c.seed.end.is_none(),
             start: c.seed.start,
             end: c.seed.end,

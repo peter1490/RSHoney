@@ -55,6 +55,21 @@ pub fn rustls_client_config(
     trust: &TlsTrust,
     alpn: &[&[u8]],
 ) -> Result<rustls::ClientConfig, SinkConfigError> {
+    client_config(trust, alpn, None)
+}
+
+/// A certificate chain and its key, to present as a client.
+pub(crate) type Identity = (
+    Vec<CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+);
+
+/// [`rustls_client_config`], presenting `identity` when the server asks for a certificate.
+pub(crate) fn client_config(
+    trust: &TlsTrust,
+    alpn: &[&[u8]],
+    identity: Option<Identity>,
+) -> Result<rustls::ClientConfig, SinkConfigError> {
     let mut roots = rustls::RootCertStore::empty();
     if trust.builtin_roots {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -79,11 +94,16 @@ pub fn rustls_client_config(
     // deprecated it because it lacks post-quantum key exchange; see the README gaps.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| SinkConfigError::Tls(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut cfg = match identity {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .map_err(|e| SinkConfigError::Tls(format!("client certificate: {e}")))?,
+        None => builder.with_no_client_auth(),
+    };
     cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(cfg)
 }

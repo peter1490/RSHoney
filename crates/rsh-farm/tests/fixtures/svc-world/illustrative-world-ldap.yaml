@@ -1,0 +1,44 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The LDAP descriptor of the one-world tests: the world's directory entries under the
+# invented schema of illustrative-world-directory.
+persona: illustrative-farm-dc-alpha
+directory: illustrative-world-directory
+shapes: illustrative-heuristic-shapes
+facts:
+  base_dn: { derived: { from: host.dns_domain, transform: dn_lower } }
+  first_label: { derived: { from: host.dns_domain, transform: first_label } }
+  dns_domain: { decoy_fact: host.dns_domain }
+  netbios: { decoy_fact: host.netbios_domain }
+  host_fqdn: { decoy_fact: host.fqdn }
+  host_short: { decoy_fact: host.hostname }
+  domain_id: { kept: { octets: 16 } }
+tls: { tls_persona: illustrative-modern, certificate: ldap }
+ntlm_persona: illustrative-domain-member
+accounts:
+  dn_attribute: uid
+  domains:
+    "{{netbios}}": "{{netbios}}"
+    "{{dns_domain}}": "{{netbios}}"
+basis: synthetic
+node:
+  events: { window_ms: 60000, max_sources: 1024, max_kinds_per_source: 32, burst: 200, per_sec: 50 }
+world:
+  roots: [directory]
+  time: "%Y%m%d%H%M%S.0Z"
+  attributes:
+    - { from: account, to: uid }
+    - { from: display_name, to: displayName }
+    - { from: surname, to: sn }
+    - { from: mail, to: mail }
+    - { from: upn, to: userPrincipal }
+    - { from: member, to: member }
+    - { from: description, to: description }
+    - { from: dns_name, to: dnsHostName }
+  classes:
+    domain: [top, domain]
+    organizational_unit: [top, organizationalUnit]
+    group: [top, group]
+    user: [top, person, account]
+    computer: [top, computer]
+    service_account: [top, person, serviceAccount]

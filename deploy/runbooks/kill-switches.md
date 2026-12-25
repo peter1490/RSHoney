@@ -53,7 +53,9 @@ list is 300 s old, and **stop everything once it is 24 h old**, or at once if th
 heard one. So an outage longer than a day takes the decoys down. Farm nodes need NTP: one
 whose clock is more than 300 s ahead releases nothing and reports the list as stale. The
 farm settings are `safety.kill_list.max_age_ms`, `dark_after_ms` (at most 24 h) and
-`max_clock_skew_ms`. Deploy the control plane before new farm nodes and sensors.
+`max_clock_skew_ms`. The control plane signs the list again as nodes pull it; a
+control plane that did not would make every node go dark after 24 h. For the
+order of an upgrade see [farm-upgrade.md](farm-upgrade.md).
 
 A farm node tells an outage from a refusal in its metrics. `rsh_farm_desired_state_unreachable`
 and `rsh_farm_kill_list_unreachable` count pulls that delivered nothing (no answer, timeout,
@@ -167,20 +169,37 @@ after removing the node kill file rsh-farm needs a restart to use twins again.
 
 ## After restoring the control plane from a backup
 
-The restored control plane holds an older list than the nodes. Farm nodes and sensors keep
-every switch they have and only add to it, and releases do not reach them. Nothing is
-released by itself. In the console such nodes show as `ahead`.
+The restored control plane holds an older list than the nodes. At first they keep every
+switch they have and show as `ahead` in the console. **That does not last.** The control
+plane signs its list again about every 30 s while a node polls, each time one generation
+higher. After about (generation gap x 30 s), possibly less than two minutes, the nodes take
+the restored list and drop every switch the backup does not hold: no approval is asked, and
+they show as `applied`.
 
-1. Engage again every switch made after the backup was taken. The audit log from before the
-   restore names them, and so does `<state_dir>/kill-switches.last.json` on a farm node (the
-   payload lists every switch with its scope and target). Do this first: step 3 releases on
-   the nodes whatever the restored control plane does not list.
+So hold what is stopped with something the control plane cannot release, **before the
+restored control plane starts**:
+
+- Single host: `restore` puts the node's kill file on the farm itself
+  ([backup-restore.md](backup-restore.md)).
+- Elsewhere: save the nodes' kill lists, then run the infrastructure switches above for what
+  they hold, or `kill_scope=zone` when in doubt. They cover sensor switches as far as the
+  farm goes; a sensor you do not trust is also powered off at the provider.
+
+1. Engage again every switch made after the backup was taken. A copy of a farm node's kill
+   list made before the restored control plane started names them (the payload lists every
+   switch with its scope and target); the node's own `kill-switches.last.json` is replaced
+   once it takes the restored list. Single host, the list as it was at the restore:
+   `docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T --entrypoint ls init /var/lib/rsh-farm/state`,
+   then `cat` the `kill-switches.last.before-restore-<time>.json` it shows the same way.
 2. Check the restored switches (`GET /api/v1/kill-switches`).
 3. One person files, a second approves and executes:
    `POST /api/v1/approvals` with `{"kind": "killswitch.release", "object_id": "generation",
    "reason": "…"}`. The list and the desired state are then published under a generation
-   past anything the nodes have. It is refused while no node reports a newer list.
-4. Watch `nodes` turn to `applied`.
+   past anything the nodes have. It is refused while no node reports a newer list (none is
+   needed then).
+4. Watch `nodes` turn to `applied`. Only then do two people lift what was put in place
+   before the restored control plane started (single host:
+   [backup-restore.md](backup-restore.md) step 8; elsewhere `kill_scope=clear`).
 
 If the signing key changed as well, put the new public key on the nodes first. A farm node
 that restarts with a stored list it can no longer verify stops everything until it accepts a
@@ -193,6 +212,88 @@ documentation range counts as internet-facing whatever its label says, and needs
 The organisation's own public ranges that count as internal are listed by
 `GET /api/v1/fleet/internal-ranges` and changed by two people: a `decoy.exposure` request with
 `object_id` `internal_ranges` and `change` `{"ranges": ["203.0.113.0/24"]}` (the whole list).
+
+## One runbook per switch
+
+Each: when to use it, how to engage it, how to know it works, how to lift it,
+and what to do if it does not arrive. Every release of a console switch is the
+same two-person request:
+
+```sh
+rsh approvals request --kind killswitch.release --object <switch id> --reason "<why it is safe>"
+rsh approvals approve <approval id>   # a second person
+rsh approvals execute <approval id>   # the requester
+```
+
+### Session
+
+- **When**: one live session must end now (someone at the keyboard of a twin,
+  abuse in progress).
+- **Engage**: `rsh kill-switch engage --scope session --target <session id> --reason "<why>"`,
+  or "end session" in the console.
+- **Verify**: `rsh kill-switch get <switch id>` (`applied`); `rsh sessions get <session id>`
+  shows its end.
+- **Lift**: the two-person release; the ended session does not come back.
+- **If it does not arrive**: stop its decoy.
+
+### Decoy
+
+- **When**: a decoy is misused, burned in a harmful way, or its profile misbehaves.
+- **Engage**: `rsh kill-switch engage --scope decoy --target <decoy id> --reason "<why>"`.
+- **Verify**: `rsh kill-switch get <switch id>`; from a test host, its port no longer
+  answers.
+- **Lift**: the two-person release (`keep_paused` leaves it paused).
+- **If it does not arrive**:
+  `ansible-playbook playbooks/kill-switch.yml -e '{"kill_scope":"decoy","kill_decoys":["dcy_…"]}'`.
+
+### Sensor
+
+- **When**: a sensor is suspected compromised or its address is burned.
+- **Engage**: `rsh kill-switch engage --scope sensor --target <sensor id> --reason "<why>"`.
+- **Verify**: `rsh kill-switch get <switch id>`; its decoys stop answering; the hub
+  drops its key.
+- **Then**: [replace-compromised-sensor.md](replace-compromised-sensor.md).
+- **If it does not arrive**:
+  `ansible-playbook playbooks/kill-switch.yml -e '{"kill_scope":"sensor","kill_addresses":["<public address>"]}'`
+  and power the sensor off at the provider.
+
+### Sensor group
+
+- **When**: a whole site, provider account or region must stop.
+- **Engage**: `rsh kill-switch engage --scope sensor_group --target <group> --reason "<why>"`.
+- **Verify** and **lift** as for a sensor, for every sensor of the group.
+- **If it does not arrive**: the sensor playbook run above with every address of
+  the group.
+
+### Twin farm
+
+- **When**: a containment failure or suspected escape; a bad twin image.
+- **Engage**: `rsh kill-switch engage --scope twin_farm --reason "<why>"`.
+- **Verify**: `rsh_farm_twin_gate_open` is 0 on every node; the replica keeps serving.
+- **Lift**: the two-person release, after the containment self-test passes
+  (`ansible-playbook playbooks/twin-egress-selftest.yml`).
+- **If it does not arrive**: on the twin hosts `systemctl start rsh-twin-contain`
+  (see "Without Ansible").
+
+### Global
+
+- **When**: stop everything.
+- **Engage**: `rsh kill-switch engage --scope global --reason "<why>"`.
+- **Verify**: `rsh kill-switch get <switch id>`; every node `applied`; no decoy
+  answers from outside.
+- **Lift**: the two-person release; check the fleet view before it: what was
+  paused before stays paused.
+- **If it does not arrive**: `ansible-playbook playbooks/kill-switch.yml -e kill_scope=all`,
+  then power off the sensors.
+
+### Infrastructure: zone, all, clear
+
+- **zone** stops the decoy plane (farm and twin hosts) and keeps the sensors;
+  **all** adds the sensors (power them off at the provider as well).
+- **Verify**: the end of the run lists what was not done; on each node
+  `curl -s http://127.0.0.1:9101/readyz` says why it is not ready.
+- **clear** (two people, after review) removes every rule and kill file,
+  including ones made by hand. It does not release a console switch.
 
 ## Monthly drill (docs/07 §7.9)
 
@@ -214,4 +315,5 @@ machine in a container with its own network namespace
 full file systems, hand-made drops, a bad value, a wrong inventory. The service restart and
 `rsh-twin-contain` steps are skipped there. The commands under "Without Ansible" have only
 been tried as far as that test uses them. The restore procedure is covered by API tests, not
-tried with a real backup.
+tried with a real backup of a running platform; what `rsh-backup.sh restore` does with the
+farm's volume is tested with a stand-in farm (`deploy/tests/backup/run.sh`).

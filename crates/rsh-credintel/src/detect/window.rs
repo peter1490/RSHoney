@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::finding::FindingKind;
 
@@ -118,6 +118,51 @@ impl Default for Thresholds {
     }
 }
 
+/// The values an override of the long-window thresholds gives.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Overrides {
+    brute_force_min_secrets_per_user: Option<u32>,
+    spraying_min_users_per_secret: Option<u32>,
+    spraying_min_user_secret_ratio: Option<f64>,
+    stuffing_min_pairs: Option<u32>,
+    stuffing_max_attempts_per_pair: Option<u32>,
+    stuffing_min_single_try_fraction: Option<f64>,
+    stuffing_min_user_diversity: Option<f64>,
+    stuffing_min_secret_diversity: Option<f64>,
+}
+
+/// Reads long-window thresholds: what is omitted comes from [`Thresholds::long_default`],
+/// not from the short-window values a plain [`Thresholds`] falls back to.
+pub(crate) fn long_thresholds<'de, D: Deserializer<'de>>(d: D) -> Result<Thresholds, D::Error> {
+    let given = Overrides::deserialize(d)?;
+    let base = Thresholds::long_default();
+    Ok(Thresholds {
+        brute_force_min_secrets_per_user: given
+            .brute_force_min_secrets_per_user
+            .unwrap_or(base.brute_force_min_secrets_per_user),
+        spraying_min_users_per_secret: given
+            .spraying_min_users_per_secret
+            .unwrap_or(base.spraying_min_users_per_secret),
+        spraying_min_user_secret_ratio: given
+            .spraying_min_user_secret_ratio
+            .unwrap_or(base.spraying_min_user_secret_ratio),
+        stuffing_min_pairs: given.stuffing_min_pairs.unwrap_or(base.stuffing_min_pairs),
+        stuffing_max_attempts_per_pair: given
+            .stuffing_max_attempts_per_pair
+            .unwrap_or(base.stuffing_max_attempts_per_pair),
+        stuffing_min_single_try_fraction: given
+            .stuffing_min_single_try_fraction
+            .unwrap_or(base.stuffing_min_single_try_fraction),
+        stuffing_min_user_diversity: given
+            .stuffing_min_user_diversity
+            .unwrap_or(base.stuffing_min_user_diversity),
+        stuffing_min_secret_diversity: given
+            .stuffing_min_secret_diversity
+            .unwrap_or(base.stuffing_min_secret_diversity),
+    })
+}
+
 /// Keys of an attempt under the pepper that will become current (dual-hash period of a
 /// pepper rotation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +193,8 @@ pub(crate) struct Trigger {
     pub counts: BTreeMap<String, u64>,
     pub thresholds: BTreeMap<String, f64>,
     pub window_start: u64,
+    /// The secrets of the attempts could not be compared (challenge–response, hashes).
+    pub blind: bool,
 }
 
 fn inc(m: &mut HashMap<K, u32>, k: K) -> u32 {
@@ -341,6 +388,46 @@ impl WindowState {
             counts,
             thresholds,
             window_start: self.window_start(),
+            blind: false,
+        })
+    }
+
+    /// Spraying seen without comparing secrets: at least `min_users` user names were tried,
+    /// with `max_per_user` attempts for each on average. With `min_sources`, that many
+    /// distinct sources must have contributed. `min_users` of 0 turns it off.
+    pub fn evaluate_accounts(
+        &self,
+        min_users: u32,
+        max_per_user: u32,
+        min_sources: Option<usize>,
+    ) -> Option<Trigger> {
+        let users = self.users.len();
+        if min_users == 0 || users < usize::try_from(min_users).unwrap_or(usize::MAX) {
+            return None;
+        }
+        let allowed = users.saturating_mul(usize::try_from(max_per_user).unwrap_or(usize::MAX));
+        if self.events.len() > allowed || min_sources.is_some_and(|n| self.sources.len() < n) {
+            return None;
+        }
+        let mut counts = BTreeMap::new();
+        counts.insert("attempts".into(), len_u64(self.events.len()));
+        counts.insert("distinct_users".into(), len_u64(users));
+        if min_sources.is_some() {
+            counts.insert("distinct_sources".into(), len_u64(self.sources.len()));
+        }
+        let mut thresholds = BTreeMap::new();
+        thresholds.insert("accounts_min_users".into(), f64::from(min_users));
+        thresholds.insert(
+            "accounts_max_attempts_per_user".into(),
+            f64::from(max_per_user),
+        );
+        Some(Trigger {
+            kind: FindingKind::PasswordSpraying,
+            subkey: SCOPE_KEY,
+            counts,
+            thresholds,
+            window_start: self.window_start(),
+            blind: true,
         })
     }
 
@@ -444,6 +531,7 @@ impl WindowState {
                 counts,
                 thresholds: th.as_map(FindingKind::BruteForce),
                 window_start: start,
+                blind: false,
             });
         }
 
@@ -470,6 +558,7 @@ impl WindowState {
                 counts,
                 thresholds: th.as_map(FindingKind::PasswordSpraying),
                 window_start: start,
+                blind: false,
             });
         }
 
@@ -497,6 +586,7 @@ impl WindowState {
                 counts,
                 thresholds: th.as_map(FindingKind::CredentialStuffing),
                 window_start: start,
+                blind: false,
             });
         }
         out

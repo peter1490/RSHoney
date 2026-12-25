@@ -14,9 +14,9 @@ use crate::generators::Gen;
 use crate::plan::TimingPlan;
 use crate::plan::{ConnectionDisposition, LineEnding};
 use crate::spec::{
-    CountScopeSpec, DigestAuthAlgorithmSpec, DigestNonceSpec, DigestQopSpec, FieldSourceSpec,
-    FlowScopeSpec, InterimPhaseSpec, NonceCountSpec, PackSpec, SplitDomainSpec, StageSpec,
-    TokenMechanismSpec, ValueScope,
+    CanonicalSpec, CountScopeSpec, DigestAuthAlgorithmSpec, DigestNonceSpec, DigestQopSpec,
+    FieldSourceSpec, FlowScopeSpec, InterimPhaseSpec, NonceCountSpec, PackSpec, SplitDomainSpec,
+    StageSpec, TokenMechanismSpec, ValueScope,
 };
 use crate::state::FlowValue;
 use crate::template::{Encoder, FactPath, Source, Template, VarId};
@@ -53,6 +53,10 @@ pub struct Limits {
     pub max_handler_state_keys: usize,
     /// Largest serialised handler state per scope.
     pub max_handler_state_bytes: usize,
+    /// Bytes of requests an engine holds for one connection until their events are handed
+    /// over: request views, raw heads and body bytes together. The runtime itself does not
+    /// read it: the farm's HTTP service applies it.
+    pub max_session_held_bytes: usize,
 }
 
 impl Default for Limits {
@@ -71,6 +75,7 @@ impl Default for Limits {
             max_handler_effects: 64,
             max_handler_state_keys: 256,
             max_handler_state_bytes: 64 * 1024,
+            max_session_held_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -86,6 +91,8 @@ pub(crate) struct CompiledVar {
     pub scope: ValueScope,
     pub deps: Vec<VarId>,
     pub location: Location,
+    /// What the captured instance had (`VariableSpec::reference`).
+    pub reference: Option<Vec<u8>>,
 }
 
 impl CompiledVar {
@@ -195,6 +202,13 @@ pub(crate) enum CompiledBody {
     Seeded {
         pack: usize,
         index: usize,
+    },
+    /// A body of which the request names the part to serve.
+    Sliced {
+        inner: Box<CompiledBody>,
+        /// Lower case.
+        header: Vec<u8>,
+        unit: String,
     },
     /// A body rendered, then content-coded.
     Encoded {
@@ -510,7 +524,9 @@ pub(crate) struct CompiledProfile {
     /// Name → (template, stateful vars).
     pub texts: IndexMap<String, (Template, Vec<VarId>)>,
     pub miss_fallback: Option<usize>,
+    pub miss_tls_fallback: Option<usize>,
     pub head_as_get: bool,
+    pub canonical: CanonicalSpec,
     pub fact_refs: Vec<FactRef>,
     pub limits: Limits,
     /// Scopes some `request_count` condition reads.
@@ -531,7 +547,9 @@ pub(crate) fn walk_body(body: &CompiledBody, packs: &[CompiledPack], f: &mut dyn
                 walk_body(&s.body, packs, f);
             }
         }
-        CompiledBody::Encoded { inner, .. } => walk_body(inner, packs, f),
+        CompiledBody::Sliced { inner, .. } | CompiledBody::Encoded { inner, .. } => {
+            walk_body(inner, packs, f);
+        }
         CompiledBody::Empty | CompiledBody::Static(_) => {}
     }
 }

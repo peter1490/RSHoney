@@ -1355,7 +1355,11 @@ fn rdp_twins(target: SocketAddr, stream: bool) -> rsh_farm::config::TwinsSection
 
 /// A Windows farm whose decoy serves RDP with the twin descriptor and a twin policy.
 async fn rdp_twin_farm(target: SocketAddr, stream: bool) -> Farm {
-    let section = rdp_twins(target, stream);
+    rdp_twin_farm_with(rdp_twins(target, stream), 1).await
+}
+
+/// [`rdp_twin_farm`] of a given `section`, the decoy taking `max_concurrent` twins.
+async fn rdp_twin_farm_with(section: rsh_farm::config::TwinsSection, max_concurrent: u32) -> Farm {
     let pool: rsh_core::fleet::TwinPoolSpec = serde_json::from_value(serde_json::json!({
         "name": RDP_TWIN_POOL,
         "hypervisor": "firecracker",
@@ -1374,11 +1378,11 @@ async fn rdp_twin_farm(target: SocketAddr, stream: bool) -> Farm {
             c.twins = Some(section);
         })),
         twin_pools: vec![pool],
-        decoys_from: Some(Box::new(|f: &Fleet| {
+        decoys_from: Some(Box::new(move |f: &Fleet| {
             let mut d = f.decoy_with(&f.decoy, DECOY_IP, rdp_surfaces());
             d.twin_policy.enabled = true;
             d.twin_policy.pool = Some(RDP_TWIN_POOL.into());
-            d.twin_policy.max_concurrent = 1;
+            d.twin_policy.max_concurrent = max_concurrent;
             vec![d]
         })),
         ..FarmOpts::default()
@@ -1469,6 +1473,60 @@ async fn rdp_hands_an_authenticated_actor_to_the_twin_on_its_next_connection() {
             .any(|s| str_at(s, "/rshoney/connection/close_reason") == "twin_relay_ended"),
         "{sums:?}"
     );
+    farm.stop().await;
+}
+
+/// RDP's own hand-over counts against the pool's quotas: one source holds at most the
+/// configured number of twins, and a connection past it stays on the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rdp_relays_to_a_twin_count_against_the_pool_quotas() {
+    use tokio::io::AsyncBufReadExt;
+    let (target, connections) = rdp_twin_server().await;
+    let mut section = rdp_twins(target, false);
+    section.pool.quotas.max_grants_per_source = Some(1);
+    let mut farm = rdp_twin_farm_with(section, 4).await;
+    let addr = farm.addr(DECOY_IP, RDP);
+
+    // A honey logon, on the engine, qualifies the actor.
+    let mut c = RdpClient::tcp(addr).await;
+    c.connect(None, proto::HYBRID).await;
+    let mut c = c.starttls().await;
+    let (user, domain, pass) = SVC_BACKUP;
+    c.nla(user, domain, pass).await;
+    assert!(c.closed_within(Duration::from_secs(20)).await);
+    let _ = farm.wait_summaries(1).await;
+
+    // The next connection holds a twin.
+    let held = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut held = tokio::io::BufReader::new(held);
+    let mut banner = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), held.read_line(&mut banner)).await;
+    assert_eq!(banner, "TWIN-RDP\n");
+
+    // A second one of the same source is past the quota: the engine answers it.
+    let mut second = RdpClient::tcp(addr).await;
+    assert_eq!(
+        second.connect(None, proto::HYBRID).await,
+        Negotiated::Selected(proto::HYBRID)
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    let v = farm
+        .wait_for("a refused hand-over", |v| {
+            of_dataset(v, "rshoney.twin")
+                .iter()
+                .any(|e| str_at(e, "/rshoney/twin/state") == "unavailable")
+        })
+        .await;
+    let refused = of_dataset(&v, "rshoney.twin")
+        .into_iter()
+        .find(|e| str_at(e, "/rshoney/twin/state") == "unavailable")
+        .map(|e| str_at(e, "/rshoney/twin/reason").to_owned())
+        .unwrap_or_default();
+    assert!(refused.contains("quota"), "{refused}");
+    drop(second);
+    drop(held);
     farm.stop().await;
 }
 
@@ -1762,4 +1820,142 @@ async fn an_actors_connections_see_each_others_share_modes() {
         "held by the connection that left or by another source"
     );
     farm.stop().await;
+}
+
+/// A file written over SMB that holds a password of the persona is marked, by its label in
+/// the manifest and by the event that names it; another one is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_written_file_that_holds_a_persona_password_is_marked() {
+    let mut farm = smb_farm().await;
+    let (user, domain, pass) = SVC_BACKUP;
+    let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+    c.negotiate_21().await;
+    assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+    assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+    let secret = format!("password={}\n", JDOE.1);
+    let plain = "nothing to see\n".to_owned();
+    for (name, body) in [("Scans\\secret.ini", &secret), ("Scans\\plain.txt", &plain)] {
+        let r = c
+            .create(name, RW_ACCESS, FILE_CREATE, NON_DIRECTORY_FILE)
+            .await;
+        assert_eq!(r.status(), status::SUCCESS, "{name}");
+        let fid = r.file_id();
+        assert_eq!(
+            c.write(fid, 0, body.as_bytes()).await.status(),
+            status::SUCCESS
+        );
+        c.close(fid).await;
+    }
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let labels = artifact_labels(&farm, &v);
+    for (body, marked) in [(&secret, true), (&plain, false)] {
+        let digest = hex::encode(Sha256::digest(body.as_bytes()));
+        let of: Vec<&str> = labels
+            .iter()
+            .filter(|(sha, _)| *sha == digest)
+            .map(|(_, l)| l.as_str())
+            .collect();
+        assert!(!of.is_empty(), "{labels:?}");
+        assert!(
+            of.iter()
+                .all(|l| l.ends_with(";access=credential") == marked),
+            "{of:?}"
+        );
+        let events: Vec<&Value> = v
+            .iter()
+            .filter(|e| str_at(e, "/rshoney/artifact/object/sha256") == digest)
+            .collect();
+        assert!(!events.is_empty(), "no event names the object: {v:?}");
+        for e in events {
+            assert_eq!(
+                e.pointer("/rshoney/artifact/access").is_some(),
+                marked,
+                "{e}"
+            );
+        }
+    }
+    farm.stop().await;
+}
+
+/// A persona that takes paths as long as the captured server does: a client makes the deepest
+/// tree there is on a node whose workers have less stack than freeing it takes, saves it by
+/// leaving, comes back to it, and the node is stopped.
+#[test]
+fn the_deepest_tree_over_smb_does_not_take_the_node_down() {
+    const DEEPEST: usize = 2049;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(1536 * 1024)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let run = async {
+        let mut farm = Farm::start(FarmOpts {
+            configure: Some(Box::new(|c: &mut NodeConfig, dir: &std::path::Path| {
+                configure_windows(c);
+                let edit = |file: &str, from: &str, to: &str| {
+                    let text = std::fs::read_to_string(fixtures().join(file))
+                        .unwrap_or_else(|e| panic!("{file}: {e}"));
+                    assert!(text.contains(from), "{file}: {from}");
+                    let copy = dir.join(file);
+                    std::fs::write(&copy, text.replace(from, to))
+                        .unwrap_or_else(|e| panic!("{file}: {e}"));
+                    copy
+                };
+                let persona = edit(
+                    "illustrative-smb-persona-a.yaml",
+                    "\nfiles:\n",
+                    "\nfiles:\n  path_limits: { max_name_bytes: 255, max_parent_bytes: 4095 }\n",
+                );
+                let service = edit(
+                    "illustrative-smb-service.yaml",
+                    "max_nodes: 1024",
+                    "max_nodes: 4096",
+                );
+                let d = &mut c.catalog.descriptors;
+                d.entry("smb-persona".into())
+                    .or_default()
+                    .insert("illustrative-smb-persona-a".into(), persona);
+                d.entry("smb".into())
+                    .or_default()
+                    .insert("illustrative-gateway".into(), service);
+            })),
+            decoys_from: Some(Box::new(|f: &Fleet| {
+                vec![f.decoy_with(&f.decoy, DECOY_IP, smb_surfaces())]
+            })),
+            ..FarmOpts::default()
+        })
+        .await;
+        let (user, domain, pass) = SVC_BACKUP;
+        let path = |depth: usize| vec!["a"; depth].join("\\");
+        let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+        c.negotiate_21().await;
+        assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        for depth in 1..=DEEPEST {
+            let r = c
+                .create(&path(depth), LIST_ACCESS, FILE_CREATE, DIRECTORY_FILE)
+                .await;
+            assert_eq!(r.status(), status::SUCCESS, "depth {depth}");
+            c.close(r.file_id()).await;
+        }
+        drop(c);
+        let _ = farm.wait_summaries(1).await;
+        let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+        c.negotiate_21().await;
+        assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        let r = c
+            .create(&path(DEEPEST), LIST_ACCESS, FILE_OPEN, DIRECTORY_FILE)
+            .await;
+        assert_eq!(r.status(), status::SUCCESS, "the tree was kept");
+        c.close(r.file_id()).await;
+        drop(c);
+        let _ = farm.wait_summaries(2).await;
+        farm.stop().await;
+    };
+    // The node's tasks run on the workers; a stack overflow there ends the process.
+    runtime.block_on(run);
 }

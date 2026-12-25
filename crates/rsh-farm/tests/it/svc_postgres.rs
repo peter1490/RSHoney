@@ -338,6 +338,22 @@ async fn host_statements_are_captured_stored_and_answered_never_run() {
         texts.iter().any(|t| t.contains("dblink_connect")),
         "{texts:?}"
     );
+    // So does the manifest: one label of the five is marked.
+    let labels = artifact_labels(&farm, &v);
+    let statements: Vec<&String> = labels
+        .iter()
+        .map(|(_, l)| l)
+        .filter(|l| l.starts_with("postgres-statement:"))
+        .collect();
+    assert_eq!(statements.len(), 5, "{labels:?}");
+    assert_eq!(
+        statements
+            .iter()
+            .filter(|l| l.ends_with(";access=credential"))
+            .count(),
+        1,
+        "{labels:?}"
+    );
     let program_cmds = commands(&v, "FROM PROGRAM");
     assert_eq!(program_cmds.len(), 2, "{}", dump(&program_cmds));
     for e in &program_cmds {
@@ -1019,6 +1035,84 @@ async fn passwords_past_what_a_statement_reports_are_counted_and_marked() {
     farm.stop().await;
 }
 
+/// The engine reads one connection string for at most 64 passwords: the ones after are
+/// reported by the farm, in a statement and in a bound value, and shown nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_password_of_a_long_connection_string_gets_a_credential_event() {
+    let mut farm = pg_farm(Variant::A).await;
+    let mut c = PgConn::tcp(farm.addr(DECOY_IP, PG)).await;
+    assert!(c.login(LEGACY.0, LEGACY.1, "appdb").await.ok);
+    let written: Vec<String> = (0..80).map(|i| format!("Past-pw-{i:03}")).collect();
+    let keys = |list: &[String]| {
+        list.iter()
+            .map(|p| format!("password={p}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let _ = c
+        .query(&format!("SELECT dblink_connect('{}')", keys(&written)))
+        .await;
+    // A bound value: `Parse` declaring one `text` parameter, `Bind`, `Execute`, `Sync`.
+    let bound: Vec<String> = (0..70).map(|i| format!("Bound-pw-{i:03}")).collect();
+    let value = keys(&bound);
+    let parse = framed(b'P', b"\0select 1\0\0\x01\0\0\0\x19");
+    let mut bind = b"\0\0\0\0\0\x01".to_vec();
+    bind.extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
+    bind.extend_from_slice(value.as_bytes());
+    bind.extend_from_slice(&[0, 0]);
+    c.send(
+        &[
+            parse,
+            framed(b'B', &bind),
+            framed(b'E', b"\0\0\0\0\0"),
+            framed(b'S', b""),
+        ]
+        .concat(),
+    )
+    .await;
+    let r = c.read_results().await;
+    assert!(r.errors.is_empty(), "{r:?}");
+    c.terminate().await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let all: Vec<String> = written.iter().chain(&bound).cloned().collect();
+    assert_reported(&v, &all);
+    // One credential event each, and no other event holds any of them.
+    let credentials = of_dataset(&v, "rshoney.credential");
+    for password in &all {
+        let quoted = format!("\"{password}\"");
+        assert_eq!(
+            credentials
+                .iter()
+                .filter(|e| e.to_string().contains(&quoted))
+                .count(),
+            1,
+            "{password}"
+        );
+    }
+    for p in outside_credentials(&farm) {
+        assert!(
+            !p.contains("Past-pw-") && !p.contains("Bound-pw-"),
+            "{p:.2000}"
+        );
+    }
+    // The captured statement is marked, and its file event says why it shows no target.
+    let files: Vec<&Value> = of_dataset(&v, "rshoney.file")
+        .into_iter()
+        .filter(|e| e.to_string().contains("targets_omitted"))
+        .collect();
+    assert_eq!(files.len(), 1, "{}", dump(&files));
+    let labels = artifact_labels(&farm, &v);
+    assert!(
+        labels
+            .iter()
+            .any(|(_, l)| l.starts_with("postgres-statement:") && l.ends_with(";access=credential")),
+        "{labels:?}"
+    );
+    farm.stop().await;
+}
+
 /// A length limit keeps no start of a honey password: neither the engine's (256 bytes in this
 /// persona) nor the farm's (1024 characters).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1289,8 +1383,9 @@ async fn psql_logs_in_over_tls_and_queries() {
     };
     let mut farm = pg_farm(Variant::A).await;
     let port = farm.addr(DECOY_IP, PG).port();
+    let host = psql_host();
     let conn = format!(
-        "host=host.docker.internal port={port} user=dbadmin dbname=appdb sslmode=require \
+        "host={host} port={port} user=dbadmin dbname=appdb sslmode=require \
          application_name=psql-it gssencmode=disable"
     );
     let (ok, out) = run_psql(
@@ -1349,5 +1444,38 @@ async fn psql_logs_in_over_tls_and_queries() {
     for p in raw_payloads(&farm) {
         assert!(!p.contains(DBADMIN.1), "{p}");
     }
+    farm.stop().await;
+}
+
+/// The startup packet has no field for a password: one typed into another field marks the
+/// stored packet and its reference in the event, and a plain packet is not marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_startup_packet_holding_a_password_is_marked() {
+    let mut farm = pg_farm(Variant::A).await;
+    let addr = farm.addr(DECOY_IP, PG);
+    for name in ["plain-client", DBADMIN.1] {
+        let mut c = PgConn::tcp(addr).await;
+        let params = [
+            ("user", LEGACY.0),
+            ("database", "appdb"),
+            ("application_name", name),
+        ];
+        assert!(c.login_with(&params, LEGACY.0, LEGACY.1).await.ok);
+        c.terminate().await;
+        drop(c);
+    }
+    let v = farm.wait_summaries(2).await;
+    assert_events_valid(&v);
+    let labels = artifact_labels(&farm, &v);
+    let marked = format!("postgres-startup-packet;{CREDENTIAL_MARK}");
+    let count = |label: &str| labels.iter().filter(|(_, l)| l == label).count();
+    assert_eq!(count("postgres-startup-packet"), 1, "{labels:?}");
+    assert_eq!(count(&marked), 1, "{labels:?}");
+    let access: Vec<bool> = db_events(&v, "StartupMessage")
+        .iter()
+        .map(|e| e.pointer("/rshoney/db/startup_packet/access") == Some(&Value::from("credential")))
+        .collect();
+    assert_eq!(access.iter().filter(|m| **m).count(), 1, "{access:?}");
+    assert_eq!(access.len(), 2);
     farm.stop().await;
 }

@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use crate::events::{AnomalyKind, EndReason, KdcEventKind, SessionSummary};
 use crate::handler::KdcHandler;
 use crate::kdc::{self, Ctx};
-use crate::persona::{ErrorAction, KdcPersona, Outcome, PersonaError};
+use crate::persona::{CloseStyle, EmptyRecord, ErrorAction, KdcPersona, Outcome, PersonaError};
 
 /// Error before anything was served.
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +152,24 @@ async fn run(
         summary.bytes_in = summary.bytes_in.saturating_add(4);
         let len = u32::from_be_bytes(hdr);
         let ctx = ctx_for(env.monotonic());
+        if len == 0 && cfg.empty_record == EmptyRecord::CloseOnNextOctet {
+            ctx.anomaly(AnomalyKind::Oversize, "record length 0".to_owned());
+            // Whatever comes next ends the session.
+            let mut next = [0u8; 1];
+            match fill(&mut io, &mut next, &lim, &mut shutdown).await {
+                Ok(()) => break EndReason::ClosedByPolicy,
+                Err(end) => break read_end(&ctx_for(env.monotonic()), end),
+            }
+        }
+        if len == 0 && cfg.empty_record == EmptyRecord::Ignore {
+            ctx.anomaly(AnomalyKind::Oversize, "record length 0".to_owned());
+            // Bounded like requests, so that empty records cannot keep a session forever.
+            summary.requests = summary.requests.saturating_add(1);
+            if summary.requests >= cfg.max_requests {
+                break EndReason::RequestLimit;
+            }
+            continue;
+        }
         let refusal = if len & 0x8000_0000 != 0 {
             ctx.anomaly(AnomalyKind::LengthHighBit, format!("{len:#010x}"));
             Some(Outcome::LengthHighBit)
@@ -167,7 +185,10 @@ async fn run(
         };
         if let Some(o) = refusal {
             // The stream cannot be resynchronised: answer per persona, then close.
-            let mut ans = kdc::transport_error(&ctx, o, None);
+            let mut ans = match service {
+                Service::Kdc => kdc::transport_error(&ctx, o, None),
+                Service::Kpasswd => kdc::kpasswd_transport_error(&ctx, o),
+            };
             if o == Outcome::Malformed && len == 0 {
                 // An empty record is answered like any undecodable request and the stream
                 // stays usable.
@@ -225,7 +246,9 @@ async fn run(
             break EndReason::RequestLimit;
         }
     };
-    let _ = io.shutdown().await;
+    if cfg.close == CloseStyle::Shutdown {
+        let _ = io.shutdown().await;
+    }
     summary.reason = reason;
     summary.credentials = credentials.load(std::sync::atomic::Ordering::Relaxed);
     ctx_for(env.monotonic()).emit(KdcEventKind::SessionEnd(summary.clone()));

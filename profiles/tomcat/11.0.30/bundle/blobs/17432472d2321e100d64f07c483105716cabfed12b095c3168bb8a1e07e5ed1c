@@ -1,0 +1,25 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home |  Portal</title>
+<link rel="stylesheet" href="css/site.css">
+<link rel="icon" href="favicon.ico">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href=""><img src="img/logo.svg" alt="" width="40" height="40">  Portal</a>
+  <nav><a href="">Home</a> <a href="products.jsp">Products</a> <a href="about.html">About</a> <a href="contact.html">Contact</a> <a href="account/orders.jsp">My orders</a></nav>
+</header>
+<main>
+<h1>Trade customer portal</h1>
+<p class="lead">.</p>
+<p>Product availability, price lists and order status for account holders. Sign in to see your orders.</p>
+<p>Questions? Call  or write to <a href="mailto:"></a>.</p>
+</main>
+<footer>&copy;  &middot;  &middot; <a href="mailto:"></a></footer>
+<script src="js/site.js"></script>
+</body>
+</html>

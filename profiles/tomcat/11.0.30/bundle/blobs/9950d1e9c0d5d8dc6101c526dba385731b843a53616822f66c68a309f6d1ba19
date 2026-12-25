@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><head><title>HTTP Status 414 – URI Too Long</title><style type="text/css">body {font-family:Tahoma,Arial,sans-serif;} h1, h2, h3, b {color:white;background-color:#525D76;} h1 {font-size:22px;} h2 {font-size:16px;} h3 {font-size:14px;} p {font-size:12px;} a {color:black;} .line {height:1px;background-color:#525D76;border:none;}</style></head><body><h1>HTTP Status 414 – URI Too Long</h1><hr class="line" /><p><b>Type</b> Exception Report</p><p><b>Message</b> Request target is too long</p><p><b>Description</b> The server is refusing to service the request because the request-target is longer than the server is willing to interpret.</p><p><b>Exception</b></p><pre>org.apache.coyote.http11.RequestTargetTooLongException: Request target is too long
+	org.apache.coyote.http11.Http11InputBuffer.fill(Http11InputBuffer.java:775)
+	org.apache.coyote.http11.Http11InputBuffer.parseRequestLine(Http11InputBuffer.java:439)
+	org.apache.coyote.http11.Http11Processor.service(Http11Processor.java:280)
+	org.apache.coyote.AbstractProcessorLight.process(AbstractProcessorLight.java:71)
+	org.apache.coyote.AbstractProtocol$ConnectionHandler.process(AbstractProtocol.java:1330)
+	org.apache.tomcat.util.net.NioEndpoint$SocketProcessor.doRun(NioEndpoint.java:2203)
+	org.apache.tomcat.util.net.SocketProcessorBase.run(SocketProcessorBase.java:74)
+	org.apache.tomcat.util.threads.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:995)
+	org.apache.tomcat.util.threads.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:481)
+	org.apache.tomcat.util.threads.TaskThread$WrappingRunnable.run(TaskThread.java:74)
+	java.base&#47;java.lang.Thread.run(Unknown Source)
+</pre><p><b>Note</b> The full stack trace of the root cause is available in the server logs.</p><hr class="line" /><h3>Apache Tomcat/11.0.30</h3></body></html>

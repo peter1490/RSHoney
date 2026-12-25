@@ -34,6 +34,8 @@ const SIGNATURES_REQUIRED: u8 = 0x08;
 const TREE_EXTENDED_RESPONSE: u16 = 0x0008;
 /// `SMB_FLAGS2_UNICODE`.
 const FLAGS2_UNICODE: u16 = 0x8000;
+/// `SMB_FLAGS2_NT_STATUS`.
+const FLAGS2_NT_STATUS: u16 = 0x4000;
 
 /// SMB1 state after a legacy negotiate.
 pub(crate) struct LegacyState {
@@ -103,6 +105,14 @@ fn decode_netbios_name(b: &[u8]) -> Option<String> {
 /// An SMB1 header answering `req` (32 bytes).
 fn smb1_header(req: &[u8], command: u8, status: u32, flags: u8, flags2: u16, uid: u16) -> Vec<u8> {
     let field = |off: usize| le_u16(req, off).unwrap_or(0);
+    // A DOS error (class 1 ERRDOS, 2 ERRSRV or 3 ERRHRD, code in the high half) is not an NT
+    // status, and says so.
+    let dos = status & 0xC000_0000 == 0 && matches!(status & 0xFFFF, 1..=3) && status > 0xFFFF;
+    let flags2 = if dos {
+        flags2 & !FLAGS2_NT_STATUS
+    } else {
+        flags2
+    };
     let mut h = Vec::with_capacity(32);
     h.put_slice(&smb2::PROTO_SMB1);
     h.put_u8(command);
@@ -286,8 +296,13 @@ impl Conn {
         &mut self,
         p: &[u8],
         dialects: &[String],
-        l: Box<Smb1Legacy>,
+        mut l: Box<Smb1Legacy>,
     ) -> FrameOutcome {
+        if l.uid_random_mask != 0 {
+            let random = (self.random_u64() & u64::from(l.uid_random_mask)) as u16;
+            // 0 and 0xFFFF name no session.
+            l.uid = (l.uid | random).clamp(1, 0xFFFE);
+        }
         let index = dialects.iter().position(|d| *d == l.dialect);
         let flags2 = le_u16(p, 10).unwrap_or(0);
         let Some(index) = index else {
@@ -299,7 +314,8 @@ impl Conn {
             o.frames.push((0, m));
             return o;
         };
-        let mut m = smb1_header(p, SMB1_NEGOTIATE, 0, l.flags, l.flags2, 0);
+        let negotiate_flags2 = l.negotiate_flags2.unwrap_or(l.flags2);
+        let mut m = smb1_header(p, SMB1_NEGOTIATE, 0, l.flags, negotiate_flags2, 0);
         m.put_u8(17);
         m.put_u16(u16::try_from(index).unwrap_or(0));
         m.put_u8(l.security_mode);
@@ -385,6 +401,14 @@ impl Conn {
         } else {
             self.legacy_command(p, 32, command).await
         };
+        // Bits some commands set in `Flags2` of their responses (before they are signed).
+        if let Some(bits) = l.command_flags2.get(&command) {
+            for (_, m) in &mut out.frames {
+                if let Some(flags2) = le_u16(m, 10) {
+                    crate::wire::patch(m, 10, &(flags2 | bits).to_le_bytes());
+                }
+            }
+        }
         if let Some(n) = number {
             self.legacy_sign(&mut out, n);
         } else if chained {
@@ -423,6 +447,22 @@ impl Conn {
             SMB1_ECHO if l.echo_max_count > 0 => self.legacy_echo(p, &l),
             SMB1_TREE_CONNECT_ANDX if l.tree.is_some() => self.legacy_tree_connect(p, at, &l),
             SMB1_TREE_DISCONNECT if l.tree.is_some() => self.legacy_tree_disconnect(p, &l),
+            // Only the session the connection has can be logged off.
+            SMB1_LOGOFF_ANDX
+                if l.tree.as_ref().is_some_and(|_| {
+                    le_u16(p, 28) != Some(l.uid)
+                        || self
+                            .smb1_legacy
+                            .as_ref()
+                            .is_none_or(|s| s.session.is_none())
+                }) =>
+            {
+                let status = l.tree.as_ref().map_or(0, |tree| tree.bad_uid_status);
+                FrameOutcome {
+                    frames: vec![(0, error_reply(p, SMB1_LOGOFF_ANDX, status, &l))],
+                    close: None,
+                }
+            }
             SMB1_LOGOFF_ANDX => {
                 self.legacy_close_all(None);
                 self.sessions.remove(&u64::from(l.uid));
@@ -539,7 +579,8 @@ impl Conn {
             r.skip(4)?;
             let flags = r.u16()?;
             let pw_len = usize::from(r.u16()?);
-            let _bc = r.u16()?;
+            let bc = usize::from(r.u16()?);
+            let end = r.pos().saturating_add(bc);
             r.skip(pw_len)?;
             let path = if req_unicode {
                 if r.pos() % 2 == 1 {
@@ -565,9 +606,18 @@ impl Conn {
                 }
                 String::from_utf8_lossy(&bytes).into_owned()
             };
-            Some((flags, path))
+            // The service follows the path, as an ASCII string.
+            let service: Vec<u8> = p
+                .get(r.pos()..end.min(p.len()))
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .take_while(|b| *b != 0)
+                .take(16)
+                .collect();
+            Some((flags, path, service))
         })();
-        let Some((tflags, path)) = parsed else {
+        let Some((tflags, path, asked)) = parsed else {
             self.anomaly(AnomalyKind::MalformedRequest, None, "SMB1 tree connect", p);
             return single(error_reply(
                 p,
@@ -592,7 +642,7 @@ impl Conn {
                 None => (
                     self.persona.shares.len(),
                     home.filter(|h| h.name.eq_ignore_ascii_case(&share))
-                        .ok_or(st.bad_network_name)?,
+                        .ok_or_else(|| self.no_share_status(&share))?,
                 ),
             };
             let access = match principal.kind {
@@ -608,6 +658,17 @@ impl Conn {
                 if !users.iter().any(|u| u.eq_ignore_ascii_case(user)) {
                     return Err(st.access_denied);
                 }
+            }
+            let service = match sp.kind {
+                ShareKind::Disk => &t.disk_service,
+                ShareKind::Pipe => &t.ipc_service,
+                ShareKind::Print => &t.print_service,
+            };
+            if let Some(status) = t.wrong_service_status
+                && !asked.starts_with(b"?????")
+                && !asked.eq_ignore_ascii_case(service.as_bytes())
+            {
+                return Err(status);
             }
             let trees = self.smb1_legacy.as_ref().map_or(0, |s| s.trees.len());
             if trees >= self.persona.limits.max_trees as usize {
@@ -630,7 +691,14 @@ impl Conn {
                 let Some(state) = self.smb1_legacy.as_mut() else {
                     return FrameOutcome::close("no SMB1 state");
                 };
-                let tid = (t.tid.nth(state.tree_count, random) & 0xFFFF) as u16;
+                let mut tid = (t.tid.nth(state.tree_count, random) & 0xFFFF) as u16;
+                // A scheme with random bits may land on a tree that is connected.
+                for step in 1..=64u16 {
+                    if tid != 0 && tid != 0xFFFF && !state.trees.iter().any(|x| x.tid == tid) {
+                        break;
+                    }
+                    tid = tid.wrapping_add(step);
+                }
                 state.tree_count = state.tree_count.saturating_add(1);
                 state.trees.push(LegacyTree {
                     tid,
@@ -655,8 +723,13 @@ impl Conn {
                 m.put_u16(0);
                 m.put_u16(t.optional_support);
                 if ext {
-                    m.put_u32(maximal);
-                    m.put_u32(sp.access.guest.unwrap_or(0));
+                    let own = t.ipc_maximal_access.filter(|_| sp.kind == ShareKind::Pipe);
+                    let guest = match sp.kind {
+                        ShareKind::Pipe => own,
+                        _ => t.disk_guest_access,
+                    };
+                    m.put_u32(own.unwrap_or(maximal));
+                    m.put_u32(guest.unwrap_or_else(|| sp.access.guest.unwrap_or(0)));
                 }
                 let bc_pos = m.len();
                 m.put_u16(0);
@@ -674,8 +747,7 @@ impl Conn {
                 }
                 let bc = u16::try_from(m.len().saturating_sub(start)).unwrap_or(0);
                 crate::wire::patch(&mut m, bc_pos, &bc.to_le_bytes());
-                let total = u16::try_from(m.len()).unwrap_or(0);
-                crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+                patch_andx_end(&mut m, andx_pos, l);
                 (0, m)
             }
         };
@@ -752,7 +824,7 @@ impl Conn {
                 "SMB1 session setup without extended security",
                 p,
             );
-            return error(l.unsupported_status);
+            return error(l.bad_session_setup_status.unwrap_or(l.unsupported_status));
         };
         let unicode = self.smb1_legacy.as_ref().is_some_and(|s| s.unicode);
         let (native_os, native_lan) = native_strings(p, strings_at, unicode);
@@ -807,15 +879,26 @@ impl Conn {
                 state.exchange = None;
                 let anonymous = credential.username.as_deref().is_none_or(str::is_empty);
                 let s = &self.persona.session;
+                let guest_ok = s.guest_fallback
+                    && (!s.guest_unknown_accounts_only
+                        || self.handler.account_exists(
+                            credential.username.as_deref().unwrap_or(""),
+                            credential.domain.as_deref(),
+                        ) != Some(true));
                 let outcome = match &decision {
                     AuthDecision::Accept { .. } => AuthOutcome::Authenticated,
                     AuthDecision::Reject if anonymous && s.allow_anonymous => {
                         AuthOutcome::Anonymous
                     }
-                    AuthDecision::Reject if !anonymous && s.guest_fallback => AuthOutcome::Guest,
+                    AuthDecision::Reject if !anonymous && guest_ok => AuthOutcome::Guest,
                     AuthDecision::Reject => AuthOutcome::Rejected,
                 };
-                let accept_token = s.accept_token.0.clone();
+                // A client that spoke raw NTLMSSP is never handed a SPNEGO token.
+                let accept_token = if blob.starts_with(b"NTLMSSP\0") {
+                    Vec::new()
+                } else {
+                    s.accept_token.0.clone()
+                };
                 let principal = SessionPrincipal {
                     kind: match outcome {
                         AuthOutcome::Authenticated => SessionKind::Authenticated,
@@ -924,7 +1007,8 @@ impl Conn {
         m.put_u16(0);
         let bytes_start = m.len();
         m.put_slice(token);
-        let mut strings: Vec<&str> = vec![&id.native_os, &id.native_lan_manager];
+        let native_os = l.native_os.as_deref().unwrap_or(&id.native_os);
+        let mut strings: Vec<&str> = vec![native_os, &id.native_lan_manager];
         if let Some(d) = &id.primary_domain {
             strings.push(d);
         }
@@ -941,13 +1025,22 @@ impl Conn {
         }
         let bc = u16::try_from(m.len() - bytes_start).unwrap_or(0);
         crate::wire::patch(&mut m, bc_pos, &bc.to_le_bytes());
-        let total = u16::try_from(m.len()).unwrap_or(0);
-        crate::wire::patch(&mut m, andx_pos, &total.to_le_bytes());
+        patch_andx_end(&mut m, andx_pos, l);
         FrameOutcome {
             frames: vec![(0, m)],
             close: None,
         }
     }
+}
+
+/// Writes the `AndXOffset` of the last `AndX` block of `m`, which names no command after it.
+fn patch_andx_end(m: &mut [u8], at: usize, l: &Smb1Legacy) {
+    let end = if l.andx_offset_zero {
+        0
+    } else {
+        u16::try_from(m.len()).unwrap_or(0)
+    };
+    crate::wire::patch(m, at, &end.to_le_bytes());
 }
 
 /// A response to `req` with `status` and no words or bytes.

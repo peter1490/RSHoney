@@ -34,11 +34,13 @@ mod events;
 mod framing;
 mod fs;
 mod handler;
+mod hello;
 mod listing;
 mod path;
 mod persona;
 mod reply;
 mod session;
+mod site;
 mod template;
 mod transfer;
 mod upload;
@@ -58,8 +60,8 @@ pub use events::{
 };
 pub use fs::{
     DirEntry, FileKind, FileMeta, FileWriter, FsError, FsSeed, FtpFileSystem, MemoryFs, Mode,
-    OverlayFs, OverlayLimits, OverlayRegistry, SeedDefaults, SeedEntry, SeedKind, SeedTime,
-    WriteMode,
+    NAME_MAX, OverlayFs, OverlayLimits, OverlayRegistry, SeedDefaults, SeedEntry, SeedKind,
+    SeedTime, Walk, WriteMode,
 };
 pub use handler::{
     DataTlsUpgrader, EventLog, FtpHandler, FtpObserver, FtpServices, NullObserver, UnixIdentity,
@@ -68,20 +70,22 @@ pub use handler::{
 pub use listing::{LineFormat, list_date, long_line, mode_string};
 pub use path::{FtpPath, PathShape};
 pub use persona::{
-    AborReplies, ActiveRules, AfterAuthInput, Announce, AnonymousPassword, AnonymousRules,
-    AsciiDownload, AsciiUpload, ClassifyMarks, CommandReplies, DateFormat, DelayRange,
-    DotDotAboveRoot, EbcdicNewline, EbcdicType, EmptyArgument, EprtParse, ExtraInput, Fact,
-    FactSpec, FeatReplies, FlushPolicy, ForeignPeers, FtpPersona, GeneralReplies, GlobRules,
-    Greeting, HelpReplies, HiddenFiles, Identity, KNOWN_VERBS, LangReplies, Limits, LineEnding,
-    ListArgument, ListFlags, ListingRules, LoginRules, MdtmReplies, MlstPath, MlstRules, OkFail,
-    OptsReplies, OverCap, OverLongLine, ParamReplies, PassiveRules, PathRules, PermValues,
-    PersonaError, PipeliningRules, PortRange, PreLogin, RefusedUsers, RestReplies, RntoReplies,
-    SiteChmod, SiteCopy, SiteReplies, SizeReplies, SortOrder, StatReplies, StatWords, StouNaming,
-    TelnetHandling, Timeouts, TlsRules, TransferReplies, TransferRules, TypeReplies, TypeValues,
-    UmaskRules, WireRules,
+    AborReplies, AbortPair, AccountCheck, ActiveRules, AfterAuthInput, Announce, AnonymousPassword,
+    AnonymousRules, ArgumentFilter, AsciiDownload, AsciiUpload, ClassifyMarks, CommandReplies,
+    DateFormat, DelayRange, DotDotAboveRoot, DuringTransfer, EbcdicNewline, EbcdicType,
+    EmptyArgument, EprtParse, ErrorTexts, ExtraInput, Fact, FactSpec, FeatReplies, FlushPolicy,
+    ForeignPeers, FtpPersona, GeneralReplies, GlobRules, Greeting, HelpReplies, HiddenFiles,
+    HumanSizes, Identity, KNOWN_VERBS, LangReplies, Limits, LineEnding, ListArgument, ListFlags,
+    ListingRules, LoginRules, MAX_LINGER_SECS, MdtmReplies, MdtmSet, MffReplies, MfmtReplies,
+    MlstPath, MlstRules, OkFail, OptsReplies, OverCap, OverLongLine, ParamReplies, PassiveRules,
+    PathRules, PermValues, PersonaError, PipeliningRules, PortRange, PreLogin, RefusedUsers,
+    RestReplies, RnfrPending, RntoReplies, SilentClose, SiteChmod, SiteCopy, SiteCopyCommand,
+    SiteOp, SiteReplies, SizeReplies, SortOrder, StatReplies, StatWords, StouNaming,
+    TelnetHandling, TildeRules, Timeouts, TlsRules, TransferReplies, TransferRules, TypeReplies,
+    TypeValues, UmaskRules, WalkErrors, WireRules,
 };
 pub use reply::{Continuation, Reply, ReplyLineEnding};
-pub use template::{MAX_ECHO_BYTES, Template, TemplateError};
+pub use template::{MAX_ECHO_BYTES, MAX_ECHO_LIMIT, Template, TemplateError};
 pub use upload::{
     HashingUpload, MemoryUploadSink, NullUploadSink, SinkError, StoredUpload, UploadInfo,
     UploadOutcome, UploadSink, UploadWriter,
@@ -95,6 +99,12 @@ pub const SERVICE: &str = "ftp";
 pub struct FtpSummary {
     /// Why it ended.
     pub end_reason: EndReason,
+    /// The imitated server would have reset the connection when it closed
+    /// (`wire.unread_input_resets`). The engine has sent its FIN; a caller that holds the
+    /// socket (a duplicate made before handing it over) sets `SO_LINGER` to zero on it before
+    /// dropping it.
+    #[serde(default)]
+    pub reset_connection: bool,
     /// Last `USER` argument (lossy UTF-8).
     pub user: Option<String>,
     /// Principal of a successful login.

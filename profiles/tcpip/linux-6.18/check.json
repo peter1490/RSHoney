@@ -1,0 +1,1709 @@
+{
+  "reference": "Linux 6.18.15 (6.18.15+deb13-cloud-amd64), 2026-12-24T06:54:28Z",
+  "observed": "rsh-netstack with persona linux-6.18 (), 2026-12-24T17:49:11Z",
+  "conversations": 696,
+  "counts": {
+    "ack_pacing": 6,
+    "count": 1,
+    "different": 15,
+    "identical": 606,
+    "push": 27,
+    "segmentation": 12,
+    "timing": 27,
+    "window": 2
+  },
+  "tools_equal": {
+    "nmap4": [
+      "80/tcp open   http      syn-ack ttl 64",
+      "81/tcp closed hosts2-ns reset ttl 64",
+      "Discovered open port 80/tcp on 10.214.0.2",
+      "ECN(R=Y%DF=Y%T=40%W=FAF0%O=M5B4NNSNWA%CC=Y%Q=)",
+      "IE(R=Y%DFI=N%T=40%CD=S)",
+      "IP ID Sequence Generation: All zeros",
+      "Network Distance: 1 hop",
+      "OPS(O1=M5B4ST11NWA%O2=M5B4ST11NWA%O3=M5B4NNT11NWA%O4=M5B4ST11NWA%O5=M5B4ST11NWA%O6=M5B4ST11)",
+      "OS details: Linux 4.15 - 5.19",
+      "Running: Linux 4.X|5.X",
+      "SEQ(TI=Z%CI=Z%II=I%TS=A)",
+      "T1(R=Y%DF=Y%T=40%S=O%A=S+%F=AS%RD=0%Q=)",
+      "T2(R=N)",
+      "T3(R=N)",
+      "T4(R=Y%DF=Y%T=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)",
+      "T5(R=Y%DF=Y%T=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)",
+      "T6(R=Y%DF=Y%T=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)",
+      "T7(R=Y%DF=Y%T=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)",
+      "U1(R=Y%DF=N%T=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)",
+      "WIN(W1=FE88%W2=FE88%W3=FE88%W4=FE88%W5=FE88%W6=FE88)"
+    ],
+    "nmap6": [
+      "80/tcp open   http      syn-ack ttl 64",
+      "81/tcp closed hosts2-ns reset ttl 64",
+      "Discovered open port 80/tcp on fd5a:214::2",
+      "Network Distance: 1 hop"
+    ],
+    "p0f": [
+      "os       = ???",
+      "raw_freq = 1000 Hz",
+      "raw_sig  = 4:64+0:0:1460:mss*45,10:mss,sok,ts,nop,ws:df:0",
+      "raw_sig  = 6:64+0:0:1440:mss*45,10:mss,sok,ts,nop,ws:flow:0"
+    ]
+  },
+  "tools": [
+    {
+      "tool": "nmap6",
+      "reference": [
+        "Running (JUST GUESSING): Linux 4.X|3.X (88%)"
+      ],
+      "observed": [
+        "Running (JUST GUESSING): Linux 4.X|3.X (87%)"
+      ]
+    },
+    {
+      "tool": "p0f",
+      "reference": [],
+      "observed": [
+        "raw_freq = 1260 Hz"
+      ]
+    }
+  ],
+  "differences": [
+    {
+      "id": "close4/finack",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "     276 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>38021 APF seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2]",
+        "     344 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38021 A seq=+7 ack=+6 win=64 len=0 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     393 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38021 A seq=+7 ack=+6 win=64 len=0 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "ecn4/echo",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "      21 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 AP seq=+1449 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      21 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+2897 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      24 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 AP seq=+4345 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      24 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+5793 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      24 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 AP seq=+7241 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      24 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+8689 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     103 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+1449 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     103 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+2897 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     103 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+4345 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     103 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 AP seq=+5793 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     103 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+7241 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     103 ms ttl=64 tos=0x02 df id=n len=1500 tcp 80>47601 A seq=+8689 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "ecn6/echo",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "     114 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 AP seq=+18565 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     114 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+19993 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     114 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+21421 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     114 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 AP seq=+22849 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     114 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+24277 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     114 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+25705 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     250 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+18565 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     250 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 AP seq=+19993 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     250 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+21421 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     250 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+22849 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     250 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+24277 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     250 ms hl=64 tc=0x02 fl=n1 len=1500 tcp 80>47601 A seq=+25705 ack=+10 win=63 len=1428 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "idle4/halved",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "      28 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 AP seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      28 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      28 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 AP seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      28 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      28 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 AP seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      28 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     205 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     205 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     205 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     205 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 AP seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     205 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     205 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "ipopt4/more-cipso-doi",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       1 ms ttl=64 tos=0xc0 id=n len=92 icmp type=12 code=0 rest=16000000 data=52 quoting len=52 tos=0x00"
+      ],
+      "observed": [
+        "      17 ms ttl=64 tos=0xc0 id=n len=80 icmp type=12 code=0 rest=16000000 data=52 quoting len=52 tos=0x00"
+      ]
+    },
+    {
+      "id": "ipopt4/more-cipso-short",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       2 ms ttl=64 tos=0xc0 id=n len=84 icmp type=12 code=0 rest=15000000 data=48 quoting len=48 tos=0x00"
+      ],
+      "observed": [
+        "      86 ms ttl=64 tos=0xc0 id=n len=76 icmp type=12 code=0 rest=15000000 data=48 quoting len=48 tos=0x00"
+      ]
+    },
+    {
+      "id": "ipopt4/more-ts-full-flag5",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       0 ms ttl=64 tos=0x00 id=n len=48 icmp type=0 code=0 rest=12340001 data=12"
+      ],
+      "observed": [
+        "      40 ms ttl=64 tos=0x00 id=n len=40 icmp type=0 code=0 rest=12340001 data=12"
+      ]
+    },
+    {
+      "id": "ipopt4/more-ts-full-prespec",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       1 ms ttl=64 tos=0x00 id=n len=48 icmp type=0 code=0 rest=12340001 data=12"
+      ],
+      "observed": [
+        "      63 ms ttl=64 tos=0x00 id=n len=40 icmp type=0 code=0 rest=12340001 data=12"
+      ]
+    },
+    {
+      "id": "ipopt4/more-ts-overflow14",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "      15 ms ttl=64 tos=0x00 id=n len=48 icmp type=0 code=0 rest=12340001 data=12"
+      ],
+      "observed": [
+        "      75 ms ttl=64 tos=0x00 id=n len=40 icmp type=0 code=0 rest=12340001 data=12"
+      ]
+    },
+    {
+      "id": "ipopt4/more-ts-room-flag5",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       8 ms ttl=64 tos=0x00 id=n len=48 icmp type=0 code=0 rest=12340001 data=12"
+      ],
+      "observed": [
+        "      87 ms ttl=64 tos=0x00 id=n len=40 icmp type=0 code=0 rest=12340001 data=12"
+      ]
+    },
+    {
+      "id": "ndp/dad",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       5 ms hl=255 tc=0x00 fl=0 len=72 icmp type=136 code=0 rest=20000000 data=24"
+      ],
+      "observed": [
+        "      19 ms hl=255 tc=0x00 fl=0 len=64 icmp type=136 code=0 rest=20000000 data=16"
+      ]
+    },
+    {
+      "id": "ndp/solicit",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       2 ms hl=255 tc=0x00 fl=0 len=72 icmp type=136 code=0 rest=60000000 data=24"
+      ],
+      "observed": [
+        "      16 ms hl=255 tc=0x00 fl=0 len=64 icmp type=136 code=0 rest=60000000 data=16"
+      ]
+    },
+    {
+      "id": "pmtu4/tcp",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "      34 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39200 A seq=+1 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39200 AP seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39200 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39200 AP seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39200 A seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39200 AP seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ],
+      "observed": [
+        "      35 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>39200 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     135 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>39200 A seq=+1 ack=+9 win=64 len=0 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "pmtu4/tcp-beyond",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "       5 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>39100 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      13 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>39100 A seq=+1 ack=+7 win=64 len=0 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>39100 AP seq=+1 ack=+7 win=64 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     239 ms ttl=64 tos=0x00 id=n len=1428 icmp type=0 code=0 rest=12340002 data=1400"
+      ],
+      "observed": [
+        "     387 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>39100 AP seq=+1 ack=+7 win=64 len=100 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "quiet4/client-fin",
+      "variant": "default",
+      "class": "different",
+      "reference": [
+        "     105 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38008 AF seq=+501 ack=+7 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     224 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38008 A seq=+502 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     323 ms ttl=64 tos=0x00 df id=n len=552 tcp 80>38008 APF seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[3]",
+        "     748 ms ttl=64 tos=0x00 df id=n len=552 tcp 80>38008 APF seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[3]",
+        "    1612 ms ttl=64 tos=0x00 df id=n len=552 tcp 80>38008 APF seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     269 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38008 A seq=+502 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     294 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38008 AF seq=+501 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     573 ms ttl=64 tos=0x00 df id=n len=552 tcp 80>38008 APF seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[3]",
+        "    1139 ms ttl=64 tos=0x00 df id=n len=552 tcp 80>38008 APF seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[3]",
+        "    2195 ms ttl=64 tos=0x00 df id=n len=552 tcp 80>38008 APF seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "rate6/unreach-flood",
+      "variant": "default",
+      "class": "count",
+      "reference": [
+        "    1002 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    1007 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    1014 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    1022 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    1028 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    1035 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00"
+      ],
+      "observed": [
+        "    2056 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    2162 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    2245 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    2389 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    2463 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00",
+        "    2580 ms hl=64 tc=0x00 fl=n1 len=101 icmp type=1 code=4 rest=00000000 data=53 quoting len=53 tos=0x00"
+      ]
+    },
+    {
+      "id": "data4/loss",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "     566 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+1 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[8]",
+        "     606 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[9]",
+        "     607 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[10]",
+        "     607 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 AP seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[10]",
+        "     608 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[11, 12]",
+        "     608 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[11, 12]"
+      ],
+      "observed": [
+        "      13 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>42200 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>42200 A seq=+1 ack=+9 win=64 len=0 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+1 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42200 A seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "data4/push-blocks",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "       8 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+5449 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "       8 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+6897 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "       8 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+8345 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "       8 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+9793 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+11241 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+12689 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     108 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+5449 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     184 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+6897 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     184 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+8345 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     184 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+9793 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     184 ms ttl=64 tos=0x00 df id=n len=812 tcp 80>42000 AP seq=+11241 ack=+12 win=64 len=760 [nop,nop,TS] echoes #[4]",
+        "     184 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+12001 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[4]"
+      ]
+    },
+    {
+      "id": "data4/push-burst",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "      18 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+1549 ack=+12 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      21 ms ttl=64 tos=0x00 df id=n len=56 tcp 80>42000 AP seq=+2997 ack=+12 win=64 len=4 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     141 ms ttl=64 tos=0x00 df id=n len=104 tcp 80>42000 AP seq=+1549 ack=+12 win=64 len=52 [nop,nop,TS] echoes #[3]",
+        "     182 ms ttl=64 tos=0x00 df id=n len=1452 tcp 80>42000 AP seq=+1601 ack=+12 win=64 len=1400 [nop,nop,TS] echoes #[5]"
+      ]
+    },
+    {
+      "id": "data4/push-smallwin",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "       9 ms ttl=64 tos=0x00 df id=n len=812 tcp 80>42000 AP seq=+7241 ack=+9 win=65152 len=760 [nop,nop,TS] echoes #[1, 2]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+8001 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[3]",
+        "      14 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+9449 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4]",
+        "      14 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+10897 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[5, 6]",
+        "      14 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+12345 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[5, 6]",
+        "      14 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+13793 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[7, 8, 9]"
+      ],
+      "observed": [
+        "      78 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+7241 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[3]",
+        "      89 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+8689 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "      89 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+10137 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "      90 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+11585 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "      90 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+13033 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "     129 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+14481 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[8]"
+      ]
+    },
+    {
+      "id": "data4/push-win14600",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "       5 ms ttl=64 tos=0x00 df id=n len=172 tcp 80>42000 AP seq=+20273 ack=+9 win=65152 len=120 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+20393 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[7, 8, 9]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21841 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[7, 8, 9]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+23289 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[7, 8, 9]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24737 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[10, 11, 12, 13, 14, 15, 16]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26185 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[10, 11, 12, 13, 14, 15, 16]"
+      ],
+      "observed": [
+        "     149 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+20273 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[7]",
+        "     158 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[8, 9, 10, 11, 12, 13]",
+        "     159 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[8, 9, 10, 11, 12, 13]",
+        "     159 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[8, 9, 10, 11, 12, 13]",
+        "     159 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[8, 9, 10, 11, 12, 13]",
+        "     159 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+27513 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[8, 9, 10, 11, 12, 13]"
+      ]
+    },
+    {
+      "id": "pmtu4/tcp-below-floor",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "      17 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39300 AP seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      17 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39300 A seq=+2897 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      17 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39300 AP seq=+4345 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      17 ms ttl=64 tos=0x00 df id=n len=260 tcp 80>39300 AP seq=+5793 ack=+8 win=64 len=208 [nop,nop,TS] echoes #[2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=260 tcp 80>39300 AP seq=+5793 ack=+8 win=64 len=208 [nop,nop,TS] echoes #[2]",
+        "     131 ms ttl=64 tos=0x00 id=n len=552 tcp 80>39300 A seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     176 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39300 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     176 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39300 A seq=+2897 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     176 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>39300 A seq=+4345 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     176 ms ttl=64 tos=0x00 df id=n len=260 tcp 80>39300 AP seq=+5793 ack=+8 win=64 len=208 [nop,nop,TS] echoes #[1, 2]",
+        "     263 ms ttl=64 tos=0x00 id=n len=552 tcp 80>39300 A seq=+1 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[1, 2]",
+        "     282 ms ttl=64 tos=0x00 id=n len=552 tcp 80>39300 A seq=+501 ack=+8 win=64 len=500 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "pmtu6/tcp",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "     134 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+1229 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]",
+        "     134 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+2457 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]",
+        "     134 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+3685 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]",
+        "     134 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+4913 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]",
+        "     134 ms hl=64 tc=0x00 fl=n1 len=1072 tcp 80>39200 AP seq=+6141 ack=+9 win=63 len=1000 [nop,nop,TS] echoes #[1, 2]",
+        "     134 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+7141 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]"
+      ],
+      "observed": [
+        "     181 ms hl=64 tc=0x00 fl=n1 len=272 tcp 80>39200 A seq=+1229 ack=+9 win=63 len=200 [nop,nop,TS] echoes #[1, 2]",
+        "     181 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+1429 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]",
+        "     181 ms hl=64 tc=0x00 fl=n1 len=272 tcp 80>39200 A seq=+2657 ack=+9 win=63 len=200 [nop,nop,TS] echoes #[1, 2]",
+        "     181 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+2857 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]",
+        "     181 ms hl=64 tc=0x00 fl=n1 len=272 tcp 80>39200 A seq=+4085 ack=+9 win=63 len=200 [nop,nop,TS] echoes #[1, 2]",
+        "     181 ms hl=64 tc=0x00 fl=n1 len=1300 tcp 80>39200 A seq=+4285 ack=+9 win=63 len=1228 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "quiet4/c1000",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "     140 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>38000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     235 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 A seq=+1 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     285 ms ttl=64 tos=0x00 df id=n len=1052 tcp 80>38000 AP seq=+1 ack=+8 win=64 len=1000 [nop,nop,TS] echoes #[2]",
+        "     295 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     600 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "    1063 ms ttl=64 tos=0x00 df id=n len=1052 tcp 80>38000 APF seq=+1 ack=+8 win=64 len=1000 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "    2178 ms ttl=64 tos=0x00 df id=n len=1052 tcp 80>38000 APF seq=+1 ack=+8 win=64 len=1000 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "quiet4/tail-lost",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "     215 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38007 AP seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     215 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>38007 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[2]",
+        "     215 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38007 AF seq=+4001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     459 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38007 AF seq=+4001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     853 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>38007 APF seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[3]",
+        "    1615 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>38007 APF seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      92 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38007 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      92 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>38007 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[2]",
+        "      92 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38007 AF seq=+4001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     185 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38007 AF seq=+4001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     397 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>38007 APF seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[3]",
+        "     874 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>38007 APF seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "rto4/data-nots",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "     117 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 AP seq=+1461 ack=+8 win=64233 len=1460 []",
+        "     118 ms ttl=64 tos=0x00 df id=n len=120 tcp 80>45300 AP seq=+2921 ack=+8 win=64233 len=80 []",
+        "     367 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []",
+        "     882 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []",
+        "    1906 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []",
+        "    3954 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []"
+      ],
+      "observed": [
+        "     251 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1461 ack=+8 win=64233 len=1460 []",
+        "     251 ms ttl=64 tos=0x00 df id=n len=120 tcp 80>45300 AP seq=+2921 ack=+8 win=64233 len=80 []",
+        "     536 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []",
+        "    1162 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []",
+        "    2437 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []",
+        "    5020 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>45300 A seq=+1 ack=+8 win=64233 len=1460 []"
+      ]
+    },
+    {
+      "id": "zerowin4/closed-partial",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "     112 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 AP seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     113 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>47800 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[2]",
+        "     504 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "    1187 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "    2491 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     219 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     224 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>47800 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[2]",
+        "     269 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>47800 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[2]",
+        "     678 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "    1160 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "    2137 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "zerowin6/closed-partial",
+      "variant": "default",
+      "class": "segmentation",
+      "reference": [
+        "     131 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 AP seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     131 ms hl=64 tc=0x00 fl=n1 len=1216 tcp 80>47800 AP seq=+2857 ack=+8 win=63 len=1144 [nop,nop,TS] echoes #[2]",
+        "     535 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "    1222 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "    2590 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     204 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[1, 2]",
+        "     204 ms hl=64 tc=0x00 fl=n1 len=1216 tcp 80>47800 AP seq=+2857 ack=+8 win=63 len=1144 [nop,nop,TS] echoes #[1, 2]",
+        "     248 ms hl=64 tc=0x00 fl=n1 len=1216 tcp 80>47800 AP seq=+2857 ack=+8 win=63 len=1144 [nop,nop,TS] echoes #[1, 2]",
+        "     651 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "    1133 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "    2082 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "cookie6/data-mss8940",
+      "variant": "cookies",
+      "class": "window",
+      "reference": [
+        "       2 ms hl=64 tc=0x00 fl=n2 len=60 tcp 80>33300 A seq=+1 ack=+8 win=62580 len=0 []",
+        "       5 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1 ack=+8 win=62580 len=1440 []",
+        "       5 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1441 ack=+8 win=62580 len=1440 []",
+        "       5 ms hl=64 tc=0x00 fl=n2 len=1180 tcp 80>33300 AP seq=+2881 ack=+8 win=62580 len=1120 []"
+      ],
+      "observed": [
+        "      34 ms hl=64 tc=0x00 fl=n2 len=60 tcp 80>33300 A seq=+1 ack=+8 win=62573 len=0 []",
+        "      47 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1 ack=+8 win=62573 len=1440 []",
+        "      47 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1441 ack=+8 win=62573 len=1440 []",
+        "      47 ms hl=64 tc=0x00 fl=n2 len=1180 tcp 80>33300 AP seq=+2881 ack=+8 win=62573 len=1120 []"
+      ]
+    },
+    {
+      "id": "cookie6/data-mss9000",
+      "variant": "cookies",
+      "class": "window",
+      "reference": [
+        "       2 ms hl=64 tc=0x00 fl=n2 len=60 tcp 80>33300 A seq=+1 ack=+8 win=62580 len=0 []",
+        "       8 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1 ack=+8 win=62580 len=1440 []",
+        "       8 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1441 ack=+8 win=62580 len=1440 []",
+        "       8 ms hl=64 tc=0x00 fl=n2 len=1180 tcp 80>33300 AP seq=+2881 ack=+8 win=62580 len=1120 []"
+      ],
+      "observed": [
+        "      55 ms hl=64 tc=0x00 fl=n2 len=60 tcp 80>33300 A seq=+1 ack=+8 win=62573 len=0 []",
+        "      56 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1 ack=+8 win=62573 len=1440 []",
+        "      56 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33300 A seq=+1441 ack=+8 win=62573 len=1440 []",
+        "      57 ms hl=64 tc=0x00 fl=n2 len=1180 tcp 80>33300 AP seq=+2881 ack=+8 win=62573 len=1120 []"
+      ]
+    },
+    {
+      "id": "ack/full",
+      "variant": "default",
+      "class": "ack_pacing",
+      "reference": [
+        "      86 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+27513 win=78 len=0 [nop,nop,TS] echoes #[20]",
+        "      94 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+28961 win=79 len=0 [nop,nop,TS] echoes #[21]",
+        "      96 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+30409 win=79 len=0 [nop,nop,TS] echoes #[22]",
+        "     103 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+31857 win=79 len=0 [nop,nop,TS] echoes #[23]",
+        "     115 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+33305 win=79 len=0 [nop,nop,TS] echoes #[24]",
+        "     121 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+34753 win=79 len=0 [nop,nop,TS] echoes #[25]"
+      ],
+      "observed": [
+        "     140 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+27513 win=79 len=0 [nop,nop,TS] echoes #[20]",
+        "     140 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+28961 win=79 len=0 [nop,nop,TS] echoes #[21]",
+        "     148 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+30409 win=79 len=0 [nop,nop,TS] echoes #[22]",
+        "     166 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+31857 win=79 len=0 [nop,nop,TS] echoes #[23]",
+        "     189 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+33305 win=79 len=0 [nop,nop,TS] echoes #[24]",
+        "     284 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43200 A seq=+1 ack=+34753 win=79 len=0 [nop,nop,TS] echoes #[25]"
+      ]
+    },
+    {
+      "id": "ack/pairs",
+      "variant": "default",
+      "class": "ack_pacing",
+      "reference": [
+        "    1233 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43300 A seq=+1 ack=+18001 win=62 len=0 [nop,nop,TS] echoes #[18]",
+        "    1390 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43300 A seq=+1 ack=+20001 win=61 len=0 [nop,nop,TS] echoes #[20]"
+      ],
+      "observed": [
+        "    1354 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43300 A seq=+1 ack=+18001 win=63 len=0 [nop,nop,TS] echoes #[18, 19]",
+        "    1520 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>43300 A seq=+1 ack=+20001 win=63 len=0 [nop,nop,TS] echoes #[20, 21]"
+      ]
+    },
+    {
+      "id": "challenge4/data-old",
+      "variant": "default",
+      "class": "ack_pacing",
+      "reference": [
+        "    2543 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>47000 A seq=+2 ack=+9 win=64 len=0 [nop,nop,TS] echoes #[22]",
+        "    2543 ms ttl=64 tos=0x00 df id=n len=53 tcp 80>47000 AP seq=+2 ack=+9 win=64 len=1 [nop,nop,TS] echoes #[22]"
+      ],
+      "observed": [
+        "    2688 ms ttl=64 tos=0x00 df id=n len=53 tcp 80>47000 AP seq=+2 ack=+9 win=64 len=1 [nop,nop,TS] echoes #[22]"
+      ]
+    },
+    {
+      "id": "fin4/then-data",
+      "variant": "default",
+      "class": "ack_pacing",
+      "reference": [
+        "      11 ms ttl=64 tos=0x00 df id=n len=52 tcp 7>48300 A seq=+1 ack=+2 win=64 len=0 [nop,nop,TS] echoes #[1, 2]",
+        "      12 ms ttl=64 tos=0x00 df id=n len=52 tcp 7>48300 AF seq=+1 ack=+2 win=64 len=0 [nop,nop,TS] echoes #[1, 2]"
+      ],
+      "observed": [
+        "      44 ms ttl=64 tos=0x00 df id=n len=52 tcp 7>48300 AF seq=+1 ack=+2 win=64 len=0 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "window/fill",
+      "variant": "default",
+      "class": "ack_pacing",
+      "reference": [
+        "      15 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+7241 win=74 len=0 [nop,nop,TS] echoes #[6]",
+        "      19 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+8689 win=73 len=0 [nop,nop,TS] echoes #[7]",
+        "      25 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+10137 win=72 len=0 [nop,nop,TS] echoes #[8]",
+        "      31 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+11585 win=71 len=0 [nop,nop,TS] echoes #[9]",
+        "      34 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+13033 win=70 len=0 [nop,nop,TS] echoes #[10]",
+        "      37 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+14481 win=69 len=0 [nop,nop,TS] echoes #[11]"
+      ],
+      "observed": [
+        "     119 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+7241 win=78 len=0 [nop,nop,TS] echoes #[6]",
+        "     161 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+8689 win=79 len=0 [nop,nop,TS] echoes #[7]",
+        "     161 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+10137 win=79 len=0 [nop,nop,TS] echoes #[8]",
+        "     169 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+11585 win=79 len=0 [nop,nop,TS] echoes #[9]",
+        "     202 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+13033 win=79 len=0 [nop,nop,TS] echoes #[10]",
+        "     202 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>44100 A seq=+1 ack=+14481 win=79 len=0 [nop,nop,TS] echoes #[11]"
+      ]
+    },
+    {
+      "id": "window/reopen-128",
+      "variant": "default",
+      "class": "ack_pacing",
+      "reference": [
+        "     925 ms ttl=64 tos=0x00 df id=n len=180 tcp 80>47900 AP seq=+101 ack=+14 win=64 len=128 [nop,nop,TS] echoes #[5]",
+        "    1196 ms ttl=64 tos=0x00 df id=n len=180 tcp 80>47900 AP seq=+101 ack=+14 win=64 len=128 [nop,nop,TS] echoes #[5]",
+        "    1724 ms ttl=64 tos=0x00 df id=n len=180 tcp 80>47900 AP seq=+101 ack=+14 win=64 len=128 [nop,nop,TS] echoes #[5]"
+      ],
+      "observed": [
+        "     593 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>47900 A seq=+100 ack=+14 win=64 len=0 [nop,nop,TS] echoes #[4]",
+        "    1136 ms ttl=64 tos=0x00 df id=n len=180 tcp 80>47900 AP seq=+101 ack=+14 win=64 len=128 [nop,nop,TS] echoes #[5]",
+        "    1372 ms ttl=64 tos=0x00 df id=n len=180 tcp 80>47900 AP seq=+101 ack=+14 win=64 len=128 [nop,nop,TS] echoes #[5]",
+        "    1846 ms ttl=64 tos=0x00 df id=n len=180 tcp 80>47900 AP seq=+101 ack=+14 win=64 len=128 [nop,nop,TS] echoes #[5]"
+      ]
+    },
+    {
+      "id": "close4/answer-16000",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     141 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     156 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     156 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     156 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     156 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     156 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "close4/answer-60000",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      59 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      63 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      63 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      63 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      63 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      63 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ],
+      "observed": [
+        "     192 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     192 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     192 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     192 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     192 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     192 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "close4/head-body",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      70 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+1649 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      70 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+3097 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      70 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+4545 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      70 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+5993 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      70 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+7441 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      70 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8889 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     313 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+1649 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     313 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+3097 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     313 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+4545 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     313 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+5993 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     313 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+7441 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     313 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8889 ack=+15 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "close4/shut",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      83 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+1449 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      83 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+2897 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      86 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+4345 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      86 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+5793 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      86 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+7241 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      86 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8689 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "      95 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+1449 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      95 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+2897 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      95 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+4345 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      95 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 AP seq=+5793 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      95 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+7241 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      95 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38020 A seq=+8689 ack=+11 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "close4/window-exact",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      13 ms ttl=64 tos=0x00 df id=n len=540 tcp 80>38020 A seq=+1 ack=+8 win=64233 len=500 []",
+        "      14 ms ttl=64 tos=0x00 df id=n len=540 tcp 80>38020 AP seq=+501 ack=+8 win=64233 len=500 []",
+        "      14 ms ttl=64 tos=0x00 df id=n len=40 tcp 80>38020 AF seq=+1001 ack=+8 win=64233 len=0 []",
+        "     202 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>38020 A seq=+1002 ack=+9 win=64233 len=0 []"
+      ],
+      "observed": [
+        "      90 ms ttl=64 tos=0x00 df id=n len=540 tcp 80>38020 AP seq=+1 ack=+8 win=64233 len=500 []",
+        "     107 ms ttl=64 tos=0x00 df id=n len=540 tcp 80>38020 AP seq=+501 ack=+8 win=64233 len=500 []",
+        "     125 ms ttl=64 tos=0x00 df id=n len=40 tcp 80>38020 AF seq=+1001 ack=+8 win=64233 len=0 []",
+        "     390 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>38020 A seq=+1002 ack=+9 win=64233 len=0 []"
+      ]
+    },
+    {
+      "id": "close6/answer-16000",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      66 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 AP seq=+1429 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      69 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+2857 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      69 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 AP seq=+4285 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      69 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+5713 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      69 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 AP seq=+7141 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      69 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+8569 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     107 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+1429 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[1, 2]",
+        "     108 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+2857 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[1, 2]",
+        "     108 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+4285 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[1, 2]",
+        "     108 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 AP seq=+5713 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[1, 2]",
+        "     108 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+7141 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[1, 2]",
+        "     108 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>38020 A seq=+8569 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "cookie4/connect",
+      "variant": "cookies",
+      "class": "push",
+      "reference": [
+        "      13 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>33100 AP seq=+1449 ack=+8 win=63 len=1448 [nop,nop,TS] echoes #[2]",
+        "      13 ms ttl=64 tos=0x00 df id=n len=156 tcp 80>33100 AP seq=+2897 ack=+8 win=63 len=104 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "      16 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>33100 A seq=+1449 ack=+8 win=63 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      16 ms ttl=64 tos=0x00 df id=n len=156 tcp 80>33100 AP seq=+2897 ack=+8 win=63 len=104 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "cookie4/data-ts",
+      "variant": "cookies",
+      "class": "push",
+      "reference": [
+        "      17 ms ttl=64 tos=0x00 df id=n len=1340 tcp 80>33310 AP seq=+1289 ack=+8 win=64 len=1288 [nop,nop,TS] echoes #[2]",
+        "      19 ms ttl=64 tos=0x00 df id=n len=1340 tcp 80>33310 A seq=+2577 ack=+8 win=64 len=1288 [nop,nop,TS] echoes #[2]",
+        "      19 ms ttl=64 tos=0x00 df id=n len=188 tcp 80>33310 AP seq=+3865 ack=+8 win=64 len=136 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "      72 ms ttl=64 tos=0x00 df id=n len=1340 tcp 80>33310 A seq=+1289 ack=+8 win=64 len=1288 [nop,nop,TS] echoes #[1, 2]",
+        "      73 ms ttl=64 tos=0x00 df id=n len=1340 tcp 80>33310 A seq=+2577 ack=+8 win=64 len=1288 [nop,nop,TS] echoes #[1, 2]",
+        "      73 ms ttl=64 tos=0x00 df id=n len=188 tcp 80>33310 AP seq=+3865 ack=+8 win=64 len=136 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "cookie6/connect",
+      "variant": "cookies",
+      "class": "push",
+      "reference": [
+        "      18 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33100 AP seq=+1429 ack=+8 win=64 len=1428 [nop,nop,TS] echoes #[2]",
+        "      18 ms hl=64 tc=0x00 fl=n2 len=216 tcp 80>33100 AP seq=+2857 ack=+8 win=64 len=144 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "      40 ms hl=64 tc=0x00 fl=n2 len=1500 tcp 80>33100 A seq=+1429 ack=+8 win=64 len=1428 [nop,nop,TS] echoes #[1, 2]",
+        "      41 ms hl=64 tc=0x00 fl=n2 len=216 tcp 80>33100 AP seq=+2857 ack=+8 win=64 len=144 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "data4/bulk",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      10 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+18825 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+20273 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9]",
+        "      11 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9]"
+      ],
+      "observed": [
+        "     144 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+18825 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     144 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+20273 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     144 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     144 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     144 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     144 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+10 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]"
+      ]
+    },
+    {
+      "id": "data4/flight",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "     127 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     127 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     127 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     127 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+24617 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     127 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 AP seq=+26065 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     128 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+27513 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     165 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 AP seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     165 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     165 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     165 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+24617 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     165 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 A seq=+26065 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     165 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42100 AP seq=+27513 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "data4/push-large",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      13 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+15929 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "      16 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+17377 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "      16 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+18825 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "      16 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "      16 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "      16 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6]"
+      ],
+      "observed": [
+        "      94 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+15929 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "      94 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+17377 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4]",
+        "      94 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+18825 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4]",
+        "     225 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[5]",
+        "     225 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[5]",
+        "     225 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[6, 7, 8, 9, 10, 11, 12]"
+      ]
+    },
+    {
+      "id": "data4/push-large-2",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      12 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+18825 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "      13 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5]",
+        "      13 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5]",
+        "      13 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5]",
+        "      13 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5]",
+        "      13 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5]"
+      ],
+      "observed": [
+        "      31 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+18825 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      31 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      31 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      35 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      36 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      36 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]"
+      ]
+    },
+    {
+      "id": "data4/push-mss536",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "       7 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 AP seq=+6813 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[3]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+7337 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+7861 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+8385 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+8909 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[4, 5, 6, 7]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+9433 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[4, 5, 6, 7]"
+      ],
+      "observed": [
+        "     305 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+6813 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "     305 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 AP seq=+7337 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "     305 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+7861 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "     305 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+8385 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "     305 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+8909 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "     305 ms ttl=64 tos=0x00 df id=n len=576 tcp 80>42000 A seq=+9433 ack=+9 win=64 len=524 [nop,nop,TS] echoes #[3, 4, 5, 6]"
+      ]
+    },
+    {
+      "id": "data4/push-win29200",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+18825 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+20273 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11]",
+        "       6 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11]"
+      ],
+      "observed": [
+        "      79 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+18825 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      79 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+20273 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      79 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      79 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      79 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6]",
+        "      79 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+9 win=65152 len=1448 [nop,nop,TS] echoes #[7, 8, 9, 10, 11, 12]"
+      ]
+    },
+    {
+      "id": "data4/push-win65535-nows",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+18825 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+20273 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "       7 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]"
+      ],
+      "observed": [
+        "     107 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+18825 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     107 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+20273 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     107 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+21721 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     107 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+23169 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     107 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+24617 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[4, 5, 6]",
+        "     107 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+26065 ack=+10 win=65151 len=1448 [nop,nop,TS] echoes #[7, 8, 9]"
+      ]
+    },
+    {
+      "id": "data4/push-writes-20000",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      46 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+25793 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13, 14, 15, 16]",
+        "      46 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+27241 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13, 14, 15, 16]",
+        "      46 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+28689 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13, 14, 15, 16]",
+        "      46 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+30137 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13, 14, 15, 16]",
+        "      46 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+31585 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13, 14, 15, 16]",
+        "      46 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+33033 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13, 14, 15, 16]"
+      ],
+      "observed": [
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+25793 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+27241 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+28689 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+30137 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 A seq=+31585 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13]",
+        "     100 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>42000 AP seq=+33033 ack=+14 win=64 len=1448 [nop,nop,TS] echoes #[13]"
+      ]
+    },
+    {
+      "id": "data6/push-large",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "       5 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 AP seq=+18565 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]",
+        "       5 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+19993 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]",
+        "       5 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+21421 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]",
+        "       5 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+22849 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]",
+        "       5 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+24277 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]",
+        "       5 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+25705 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]"
+      ],
+      "observed": [
+        "      70 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+18565 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[4, 5]",
+        "      70 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 AP seq=+19993 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[4, 5]",
+        "      70 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+21421 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[4, 5]",
+        "      70 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+22849 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[6, 7, 8, 9, 10, 11, 12]",
+        "      70 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+24277 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[6, 7, 8, 9, 10, 11, 12]",
+        "      70 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>42000 A seq=+25705 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[6, 7, 8, 9, 10, 11, 12]"
+      ]
+    },
+    {
+      "id": "idle4/restart",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      20 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 AP seq=+15929 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "      20 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+17377 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "      20 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 AP seq=+18825 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "      20 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "      20 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]",
+        "      20 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8, 9, 10, 11, 12]"
+      ],
+      "observed": [
+        "     162 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+15929 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     162 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+17377 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4]",
+        "     162 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+18825 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[4]",
+        "     162 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 AP seq=+20273 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[5]",
+        "     162 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+21721 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[5]",
+        "     162 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>43100 A seq=+23169 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[6]"
+      ]
+    },
+    {
+      "id": "idle6/halved",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      11 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 AP seq=+2857 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      11 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+4285 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      11 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+5713 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      11 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 AP seq=+7141 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      11 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+8569 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "      11 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+9997 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     103 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+2857 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     103 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+4285 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     103 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 AP seq=+5713 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     103 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+7141 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     103 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+8569 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     103 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+9997 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "idle6/restart",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      13 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 AP seq=+15709 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3, 4]",
+        "      21 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+17137 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6]",
+        "      21 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+18565 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6]",
+        "      21 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+19993 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6]",
+        "      21 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+21421 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6]",
+        "      21 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+22849 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6]"
+      ],
+      "observed": [
+        "     240 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+15709 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     240 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+17137 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[4]",
+        "     240 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+18565 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[4]",
+        "     240 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 AP seq=+19993 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6, 7, 8, 9]",
+        "     240 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+21421 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6, 7, 8, 9]",
+        "     240 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>43100 A seq=+22849 ack=+9 win=63 len=1428 [nop,nop,TS] echoes #[5, 6, 7, 8, 9]"
+      ]
+    },
+    {
+      "id": "quiet4/c5000",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      59 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 AP seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      80 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 A seq=+2897 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      81 ms ttl=64 tos=0x00 df id=n len=708 tcp 80>38000 AP seq=+4345 ack=+8 win=64 len=656 [nop,nop,TS] echoes #[2]",
+        "      81 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+5001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "      99 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+5001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     326 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "      49 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      50 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 A seq=+2897 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      50 ms ttl=64 tos=0x00 df id=n len=708 tcp 80>38000 AP seq=+4345 ack=+8 win=64 len=656 [nop,nop,TS] echoes #[2]",
+        "      50 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+5001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     119 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+5001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     339 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "window/zero",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "   14073 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>44200 AP seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[4, 5, 6, 7, 8]",
+        "   14073 ms ttl=64 tos=0x00 df id=n len=156 tcp 80>44200 AP seq=+2897 ack=+8 win=64 len=104 [nop,nop,TS] echoes #[4, 5, 6, 7, 8]"
+      ],
+      "observed": [
+        "   14257 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>44200 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]",
+        "   14257 ms ttl=64 tos=0x00 df id=n len=156 tcp 80>44200 AP seq=+2897 ack=+8 win=64 len=104 [nop,nop,TS] echoes #[3, 4, 5, 6, 7, 8]"
+      ]
+    },
+    {
+      "id": "zerowin4/closed",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "     115 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 AP seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "     115 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>47800 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[2]",
+        "     262 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>47800 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[2]",
+        "     558 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "    1131 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "    2279 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     234 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1449 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     234 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>47800 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[1, 2]",
+        "     280 ms ttl=64 tos=0x00 df id=n len=1156 tcp 80>47800 AP seq=+2897 ack=+8 win=64 len=1104 [nop,nop,TS] echoes #[1, 2]",
+        "     515 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "     995 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]",
+        "    1959 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47800 A seq=+1 ack=+8 win=64 len=1448 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "zerowin4/nosack-loss",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      42 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      42 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      45 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "      41 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "zerowin4/nosack-spurious",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "      37 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      37 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      37 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      37 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      37 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]",
+        "      37 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     140 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+1449 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     140 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+2897 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     140 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+4345 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     140 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 AP seq=+5793 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     140 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+7241 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]",
+        "     140 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>47801 A seq=+8689 ack=+9 win=64 len=1448 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "zerowin6/closed",
+      "variant": "default",
+      "class": "push",
+      "reference": [
+        "     115 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 AP seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     115 ms hl=64 tc=0x00 fl=n1 len=1216 tcp 80>47800 AP seq=+2857 ack=+8 win=63 len=1144 [nop,nop,TS] echoes #[2]",
+        "     259 ms hl=64 tc=0x00 fl=n1 len=1216 tcp 80>47800 AP seq=+2857 ack=+8 win=63 len=1144 [nop,nop,TS] echoes #[2]",
+        "     553 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "    1126 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "    2246 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "     205 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1429 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[2]",
+        "     205 ms hl=64 tc=0x00 fl=n1 len=1216 tcp 80>47800 AP seq=+2857 ack=+8 win=63 len=1144 [nop,nop,TS] echoes #[2]",
+        "     247 ms hl=64 tc=0x00 fl=n1 len=1216 tcp 80>47800 AP seq=+2857 ack=+8 win=63 len=1144 [nop,nop,TS] echoes #[2]",
+        "     485 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "     965 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]",
+        "    1929 ms hl=64 tc=0x00 fl=n1 len=1500 tcp 80>47800 A seq=+1 ack=+8 win=63 len=1428 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "dup4/fin-time-wait",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      19 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>38101 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     131 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38101 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     268 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>38101 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2]",
+        "     313 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38101 AF seq=+6 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     551 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>38101 A seq=+7 ack=+6 win=64 len=0 [nop,nop,TS] echoes #[5]",
+        "     712 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>38101 A seq=+7 ack=+6 win=64 len=0 [nop,nop,TS] echoes #[5]"
+      ],
+      "observed": [
+        "      16 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>38101 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      30 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38101 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "      30 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>38101 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2]",
+        "      30 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38101 AF seq=+6 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     193 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>38101 A seq=+7 ack=+6 win=64 len=0 [nop,nop,TS] echoes #[5]",
+        "     356 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>38101 A seq=+7 ack=+6 win=64 len=0 [nop,nop,TS] echoes #[5]"
+      ]
+    },
+    {
+      "id": "ecn6/retransmit",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      66 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>47602 EAS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     133 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47602 A seq=+1 ack=+7 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "     153 ms hl=64 tc=0x02 fl=n1 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]",
+        "     563 ms hl=64 tc=0x00 fl=n1 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]",
+        "     977 ms hl=64 tc=0x00 fl=n2 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]",
+        "    1779 ms hl=64 tc=0x00 fl=n3 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     142 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>47602 EAS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     224 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47602 A seq=+1 ack=+7 win=63 len=0 [nop,nop,TS] echoes #[1, 2]",
+        "     234 ms hl=64 tc=0x02 fl=n1 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     434 ms hl=64 tc=0x00 fl=n1 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     690 ms hl=64 tc=0x00 fl=n2 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "    1196 ms hl=64 tc=0x00 fl=n3 len=172 tcp 80>47602 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "hole4/fin-more",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       4 ms ttl=64 tos=0x00 df id=0 len=60 tcp 9>38201 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      40 ms ttl=64 tos=0x00 df id=n len=64 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 21-27] echoes #[1]",
+        "     172 ms ttl=64 tos=0x00 df id=n len=72 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 6-11 21-27] echoes #[1]",
+        "     301 ms ttl=64 tos=0x00 df id=n len=80 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 21-27 21-27 6-11] echoes #[1]",
+        "     517 ms ttl=64 tos=0x00 df id=n len=64 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 6-27] echoes #[1]",
+        "     517 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>38201 A seq=+1 ack=+27 win=64 len=0 [nop,nop,TS] echoes #[2, 3, 4, 5, 6]"
+      ],
+      "observed": [
+        "     126 ms ttl=64 tos=0x00 df id=0 len=60 tcp 9>38201 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     172 ms ttl=64 tos=0x00 df id=n len=64 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 21-27] echoes #[1]",
+        "     224 ms ttl=64 tos=0x00 df id=n len=72 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 6-11 21-27] echoes #[1]",
+        "     294 ms ttl=64 tos=0x00 df id=n len=80 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 21-27 21-27 6-11] echoes #[1]",
+        "     359 ms ttl=64 tos=0x00 df id=n len=64 tcp 9>38201 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 6-27] echoes #[1]",
+        "     561 ms ttl=64 tos=0x00 df id=n len=52 tcp 9>38201 A seq=+1 ack=+27 win=64 len=0 [nop,nop,TS] echoes #[2, 3, 4, 5, 6]"
+      ]
+    },
+    {
+      "id": "isn4/ports",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       2 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "       8 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41003 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      14 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41006 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      30 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41009 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      37 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41012 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      48 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41015 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]"
+      ],
+      "observed": [
+        "      13 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      42 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41003 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      59 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41006 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      75 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41009 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      85 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41012 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     129 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>41015 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]"
+      ]
+    },
+    {
+      "id": "isn6/ports",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       2 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>41000 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "       8 ms hl=64 tc=0x00 fl=n2 len=80 tcp 80>41003 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      15 ms hl=64 tc=0x00 fl=n3 len=80 tcp 80>41006 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      21 ms hl=64 tc=0x00 fl=n4 len=80 tcp 80>41009 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      35 ms hl=64 tc=0x00 fl=n5 len=80 tcp 80>41012 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      42 ms hl=64 tc=0x00 fl=n6 len=80 tcp 80>41015 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]"
+      ],
+      "observed": [
+        "      24 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>41000 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      49 ms hl=64 tc=0x00 fl=n2 len=80 tcp 80>41003 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      69 ms hl=64 tc=0x00 fl=n3 len=80 tcp 80>41006 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      89 ms hl=64 tc=0x00 fl=n4 len=80 tcp 80>41009 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     113 ms hl=64 tc=0x00 fl=n5 len=80 tcp 80>41012 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     129 ms hl=64 tc=0x00 fl=n6 len=80 tcp 80>41015 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]"
+      ]
+    },
+    {
+      "id": "ooo4/holes",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       1 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>43600 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      12 ms ttl=64 tos=0x00 df id=n len=64 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 101-201] echoes #[1]",
+        "      60 ms ttl=64 tos=0x00 df id=n len=72 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 301-401 101-201] echoes #[1]",
+        "     102 ms ttl=64 tos=0x00 df id=n len=80 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 501-601 301-401 101-201] echoes #[1]",
+        "     152 ms ttl=64 tos=0x00 df id=n len=80 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 701-801 501-601 301-401] echoes #[1]",
+        "     195 ms ttl=64 tos=0x00 df id=n len=80 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 901-1001 701-801 501-601] echoes #[1]"
+      ],
+      "observed": [
+        "      35 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>43600 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      76 ms ttl=64 tos=0x00 df id=n len=64 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 101-201] echoes #[1]",
+        "     133 ms ttl=64 tos=0x00 df id=n len=72 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 301-401 101-201] echoes #[1]",
+        "     206 ms ttl=64 tos=0x00 df id=n len=80 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 501-601 301-401 101-201] echoes #[1]",
+        "     269 ms ttl=64 tos=0x00 df id=n len=80 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 701-801 501-601 301-401] echoes #[1]",
+        "     324 ms ttl=64 tos=0x00 df id=n len=80 tcp 80>43600 A seq=+1 ack=+1 win=64 len=0 [nop,nop,TS,nop,nop,sack 901-1001 701-801 501-601] echoes #[1]"
+      ]
+    },
+    {
+      "id": "ooo6/holes",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       3 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>43600 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "       6 ms hl=64 tc=0x00 fl=n1 len=84 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 101-201] echoes #[1]",
+        "      48 ms hl=64 tc=0x00 fl=n1 len=92 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 301-401 101-201] echoes #[1]",
+        "      98 ms hl=64 tc=0x00 fl=n1 len=100 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 501-601 301-401 101-201] echoes #[1]",
+        "     140 ms hl=64 tc=0x00 fl=n1 len=100 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 701-801 501-601 301-401] echoes #[1]",
+        "     183 ms hl=64 tc=0x00 fl=n1 len=100 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 901-1001 701-801 501-601] echoes #[1]"
+      ],
+      "observed": [
+        "      26 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>43600 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      35 ms hl=64 tc=0x00 fl=n1 len=84 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 101-201] echoes #[1]",
+        "      93 ms hl=64 tc=0x00 fl=n1 len=92 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 301-401 101-201] echoes #[1]",
+        "     141 ms hl=64 tc=0x00 fl=n1 len=100 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 501-601 301-401 101-201] echoes #[1]",
+        "     201 ms hl=64 tc=0x00 fl=n1 len=100 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 701-801 501-601 301-401] echoes #[1]",
+        "     273 ms hl=64 tc=0x00 fl=n1 len=100 tcp 80>43600 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS,nop,nop,sack 901-1001 701-801 501-601] echoes #[1]"
+      ]
+    },
+    {
+      "id": "overwin6/straddle",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      52 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>47802 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      56 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47802 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[1]",
+        "     366 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47802 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[1]"
+      ],
+      "observed": [
+        "      81 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>47802 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     135 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47802 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[1, 2]",
+        "     654 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47802 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "quiet4/cfull",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      13 ms ttl=64 tos=0x00 df id=0 len=56 tcp 80>38000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,nop,nop,TS] echoes #[0]",
+        "      84 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 A seq=+1 ack=+8 win=65153 len=0 [nop,nop,TS] echoes #[2]",
+        "     164 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 AP seq=+1 ack=+8 win=65153 len=1448 [nop,nop,TS] echoes #[2]",
+        "     165 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+1449 ack=+8 win=65153 len=0 [nop,nop,TS] echoes #[2]",
+        "     468 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 AP seq=+1 ack=+8 win=65153 len=1448 [nop,nop,TS] echoes #[2]",
+        "    1026 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 AP seq=+1 ack=+8 win=65153 len=1448 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "       6 ms ttl=64 tos=0x00 df id=0 len=56 tcp 80>38000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,nop,nop,TS] echoes #[0]",
+        "      15 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 A seq=+1 ack=+8 win=65153 len=0 [nop,nop,TS] echoes #[2]",
+        "      17 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 AP seq=+1 ack=+8 win=65153 len=1448 [nop,nop,TS] echoes #[2]",
+        "      17 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 AF seq=+1449 ack=+8 win=65153 len=0 [nop,nop,TS] echoes #[2]",
+        "     234 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 AP seq=+1 ack=+8 win=65153 len=1448 [nop,nop,TS] echoes #[2]",
+        "     642 ms ttl=64 tos=0x00 df id=n len=1500 tcp 80>38000 AP seq=+1 ack=+8 win=65153 len=1448 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "quiet4/fin-lost",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       1 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>38002 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      14 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 A seq=+1 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "      50 ms ttl=64 tos=0x00 df id=n len=1052 tcp 80>38002 AP seq=+1 ack=+8 win=64 len=1000 [nop,nop,TS] echoes #[2]",
+        "      50 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "      83 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     323 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      24 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>38002 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      67 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 A seq=+1 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "      89 ms ttl=64 tos=0x00 df id=n len=1052 tcp 80>38002 AP seq=+1 ack=+8 win=64 len=1000 [nop,nop,TS] echoes #[2]",
+        "      89 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "     344 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     593 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38002 AF seq=+1001 ack=+8 win=64 len=0 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "quiet4/m100x2-q",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      55 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>38000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      79 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 A seq=+1 ack=+13 win=64 len=0 [nop,nop,TS] echoes #[1, 2]",
+        "     157 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>38000 AP seq=+1 ack=+13 win=64 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     158 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>38000 APF seq=+101 ack=+13 win=64 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     278 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>38000 APF seq=+101 ack=+13 win=64 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     562 ms ttl=64 tos=0x00 df id=n len=252 tcp 80>38000 APF seq=+1 ack=+13 win=64 len=200 [nop,nop,TS] echoes #[1, 2]"
+      ],
+      "observed": [
+        "      11 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>38000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      47 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>38000 A seq=+1 ack=+13 win=64 len=0 [nop,nop,TS] echoes #[2]",
+        "      47 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>38000 AP seq=+1 ack=+13 win=64 len=100 [nop,nop,TS] echoes #[2]",
+        "      53 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>38000 APF seq=+101 ack=+13 win=64 len=100 [nop,nop,TS] echoes #[2]",
+        "     104 ms ttl=64 tos=0x00 df id=n len=152 tcp 80>38000 APF seq=+101 ack=+13 win=64 len=100 [nop,nop,TS] echoes #[2]",
+        "     325 ms ttl=64 tos=0x00 df id=n len=252 tcp 80>38000 APF seq=+1 ack=+13 win=64 len=200 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "quiet4/m300x4-nosack",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      19 ms ttl=64 tos=0x00 df id=0 len=44 tcp 80>38000 AS seq=+0 ack=+1 win=64240 len=0 [mss 1460]",
+        "      85 ms ttl=64 tos=0x00 df id=n len=40 tcp 80>38000 A seq=+1 ack=+11 win=64230 len=0 []",
+        "     128 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []",
+        "     410 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []",
+        "     994 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []",
+        "    2002 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []"
+      ],
+      "observed": [
+        "      11 ms ttl=64 tos=0x00 df id=0 len=44 tcp 80>38000 AS seq=+0 ack=+1 win=64240 len=0 [mss 1460]",
+        "      22 ms ttl=64 tos=0x00 df id=n len=40 tcp 80>38000 A seq=+1 ack=+11 win=64230 len=0 []",
+        "      22 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []",
+        "     240 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []",
+        "     679 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []",
+        "    1560 ms ttl=64 tos=0x00 df id=n len=340 tcp 80>38000 AP seq=+1 ack=+11 win=64230 len=300 []"
+      ]
+    },
+    {
+      "id": "quiet6/c1000",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       8 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>38000 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      73 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>38000 A seq=+1 ack=+8 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "      75 ms hl=64 tc=0x00 fl=n1 len=1072 tcp 80>38000 AP seq=+1 ack=+8 win=63 len=1000 [nop,nop,TS] echoes #[2]",
+        "      75 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>38000 AF seq=+1001 ack=+8 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "     351 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>38000 AF seq=+1001 ack=+8 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "     533 ms hl=64 tc=0x00 fl=n2 len=1072 tcp 80>38000 APF seq=+1 ack=+8 win=63 len=1000 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "      16 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>38000 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      31 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>38000 A seq=+1 ack=+8 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "      43 ms hl=64 tc=0x00 fl=n1 len=1072 tcp 80>38000 AP seq=+1 ack=+8 win=63 len=1000 [nop,nop,TS] echoes #[2]",
+        "      43 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>38000 AF seq=+1001 ack=+8 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "     100 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>38000 AF seq=+1001 ack=+8 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "     341 ms hl=64 tc=0x00 fl=n2 len=1072 tcp 80>38000 APF seq=+1 ack=+8 win=63 len=1000 [nop,nop,TS] echoes #[2]"
+      ]
+    },
+    {
+      "id": "rto6/data",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       9 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>45100 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      15 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>45100 A seq=+1 ack=+7 win=63 len=0 [nop,nop,TS] echoes #[2]",
+        "      30 ms hl=64 tc=0x00 fl=n1 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]",
+        "     239 ms hl=64 tc=0x00 fl=n1 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]",
+        "     460 ms hl=64 tc=0x00 fl=n2 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]",
+        "     893 ms hl=64 tc=0x00 fl=n3 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[2]"
+      ],
+      "observed": [
+        "     158 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>45100 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     240 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>45100 A seq=+1 ack=+7 win=63 len=0 [nop,nop,TS] echoes #[1, 2]",
+        "     247 ms hl=64 tc=0x00 fl=n1 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     508 ms hl=64 tc=0x00 fl=n1 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "     810 ms hl=64 tc=0x00 fl=n2 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]",
+        "    1383 ms hl=64 tc=0x00 fl=n3 len=172 tcp 80>45100 AP seq=+1 ack=+7 win=63 len=100 [nop,nop,TS] echoes #[1, 2]"
+      ]
+    },
+    {
+      "id": "synrcv4/badack-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      67 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      73 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>46300 R seq=+6 ack=0 win=0 len=0 []",
+        "     607 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "    1032 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      26 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      59 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>46300 R seq=+6 ack=0 win=0 len=0 []",
+        "     426 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     451 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "synrcv4/data-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      24 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      89 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     446 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     910 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      23 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      57 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     377 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     424 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ]
+    },
+    {
+      "id": "synrcv4/fin-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      23 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      54 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     413 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     883 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      24 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      57 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     377 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     424 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ]
+    },
+    {
+      "id": "synrcv4/noack-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      71 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      77 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     554 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "    1121 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ],
+      "observed": [
+        "      11 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      56 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     420 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     420 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "synrcv4/rst-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      45 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     493 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "    1055 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      46 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     402 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     430 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ]
+    },
+    {
+      "id": "synrcv4/rstack-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      37 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     451 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "    1116 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      52 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     411 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     411 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ]
+    },
+    {
+      "id": "synrcv4/syn-badack",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      14 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      80 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>46300 R seq=+6 ack=0 win=0 len=0 []",
+        "     404 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     864 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ],
+      "observed": [
+        "     187 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     272 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>46300 R seq=+6 ack=0 win=0 len=0 []",
+        "     676 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     762 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ]
+    },
+    {
+      "id": "synrcv4/syn-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      41 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      79 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     576 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "    1115 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      45 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      81 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     403 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     452 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ]
+    },
+    {
+      "id": "synrcv4/synack-badack",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      75 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      88 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>46300 R seq=+6 ack=0 win=0 len=0 []",
+        "     443 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "     880 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      22 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      56 ms ttl=64 tos=0x00 df id=0 len=40 tcp 80>46300 R seq=+6 ack=0 win=0 len=0 []",
+        "     422 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     423 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ]
+    },
+    {
+      "id": "synrcv4/synack-badts",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "      72 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      79 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     555 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[3]",
+        "    1123 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[3]"
+      ],
+      "observed": [
+        "      43 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>46300 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      58 ms ttl=64 tos=0x00 df id=0 len=52 tcp 80>46300 A seq=+1 ack=+1 win=63 len=0 [nop,nop,TS] echoes #[0]",
+        "     411 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>46300 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[2, 3]",
+        "     441 ms ttl=64 tos=0x00 df id=n len=57 tcp 80>46300 AP seq=+1 ack=+5 win=64 len=5 [nop,nop,TS] echoes #[2, 3]"
+      ]
+    },
+    {
+      "id": "unreach4/reassembly",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       1 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>47700 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     154 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>47700 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[1]",
+        "     163 ms ttl=64 tos=0x00 df id=n len=55 tcp 80>47700 AP seq=+1 ack=+5 win=64 len=3 [nop,nop,TS] echoes #[1]"
+      ],
+      "observed": [
+        "      26 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>47700 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     266 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>47700 A seq=+1 ack=+5 win=64 len=0 [nop,nop,TS] echoes #[1]",
+        "     432 ms ttl=64 tos=0x00 df id=n len=55 tcp 80>47700 AP seq=+1 ack=+5 win=64 len=3 [nop,nop,TS] echoes #[1]"
+      ]
+    },
+    {
+      "id": "unreach6/noroute",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       1 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>47700 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     165 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47700 A seq=+1 ack=+5 win=63 len=0 [nop,nop,TS] echoes #[1]",
+        "     169 ms hl=64 tc=0x00 fl=n1 len=75 tcp 80>47700 AP seq=+1 ack=+5 win=63 len=3 [nop,nop,TS] echoes #[1]"
+      ],
+      "observed": [
+        "      37 ms hl=64 tc=0x00 fl=n1 len=80 tcp 80>47700 AS seq=+0 ack=+1 win=64260 len=0 [mss 1440,sackOK,TS,nop,ws 10] echoes #[0]",
+        "     404 ms hl=64 tc=0x00 fl=n1 len=72 tcp 80>47700 A seq=+1 ack=+5 win=63 len=0 [nop,nop,TS] echoes #[1]",
+        "     408 ms hl=64 tc=0x00 fl=n1 len=75 tcp 80>47700 AP seq=+1 ack=+5 win=63 len=3 [nop,nop,TS] echoes #[1]"
+      ]
+    },
+    {
+      "id": "window/grow",
+      "variant": "default",
+      "class": "timing",
+      "reference": [
+        "       1 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>44000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "       4 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+1449 win=67 len=0 [nop,nop,TS] echoes #[2]",
+        "      14 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+2897 win=70 len=0 [nop,nop,TS] echoes #[3]",
+        "      23 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+4345 win=73 len=0 [nop,nop,TS] echoes #[4]",
+        "      27 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+5793 win=75 len=0 [nop,nop,TS] echoes #[5]",
+        "      34 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+7241 win=78 len=0 [nop,nop,TS] echoes #[6]"
+      ],
+      "observed": [
+        "      23 ms ttl=64 tos=0x00 df id=0 len=60 tcp 80>44000 AS seq=+0 ack=+1 win=65160 len=0 [mss 1460,sackOK,TS,nop,ws 10] echoes #[0]",
+        "      78 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+1449 win=67 len=0 [nop,nop,TS] echoes #[2]",
+        "      91 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+2897 win=70 len=0 [nop,nop,TS] echoes #[3]",
+        "      94 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+4345 win=73 len=0 [nop,nop,TS] echoes #[4]",
+        "     112 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+5793 win=75 len=0 [nop,nop,TS] echoes #[5]",
+        "     130 ms ttl=64 tos=0x00 df id=n len=52 tcp 80>44000 A seq=+1 ack=+7241 win=78 len=0 [nop,nop,TS] echoes #[6]"
+      ]
+    }
+  ]
+}

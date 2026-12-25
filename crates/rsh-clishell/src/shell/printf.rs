@@ -175,10 +175,13 @@ fn pad(body: Vec<u8>, width: usize, left: bool, zero: bool) -> Vec<u8> {
         b.extend(std::iter::repeat_n(b' ', fill));
         b
     } else if zero {
-        let (sign, digits) = match body.first() {
-            Some(b'-' | b'+') => body.split_at(1),
-            _ => (&body[..0], &body[..]),
+        // Zeros go after a sign or a base.
+        let lead = match body.as_slice() {
+            [b'0', b'x' | b'X', ..] => 2,
+            [b'-' | b'+', ..] => 1,
+            _ => 0,
         };
+        let (sign, digits) = body.split_at(lead);
         let mut b = sign.to_vec();
         b.extend(std::iter::repeat_n(b'0', fill));
         b.extend_from_slice(digits);
@@ -200,6 +203,75 @@ pub fn printf_with(format: &[u8], args: &[Vec<u8>], max_out: usize, hex: bool) -
     printf_checked(format, args, max_out, hex).0
 }
 
+/// How a shell's `printf` differs from the next one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Forms {
+    pub hex: bool,
+    /// `%q`, and whether text outside ASCII is printable (a UTF-8 locale).
+    pub quote: Option<bool>,
+    /// A conversion there is none of stops the output instead of being shown.
+    pub strict: bool,
+}
+
+/// What a `printf` could not do: the first argument a numeric conversion could not read, and
+/// the conversion it does not know with the format it came from.
+#[derive(Debug, Default)]
+pub(super) struct Failures {
+    pub number: Option<Vec<u8>>,
+    pub directive: Option<u8>,
+}
+
+/// `text` as bash's `%q` writes it: reusable as one word.
+pub(super) fn quoted(text: &[u8], utf8: bool) -> Vec<u8> {
+    if text.is_empty() {
+        return b"''".to_vec();
+    }
+    let printable = |t: &str| t.chars().all(|c| !c.is_control());
+    let plain = if utf8 {
+        std::str::from_utf8(text).is_ok_and(printable)
+    } else {
+        text.iter().all(|c| (32..127).contains(c))
+    };
+    if !plain {
+        let mut out = b"$'".to_vec();
+        let mut rest = text;
+        while let Some((&c, after)) = rest.split_first() {
+            rest = after;
+            match c {
+                7 => out.extend_from_slice(b"\\a"),
+                8 => out.extend_from_slice(b"\\b"),
+                9 => out.extend_from_slice(b"\\t"),
+                10 => out.extend_from_slice(b"\\n"),
+                11 => out.extend_from_slice(b"\\v"),
+                12 => out.extend_from_slice(b"\\f"),
+                13 => out.extend_from_slice(b"\\r"),
+                27 => out.extend_from_slice(b"\\E"),
+                b'\'' => out.extend_from_slice(b"\\'"),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                32..=126 => out.push(c),
+                _ => out.extend(format!("\\{c:03o}").into_bytes()),
+            }
+        }
+        out.push(b'\'');
+        return out;
+    }
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for (i, &c) in text.iter().enumerate() {
+        let escape = match c {
+            b' ' | b'!' | b'"' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b',' | b';' | b'<'
+            | b'>' | b'?' | b'[' | b'\\' | b']' | b'^' | b'`' | b'{' | b'|' | b'}' => true,
+            b'#' => i == 0,
+            b'~' => i == 0 || matches!(text.get(i - 1), Some(b'=' | b':')),
+            _ => false,
+        };
+        if escape {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// [`printf_with`], with the first argument a numeric conversion could not read.
 pub(super) fn printf_checked(
     format: &[u8],
@@ -207,7 +279,23 @@ pub(super) fn printf_checked(
     max_out: usize,
     hex: bool,
 ) -> (Vec<u8>, Option<Vec<u8>>) {
-    let mut bad: Option<Vec<u8>> = None;
+    let forms = Forms {
+        hex,
+        ..Forms::default()
+    };
+    let (out, failures) = printf_forms(format, args, max_out, forms);
+    (out, failures.number)
+}
+
+/// `printf` as one shell or another does it.
+pub(super) fn printf_forms(
+    format: &[u8],
+    args: &[Vec<u8>],
+    max_out: usize,
+    forms: Forms,
+) -> (Vec<u8>, Failures) {
+    let hex = forms.hex;
+    let mut failures = Failures::default();
     let mut out = Vec::new();
     let mut ai = 0usize;
     let mut rounds = 0;
@@ -217,7 +305,7 @@ pub(super) fn printf_checked(
         while let Some(&c) = format.get(i) {
             if out.len() > max_out {
                 out.truncate(max_out);
-                return (out, bad);
+                return (out, failures);
             }
             match c {
                 b'\\' => format_escape(format, &mut i, &mut out, hex),
@@ -229,13 +317,14 @@ pub(super) fn printf_checked(
                         continue;
                     }
                     let (mut left, mut zero, mut plus, mut space) = (false, false, false, false);
+                    let mut alternate = false;
                     while let Some(f) = format.get(i) {
                         match f {
                             b'-' => left = true,
                             b'0' => zero = true,
                             b'+' => plus = true,
                             b' ' => space = true,
-                            b'#' => {}
+                            b'#' => alternate = true,
                             _ => break,
                         }
                         i += 1;
@@ -289,8 +378,8 @@ pub(super) fn printf_checked(
                         }
                         _ => true,
                     };
-                    if !numeric && bad.is_none() {
-                        bad = Some(a.to_vec());
+                    if !numeric && failures.number.is_none() {
+                        failures.number = Some(a.to_vec());
                     }
                     let body: Vec<u8> = match conv {
                         b's' => {
@@ -300,7 +389,8 @@ pub(super) fn printf_checked(
                             }
                             v
                         }
-                        b'b' => escapes(a, true, true).0,
+                        b'b' => escapes(a, hex, true).0,
+                        b'q' if forms.quote.is_some() => quoted(a, forms.quote == Some(true)),
                         b'c' => a.first().map(|c| vec![*c]).unwrap_or_default(),
                         b'd' | b'i' => {
                             let n = to_i64(a);
@@ -314,6 +404,16 @@ pub(super) fn printf_checked(
                             s.into_bytes()
                         }
                         b'u' => (to_i64(a) as u64).to_string().into_bytes(),
+                        // `#`: the base is shown, which zero has none of.
+                        b'x' if alternate && to_i64(a) != 0 => {
+                            format!("{:#x}", to_i64(a)).into_bytes()
+                        }
+                        b'X' if alternate && to_i64(a) != 0 => {
+                            format!("0X{:X}", to_i64(a)).into_bytes()
+                        }
+                        b'o' if alternate && to_i64(a) != 0 => {
+                            format!("0{:o}", to_i64(a)).into_bytes()
+                        }
                         b'x' => format!("{:x}", to_i64(a)).into_bytes(),
                         b'X' => format!("{:X}", to_i64(a)).into_bytes(),
                         b'o' => format!("{:o}", to_i64(a)).into_bytes(),
@@ -328,6 +428,11 @@ pub(super) fn printf_checked(
                                 _ => format!("{v:.p$}"),
                             }
                             .into_bytes()
+                        }
+                        other if forms.strict => {
+                            failures.directive = Some(other);
+                            out.truncate(max_out);
+                            return (out, failures);
                         }
                         other => {
                             // Shown as it is. It reads no argument: alone it does not make
@@ -357,7 +462,7 @@ pub(super) fn printf_checked(
         }
     }
     out.truncate(max_out);
-    (out, bad)
+    (out, failures)
 }
 
 #[cfg(test)]

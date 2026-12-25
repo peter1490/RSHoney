@@ -310,6 +310,14 @@ impl LockMember {
             })
     }
 
+    /// Whether `open` holds a lock anywhere.
+    pub(crate) fn holds(&self, open: u64) -> bool {
+        let s = self.table.state.lock();
+        s.files
+            .values()
+            .any(|f| f.held.iter().any(|h| h.member == self.id && h.open == open))
+    }
+
     /// Whether any range of `file` is locked.
     pub(crate) fn any_locked(&self, file: &str) -> bool {
         self.table

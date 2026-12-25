@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::codec::IkeVersion;
+use crate::codec::{AuthV2, IdV2, IkeVersion};
 use crate::crypto::ikev1::V1Keys;
 use crate::crypto::ikev2::{V2Keys, V2Suite};
 use crate::crypto::{DhGroup, EncrAlg, HashAlg};
@@ -94,12 +94,16 @@ pub(crate) enum Stage {
     V1AwaitAuth,
     /// IKEv1: phase 1 complete, XAUTH or mode-config in progress (see [`XauthState`]).
     V1Xauth,
+    /// IKEv1: phase 1 complete and accepted, kept for probes and deletion.
+    V1Established,
     /// IKEv2: IKE_SA_INIT answered.
     V2Init,
     /// IKEv2: EAP request sent, waiting for the EAP response.
     V2Eap,
     /// IKEv2: waiting for the farm's authorization decision.
     V2AwaitAuth,
+    /// IKEv2: authenticated, kept for later `INFORMATIONAL` requests.
+    V2Established,
 }
 
 /// Amplification accounting for the current request.
@@ -114,7 +118,10 @@ pub(crate) struct Amp {
 pub(crate) struct V1Suite {
     pub encr: EncrAlg,
     pub hash: HashAlg,
+    /// The method served: the client's, or the persona's substitute for one it does not know.
     pub auth_method: u64,
+    /// The method as the client wrote it in the chosen transform.
+    pub offered_auth_method: u64,
     pub group: DhGroup,
 }
 
@@ -180,6 +187,11 @@ pub(crate) struct XauthState {
     pub iv: Vec<u8>,
     /// The farm accepted the user's credentials.
     pub accepted: bool,
+    /// The address this exchange holds from the pool.
+    pub address: Option<std::net::Ipv4Addr>,
+    /// Dead-peer-detection probes that came before the sign-in was over, answered when it
+    /// succeeds.
+    pub probes: Vec<crate::codec::Notify>,
 }
 
 /// IKEv2 exchange material.
@@ -197,7 +209,18 @@ pub(crate) struct V2State {
     pub nat_detected: bool,
     pub client_vids: Vec<Vec<u8>>,
     pub client_notifies: Vec<u16>,
+    /// What the IKE_AUTH request held that the answer's conditions look at.
+    pub auth_notifies: Vec<u16>,
+    pub auth_config_request: Vec<u16>,
+    /// The spelling of the responder's identity the initiator asked for, where it is sent
+    /// back instead of the configured one.
+    pub responder_id_asked: Option<Vec<u8>>,
     pub fragments: Option<Reassembly>,
+    /// The responder's own identity and `AUTH`, made when the initiator proved the
+    /// configured key (empty otherwise).
+    pub responder_auth: Option<(IdV2, AuthV2)>,
+    /// The `IKE_AUTH` asked for a child SA.
+    pub child_sa_requested: bool,
 }
 
 /// Reassembly of IKEv2 fragments of one message.
@@ -227,6 +250,11 @@ pub(crate) struct Sa {
     /// Further datagrams of the last response (fragments, or messages sent together), resent
     /// with it.
     pub last_extra: Vec<Vec<u8>>,
+    /// How many datagrams at the end of the last response the responder sent of its own accord:
+    /// a duplicate of the request does not get those again.
+    pub initiated: usize,
+    /// Whether `last_response` answered `last_request`.
+    pub answered: bool,
     pub retransmits_sent: u32,
     pub retransmit_due: Option<Duration>,
     pub generation: u64,
@@ -234,6 +262,8 @@ pub(crate) struct Sa {
     pub ticket: Option<u64>,
     pub v1: Option<Box<V1State>>,
     pub v2: Option<Box<V2State>>,
+    /// Authenticated and no longer half-open: see [`SaTable::established`].
+    pub established: bool,
 }
 
 impl Sa {
@@ -241,6 +271,8 @@ impl Sa {
     pub(crate) fn set_last_response(&mut self, wire: Vec<u8>) {
         self.last_response = Some(wire);
         self.last_extra.clear();
+        self.initiated = 0;
+        self.answered = true;
     }
 
     /// Records a response made of several datagrams.
@@ -248,6 +280,8 @@ impl Sa {
         let mut it = wires.into_iter();
         self.last_response = it.next();
         self.last_extra = it.collect();
+        self.initiated = 0;
+        self.answered = true;
     }
 
     /// Every datagram of the last response, in order.
@@ -373,22 +407,43 @@ impl SaTable {
         if let Some(t) = sa.ticket {
             self.tickets.remove(&t);
         }
+        if !sa.established {
+            if let Some(c) = self.per_source.get_mut(&sa.peer.ip()) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.per_source.remove(&sa.peer.ip());
+                }
+            }
+            if key.version == IkeVersion::V2 {
+                self.v2_count = self.v2_count.saturating_sub(1);
+            }
+        }
+        Some(sa)
+    }
+
+    /// Takes an authenticated exchange out of the half-open counts. It stays in the table.
+    pub(crate) fn established(&mut self, sa: &mut Sa) {
+        if sa.established {
+            return;
+        }
+        sa.established = true;
         if let Some(c) = self.per_source.get_mut(&sa.peer.ip()) {
             *c = c.saturating_sub(1);
             if *c == 0 {
                 self.per_source.remove(&sa.peer.ip());
             }
         }
-        if key.version == IkeVersion::V2 {
+        if sa.key.version == IkeVersion::V2 {
             self.v2_count = self.v2_count.saturating_sub(1);
         }
-        Some(sa)
     }
 
     /// Records that an exchange's peer address changed (NAT-traversal port float). The first
     /// message stays known by the address it came from: that is where it is repeated from.
     pub(crate) fn repoint(&mut self, old: SocketAddr, new: SocketAddr) {
         if old.ip() != new.ip() {
+            // Only addresses of the same host are accepted by the callers, so an
+            // established exchange never gets here.
             if let Some(c) = self.per_source.get_mut(&old.ip()) {
                 *c = c.saturating_sub(1);
                 if *c == 0 {
@@ -411,6 +466,8 @@ pub(crate) struct Source {
     pub proposal_sets: SmallSet,
     pub identities: SmallSet,
     pub reported: u8,
+    /// Until when a cookie is demanded of this source after it met a threshold.
+    pub cookie_hold_until: Duration,
 }
 
 /// Flags for [`Source::reported`].
@@ -491,6 +548,7 @@ impl SourceTable {
             proposal_sets: SmallSet::default(),
             identities: SmallSet::default(),
             reported: 0,
+            cookie_hold_until: Duration::ZERO,
         });
         src.last_seen = now;
         src

@@ -11,8 +11,8 @@ use crate::calendar::{DAY, HOUR, MINUTE};
 use crate::catalog::ProductDescriptor;
 use crate::error::WorldError;
 use crate::model::{
-    GroupKind, Host, HostAddress, HostId, HostRole, Mailbox, MailboxId, PatchState, Person,
-    PersonId, Principal, Privileges, World, Zone, next_number,
+    GroupKind, Host, HostAddress, HostId, HostRole, InstalledSoftware, Mailbox, MailboxId,
+    PatchState, Person, PersonId, Principal, Privileges, World, Zone, next_number,
 };
 use crate::naming::NameValues;
 use crate::net::Mac;
@@ -750,6 +750,11 @@ pub(crate) fn maintain_hosts(
             }
             let at = cal.maintenance_after(&mut rng, (released + lag).max(from + HOUR), 0);
             if at > from && at <= to - HOUR {
+                let p = if os.image.is_some() {
+                    super::hosts::level_on(release, p, cal.zone.local_date(at))
+                } else {
+                    p
+                };
                 patch = Some(PatchState {
                     level: p.level.clone(),
                     build: p.build.clone(),
@@ -779,6 +784,43 @@ pub(crate) fn maintain_hosts(
         }
         updates.push((i, patch, boot));
     }
+    // On a captured system the upgrade moves the applications forward too.
+    let mut upgrades: Vec<(usize, Vec<InstalledSoftware>)> = Vec::new();
+    for (i, patch, _) in &updates {
+        let (Some(patch), Some(h)) = (patch, w.hosts.get(*i)) else {
+            continue;
+        };
+        if ctx
+            .catalog
+            .product(&h.os.product)
+            .is_none_or(|p| p.image.is_none())
+        {
+            continue;
+        }
+        let at = secs(patch.installed);
+        let date = cal.zone.local_date(at);
+        let apps: Vec<InstalledSoftware> = h
+            .applications
+            .iter()
+            .map(|a| {
+                ctx.catalog
+                    .product(&a.product)
+                    .and_then(|p| p.release_at(date).map(|r| (p, r)))
+                    .filter(|(_, r)| r.released > a.released)
+                    .map_or_else(
+                        || a.clone(),
+                        |(p, r)| {
+                            let mut new = software(p, r, at);
+                            new.first_installed = Some(a.first_installed.unwrap_or(a.installed));
+                            new
+                        },
+                    )
+            })
+            .collect();
+        if apps != h.applications {
+            upgrades.push((*i, apps));
+        }
+    }
     let mut patched = 0;
     let wm = ctx.wm()?;
     for (i, patch, boot) in updates {
@@ -788,6 +830,11 @@ pub(crate) fn maintain_hosts(
                 patched += 1;
             }
             h.last_boot = ts(boot);
+        }
+    }
+    for (i, apps) in upgrades {
+        if let Some(h) = wm.hosts.get_mut(i) {
+            h.applications = apps;
         }
     }
     Ok(patched)

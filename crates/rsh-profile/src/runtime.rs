@@ -17,7 +17,7 @@ use crate::bundle::Bundle;
 use crate::cond::{AuthPhase, AuthRecord, EvalInput, RequestCounts};
 use crate::error::{InstantiateError, RenderError, StateError};
 use crate::extras::{AuthVerdict, RequestExtras};
-use crate::form::RequestShape;
+use crate::form::{HostForm, RequestShape};
 use crate::generators::{Gen, TimeSource, fact_time_nanos, sha256_hex};
 use crate::hooks::{
     HandlerAnswer, HandlerCall, HandlerHost, HandlerMutation, HandlerScope, HandlerState,
@@ -34,10 +34,11 @@ use crate::plan::{
     MissReason, Outcome, PlannedHeader, PlannedMessage, ResponsePlan, ResponseSource, StateChange,
     VulnAnnotation, parse_status_code,
 };
+use crate::range::byte_range;
 use crate::render::{
     AuthSummary, RenderCarry, RenderCtx, RenderEnv, ScopeIds, StateTtls, fact_is_scalar,
 };
-use crate::request::{HttpRequestView, RequestParts, parse_basic};
+use crate::request::{HttpRequestView, RequestParts, canonical_target, parse_basic};
 use crate::spec::{
     AuthFailureSpec, CountScopeSpec, DigestQopSpec, FieldSourceSpec, FlowScopeSpec,
     InterimPhaseSpec, SplitDomainSpec, StageSpec, TokenMechanismSpec, ValueScope,
@@ -60,6 +61,9 @@ pub struct RuntimeDeps {
     pub handlers: Option<Arc<dyn HandlerHost>>,
     /// Multi-leg authentication (NTLM, Negotiate) for `token_exchange` extractors.
     pub token_exchange: Option<Arc<dyn TokenExchangeFactory>>,
+    /// Render the value the captured instance had for every variable that records one
+    /// (`with_reference_values`).
+    pub reference_values: bool,
 }
 
 impl RuntimeDeps {
@@ -73,7 +77,16 @@ impl RuntimeDeps {
             honeytokens: None,
             handlers: None,
             token_exchange: None,
+            reference_values: false,
         }
+    }
+
+    /// Makes the runtime stand in for the captured instance of the reference: every variable
+    /// with a `reference` value renders it. For comparing a replica with captures; a decoy that
+    /// serves attackers draws its own values.
+    pub fn with_reference_values(mut self) -> Self {
+        self.reference_values = true;
+        self
     }
 
     /// Sets the auth policy.
@@ -567,6 +580,7 @@ impl Runtime {
             honeytokens: &c.honeytokens,
             honeytoken_source: None,
             limits: &c.limits,
+            pin_reference: deps.reference_values,
         };
         let mut unrendered = Vec::new();
         for i in order {
@@ -724,6 +738,7 @@ impl Runtime {
             honeytokens: &c.honeytokens,
             honeytoken_source: self.deps.honeytokens.as_deref(),
             limits: &c.limits,
+            pin_reference: self.deps.reference_values,
         }
     }
 
@@ -1376,6 +1391,69 @@ impl Runtime {
     /// Route selection; for a profile with `head_as_get`, a `HEAD` request that no route
     /// answers is selected again as the `GET` of the same target.
     fn select(&self, input: &EvalInput<'_>) -> Selection {
+        let raw = self.select_as_spelled(input);
+        if matches!(
+            raw,
+            Selection::Found {
+                tier: MatchTier::Exact | MatchTier::Parametric,
+                ..
+            }
+        ) {
+            return raw;
+        }
+        // A spelling the reference treats as another one: the canonical request's route answers
+        // it, before a class rule or the fallback over the spelled one. The answer is still
+        // rendered for the request as it was sent.
+        let target = canonical_target(&self.compiled().canonical, &input.req.view.target);
+        let headers = self.canonical_headers(input.req.view);
+        if target.is_none() && headers.is_none() {
+            return raw;
+        }
+        let view = HttpRequestView {
+            target: target.map_or_else(|| input.req.view.target.clone(), Bytes::from),
+            headers: headers.unwrap_or_else(|| input.req.view.headers.clone()),
+            ..input.req.view.clone()
+        };
+        let parts = self.parts(&view);
+        match self.select_as_spelled(&EvalInput {
+            req: &parts,
+            ..*input
+        }) {
+            found @ Selection::Found {
+                tier: MatchTier::Exact | MatchTier::Parametric | MatchTier::Class,
+                ..
+            } => found,
+            _ => raw,
+        }
+    }
+
+    /// The headers with a `Host` that is an IP address replaced by a name, when the profile
+    /// says the reference serves it as one. `None` when there is nothing to replace.
+    fn canonical_headers(&self, view: &HttpRequestView) -> Option<Vec<(Bytes, Bytes)>> {
+        if !self.compiled().canonical.address_host
+            || RequestShape::of(&view.headers).host() != HostForm::Address
+        {
+            return None;
+        }
+        // The name only has to look like one: nothing is rendered from it.
+        let name = self
+            .facts
+            .get("canonical_host")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || Bytes::from_static(b"localhost"),
+                |n| Bytes::copy_from_slice(n.as_bytes()),
+            );
+        let mut headers = view.headers.clone();
+        for (n, v) in &mut headers {
+            if n.eq_ignore_ascii_case(b"host") {
+                *v = name.clone();
+            }
+        }
+        Some(headers)
+    }
+
+    fn select_as_spelled(&self, input: &EvalInput<'_>) -> Selection {
         let first = self.select_method(input);
         let as_get = self.compiled().head_as_get
             && matches!(first, Selection::NotFound { .. })
@@ -1412,8 +1490,21 @@ impl Runtime {
         let mut uncaptured: Option<usize> = None;
         let shape = RequestShape::of(&input.req.view.headers);
         let version = input.req.view.version.clone();
+        // An HTTP/2 request also takes the forms captured for HTTP/1.1 on a connection that
+        // is kept (FORMAT.md §4.4).
+        let keep_alive = input
+            .req
+            .view
+            .is_http2()
+            .then(|| shape.as_keep_alive(input.req.view.body_length));
         let mut of_form = |ri: usize, r: &CompiledRoute| {
-            let held = r.forms.is_empty() || r.forms.iter().any(|f| f.holds(&version, &shape));
+            let held = r.forms.is_empty()
+                || r.forms.iter().any(|f| {
+                    f.holds(&version, &shape)
+                        || keep_alive
+                            .as_ref()
+                            .is_some_and(|s| s.iter().any(|s| f.holds(b"HTTP/1.1", s)))
+                });
             if !held {
                 uncaptured.get_or_insert(ri);
             }
@@ -1540,7 +1631,7 @@ impl Runtime {
                             .and_then(|l| l.fallback)
                     })
                     .or(layer.fallback)
-                    .or(c.miss_fallback),
+                    .or_else(|| self.miss_fallback(input.conn)),
                 near,
             };
         }
@@ -1563,9 +1654,17 @@ impl Runtime {
                         .and_then(|f| c.layers.get(f))
                         .and_then(|l| l.fallback)
                 })
-                .or(c.miss_fallback),
+                .or_else(|| self.miss_fallback(input.conn)),
             near,
         }
+    }
+
+    /// The profile's degraded answer to a miss on this connection.
+    fn miss_fallback(&self, conn: &ConnInfo) -> Option<usize> {
+        let c = self.compiled();
+        c.miss_tls_fallback
+            .filter(|_| conn.tls.is_some())
+            .or(c.miss_fallback)
     }
 
     fn parts<'r>(&self, request: &'r HttpRequestView) -> RequestParts<'r> {
@@ -1946,7 +2045,7 @@ impl Runtime {
                         let fallback = layer
                             .and_then(|l| c.layers.get(l))
                             .and_then(|l| l.fallback)
-                            .or(c.miss_fallback)
+                            .or_else(|| self.miss_fallback(ctx.conn))
                             .filter(|&f| f != route);
                         let degraded = match fallback {
                             Some(f) => self
@@ -2682,11 +2781,9 @@ impl Runtime {
                 message,
             })
             .collect();
-        // A `HEAD` answered by the `GET` of its target gets the head alone; so does the
-        // degraded answer of a miss, whatever it was captured with.
-        if (c.head_as_get || source == ResponseSource::Degraded)
-            && parts.view.method.as_ref() == b"HEAD"
-        {
+        // A `HEAD` is never answered with a body, whatever the route, handler or fallback
+        // that answers it says.
+        if parts.view.method.as_ref() == b"HEAD" {
             message = message.map(head_only);
         }
         let dist = latency_class
@@ -2907,6 +3004,35 @@ impl Runtime {
                     });
                 }
                 self.render_body(&s.body, rctx)
+            }
+            CompiledBody::Sliced {
+                inner,
+                header,
+                unit,
+            } => {
+                let whole = self.render_body(inner, rctx)?;
+                let total = u64::try_from(whole.len()).unwrap_or(u64::MAX);
+                let part = rctx
+                    .req
+                    .and_then(|r| {
+                        r.view
+                            .headers
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(header))
+                    })
+                    .and_then(|(_, v)| byte_range(v.trim_ascii(), unit, total))
+                    .and_then(|(_, part)| part);
+                let Some((first, last)) = part else {
+                    return Ok(whole);
+                };
+                let (Ok(from), Ok(to)) = (usize::try_from(first), usize::try_from(last)) else {
+                    return Ok(whole);
+                };
+                if from > to || to >= whole.len() {
+                    return Ok(whole);
+                }
+                rctx.range = Some((first, last, total));
+                Ok(whole.slice(from..=to))
             }
             CompiledBody::Encoded { inner, coding } => {
                 let raw = self.render_body(inner, rctx)?;
@@ -3194,7 +3320,8 @@ fn var_pack(c: &CompiledProfile, v: &CompiledVar) -> Option<usize> {
 }
 
 /// The answer to a `HEAD` request given what a `GET` would have been sent: the head alone, with
-/// its headers unchanged (the length announced is that of the body not sent).
+/// its headers unchanged (the length announced is that of the body not sent). A raw answer
+/// that does not start with a status line is all body: nothing of it is sent.
 fn head_only(message: PlannedMessage) -> PlannedMessage {
     match message {
         PlannedMessage::Http(mut m) => {
@@ -3202,7 +3329,12 @@ fn head_only(message: PlannedMessage) -> PlannedMessage {
             PlannedMessage::Http(m)
         }
         PlannedMessage::Raw(mut b) => {
-            b.truncate(raw_head_len(&b));
+            let head = if b.starts_with(b"HTTP/") {
+                raw_head_len(&b)
+            } else {
+                0
+            };
+            b.truncate(head);
             PlannedMessage::Raw(b)
         }
     }

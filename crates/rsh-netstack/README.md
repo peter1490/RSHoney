@@ -18,6 +18,7 @@ packet crates.
 | `bridge` | Async driver task owning a `Stack` and a `PacketIo`. Streams implement `rsh_base::Io`. In-memory device for tests, Linux TUN device. |
 | `osprobe` | The standard OS-detection probe sequence, the computation of its test lines, and a p0f-style reading of a SYN-ACK, for tests and lab comparison. |
 | `events` | Typed, serde-serialisable telemetry. |
+| `observe` | What a system does on the wire: an observation document, its decoding, the compiler from an observation to a persona (`compile::persona`) and the comparison of two observations (`compare::compare`). |
 
 ## Public API sketch
 
@@ -46,7 +47,7 @@ let s: TcpStream = l.accept().await?;                  // AsyncRead + AsyncWrite
 s.conn_info("decoy-id", "session-id") -> rsh_base::ConnInfo; s.client_syn() -> Option<&Arc<ClientSyn>>;
 let h: AbortHandle = s.abort_handle(); // Clone; h.abort() sends a RST through the stack now,
 h.reset_on_drop();                     // or RST instead of FIN when the stream is dropped
-s.set_nodelay(true); s.send_urgent(&data).await? -> usize; s.take_urgent() -> Option<u8>;
+s.set_nodelay(true); s.send_urgent(&data).await? -> usize; s.take_urgent() -> Option<u8>; // a read stops at the urgent mark under `read_stops_at_mark`
 net.set_surface(addr, surface).await?; net.set_persona(addr, persona).await?;
 net.add_host(host).await?; net.remove_host(addr).await? -> bool; // NetError::Stack(StackError)
 net.connect(local, remote).await?; net.bind_udp(53).await? /* recv(), send_to() */; net.shutdown().await;
@@ -59,8 +60,12 @@ osprobe::run_against(&mut Stack, &ProbeTarget, start) -> Vec<ProbeResult>;
 osprobe::fingerprint(&[ProbeResult]) -> OsFingerprint; // lines SCAN SEQ OPS WIN ECN T1..T7 U1 IE
 osprobe::passive_signature(&ip_packet) -> Option<String>; // SYN-ACK in p0f 3 raw_sig layout
 
-// IPv6 option examination, as used by the stack.
+// Option examination, as used by the stack.
 wire::ipv6::check_options(&Ipv6Packet, max_headers, recognised) -> OptionVerdict;
+wire::ipv6::check_options_with(&Ipv6Packet, max_headers, &OptionRules) -> OptionVerdict;
+wire::ipv6::walk_until(payload, max_headers, unprocessed_headers); // AH and others as upper layer
+wire::ipv4::check_options(options) -> Result<bool /* source route */, usize /* bad byte */>;
+wire::udp::covered(source, datagram) -> Option<&[u8]>; // the bytes the UDP length field covers
 ```
 
 `NetObserver::on_event(&NetEvent)` receives telemetry. Events:
@@ -69,7 +74,7 @@ wire::ipv6::check_options(&Ipv6Packet, max_headers, recognised) -> OptionVerdict
 - `TcpProbe`: segments to ports without a connection.
 - `Udp` and `Icmp`.
 - `Established` and `Closed` (reason and byte counts).
-- `Anomaly`: bad checksums, fragments (and overlaps, conflicting overlaps, timeouts, invalid fragments), IP options, reserved bits (for example Nmap's ECN probe), IPv6 when unserved, IPv6 extension headers, refused options and routing headers, unknown protocol, malformed options, conflicting TCP retransmissions, urgent data, data in a SYN, bad neighbour solicitations.
+- `Anomaly`: bad checksums, fragments (and overlaps, conflicting overlaps, timeouts, invalid fragments), IP options, reserved bits (for example Nmap's ECN probe), IPv6 when unserved, IPv6 extension headers, refused options and routing headers, unknown protocol, malformed options, segments refused for their TCP options, conflicting TCP retransmissions, urgent data, data in a SYN, bad neighbour solicitations.
 - `Limit`: which limit was hit.
 - `EventsDropped`.
 
@@ -131,11 +136,81 @@ Added fields (all optional; omitted they keep the earlier behaviour):
 - `tcp.connection.urgent`: `{pointer: after_last | at_last, out_of_band}` (RFC 6093 conventions; `out_of_band` holds the urgent byte apart, read with `recv_urgent`).
 - `ipv6`: `{hop_limit, traffic_class, flow_label: zero | echo | per_flow | random, per_class, mss, echo, errors: {max_reply_len, unused, rate_limit}, unknown_next_header, neighbor: {router, override_flag, link_address, answer_dad}, fragments, path_mtu_discovery, options: {recognised}}`. Needed to serve an IPv6 address.
   - `path_mtu_discovery` (default false): a Packet Too Big quoting data in flight lowers that connection's send MSS and the data is resent. An MTU below 1280 is ignored; so is the code (RFC 4443 §3.2).
-  - `fragment_errors` (default false): a fragment that cannot be reassembled (a length that is no multiple of 8 with more to follow, or an end past 65,535) is answered with a parameter problem (RFC 8200 §4.5).
+  - `fragment_errors` (default false): a fragment that cannot be reassembled (a length that is no multiple of 8 with more to follow, or an end past 65,535) is answered with a parameter problem (RFC 8200 §4.5), whatever the data of a later fragment holds; only a packet or first fragment that is an ICMPv6 error draws none.
   - `options` (default absent: options are not looked at): Hop-by-Hop and Destination Options other than Pad1, PadN and `recognised` are skipped, dropped or answered with a parameter problem as their two high bits say; a late Hop-by-Hop header is refused.
   - Router advertisements and redirects are never acted on (they appear as `Icmp` events).
 
-Not persona-controlled: the sender never cuts a short segment out of queued data while data is in flight (RFC 9293 §3.8.6.2.1).
+Fields the captured Linux persona needs (all optional; omitted they keep the earlier behaviour):
+
+- `ip`
+  - `tos: internet_control` (ICMP errors: the quoted packet's low bits under internetwork control).
+  - `ip_id_generators`: `per_destination_ticks{hz, buckets}` (a counter per destination that also jumps with idle time) and `per_flow{step, buckets}`.
+  - `fragments.trim_unaligned`, `path_mtu.{quote_next_byte, renew_after_half, advertise_learned}`; `per_class.minisocket` (segments of half-open and TIME-WAIT connections).
+- `ipv6`: `mtu` (outbound IPv6 fragmentation), `path_mtu` (a Packet Too Big remembered per destination, instead of `path_mtu_discovery`), `header_chain_errors` (RFC 7112 parameter problem, code 3).
+- `tcp`
+  - `syn_validation.ignore_wrong_sized_options`, `ecn.refuse_ect_syn`, `syn_cookies.established_window`, `active_open.window_rule`; window rule `whole_segments{limit}`.
+  - `connection.rto.{variance_min_ms, sample_handshake}`.
+  - `connection`: `quick_acks`, `ack_on_read`, `interactive_ack`, `delay_fin_ack`, `invalid_ack_interval_ms` (the challenge-ACK rate limit), `ignore_unsent_ack`, `dsack`.
+  - `connection`: `tail_loss_probe`, `probe_floor_ms`, `push_every_segments`, `nagle_minshall`.
+  - `connection`: `window_growth{per_segment, ceiling, capacity, min_segment, quick_ack}`, `unscaled_window_in_segments`.
+  - `connection`: `reset_window_current`, `reset_with_options`, `keepalive_timeout_resets`.
+  - `connection.half_open.reset_on_rst`, `connection.urgent.{zero_is_first, read_stops_at_mark}`, `neighbor.bare_unicast_reply`.
+
+Fields for what a system refuses, and for how it takes loss, congestion and odd input (all optional; omitted they keep the earlier behaviour; `linux-6.18` sets every one):
+
+| Field | Meaning |
+| --- | --- |
+| `tcp.option_filter{min_remaining, drop_kinds, drop_bad_length}` | A pass over every segment's options before any port or connection: what it refuses gets no answer, not even a reset (Linux's look for MD5 and TCP-AO) |
+| `tcp.syn_ack.ecn.echo_congestion` | Data marked CE is answered with ECE until the peer sends CWR |
+| `tcp.syn_ack.ecn.cwr_on_repeated_data` | A CWR on data that arrives again, ending where the last acknowledgment did or later, ends that echo too |
+| `tcp.syn_ack.ecn.window_on_echo_percent` | An ECE cuts the congestion window to this share, once a window; CWR on the next new data |
+| `tcp.syn_ack.ecn.retransmissions_not_ect` | Retransmitted data leaves without ECT |
+| `tcp.connection.window_grows_by_acked` | The congestion window grows by what an acknowledgment covers, in slow start and congestion avoidance |
+| `tcp.connection.retransmit_into_zero_window` | Data in flight when the peer closes its window is retransmitted on timeout, not replaced by probes |
+| `tcp.connection.undo_spurious_recovery` | Recovery is undone by an echoed timestamp older than the first retransmission (RFC 3522) |
+| `tcp.connection.accept_straddling_window` | A segment that starts inside the window is taken whole |
+| `tcp.connection.half_open_icmp_aborts`, `half_open_icmp6_aborts` | `[type, code]` errors quoting the SYN-ACK that drop a half-open connection |
+| `ip.drop_source_routed`, `ip.report_bad_options` | IPv4 source routes dropped, and then whatever is wrong with an option after the route is not reported; malformed options answered with a parameter problem |
+| `icmp.silent_protocols` | Protocol numbers taken without a protocol-unreachable |
+| `ipv6.silent_next_headers`, `ipv6.unprocessed_headers` | Next headers taken without a word; extension headers treated as an unknown upper layer |
+| `ipv6.silent_routing_types` | Routing types dropped in silence while segments are left; others draw a parameter problem |
+| `ipv6.options.{max_padding, zero_padding, max_options, report_small_jumbo}` | Limits on padding and option count, and the small Jumbo payload report |
+
+Fields for odd input and for what differs between the address families (all optional; omitted they keep the earlier behaviour; `linux-6.18` sets every one):
+
+| Field | Meaning |
+| --- | --- |
+| `tos: echo_dscp` | The request's type of service without its two ECN bits |
+| `ip.fragments.{empty_discards, combine_ecn}` (and under `ipv6`) | A fragment without data drops its queue; Not-ECT mixed with ECT or CE fragments drops the datagram, a CE among ECT ones marks it |
+| `ip.path_mtu.keep_df_on_syn_ack` | A new SYN-ACK keeps DF where `clear_df_below_min` clears it on data |
+| `tcp.connection.slow_start_after_idle` | The congestion window is halved for each timeout the connection was idle, no further than the initial one |
+| `tcp.connection.{reset_at_sack_edge, reset_after_peer_fin}` | A reset at the end of the data held, or one before the next byte after the peer's FIN, closes |
+| `tcp.connection.sack_covers_fin` | An out-of-order or repeated FIN counts in SACK and D-SACK blocks |
+| `tcp.connection.hold_window_limited` | With nothing in flight, a segment larger than the peer's window waits for the persist timer, which sends what fits |
+| `tcp.connection.half_open.{check_tsecr, ack_echoes_dscp}` | The last ACK of a handshake has to echo a timestamp that was sent; its answers copy the DSCP |
+| `ipv6.flow_label: per_connection` | A label per connection, a new one with each repeated SYN-ACK and each retransmission timeout (not into a closed window); ICMPv6 messages are labelled by type and code |
+| `ipv6.{default_peer_mss, cookie_mss_table}` | IPv6 values where the IPv4 ones of `tcp.syn_validation` and `tcp.syn_cookies` differ |
+| `tcp.syn_validation.zero_mss_is_absent` | An MSS option of value 0 counts as none |
+| `tcp.connection.half_open.ack_number_first` | A half-open connection judges segments as a listener does: a wrong acknowledgment number (reset) first, then timestamps and window for any flags, then resets and SYNs |
+
+Fields for the end of an answer and for segments received twice (all optional; omitted they keep the earlier behaviour; `linux-6.18` sets every one):
+
+| Field | Meaning |
+| --- | --- |
+| `tcp.connection.fin_on_last_data` | The FIN travels on the last data segment when data is still unsent as the application closes and the window takes both |
+| `tcp.connection.retransmit_as_sent` | A retransmission timeout repeats one segment as it was first sent, never with unsent data; the loss probe repeats the last segment sent |
+| `tcp.connection.retransmit_collapse` | With `retransmit_as_sent`: a short retransmitted segment takes the following ones, and the FIN, with it while all fit in the MSS |
+| `tcp.connection.ts_recent_from_duplicates` | Data or a FIN received again, ending where the last acknowledgment did or later, updates the timestamp to echo (not in TIME-WAIT) |
+
+`Stack::close` queues the FIN; like written data it leaves at the next `poll` or packet, stamped with that time.
+
+A connection that a reset or an error closed gives up its addresses at once, whether or not the application has released it: what arrives for them afterwards is answered as for no connection.
+
+Each field is documented in the rustdoc of `rsh_netstack::persona`.
+
+Always done, whatever the persona: a SYN whose option runs past the header is taken as malformed (what follows is `syn_validation.malformed_options`), and a UDP datagram is cut to its length field (longer than the packet or shorter than the header: dropped).
+
+Not persona-controlled: the sender never cuts a short segment out of queued data while data is in flight (RFC 9293 §3.8.6.2.1); data the peer reports out of order counts as a round-trip sample and restarts the retransmission timer, as does a fast retransmission. Data and a FIN that cannot be accepted are always answered (`invalid_ack_interval_ms` limits the rest). The ACK of the peer's last FIN is sent as a segment of the connection, not of its TIME-WAIT entry (which decides its IP ID under `per_class.minisocket`), while the application holds the connection or when that FIN is also the one that acknowledged the stack's.
 
 `ExtendedLimits` (serde, with defaults) bounds fragment queues, fragments per datagram and fragment bytes, the client-SYN cache of cookie handshakes, IPv6 extension headers walked, SACK ranges remembered, and path MTUs remembered per host (1024, oldest forgotten).
 
@@ -173,9 +248,19 @@ Not expressible today:
 - Timing signatures beyond the retransmission schedules and rate limits.
 - `SP` variance shaping beyond the ISN modes provided.
 
+## Captured persona: Linux 6.18
+
+`profiles/tcpip/linux-6.18/` holds a `provenance: captured` persona of Debian's `linux-image-6.18.15+deb13-cloud-amd64`, compiled from an observation of that kernel, with the observation, the provenance of every field and the check report (`profiles/tcpip/README.md`). It loads with `serde_yaml_ng::with::singleton_map_recursive`, as `rsh-farm` loads `netstack` descriptors.
+
+- **Observe** (`scripts/tcpip-observe.sh [--vm] OUTPUT.json`): `examples/tcpip_lab` runs a listening application on one side and a prober that writes its own packets on the other, 696 conversations over IPv4 and IPv6 (SYN option sets, probes to open and closed ports, ICMP errors and their rate, retransmission schedules, data transfers, FIN and reset handling, keep-alive, fragments, path MTU, urgent data, malformed and refused TCP options, UDP lengths, ECN, protocol numbers, IPv6 extension headers, IPv4 options, ICMP errors to half-open connections, zero windows, loss without SACK, data past the window, the end of an answer and what is sent again when the prober stays silent, segments received twice, foreign timestamp echoes on half-open connections, FINs held beyond a hole, data after a close, an MSS of 0, two source routes, IPv6 flow labels and defaults, ECN bits on probes and fragments, empty fragments, idle restart, reopened windows, SYN cookies over several MSS values, nmap `-O` and p0f). `--vm` boots the pinned kernel in a QEMU guest (two namespaces, a veth pair); without it two containers on an internal Docker network observe the host's kernel.
+- **Compile** (`cargo run --example tcpip_lab -- compile --observation O --out DIR --name NAME`): every value comes from the observation or from the kernel settings it records; what neither shows is marked `assumed` in `provenance.json`.
+- **Check** (`scripts/tcpip-check.sh PERSONA.yaml REFERENCE.json CHECK.json`): serves the persona on a TUN device inside the same guest, observes it with the same programs and tools, and lists what differs. `RSH_KEEP_WORK=1` keeps the observation of the stack.
+- **Comparison** (`compare::compare`): a conversation is `Identical`, or differs by the first of timing, PSH bits, when pure ACKs are sent, window values, how the same bytes are cut into segments, the number of packets, or anything else. `Segmentation` and `AckPacing` still require the same data ranges, header values, flags, option kinds, last acknowledgment and retransmissions. Which of the prober's timestamps a segment echoes is compared as well (`Different` on a mismatch) where the two sides answer packet for packet and had seen the same prober packets, and for data and FIN only when both left some time after the last of them.
+- **Tests**: `tests/captured.rs` replays every recorded probe into the stack without a network and requires the kernel's answers, except the conversations its `EXPECTED` table names with their reason. The replayed application writes when the observed one did (at once where the command came with a closed window, which hides that time), and the prober's timestamp echoes are translated to the stack's. Flow labels are compared by which packets of a conversation share one. It also requires the same flights around an ECE, about as many PSH marks and pure ACKs as the kernel sent, that each rule of the end of a connection and of repeated segments is needed (with it off, its conversation replays differently), and that the persona is what the compiler makes of the observation. `tests/edges.rs` and `tests/linux_rules.rs` send built packets for each behaviour in the tables above; `tests/observe.rs` damages observations and packets.
+
 ## Verified, and not verified
 
-**Against the Linux kernel** (`cargo test --test linux_stack`; kernel 7.2.15, x86_64). The test builds `examples/linux_lab` statically and runs it in one throwaway `alpine:3` container with its own network namespace and a TUN device; it skips without Docker, the image, `/dev/net/tun` or a static C library. `RSH_NETLAB_ONLY=<name>` runs some scenarios only.
+**Against the Linux kernel** (`cargo test --test linux_stack`; kernel 7.2.15, x86_64). The test builds `examples/linux_lab` statically and runs it in one throwaway `alpine:3` container with its own network namespace and a TUN device; it skips without Docker, the image, `/dev/net/tun`, a static C library or a kernel with IPv6. `RSH_NETLAB_ONLY=<name>` runs some scenarios only.
 
 - Transfers in both directions over IPv4 and IPv6 with two personas; `ping` and `ping6` up to 4000 bytes (the requests arrive fragmented); UDP, port unreachable included.
 - Fragment overlaps: 13 sets over IPv4 and IPv6 are delivered or dropped exactly as Linux does under `discard_partial`. Fragment timeouts are answered as Linux counts them.
@@ -211,35 +296,48 @@ Side by side, the same crafted packets to a Linux 7.2.15 socket and to the stack
 | Fragmentation needed quoting an echo reply, data in flight, or any UDP datagram of its own (even from a port with no socket) is believed; quotes of an echo request, of TCP without a connection or of another protocol are not | `ip.path_mtu`, `udp_any_port: true` |
 | A reported MTU below 552 (0 too) is taken as 552 and DF is cleared; a larger report later changes nothing; TCP retransmits at once; SYN-ACKs still advertise the link's MSS | `min_mtu: 552`, `clear_df_below_min: true`, `lifetime_ms: 600000` (the kernel's `mtu_expires`, not waited for) |
 
-Differences seen and left: Linux sets PSH every few segments, counts its congestion window in segments and resegments in buffers of two segments, delays and piggybacks ACKs on its own schedule, and keeps the first 8 bytes of a 13-byte first IPv4 fragment with MF (the stack drops it). It believes a TCP quote of the next byte it will send, not only of data in flight; the same report in the second half of its life renews it (here it always ends `lifetime_ms` after the first); a first IPv6 fragment too short for the UDP header gets parameter problem code 3, pointer 0 (here code 0, or nothing when it is empty).
+Differences seen and left, against the 6.18 capture (each is a conversation of `tests/captured.rs`'s `EXPECTED` table):
+
+- PSH inside a long write: the kernel's positions change from one run of the same scenario to the next. The stack marks every `push_every_segments`th full segment (5, the mean of the long writes) and the end of the data; in first flights and in writes into a small window the kernel was often seen to mark every second one.
+- The kernel cuts some short segments inside long writes (at the end of a small window) and, after a path MTU report, resegments each buffered pair or triple of segments on its own; both vary with how the data was buffered.
+- The window of pure ACKs can be a unit or a few lower while the application has not read yet, and with nothing read it shrinks faster than the bytes held (memory accounting by receive buffer).
+- After an ECE, CUBIC grows by less than a segment a round trip and the stack by a whole one: the fourth flight after it has 17 segments against 16.
+- In a SYN-cookie connection without window scaling and a jumbo MSS (8940), the kernel's window returns to the 62580 it offered; the stack keeps the edge it had, 7 bytes lower.
+- IPv4 options are judged as the kernel judges them but not repeated in the answer (`ipopt4/more-*`).
+- In the answer of an application that writes and closes (`close*/answer-*`, `close4/head-body`, `close4/window-exact`, `quiet4/w3000` and others), PSH sits on other segments, as inside any long write.
+- A reopened window: the replay's round trip is shorter than the guest's, so in `window/reopen-128` the stack probes the closed window once more than the kernel did.
+- The emulated guest's own delays show in the reference. In `zerowin*/closed-partial` and `ecn4/retransmit` the kernel's tail loss probe and separate acknowledgment are missing where two other captures of the same conversation have them, as the stack does; in `ecn6/retransmit` its retransmission timeout holds a round trip measured inside the guest, which the prober cannot see (300 to 410 ms in three captures, 268 ms for the stack).
+
+The earlier differences with Linux 7.2 about a 13-byte first IPv4 fragment, a quote of the next byte, path MTU renewal and a first IPv6 fragment too short for UDP are options of the persona now (`trim_unaligned`, `quote_next_byte`, `renew_after_half`, `header_chain_errors`).
 
 **Not verified:**
 
-- No persona has been compiled from a capture of a real reference system. The fixtures are illustrative and written from memory. Their headers say so, and Nmap found no exact OS match.
+- The illustrative fixtures under `tests/fixtures/` are written from memory; their headers say so, and Nmap found no exact OS match for them. Only `profiles/tcpip/linux-6.18` is captured, and only from a virtual Ethernet link under emulation: timers are those of an emulated guest, and offload behaviour is that of `veth`. The window scale a kernel offers follows its memory (the guest has 8 GB): a decoy that should look like a smaller machine needs a smaller `tcp.syn_ack.window_scale`.
+- Fields `provenance.json` marks `assumed` (the delayed-ACK timer, reassembly order, SACK recovery, the SYN cookie's counter and MSS table, the bucket scope of ICMP rate limits and others) are not shown by the observation.
 - Packet too big and fragmentation needed are tested with built messages only, not behind a real router.
-- NewReno is tested against RFC 6582 by hand-written acknowledgments, not compared with a real stack.
-- TCP dynamics (RTO, congestion control, delayed ACK, keep-alive timings) are RFC-shaped, not measured against real stacks.
+- NewReno is compared with the kernel for one partial acknowledgment without SACK (`zerowin*/nosack-*`); the rest of RFC 6582 is tested by hand-written acknowledgments.
+- Congestion control is measured for the first flights and one ECE only; under loss on a long path it is RFC-shaped.
 - The hop-distance correction of `T` is never exercised beyond one hop.
 - Nothing was run on aarch64 in this round.
 
 ## Spike S3: what remains for a provable match
 
-Steps:
-
-1. Capture each reference system in the Golden Lab: run Nmap `-O -d`, collect p0f SYN-ACK signatures, and record pcaps of the same probe set (`osprobe::standard_probes` can replay it).
-2. Compile those captures into a `provenance: captured` persona.
-3. Scan the decoy and the reference side by side with `scripts/nmap-lab.sh`, and diff the lines.
-
-The machinery is in place and proven on illustrative values. The open questions are behaviours the model lacks, listed above. Field order and timing realism need the captures.
+Done for Linux 6.18 (above): capture, compile, serve and compare. For another system (a Windows or BSD reference): run `examples/tcpip_lab`'s prober against it, compile, and check as above; `scripts/tcpip-observe.sh` covers Linux only.
 
 ## Known gaps
 
-- No persona has captured values for the optional mechanisms (overlap policies, SACK, SYN cookies, Nagle, urgent data, SYN data, IPv6).
-- IPv6 datagrams are never fragmented on the way out, and over IPv6 a Packet Too Big lowers one connection only; nothing is remembered per destination.
-- A SYN-ACK advertises the persona's MSS whatever `ip.mtu` says: keep them consistent.
-- Challenge ACKs are not rate limited.
-- PSH placement, delayed-ACK and quick-ACK timing and Linux's segment-counted congestion window are not modelled.
-- ICMPv6 errors quote as much as fits `errors.max_reply_len`. ICMPv6 destination-unreachable codes are mapped from the surface's ICMPv4 filter code.
+- One captured persona (Linux 6.18); no Windows or BSD persona.
+- A SYN-ACK advertises the persona's MSS whatever `ip.mtu` says (a learned path MTU lowers it under `advertise_learned`): keep them consistent.
+- Congestion control is Reno-shaped: after a reduction Linux's CUBIC departs from the stack's growth within a few round trips (the fourth flight after an ECE: 17 segments against 16). No RACK and no F-RTO: loss is detected by duplicate acknowledgments and SACK counts, and a spurious timeout is not undone.
+- A retransmission timeout that backed off stays backed off until a new segment has been timed (Karn); Linux, with timestamps, takes a sample from the next acknowledgment.
+- The echoed TCP timestamp moves where Linux's does not: after a bare ACK for data not sent yet, and after new data in TIME-WAIT.
+- IPv4 options of a datagram are never repeated in the reply to it.
+- Linux also draws a new IPv6 flow label when it sees the same data again or the peer's label change; the stack only on its own timeouts and repeated SYN-ACKs.
+- A ping to the all-nodes address `ff02::1` is not answered (Linux answers it).
+- After requests of more than about 1000 bytes the kernel announces another window than the stack (after one of 1300 bytes: 67 units against 63). Not modelled: how the receive buffer is charged for what arrives.
+- On a connection that has grown its congestion window and then only trades small messages, the next long answer started with 29 to 30 segments from the kernel and 64 from the stack. Not modelled: the kernel reducing a window its application does not fill.
+- A SYN cookie's timestamp carries the options of the SYN in the low bits of the value sent; Linux encodes them before adding its per-connection offset. Both are invisible without the key.
+- ICMPv6 destination-unreachable codes are mapped from the surface's ICMPv4 filter code.
 - SYN cookies: no SYN-ACK retransmission (inherent), and the client SYN of a cookie handshake is kept only in a bounded cache (`max_cookie_syns`).
 - `set_persona` applies to new connections and stateless replies; connections in progress keep their persona. Listeners are not opened or closed by `set_surface`: the application listens on newly opened ports.
 - The observer is called synchronously in the driver task, so it must be quick.

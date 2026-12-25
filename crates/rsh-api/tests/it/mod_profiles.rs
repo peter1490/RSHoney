@@ -1364,3 +1364,61 @@ async fn one_person_cannot_arm_an_internet_facing_decoy_with_more_packs() {
     let kept = h.get(&decoy, &dee).await;
     assert_eq!(kept.json["spec"]["profiles"][0]["vuln_packs"], json!([]));
 }
+
+#[tokio::test]
+async fn an_override_rejected_through_the_approvals_is_closed_at_once() {
+    let Fx { h, .. } = setup().await;
+    let dee = h.token("dee", &["deception"]);
+    let dan = h.token("dan", &["deception"]);
+    let p = "example-gateway@2.0.0";
+    register(&h, &dee, p, "55", "development").await;
+    let route = format!("/api/v1/profile-versions/{p}/promote");
+    let ask = json!({"channel": "canary", "override": {"reason": "CHG-43: pilot"}});
+    let tag = vtag(&h, &dee, p).await;
+    let r = post_if(&h, &route, &dee, &tag, ask.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json["gate_override"]["id"].as_str().unwrap().to_owned();
+
+    let r = h
+        .post(
+            &format!("/api/v1/approvals/{id}/reject"),
+            &dan,
+            json!({"comment": "not before the lab run"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // The version page says so, and another can be asked for at once.
+    let r = h.get(&format!("/api/v1/profile-versions/{p}"), &dee).await;
+    let shown = h.get("/api/v1/profiles", &dee).await;
+    let version = shown.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|i| i["versions"].as_array().cloned().unwrap_or_default())
+        .find(|v| v["profile"] == p)
+        .unwrap_or_else(|| panic!("{} {}", r.text(), shown.text()));
+    assert_eq!(version["gate_override"]["status"], "rejected", "{version}");
+    assert_eq!(
+        version["gate_override"]["comment"],
+        "not before the lab run"
+    );
+    let r = post_if(
+        &h,
+        &route,
+        &dan,
+        &vtag(&h, &dee, p).await,
+        json!({"channel": "canary", "override": {"request": id}}),
+    )
+    .await;
+    assert_eq!(r.code(), "approval_not_pending", "{}", r.text());
+    let tag = vtag(&h, &dee, p).await;
+    let r = post_if(&h, &route, &dee, &tag, ask).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(r.json["gate_override"]["status"], "pending");
+    assert!(audited(
+        &h,
+        "profiles.version.override_settle",
+        "system:approvals"
+    ));
+}

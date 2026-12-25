@@ -153,16 +153,24 @@ pub mod status {
     pub const AUTOCOMMIT: u16 = 1 << 1;
     /// More result sets follow.
     pub const MORE_RESULTS_EXISTS: u16 = 1 << 3;
+    /// The query was answered without an index.
+    pub const NO_INDEX_USED: u16 = 1 << 5;
     /// A server-side cursor is open for the statement.
     pub const CURSOR_EXISTS: u16 = 1 << 6;
     /// The fetch reached the end of the cursor.
     pub const LAST_ROW_SENT: u16 = 1 << 7;
+    /// The open transaction is read only.
+    pub const IN_TRANS_READONLY: u16 = 1 << 13;
     /// Session state changed (session tracking data follows in OK).
     pub const SESSION_STATE_CHANGED: u16 = 1 << 14;
 }
 
 /// Column flags used by the engine.
 pub mod column_flags {
+    /// Part of the primary key.
+    pub const PRI_KEY: u16 = 2;
+    /// Part of a key.
+    pub const PART_KEY: u16 = 1 << 14;
     /// Unsigned integer.
     pub const UNSIGNED: u16 = 32;
     /// Binary data.
@@ -1472,8 +1480,10 @@ pub mod enc {
             {
                 put_lenenc_bytes(&mut p, s);
             }
-        } else {
-            p.extend_from_slice(info);
+        } else if !info.is_empty() {
+            // Without session tracking both servers still write the information with its
+            // length (MySQL 8.4.13 and MariaDB 11.8.10, read from the wire).
+            put_lenenc_bytes(&mut p, info);
         }
         p
     }

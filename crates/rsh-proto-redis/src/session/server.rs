@@ -183,6 +183,29 @@ impl Session {
         if let Some(pw) = requirepass {
             self.acl_requirepass(&pw);
         }
+        self.apply_lfu();
+    }
+
+    /// Tells the keyspace whether accesses are counted (an LFU `maxmemory-policy`).
+    pub(super) fn apply_lfu(&mut self) {
+        let lfu = self
+            .config_value("maxmemory-policy")
+            .is_some_and(|v| v.contains("lfu"));
+        let parameters = lfu.then(|| {
+            let number = |name: &str, default: u64| {
+                self.config_value(name)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(default)
+            };
+            let mut seed = [0u8; 8];
+            self.env.fill_random(&mut seed);
+            (
+                number("lfu-log-factor", 10),
+                number("lfu-decay-time", 1),
+                u64::from_le_bytes(seed),
+            )
+        });
+        self.view(|v| v.set_lfu(parameters));
     }
 
     /// Master named by `REPLICAOF` in this scope.

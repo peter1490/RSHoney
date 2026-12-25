@@ -17,9 +17,11 @@ use rsh_core::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::{Date, WorkCalendar};
+use crate::logfmt::LineLayout;
 use crate::naming::NamingConvention;
 use crate::net::{Ipv4Net, Ipv6Net, Mac};
 use crate::spec::WorldSpec;
+use crate::system::{HostSystem, SystemImage};
 
 /// Version of the serialised world format.
 pub const FORMAT_VERSION: u32 = 1;
@@ -71,6 +73,12 @@ macro_rules! entity_id {
 entity_id!(
     /// A site.
     SiteId, "site");
+entity_id!(
+    /// A captured operating-system image.
+    ImageId, "img");
+entity_id!(
+    /// The operating system of a host.
+    SystemId, "sys");
 entity_id!(
     /// A subnet of the address plan.
     SubnetId, "net");
@@ -723,6 +731,10 @@ pub struct InstalledSoftware {
     pub released: Date,
     /// When it was installed on this host.
     pub installed: Timestamp,
+    /// When the application was first installed, when `installed` is a later upgrade of it
+    /// (hosts built from a captured image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_installed: Option<Timestamp>,
 }
 
 /// Patch level of a host's operating system.
@@ -980,6 +992,12 @@ pub struct Content {
     /// DNS zones (`content.dns_zones` in the specification).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_zones: Vec<DnsZone>,
+    /// Captured operating-system images the hosts of [`Self::host_systems`] use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_images: Vec<SystemImage>,
+    /// Operating systems of the lived-in hosts whose catalogue product has an image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_systems: Vec<HostSystem>,
 }
 
 /// Which side of the organisation's perimeter is answered.
@@ -1039,6 +1057,21 @@ pub enum DnsData {
     },
     /// Alias.
     Cname(String),
+    /// Name server of the zone.
+    Ns(String),
+    /// Text.
+    Txt(String),
+    /// Where a service of the domain is found.
+    Srv {
+        /// Lowest first.
+        priority: u16,
+        /// Share of the load among equal priorities.
+        weight: u16,
+        /// Port of the service.
+        port: u16,
+        /// Host that offers it.
+        target: String,
+    },
 }
 
 /// Mail folder kinds; engines map them to each product's folder names.
@@ -1639,6 +1672,25 @@ pub struct DeviceConfig {
     /// IPv6 policies, in evaluation order; numbered after the IPv4 ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies6: Vec<Policy>,
+    /// Static IPv6 routes, mirroring the IPv4 ones that have an IPv6 form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes6: Vec<Route6>,
+}
+
+/// A static IPv6 route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route6 {
+    /// Destination.
+    pub destination: Ipv6Net,
+    /// Gateway.
+    pub gateway: Ipv6Addr,
+    /// Interface.
+    pub interface: String,
+    /// Administrative distance.
+    pub distance: u8,
+    /// Comment.
+    pub comment: String,
 }
 
 /// A VLAN configured on a device.
@@ -1797,6 +1849,16 @@ pub struct LogStream {
     pub retention: u32,
     /// Typical entries per hour.
     pub rate_per_hour: u32,
+    /// Line format from the catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LineLayout>,
+    /// Streams of the same host whose lines this file holds too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub includes: Vec<LogStreamId>,
+    /// Events that this stream writes only while the host starts, so none is newer than
+    /// its last boot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_events: Vec<String>,
 }
 
 /// One structured log entry; engines render it in the product's line format.
@@ -2135,6 +2197,21 @@ pub fn for_each_text(w: &World, mut f: impl FnMut(&'static str, &str, &'static s
         let id = t.id.0.clone();
         f("threads", &id, "subject", &t.subject);
     }
+    for s in w.content.host_systems.iter() {
+        let id = s.id.0.clone();
+        for a in s.accounts.iter() {
+            f("host_systems", &id, "accounts.name", &a.name);
+            f("host_systems", &id, "accounts.gecos", &a.gecos);
+            f("host_systems", &id, "accounts.home", &a.home);
+            if let Some(h) = a.password_hash.as_ref() {
+                f("host_systems", &id, "accounts.password_hash", h);
+            }
+        }
+        for m in s.mail.iter() {
+            f("host_systems", &id, "mail.subject", &m.subject);
+            f("host_systems", &id, "mail.body", &m.body);
+        }
+    }
     for t in w.content.file_trees.iter() {
         let id = t.id.0.clone();
         for e in t.entries.iter() {
@@ -2238,6 +2315,21 @@ pub fn for_each_text_mut(
     for t in w.content.threads.iter_mut() {
         let id = t.id.0.clone();
         f("threads", &id, "subject", &mut t.subject);
+    }
+    for s in w.content.host_systems.iter_mut() {
+        let id = s.id.0.clone();
+        for a in s.accounts.iter_mut() {
+            f("host_systems", &id, "accounts.name", &mut a.name);
+            f("host_systems", &id, "accounts.gecos", &mut a.gecos);
+            f("host_systems", &id, "accounts.home", &mut a.home);
+            if let Some(h) = a.password_hash.as_mut() {
+                f("host_systems", &id, "accounts.password_hash", h);
+            }
+        }
+        for m in s.mail.iter_mut() {
+            f("host_systems", &id, "mail.subject", &mut m.subject);
+            f("host_systems", &id, "mail.body", &mut m.body);
+        }
     }
     for t in w.content.file_trees.iter_mut() {
         let id = t.id.0.clone();

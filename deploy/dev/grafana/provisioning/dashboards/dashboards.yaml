@@ -1,4 +1,6 @@
-# Dashboards loaded from deploy/dev/grafana/dashboards (profile `monitoring`).
+# Dashboards loaded from deploy/dev/grafana/dashboards (the stack's own) and
+# from deploy/k8s/base/monitoring/dashboards (the platform's metrics, written by
+# deploy/tools/dashboards.py), profile `monitoring`.
 apiVersion: 1
 
 providers:
@@ -9,4 +11,12 @@ providers:
     allowUiUpdates: false
     options:
       path: /var/lib/grafana-dashboards
+      foldersFromFilesStructure: false
+  - name: rsh-platform
+    folder: RSHoney platform
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/rsh-platform-dashboards
       foldersFromFilesStructure: false

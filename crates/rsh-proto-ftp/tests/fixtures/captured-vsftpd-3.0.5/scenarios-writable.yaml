@@ -489,3 +489,73 @@ scenarios:
       - cmd: DELE w-again
       - cmd: DELE w-again2
       - quit
+  - id: w-mdtm-set
+    description: MDTM with a time sets the time of the user's own file (writes enabled)
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-time\r\n'
+      - reply
+      - data_send: 't'
+      - data_close
+      - reply
+      - cmd: MDTM 20200102030405 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 20210102030405.123 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 20201303030405 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 20200230030405 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 2020010203040x w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 19600102030405 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 29990102030405 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 00000000000000 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 20200102250405 w-time
+      - cmd: MDTM w-time
+      - cmd: MDTM 20200102030405 nope
+      - cmd: MDTM 20200102030405 /etc/passwd
+      - cmd: MDTM 20200102030405 /tmp/w-root
+      - cmd: MDTM 20200102030405 reports
+      - cmd: MDTM 20200102030405  w-time
+      - cmd: MDTM 2020010203040 w-time
+      - cmd: MDTM 202001020304055 w-time
+      - cmd: MDTM 20200102030405
+      - cmd: "MDTM 20200102030405 "
+      - cmd: MDTM 20200102030405 w-time
+      - cmd: STAT w-time
+      - quit
+
+  - id: w-mdtm-shapes
+    description: Which words MDTM takes for a time, and how their fields are read
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-shape\r\n'
+      - reply
+      - data_send: 't'
+      - data_close
+      - reply
+      - cmd: MDTM 20200101 w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 2026-1-1120000 w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 2026+1+1120000 w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 20200101000000. w-shape
+      - cmd: MDTM abcdefghijklmn w-shape
+      - cmd: MDTM w-shape
+      - cmd: MDTM 20200101 00000 w-shape
+      - cmd: MDTM 0 w-shape
+      - cmd: DELE w-shape
+      - quit

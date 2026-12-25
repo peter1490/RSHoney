@@ -5,6 +5,10 @@
 //!
 //! - `probe-views.json`: the `rsh_proto_ssh::probe` scenarios (authentication, sessions,
 //!   channels, transport after the key exchange), as comparable server views.
+//! - `gap-views.json`: the scenarios for the gaps closed on 2026-12-23 and 2026-12-24, whose
+//!   server had files, a socket directory and an authorised key set up for them.
+//! - `gssapi-views.json`: the `gssapi-*` scenarios against the reference with
+//!   `GSSAPIAuthentication yes`, with and without a keytab.
 //! - `corpus-replay.json`: the `lab/corpus/ssh` probes of `rsh-lab` (identification and
 //!   pre-authentication key exchange), raw bytes with the KEXINIT cookie zeroed.
 //!
@@ -17,6 +21,11 @@
 //! a running reference when `RSH_PROTO_SSH_LIVE_TARGET=host:port` is set (for example the lab's
 //! `127.0.0.1:18120` after `lab/up.sh openssh-10.0p1`); it skips otherwise.
 
+#[path = "common/memfs.rs"]
+mod memfs;
+#[path = "common/reference_fs.rs"]
+mod reference_fs;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
@@ -24,10 +33,15 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use rsh_base::{BoxedIo, ConnInfo, Env, TestEnv};
+use memfs::{MemFs, Node};
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo,
+    Env, TestEnv,
+};
 use rsh_proto_ssh::persona::CloseStep;
 use rsh_proto_ssh::probe::{
-    AccountPolicy, ScenarioParams, ScriptedBackend, run_scenario, scenarios,
+    AccountPolicy, ScenarioParams, ScriptedBackend, probe_rsa_public_blob, probe_user_key,
+    run_scenario, scenarios,
 };
 use rsh_proto_ssh::{HostKey, HostKeySet, SshHandler, SshPersona, SshServices, serve_connection};
 use serde::Deserialize;
@@ -35,6 +49,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 
 const PERSONA: &str = include_str!("fixtures/captured-openssh-10.0p1/persona.yaml");
 const PROBE_VIEWS: &str = include_str!("fixtures/captured-openssh-10.0p1/probe-views.json");
+/// The scenarios for the gaps closed since, which need a server set up for them (`rsh-farm`
+/// replays `probe-views.json` against its own shell and files).
+const GAP_VIEWS: &str = include_str!("fixtures/captured-openssh-10.0p1/gap-views.json");
+const GSSAPI_VIEWS: &str = include_str!("fixtures/captured-openssh-10.0p1/gssapi-views.json");
+const GSSAPI_NOKEYTAB_VIEWS: &str =
+    include_str!("fixtures/captured-openssh-10.0p1/gssapi-nokeytab-views.json");
 const CORPUS: &str = include_str!("fixtures/captured-openssh-10.0p1/corpus-replay.json");
 const CLOSE_ORDERS: &str = include_str!("fixtures/captured-openssh-10.0p1/close-orders.json");
 
@@ -146,7 +166,72 @@ fn host_keys() -> HostKeySet {
     .clone()
 }
 
+/// The lab's accounts, and for `jsmith` the probe's public key when `keyed` (the reference
+/// of those scenarios had it in `authorized_keys`, PROVENANCE.md).
+struct LabPolicy {
+    accounts: AccountPolicy,
+    keyed: bool,
+}
+
+impl AuthPolicy for LabPolicy {
+    fn check<'a>(
+        &'a self,
+        conn: &'a ConnInfo,
+        service: &'a str,
+        c: &'a CapturedCredential,
+    ) -> BoxFuture<'a, AuthDecision> {
+        let probe = self.keyed
+            && c.username.as_deref() == Some("jsmith")
+            && matches!(&c.secret, CapturedSecret::PublicKey { blob, .. }
+                if *blob == probe_user_key().public_blob() || *blob == probe_rsa_public_blob());
+        if probe {
+            return Box::pin(async {
+                AuthDecision::Accept {
+                    principal: "jsmith".into(),
+                }
+            });
+        }
+        self.accounts.check(conn, service, c)
+    }
+
+    fn known_password(&self, s: &str, user: &str, d: Option<&str>) -> Option<String> {
+        self.accounts.known_password(s, user, d)
+    }
+}
+
+/// The reference's files, with the directories the socket scenarios name. One for all
+/// connections, so that a socket file one leaves is there for the next.
+fn files() -> Arc<MemFs> {
+    static FS: OnceLock<Arc<MemFs>> = OnceLock::new();
+    FS.get_or_init(|| {
+        let fs = reference_fs::reference_fs(1_797_379_200);
+        for (path, node, mode) in [
+            ("/tmp", Node::Dir, 0o1777),
+            ("/root", Node::Dir, 0o700),
+            ("/usr", Node::Dir, 0o755),
+            ("/usr/bin", Node::Dir, 0o755),
+            ("/bin", Node::Link("usr/bin".to_owned()), 0o777),
+        ] {
+            fs.insert(path, memfs::Entry::new(node, mode));
+        }
+        let mut bashrc = memfs::Entry::new(Node::File(Vec::new()), 0o644);
+        (bashrc.owner, bashrc.uid, bashrc.gid) = ("jsmith", 1000, 1000);
+        fs.insert("/home/jsmith/.bashrc", bashrc);
+        // What the `close-while-scp-download` captures had made on the reference.
+        let download = Node::File(b"rsh probe file for downloads\n".to_vec());
+        fs.insert("/tmp/rsh-download", memfs::Entry::new(download, 0o644));
+        let large = Node::File(vec![0; 200_000]);
+        fs.insert("/tmp/rsh-large", memfs::Entry::new(large, 0o644));
+        fs
+    })
+    .clone()
+}
+
 fn handler() -> Arc<dyn SshHandler> {
+    handler_for(false)
+}
+
+fn handler_for(keyed: bool) -> Arc<dyn SshHandler> {
     let accounts = [
         ("jsmith", "Northwind2026!"),
         ("mlopez", "Welcome123"),
@@ -155,11 +240,14 @@ fn handler() -> Arc<dyn SshHandler> {
     .iter()
     .map(|(u, p)| ((*u).to_owned(), (*p).to_owned()))
     .collect();
-    Arc::new(SshServices::new(
-        host_keys(),
-        Arc::new(AccountPolicy::new(accounts)),
-        Arc::new(ScriptedBackend),
-    ))
+    let policy = LabPolicy {
+        accounts: AccountPolicy::new(accounts),
+        keyed,
+    };
+    Arc::new(
+        SshServices::new(host_keys(), Arc::new(policy), Arc::new(ScriptedBackend))
+            .with_file_system(files()),
+    )
 }
 
 fn env(seed: u64) -> Arc<dyn Env> {
@@ -168,16 +256,17 @@ fn env(seed: u64) -> Arc<dyn Env> {
 
 /// Starts the engine on one end of an in-memory stream; returns the other end.
 fn serve(seed: u64) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+    serve_as(seed, persona(), handler())
+}
+
+fn serve_as(
+    seed: u64,
+    persona: Arc<SshPersona>,
+    handler: Arc<dyn SshHandler>,
+) -> (DuplexStream, tokio::task::JoinHandle<()>) {
     let (client, server) = tokio::io::duplex(1 << 20);
     let task = tokio::spawn(async move {
-        let _ = serve_connection(
-            server,
-            ConnInfo::for_test(),
-            persona(),
-            handler(),
-            env(seed),
-        )
-        .await;
+        let _ = serve_connection(server, ConnInfo::for_test(), persona, handler, env(seed)).await;
     });
     (client, task)
 }
@@ -225,6 +314,71 @@ impl AsyncWrite for TcpLike {
             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => Poll::Ready(Ok(())),
             other => other,
         }
+    }
+}
+
+/// The server's bytes reach the client `delay` later, as over a network.
+struct Latency<T> {
+    inner: T,
+    delay: Duration,
+    held: Vec<u8>,
+    due: Option<Pin<Box<tokio::time::Sleep>>>,
+    eof: bool,
+}
+
+impl<T> Latency<T> {
+    fn new(inner: T, delay: Duration) -> Self {
+        Self {
+            inner,
+            delay,
+            held: Vec::new(),
+            due: None,
+            eof: false,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Latency<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if this.held.is_empty() && !this.eof {
+            let mut chunk = [0u8; 16_384];
+            let mut read = ReadBuf::new(&mut chunk);
+            std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
+            this.eof = read.filled().is_empty();
+            this.held.extend_from_slice(read.filled());
+            this.due = Some(Box::pin(tokio::time::sleep(this.delay)));
+        }
+        if let Some(due) = this.due.as_mut() {
+            std::task::ready!(std::future::Future::poll(due.as_mut(), cx));
+            this.due = None;
+        }
+        let n = this.held.len().min(buf.remaining());
+        buf.put_slice(&this.held[..n]);
+        this.held.drain(..n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Latency<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -289,12 +443,37 @@ fn first_difference(a: &[String], b: &[String]) -> String {
     )
 }
 
+/// `e` with the random part of a socket path (`rsh-own-<12 hex digits>`, different in every
+/// run) set to zeros. The bytes are in hexadecimal.
+fn without_unique(e: &str) -> String {
+    let mut out = e.to_owned();
+    for stem in ["own", "rel", "ref", "early", "gone", "half"] {
+        let marker = hex(format!("rsh-{stem}-").as_bytes());
+        if let Some(at) = out.find(&marker) {
+            let start = at + marker.len();
+            let end = (start + 24).min(out.len());
+            out.replace_range(start..end, &"30".repeat((end - start) / 2));
+        }
+    }
+    out
+}
+
+/// The entries of a scenario's view that are compared: a shell's output is its backend's, not
+/// the server's, and a socket path has a part that is new in every run.
+fn comparable(scenario: &str, view: &[String]) -> Vec<String> {
+    let shell = scenario.starts_with("close-while-shell");
+    view.iter()
+        .filter(|e| !(shell && e.starts_with("packet 94 ")))
+        .map(|e| without_unique(e))
+        .collect()
+}
+
 #[test]
 fn close_order_weights_are_the_captured_counts() {
     let captured: serde_json::Value = serde_json::from_str(CLOSE_ORDERS).expect("close-orders");
     let persona = persona();
     let weights = captured["weights"].as_array().expect("weights");
-    assert_eq!(weights.len(), 3);
+    assert_eq!(weights.len(), 6);
     for entry in weights {
         let when = &entry["when"];
         for (first, count) in [
@@ -308,6 +487,7 @@ fn close_order_weights_are_the_captured_counts() {
                 .iter()
                 .find(|o| {
                     o.pty == when["pty"].as_bool()
+                        && o.output_at_end == when["output_at_end"].as_bool()
                         && o.client_eof == when["client_eof"].as_bool()
                         && o.client_eof_within_ms == when["client_eof_within_ms"].as_u64()
                         && o.sequence.first() == Some(&first)
@@ -324,27 +504,87 @@ fn close_order_weights_are_the_captured_counts() {
 
 #[test]
 fn probe_scenarios_match_the_reference() {
-    let fixture: ProbeViews = serde_json::from_str(PROBE_VIEWS).expect("probe-views.json");
+    let compared = replay(probe_views(), persona(), |_| true);
+    assert!(compared >= 194, "only {compared} scenarios compared");
+}
+
+/// `GSSAPIAuthentication yes`, with and without a keytab: the captured persona with the
+/// methods and mechanisms of that configuration.
+#[test]
+fn gssapi_scenarios_match_the_reference() {
+    for (fixture, mechanisms) in [
+        (GSSAPI_VIEWS, vec!["06092a864886f712010202".to_owned()]),
+        (GSSAPI_NOKEYTAB_VIEWS, Vec::new()),
+    ] {
+        let mut p = (*persona()).clone();
+        p.auth.methods = ["publickey", "gssapi-keyex", "gssapi-with-mic", "password"]
+            .map(str::to_owned)
+            .to_vec();
+        p.auth.gssapi_mechanisms = mechanisms;
+        p.auth.gssapi_accounts = vec!["jsmith".to_owned()];
+        let compared = replay(views(fixture), Arc::new(p), |name| {
+            name.starts_with("gssapi-")
+        });
+        assert_eq!(compared, 9);
+    }
+}
+
+fn views(fixture: &str) -> ProbeViews {
+    let fixture: ProbeViews = serde_json::from_str(fixture).expect("views fixture");
     assert_eq!(fixture.schema, "rsh-proto-ssh/reference-views@1");
+    fixture
+}
+
+/// The probe scenarios' captures, from both files.
+fn probe_views() -> ProbeViews {
+    let (mut all, more) = (views(PROBE_VIEWS), views(GAP_VIEWS));
+    assert_eq!(all.params, more.params);
+    for (name, captured) in more.scenarios {
+        assert!(
+            all.scenarios.insert(name.clone(), captured).is_none(),
+            "{name} is in both files"
+        );
+    }
+    all
+}
+
+/// Replays the scenarios `wanted` of a views fixture against the engine serving `persona`,
+/// fails for any that differs from every captured view, and returns how many were compared.
+fn replay(fixture: ProbeViews, persona: Arc<SshPersona>, wanted: fn(&str) -> bool) -> usize {
     let rt = paused_runtime();
     let mut failures = Vec::new();
     let mut compared = 0;
     for (n, scenario) in scenarios().iter().enumerate() {
+        if !wanted(scenario.name) {
+            continue;
+        }
         let Some(expected) = fixture.scenarios.get(scenario.name) else {
             failures.push(format!("{}: no reference capture", scenario.name));
             continue;
         };
         assert!(expected.reps > 0 && expected.views.iter().all(|v| v.count > 0));
         let seed = 1000 + n as u64;
+        // The reference was a network away from its client: during a re-key a program ran
+        // to its end before the client's NEWKEYS arrived.
+        let latency = scenario.name.starts_with("rekey-");
+        // The reference of the signed-name scenarios had the probe's key authorized.
+        let keyed = (scenario.name.starts_with("user-") && scenario.name.contains("publickey"))
+            || scenario.name == "publickey-rsa-queries";
         let view = rt.block_on(async {
-            let (io, task) = serve(seed);
-            let io: BoxedIo = Box::new(TcpLike(io));
+            let (io, task) = serve_as(seed, persona.clone(), handler_for(keyed));
+            let io: BoxedIo = if latency {
+                Box::new(Latency::new(TcpLike(io), Duration::from_millis(10)))
+            } else {
+                Box::new(TcpLike(io))
+            };
             let transcript = run_scenario(scenario, &fixture.params, io, env(seed)).await;
             let _ = tokio::time::timeout(Duration::from_secs(300), task).await;
             transcript.server_view()
         });
         compared += 1;
-        if !expected.views.iter().any(|v| v.view == view) {
+        let kept = |view: &[String]| comparable(scenario.name, view);
+        let view = kept(&view);
+        if !expected.views.iter().any(|v| kept(&v.view) == view) {
             failures.push(format!(
                 "{}: {}",
                 scenario.name,
@@ -352,13 +592,13 @@ fn probe_scenarios_match_the_reference() {
             ));
         }
     }
-    assert!(compared >= 40, "only {compared} scenarios compared");
     assert!(
         failures.is_empty(),
         "{} of {compared} scenarios differ from the reference:\n{}",
         failures.len(),
         failures.join("\n")
     );
+    compared
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,13 +765,18 @@ fn corpus_probes_match_the_reference() {
 /// probe scenarios against it and checks that the checked-in views still describe it (a
 /// changed reference, not a changed engine, would fail here). Skips when the variable is unset
 /// or the target does not answer.
+///
+/// Some scenarios need more than `lab/up.sh` gives and differ without it: `user-*-publickey*`
+/// the probe's key in `authorized_keys`, `socket-forward-leftover-first` a server on which it
+/// has not run yet, and the channel numbers around remote forwards the IPv6 loopback the
+/// captures were made with.
 #[test]
 fn live_reference_matches_fixtures() {
     let Ok(target) = std::env::var("RSH_PROTO_SSH_LIVE_TARGET") else {
         eprintln!("skipped: RSH_PROTO_SSH_LIVE_TARGET not set");
         return;
     };
-    let fixture: ProbeViews = serde_json::from_str(PROBE_VIEWS).expect("probe-views.json");
+    let fixture = probe_views();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -562,7 +807,8 @@ fn live_reference_matches_fixtures() {
             eprintln!("skipped: {target} does not answer");
             return;
         };
-        if !expected.views.iter().any(|v| v.view == view) {
+        let kept = |view: &[String]| comparable(scenario.name, view);
+        if !expected.views.iter().any(|v| kept(&v.view) == kept(&view)) {
             failures.push(format!(
                 "{}: {}",
                 scenario.name,

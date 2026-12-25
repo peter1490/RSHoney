@@ -72,9 +72,11 @@ impl Default for DistributedConfig {
     }
 }
 
-/// Attempt-count brute force, for secrets whose keyed hash is unique per exchange
-/// (challenge–response such as NTLM, hashes sent as such): "distinct secrets per user" is
-/// meaningless there, so the detector counts attempts per user name instead.
+/// Detectors for secrets that cannot be compared: the keyed hash of a challenge–response
+/// exchange (NTLM…) is unique per exchange, and hashes sent as such are counted the same way.
+/// "Distinct secrets per user" is meaningless there, so brute force counts the attempts per
+/// user name, and spraying the user names one source tries with few attempts each. Whether
+/// those attempts used one password cannot be told.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AttemptConfig {
@@ -92,6 +94,14 @@ pub struct AttemptConfig {
     /// Attempts against one user name across sources within the window (distributed
     /// variant; needs `distributed.enabled` and `distributed.min_sources` sources).
     pub distributed_min_attempts_per_user: u32,
+    /// Spraying: user names tried from one source within the window; 0 turns it off.
+    pub min_users: u32,
+    /// Spraying: average attempts per user name, at most (a sprayer tries each account a
+    /// few times).
+    pub max_attempts_per_user: u32,
+    /// Spraying: user names tried across sources within the window (distributed variant);
+    /// 0 turns it off.
+    pub distributed_min_users: u32,
 }
 
 impl Default for AttemptConfig {
@@ -103,6 +113,9 @@ impl Default for AttemptConfig {
             max_events: 2048,
             min_attempts_per_user: 20,
             distributed_min_attempts_per_user: 30,
+            min_users: 15,
+            max_attempts_per_user: 3,
+            distributed_min_users: 25,
         }
     }
 }
@@ -120,7 +133,8 @@ pub struct PublicKeyConfig {
     /// Short-window thresholds (burst and distributed).
     pub short: Thresholds,
     /// Long-window thresholds (low-and-slow). A partial override takes the values it omits
-    /// from [`Thresholds::short_default`], as `DetectionConfig.long` does.
+    /// from [`Thresholds::long_default`].
+    #[serde(deserialize_with = "window::long_thresholds")]
     pub long: Thresholds,
 }
 
@@ -156,7 +170,9 @@ pub struct DetectionConfig {
     pub realert_after_secs: u64,
     /// Short-window thresholds.
     pub short: Thresholds,
-    /// Long-window thresholds.
+    /// Long-window thresholds. A partial override takes the values it omits from
+    /// [`Thresholds::long_default`].
+    #[serde(deserialize_with = "window::long_thresholds")]
     pub long: Thresholds,
     /// Low-and-slow detection over the long window.
     pub low_and_slow: bool,
@@ -1045,19 +1061,23 @@ impl Detectors {
         let max_evidence = self.cfg.max_evidence.max(1);
 
         self.ensure_scope(ip, t);
-        let mut local: Option<(Trigger, Vec<Recent>, bool, bool)> = None;
+        let mut local: Option<(Vec<Trigger>, Vec<Recent>, bool, bool)> = None;
         if let Some(scope) = self.scopes.get_mut(&ip) {
             let before = scope.events();
             scope.note(t, recent.clone(), real, privileged, max_evidence);
-            let mut trig = None;
+            let mut triggers = Vec::new();
             if let Some(w) = scope.attempts.as_mut() {
                 w.push(ev);
-                if let Some(tr) = w.evaluate_attempts(&ev, acfg.min_attempts_per_user, None) {
+                let found = [
+                    w.evaluate_attempts(&ev, acfg.min_attempts_per_user, None),
+                    w.evaluate_accounts(acfg.min_users, acfg.max_attempts_per_user, None),
+                ];
+                for tr in found.into_iter().flatten() {
                     let key = (tr.kind, tr.subkey);
                     if !fired_within(&scope.fired_attempts, &key, t, realert_ms) {
                         note_fired(&mut scope.fired_attempts, key, t, window_ms.max(realert_ms));
                         note_fired(&mut self.attempts_fired, key, t, window_ms);
-                        trig = Some(tr);
+                        triggers.push(tr);
                     }
                 }
             }
@@ -1066,7 +1086,7 @@ impl Detectors {
                 .total_events
                 .saturating_add(after)
                 .saturating_sub(before);
-            if let Some(tr) = trig {
+            if !triggers.is_empty() {
                 let real_recent = scope
                     .last_real_hit
                     .is_some_and(|h| t.saturating_sub(h) < long_ms);
@@ -1074,55 +1094,65 @@ impl Detectors {
                     .last_privileged_hit
                     .is_some_and(|h| t.saturating_sub(h) < long_ms);
                 local = Some((
-                    tr,
+                    triggers,
                     scope.recent.iter().cloned().collect(),
                     real_recent,
                     priv_recent,
                 ));
             }
         }
-        if let Some((tr, list, r, p)) = &local {
-            out.push(self.pattern_finding(
-                rec,
-                tr,
-                FindingVariant::Burst,
-                list,
-                *r,
-                *p,
-                env,
-                policy,
-            ));
+        if let Some((triggers, list, r, p)) = &local {
+            for tr in triggers {
+                out.push(self.pattern_finding(
+                    rec,
+                    tr,
+                    FindingVariant::Burst,
+                    list,
+                    *r,
+                    *p,
+                    env,
+                    policy,
+                ));
+            }
         }
 
         if self.cfg.distributed.enabled {
             let min_sources = self.cfg.distributed.min_sources.max(2);
             let g = &mut self.global;
             g.note(t, recent, real, privileged, max_evidence);
-            let mut trig = None;
+            let mut triggers = Vec::new();
             if let Some(w) = g.attempts.as_mut() {
                 w.push(ev);
-                if let Some(tr) = w.evaluate_attempts(
-                    &ev,
-                    acfg.distributed_min_attempts_per_user,
-                    Some(min_sources),
-                ) {
+                let found = [
+                    w.evaluate_attempts(
+                        &ev,
+                        acfg.distributed_min_attempts_per_user,
+                        Some(min_sources),
+                    ),
+                    w.evaluate_accounts(
+                        acfg.distributed_min_users,
+                        acfg.max_attempts_per_user,
+                        Some(min_sources),
+                    ),
+                ];
+                for tr in found.into_iter().flatten() {
                     let key = (tr.kind, tr.subkey);
                     if !fired_within(&self.attempts_fired, &key, t, window_ms)
                         && !fired_within(&g.fired_attempts, &key, t, realert_ms)
                     {
                         note_fired(&mut g.fired_attempts, key, t, realert_ms);
-                        trig = Some(tr);
+                        triggers.push(tr);
                     }
                 }
             }
-            if let Some(tr) = trig {
-                let list: Vec<Recent> = g.recent.iter().cloned().collect();
-                let r = g
-                    .last_real_hit
-                    .is_some_and(|h| t.saturating_sub(h) < window_ms);
-                let p = g
-                    .last_privileged_hit
-                    .is_some_and(|h| t.saturating_sub(h) < window_ms);
+            let list: Vec<Recent> = g.recent.iter().cloned().collect();
+            let r = g
+                .last_real_hit
+                .is_some_and(|h| t.saturating_sub(h) < window_ms);
+            let p = g
+                .last_privileged_hit
+                .is_some_and(|h| t.saturating_sub(h) < window_ms);
+            for tr in triggers {
                 out.push(self.pattern_finding(
                     rec,
                     &tr,
@@ -1254,7 +1284,8 @@ impl Detectors {
                 entities.usernames.push(clip_name(&rec.username_display()));
             }
             FindingKind::PasswordSpraying => {
-                if let Some(h) = &rec.secret.secret_hash {
+                // The hash of an exchange names no password.
+                if let Some(h) = rec.secret.secret_hash.as_ref().filter(|_| !trig.blind) {
                     entities.secret_hashes.push(h.clone());
                 }
                 for r in recent {
@@ -1324,7 +1355,9 @@ impl Detectors {
                 thresholds: trig.thresholds.clone(),
                 real_accounts_targeted: real_recent,
                 privileged_targeted: priv_recent,
-                secret_kind: key_offer.then_some(SecretKind::PublicKey),
+                secret_kind: key_offer
+                    .then_some(SecretKind::PublicKey)
+                    .or(trig.blind.then_some(rec.secret.kind)),
             },
         }
     }

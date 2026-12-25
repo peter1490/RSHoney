@@ -47,6 +47,10 @@ pub(super) struct Scope {
     umask: u32,
     aliases: Arc<IndexMap<String, String>>,
     ulimits: BTreeMap<char, String>,
+    shopts: BTreeMap<String, bool>,
+    dir_stack: Vec<VPath>,
+    hashed: IndexMap<String, (String, u32)>,
+    subshell_level: u32,
 }
 
 /// A process substitution the current command can open.
@@ -618,7 +622,12 @@ impl ShellEngine {
             umask: self.umask,
             aliases: Arc::clone(&self.aliases),
             ulimits: self.ulimits.clone(),
+            shopts: self.shopts.clone(),
+            dir_stack: self.dir_stack.clone(),
+            hashed: self.hashed.clone(),
+            subshell_level: self.subshell_level,
         };
+        self.subshell_level = self.subshell_level.saturating_add(1);
         self.traps.retain(|_, command| command.is_empty());
         scope
     }
@@ -632,6 +641,7 @@ impl ShellEngine {
     ) {
         self.run_exit_trap(out, io).await;
         self.vars = scope.vars;
+        self.fs.cwd = scope.cwd.clone();
         self.cwd = scope.cwd;
         // `kill $$` in a subshell still ends the shell.
         self.logout = scope.logout || self.killed.is_some();
@@ -645,6 +655,10 @@ impl ShellEngine {
         self.umask = scope.umask;
         self.aliases = scope.aliases;
         self.ulimits = scope.ulimits;
+        self.shopts = scope.shopts;
+        self.dir_stack = scope.dir_stack;
+        self.hashed = scope.hashed;
+        self.subshell_level = scope.subshell_level;
         self.flow = Flow::None;
         self.abandoned = false;
     }
@@ -717,7 +731,20 @@ impl ShellEngine {
         let mut list = false;
         while let Some(a) = args.first() {
             match a.as_str() {
-                "-p" => list = true,
+                // dash and ash list traps with no option at all.
+                "-p" if self
+                    .d
+                    .option(name, "print_flag")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(false) =>
+                {
+                    list = true;
+                }
+                "-p" => {
+                    self.fail(&mut o, name, "invalid_option", x1("option", "-p"), 2);
+                    self.special_failed(name);
+                    return o;
+                }
                 "--" => {
                     args = args.get(1..).unwrap_or_default();
                     break;
@@ -809,7 +836,7 @@ impl ShellEngine {
                     None
                 }
                 "-l" | "-L" => {
-                    o.missing = Some(MissReason::UnsupportedArguments);
+                    self.signal_names(name, args.get(1..).unwrap_or_default(), &mut o);
                     return o;
                 }
                 s if s.starts_with('-') && s.len() > 1 => {
@@ -840,12 +867,14 @@ impl ShellEngine {
             };
             if let Some(k) = job {
                 let now = self.now_ms();
+                let line = self.line_number();
                 // Signal 0 only asks whether the job is there.
                 if sig.0 != 0
                     && !matches!(sig.1, "CONT" | "STOP" | "CHLD" | "WINCH")
                     && let Some(j) = self.jobs.get_mut(k)
                 {
                     j.killed = true;
+                    j.killed_line = line;
                     j.done_at = now;
                     j.status = 128 + i32::try_from(sig.0).unwrap_or(0);
                 }
@@ -854,6 +883,16 @@ impl ShellEngine {
             if t.parse() == Ok(self.pid) {
                 self.signal_self(sig, out, io).await;
                 continue;
+            }
+            if t.parse::<i64>().is_err() {
+                if t.starts_with('%') && self.d.text(name, "no_such_job").is_some() {
+                    self.fail(&mut o, name, "no_such_job", x1("arg", t.clone()), 1);
+                    continue;
+                }
+                if self.d.text(name, "bad_job").is_some() {
+                    self.fail(&mut o, name, "bad_job", x1("arg", t.clone()), 1);
+                    continue;
+                }
             }
             // A process of the persona's table: the decoy's own `ps` lists it.
             let known = t.parse::<u64>().ok().filter(|pid| {
@@ -876,6 +915,32 @@ impl ShellEngine {
             o.status = status;
         }
         o
+    }
+
+    /// `kill -l`: the dialect's list, or the name of each number (the number of each name).
+    fn signal_names(&mut self, name: &str, asked: &[String], o: &mut Outcome) {
+        if asked.is_empty() {
+            self.say(o, name, "list", BTreeMap::new(), 0, true, false);
+            return;
+        }
+        for a in asked.iter().take(64) {
+            // An exit status of 128+n names the signal n.
+            let spec = match a.parse::<u32>() {
+                Ok(n) if n > 128 => (n - 128).to_string(),
+                _ => a.clone(),
+            };
+            match signal(&spec) {
+                Some((number, signal_name)) => {
+                    let line = if a.parse::<u32>().is_ok() {
+                        signal_name.to_owned()
+                    } else {
+                        number.to_string()
+                    };
+                    o.stdout.extend_from_slice(format!("{line}\n").as_bytes());
+                }
+                None => self.fail(o, name, "bad_signal", x1("signal", a.clone()), 1),
+            }
+        }
     }
 
     /// The shell signals itself: its trap, or the signal's default action.

@@ -80,7 +80,7 @@ fn grammar_policy() -> impl Strategy<Value = ConnPolicy> {
             LineCutoff::Certain,
         ]),
     );
-    let flags = any::<[bool; 7]>();
+    let flags = any::<[bool; 8]>();
     let sets = (any::<bool>(), any::<bool>(), prop::option::of(1usize..8));
     (before, limits, flags, sets).prop_map(|(before, limits, f, sets)| {
         let (line, header, headers, term, cutoff) = limits;
@@ -99,6 +99,7 @@ fn grammar_policy() -> impl Strategy<Value = ConnPolicy> {
             cr_requires_lf: f[1],
             bare_lf: f[2],
             leading_empty_lines: before.2[1],
+            reject_at_line_end: f[7],
             ..RequestLineRules::default()
         });
         p.non_http.header_line_rules = Some(HeaderLineRules {
@@ -334,6 +335,103 @@ proptest! {
     }
 }
 
+/// A policy that answers on the deciding byte of a version, with a byte-level grammar.
+fn deciding_policy() -> ConnPolicy {
+    let digits = |min, max, max_value| Repeat {
+        set: ByteSet::classes(&[ByteClass::Digit]),
+        min,
+        max,
+        max_value,
+    };
+    let dot = Repeat {
+        set: ByteSet::of("."),
+        min: 1,
+        max: Some(1),
+        max_value: None,
+    };
+    let mut p = small_policy();
+    p.non_http.request_line_rules = Some(RequestLineRules {
+        version_prefix: "HTTP/".into(),
+        version_pattern: Some(vec![digits(1, None, None), dot, digits(1, None, Some(999))]),
+        cr_requires_lf: true,
+        ..RequestLineRules::default()
+    });
+    p.parse.version.max_digits = 3;
+    p.parse.version.minor_max = Some(999);
+    p.parse.version.major_decides_above = Some(1);
+    p.parse.version.answer_on_deciding_byte = true;
+    p
+}
+
+fn versionish() -> impl Strategy<Value = Vec<u8>> {
+    let piece = prop_oneof![
+        8 => prop::sample::select(vec![
+            "HTTP/", "HTTP/", "1", "2", "3", "0", "9", ".", " ", " ", "/", "x", "\r\n", "\r\n",
+            "\n", "\r", "\t", "GET", "Host: a\r\n",
+        ])
+        .prop_map(|s| s.as_bytes().to_vec()),
+        1 => prop::collection::vec(any::<u8>(), 1..3),
+    ];
+    let start = prop::sample::select(vec!["GET / ", "GET /a ", "\r\nGET / ", "G", ""]);
+    (start, prop::collection::vec(piece, 0..24)).prop_map(|(start, pieces)| {
+        let mut v = start.as_bytes().to_vec();
+        v.extend(pieces.into_iter().flatten());
+        v
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
+    /// Byte by byte or all at once: the same refusal, or the same request line; only how much
+    /// of the head came with the deciding byte may differ.
+    #[test]
+    fn a_version_decides_the_same_however_it_arrives(
+        input in versionish(),
+        (at_byte, at_line_end, nothing_after) in any::<(bool, bool, bool)>(),
+    ) {
+        let mut p = deciding_policy();
+        p.parse.version.answer_on_deciding_byte = at_byte;
+        if let Some(rules) = p.non_http.request_line_rules.as_mut() {
+            rules.reject_at_line_end = at_line_end;
+            rules.after_version = nothing_after.then(ByteSet::default);
+        }
+        check_parsed_prefix(&input, &p);
+        let slow = (1..=input.len())
+            .map(|n| parse_request(&input[..n], &p))
+            .find(|r| !matches!(r, Parsed::Incomplete));
+        match (slow, parse_request(&input, &p)) {
+            (None, Parsed::Incomplete) => {}
+            (Some(Parsed::Unparseable(a)), Parsed::Unparseable(b)) => {
+                prop_assert_eq!(a.cause, b.cause);
+                prop_assert_eq!(a.anomalies.first(), b.anomalies.first());
+            }
+            (Some(Parsed::Request { request: a, .. }), Parsed::Request { request: b, .. }) => {
+                prop_assert!(b.head.raw.starts_with(&a.head.raw), "{:?} {:?}", a.head.raw, b.head.raw);
+                prop_assert_eq!(&a.head.method, &b.head.method);
+                prop_assert_eq!(&a.head.target, &b.head.target);
+                // The digits after the deciding one change the number, not the decision.
+                let above = |r: &Request| r.head.parsed_version.map(|v| v.major > 1);
+                prop_assert_eq!(above(&a), above(&b));
+            }
+            (a, b) => prop_assert!(false, "{:?} {:?}", a, b),
+        }
+    }
+}
+
+/// `check_parsed` for a policy whose requests may end inside the head.
+fn check_parsed_prefix(input: &[u8], policy: &ConnPolicy) {
+    match parse_request(input, policy) {
+        Parsed::Request { request, consumed } => {
+            assert!(consumed <= input.len());
+            assert!(input.starts_with(&request.head.raw));
+            assert!(request.anomalies.len() <= policy.limits.max_anomalies + 1);
+        }
+        Parsed::Unparseable(u) => assert_eq!(u.raw.as_slice(), input),
+        Parsed::Incomplete => {}
+    }
+}
+
 /// Plans a handler may pick, indexed by the input.
 fn plan_for(i: &ExchangeInput, pick: u8) -> ResponsePlan {
     let after = match pick % 6 {
@@ -360,11 +458,14 @@ proptest! {
             b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nContent-Length: 300\r\n\r\n",
+            b"GET / HTTP/3",
+            b"POST / HTTP/2\r\nContent-Length: 300\r\n\r\nabc",
         ]),
         pick in any::<u8>(),
         close_client in any::<bool>(),
         gap_ms in 0u64..300,
         delegate in any::<bool>(),
+        deciding in any::<bool>(),
     ) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -380,6 +481,11 @@ proptest! {
                 on_fire: if delegate { OnTimeout::Delegate } else { OnTimeout::Close },
             });
             policy.timeouts.body = Some(TimeoutRule::close_after(2_000));
+            if deciding {
+                let d = deciding_policy();
+                policy.non_http.request_line_rules = d.non_http.request_line_rules;
+                policy.parse.version = d.parse.version;
+            }
             if delegate {
                 policy.eof.incomplete_head = OnEof::Delegate;
                 policy.eof.incomplete_body = OnEof::Delegate;

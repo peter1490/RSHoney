@@ -1,0 +1,14 @@
+# Where the observation in this directory was taken.
+system: Linux 6.18.15
+kernel: 6.18.15+deb13-cloud-amd64
+image: "QEMU guest (2 virtual CPUs, 8192 MB of memory) of debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0, linux-image-6.18.15+deb13-cloud-amd64 from trixie-backports; Debian 13.8 iproute2=6.15.0-1 nmap=7.95+dfsg-3 p0f=3.09b-4"
+observed_at: "2026-12-24T06:54:28Z"
+link: veth (MTU 1500)
+tool: rsh-netstack examples/tcpip_lab
+commands:
+  - "scripts/tcpip-observe.sh --vm"
+  - "nmap -O -sS -Pn -n -p 80,81 --osscan-guess -d <target>"
+  - "p0f -i eth0 'tcp and host <target>' while connecting to port 80"
+  - "scripts/tcpip-observe.sh --vm again at 2026-12-24T06:54:28Z, same image and kernel: the 124 conversations added since 2026-12-23T23:57:57Z and fin4/peer-first, fin6/peer-first come from this run, the others from the first"
+  - "scripts/tcpip-observe.sh --vm again at 2026-12-24T13:59:03Z, same image and kernel: the 102 conversations of examples/tcpip_lab/more.rs come from that run"
+  - "scripts/tcpip-observe.sh --vm again at 2026-12-24T16:33:15Z, 16:39:20Z, 17:12:56Z, 17:19:43Z, 17:35:15Z and 17:38:43Z, same image and kernel: the 71 conversations of examples/tcpip_lab/more.rs about the end of an answer, a silent prober, repeated segments, half-open echoes, held FINs, data after a close, an MSS of 0, repeated fragments, two source routes and a repeated CWR (where a conversation was run again the later recording is kept: 23 from the first run, 2 from the second, 40 from the third, 1 from the fourth, 4 quiet4 ones from the fifth, dup4/cwr from the sixth)"

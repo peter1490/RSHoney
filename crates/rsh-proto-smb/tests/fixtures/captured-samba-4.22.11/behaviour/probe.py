@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Behaviour probes of an SMB2 server, recorded so that they can be replayed.
 
-    probe.py HOST PORT OUT.json [CASE_PREFIX ...]
+    [PROBE_CASES=cases2] probe.py HOST PORT OUT.json [CASE_PREFIX ...]
 
 Every case opens its own connection(s) (dialect 2.1 unless the case says otherwise), logs on as
 the lab account `jsmith` with raw NTLMSSP, connects a tree and sends hand-built requests. For
@@ -22,6 +22,7 @@ import sys
 from impacket import ntlm
 
 USER, PASSWORD = "jsmith", "Northwind2026!"
+PASSWORDS = {USER: PASSWORD, "mlopez": "Welcome123"}
 
 NEGOTIATE, SESSION_SETUP, LOGOFF, TREE_CONNECT, TREE_DISCONNECT, CREATE, CLOSE, FLUSH, READ, \
     WRITE, LOCK, IOCTL, CANCEL, ECHO, QUERY_DIRECTORY, CHANGE_NOTIFY, QUERY_INFO, SET_INFO, \
@@ -51,8 +52,9 @@ def u16(s):
 
 
 class Conn:
-    def __init__(self, probe, index, share, dialects, user):
+    def __init__(self, probe, index, share, dialects, user, guid=None):
         self.probe, self.index = probe, index
+        self.guid = guid or b"\x11" * 16
         self.sock = socket.create_connection((probe.host, probe.port), timeout=5)
         self.mid = 0
         self.sid = 0
@@ -126,7 +128,7 @@ class Conn:
 
     # -- connection set up ----------------------------------------------------------------------
     def _negotiate(self, dialects):
-        body = struct.pack("<HHHHI16sQ", 36, len(dialects), 1, 0, 0x7F, b"\x11" * 16, 0)
+        body = struct.pack("<HHHHI16sQ", 36, len(dialects), 1, 0, 0x7F, self.guid, 0)
         body += b"".join(struct.pack("<H", d) for d in dialects)
         r = self.call(NEGOTIATE, body)
         assert r["status"] == 0, r
@@ -138,7 +140,7 @@ class Conn:
         self.sid = r["sid"]
         off, ln = struct.unpack_from("<HH", r["body"], 4)
         t2 = r["body"][off - 64:off - 64 + ln]
-        password = PASSWORD if user == USER else ""
+        password = PASSWORDS.get(user, "")
         t3, _ = ntlm.getNTLMSSPType3(t1, t2, user, password, "")
         r = self.call(SESSION_SETUP, self._setup_body(t3.getData()))
         assert r["status"] == 0, hex(r["status"])
@@ -170,13 +172,18 @@ class Probe:
         self.steps = []
         self.cleanup = []
 
-    def conn(self, share="finance", dialects=(0x0202, 0x0210), user=USER):
-        c = Conn(self, len(self.conns), share, dialects, user)
-        self.conns.append((c, {"share": share, "dialects": list(dialects), "user": user}))
+    def conn(self, share="finance", dialects=(0x0202, 0x0210), user=USER, guid=None):
+        c = Conn(self, len(self.conns), share, dialects, user, guid)
+        meta = {"share": share, "dialects": list(dialects), "user": user}
+        if guid:
+            meta["guid"] = guid.hex()
+        self.conns.append((c, meta))
         return c
 
     # -- recording -------------------------------------------------------------------------------
     def _patches(self, body):
+        """Where the body names an open: `[offset, handle]`, or `[offset, handle, 8]` where it
+        names only the persistent half of the identifier."""
         out = []
         for h, fid in enumerate(self.handles):
             if not fid or fid == b"\xff" * 16:
@@ -185,6 +192,16 @@ class Probe:
             while at >= 0:
                 out.append([at, h])
                 at = body.find(fid, at + 16)
+        taken = [(at, at + 16) for at, _ in out]
+        for h, fid in enumerate(self.handles):
+            if not fid or fid == b"\xff" * 16:
+                continue
+            at = body.find(fid[:8])
+            while at >= 0:
+                if not any(a <= at < b for a, b in taken):
+                    out.append([at, h, 8])
+                    taken.append((at, at + 8))
+                at = body.find(fid[:8], at + 8)
         return out
 
     def _record(self, c, cmd, body, extra):
@@ -258,6 +275,52 @@ class Probe:
             c.send(CANCEL, body, mid=ticket["mid"], credits=0)
         self.steps.append({"conn": c.index, "op": "cancel", "of": ticket["step"]})
         return self.final(ticket, wait)
+
+    def drop(self, c):
+        """The client goes away: its socket is closed with no LOGOFF."""
+        c.close_socket()
+        self.steps.append({"conn": c.index, "op": "drop"})
+
+    def compound(self, c, parts, label=None):
+        """Several requests in one message: `parts` is (command, body, related). Records every
+        response, by the transport frame it came in."""
+        chain, mids, sent = b"", [], []
+        for i, (cmd, body, related) in enumerate(parts):
+            mid = c.mid
+            c.mid += 1
+            mids.append(mid)
+            size = 64 + len(body)
+            padded = (size + 7) & ~7 if i < len(parts) - 1 else size
+            flags = 0x4 if related else 0
+            hdr = struct.pack("<4sHHIHHIIQII", b"\xfeSMB", 64, 1, 0, cmd, 31, flags,
+                              padded if i < len(parts) - 1 else 0, mid, 0xFEFF, c.tid)
+            hdr += struct.pack("<Q16s", c.sid, b"\0" * 16)
+            chain += hdr + body + b"\0" * (padded - size)
+            sent.append({"cmd": cmd, "body": body.hex(), "related": related,
+                         "fids": self._patches(body)})
+        c.sock.sendall(struct.pack(">I", len(chain)) + chain)
+        frames, open_mids = [], set(mids)
+        while open_mids:
+            try:
+                head = c._read(4, 5.0)
+                msg = c._read(int.from_bytes(head[1:4], "big"), 5.0)
+            except (socket.timeout, TimeoutError, ConnectionError, OSError):
+                break
+            frames.append(msg.hex())
+            at = 0
+            while True:
+                status = struct.unpack_from("<I", msg, at + 8)[0]
+                next_at, mid = struct.unpack_from("<IQ", msg, at + 20)
+                if status != STATUS_PENDING:
+                    open_mids.discard(mid)
+                if not next_at:
+                    break
+                at += next_at
+        step = {"conn": c.index, "op": "compound", "parts": sent, "frames": frames}
+        if label:
+            step["label"] = label
+        self.steps.append(step)
+        return frames
 
     # -- commands ----------------------------------------------------------------------------------
     def create(self, c, name, access=RW, share=ALL_SHARE, disp=OPEN_IF, options=NON_DIR_FILE,
@@ -388,7 +451,8 @@ def case(fn):
 
 
 def run(host, port, out, prefixes):
-    import cases  # noqa: F401  (registers the cases)
+    # PROBE_CASES names the module of cases: "cases" (the first session) or "cases2".
+    cases = __import__(os.environ.get("PROBE_CASES", "cases"))
     result = []
     for fn in cases.CASES:
         name = fn.__name__

@@ -1,8 +1,10 @@
-//! Retry queue for provider requests skipped by a rate limit or a daily quota.
+//! Retry queue for provider requests skipped by a rate limit, a daily quota or an open
+//! circuit.
 //!
-//! When a provider is not called for an address because its token bucket was empty or its
-//! quota used up, the (provider, address) pair is queued with the earliest time a call could
-//! be admitted: one token interval later for a rate limit, the next UTC day for a quota.
+//! When a provider is not called for an address because its token bucket was empty, its
+//! quota used up or its circuit open, the (provider, address) pair is queued with the
+//! earliest time a call could be admitted: one token interval later for a rate limit, the
+//! next UTC day for a quota, the end of the cool-down for a circuit.
 //! [`crate::Enricher::retry_provider_requests`] (or the task started by
 //! [`crate::Enricher::spawn_provider_retry`]) replays due entries through the normal lookup
 //! path, so the answer lands in the caches for the next enrichment of that address. The

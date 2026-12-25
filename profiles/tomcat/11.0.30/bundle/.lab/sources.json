@@ -1,0 +1,72 @@
+{
+  "schema": "rsh-lab/sources@1",
+  "config": {
+    "profile": {
+      "id": "tomcat-11.0.30",
+      "vendor": "Apache Software Foundation (official Docker image)",
+      "name": "Apache Tomcat",
+      "version": "11.0.30",
+      "build": "tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6",
+      "platform": "linux",
+      "captured": null
+    },
+    "tls_persona": "tomcat/11.0.30",
+    "allow_literals": [],
+    "generalise": {
+      "parametric": true,
+      "class_rules": true,
+      "holdout": 0.34,
+      "min_members": 3
+    },
+    "partial": true,
+    "echo_written_values": false,
+    "inline_body_max": 256,
+    "gate": {
+      "tool_parity": 1.0,
+      "byte_parity": 1.0,
+      "detector_hits": 0,
+      "consistency_contradictions": 0,
+      "fingerprints_equal": true,
+      "timing_test": true,
+      "held_out_parity": 1.0
+    },
+    "forms": {
+      "enabled": true,
+      "body_classes": [
+        0,
+        1024,
+        65536,
+        1048576,
+        16777216,
+        1073741824
+      ]
+    },
+    "derive": {
+      "enabled": true,
+      "min_pairs": 2,
+      "directories": true,
+      "conditional": true,
+      "canonical": true
+    },
+    "miss": {
+      "answer": "tomcat/scan-get-absent-index-html"
+    },
+    "leftover_min_len": 4,
+    "idle_close_ms": 1000
+  },
+  "sources": [
+    {
+      "set": "tomcat",
+      "version": 1,
+      "sha256": "619493b1f7696da89db5311c4800905be608f304a0b6d2877acb00ed21d40f60",
+      "analysis": "lab/out/work/tomcat/tomcat.json",
+      "captures": [
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T164840Z-4b93",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T170707Z-9cf7",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T173924Z-0739",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T181122Z-2bde",
+        "lab/out/captures/tomcat-11.0.30-A-immediate-20261224T182717Z-ca70"
+      ]
+    }
+  ]
+}

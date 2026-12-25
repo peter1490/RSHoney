@@ -105,6 +105,8 @@ max_mute: 30d                 # longest mute accepted
 mute_clock_tolerance: 5m      # over max_mute by this much is still accepted (clock lag)
 ignore_datasets: [rshoney.alert]   # never alert on our own alerts
 emit_silent_updates: true     # emit Updated actions that route nowhere (console refresh)
+update_burst: 8               # Updated actions of one alert (re-notifying nobody) sent at once
+update_interval: 1s           # then one per interval, with the alert as it is; 0 burst: all
 exclusive_across_events: true # an open lower alert of an exclusive group closes as `superseded`
                               # when a more severe rule of the group fires for the same activity
 entity_fields:                # where entities are read from (lists of paths per kind)
@@ -331,9 +333,10 @@ export as counters):
 | `high.new-malware-family` | High 3 | first time an `artifact.family` value is seen | family |
 | `high.exploit-exposed-assets` | High 4 | a vulnerability, stage trigger…interactive, `estate.exposed_assets ≥ 1` (group `exploit`) | vulnerability |
 | `med.known-exploit-product-run` | Medium 1 | a vulnerability, `estate.product_run = true` (group `exploit`) | vulnerability |
+| `med.known-exploit-exposure-unknown` | Medium 1 / Low 1 | a vulnerability, no `estate.product_run` at all (group `exploit`) | vulnerability |
 | `med.credential-real-usernames` | Medium 2 | credential event with `credential.directory_match = true` (group `credential`) | decoy |
 | `med.novel-candidate` | Medium 3 | `triage.status = candidate` | triage id |
-| `low.known-exploit-product-not-run` | Low 1 | a vulnerability, `product_run` not true (group `exploit`) | vulnerability |
+| `low.known-exploit-product-not-run` | Low 1 | a vulnerability, `estate.product_run = false` (group `exploit`) | vulnerability |
 | `low.bruteforce-generic` | Low 2 | ≥ 10 credential events in 10 min per source IP and decoy, no directory match (group `credential`) | source IP, decoy |
 | `info.commodity-scanning` | Informational 1 | `source_class = commodity_bot`, no vulnerability, not a credential event (no re-notify) | source IP |
 | `info.research-scanner` | Informational 2 | `source_class = research_scanner` or `source.known_scanner` (no re-notify) | AS organisation or IP |
@@ -342,6 +345,13 @@ The default `known-scanners` suppression list hides research-scanner traffic up 
 severity from every rule except `info.research-scanner`, so a research scanner collapses into
 one informational alert per organisation instead of feeding the exploit rules; it never hides
 a critical. The default `own-tooling` list hides our own tooling up to high.
+
+**Unknown exposure.** docs/05 §6 has a row for products we run (medium) and one for products
+we do not run (low), and no row for "we cannot say". The pack never takes a missing answer for
+"not run": the low rule needs `product_run: false`, and an exploit without an answer raises
+`med.known-exploit-exposure-unknown` at medium, whose title says so. Rating it medium is this
+pack's choice; a team without an inventory can lower that one rule. A flaw that moves from
+unknown to run raises the alert of the other rule (one alert per rule and vulnerability).
 
 ### Fields the default pack expects
 
@@ -352,8 +362,9 @@ persona, profile}`, `rshoney.session.id`, `rshoney.actor.id`, `rshoney.sensor.id
 `rshoney.honeytoken.{id, kind, action, observed_on, observed_system, planted_decoy,
 planted_session}`.
 
-**Expected but not yet produced by any stage** (the corresponding rules stay silent until
-an upstream stage sets them):
+**Expected from an upstream stage** (the corresponding rules stay silent until one sets them;
+`rshoney.estate.*` is set by rsh-workers when it has the exposure documents, and its absence
+is the "unknown" case above):
 
 | Field | Type | Producer (assumed) | Used by |
 |---|---|---|---|
@@ -365,8 +376,8 @@ an upstream stage sets them):
 | `rshoney.triage.{id, status}` | string; status `candidate`, `confirmed`, `dismissed` | novelty triage | crit.novel-exploit-confirmed, med.novel-candidate |
 | `rshoney.containment.{breach, detail}` | bool, string | containment monitor | crit.containment-breach |
 | `rshoney.artifact.family` | string | malware pipeline | high.new-malware-family |
-| `rshoney.estate.product_run` | bool | exposure correlation (docs/06 §4.4) | med/low known-exploit rules |
-| `rshoney.estate.exposed_assets` | integer | exposure correlation | high.exploit-exposed-assets |
+| `rshoney.estate.product_run` | bool, absent when unknown | exposure correlation (docs/06 §4.4): rsh-workers reads it from the `estate_exposure` documents | the three known-exploit rules |
+| `rshoney.estate.exposed_assets` | integer, absent when unknown | exposure correlation (as above) | high.exploit-exposed-assets |
 | `rshoney.sensor.group` | string | sensor metadata | maintenance windows by sensor group |
 
 `rshoney.novelty` in rsh-core is a numeric score; the triage decision needs its own block.
@@ -417,6 +428,9 @@ sequences out of order and late, LRU, suppression validation, routing); integrat
 `default_pack` (every default rule positive and negative, exclusive groups, suppression
 lists), `rule_kinds`, `lifecycle` (dedup, re-notify, auto-close timelines under `TestEnv`),
 `suppression` (lists, mutes, maintenance, accounting), `snapshot` (restore mid-window),
+`coalesce` (bounded `Updated` actions under a flood, what is owed across closing and
+restore, and `tests/fixtures/snapshot-v1.json`, written by the previous version, which still
+loads),
 `memory` (caps under floods), `review` (removed rules after a
 restore, lagging clock, invalid mute, report cap, hostile times, digest and eviction order,
 drop counters), `backtest` (two-day generated stream), `properties`
@@ -427,10 +441,12 @@ drop counters), `backtest` (two-day generated stream), `properties`
 ## Known gaps
 
 * First-seen memory is bounded; after eviction a value can be reported as new again.
-* Unknown `product_run` is treated as "not run" (low), so missing exposure correlation
-  under-rates exploit attempts.
-* Each `Updated` action carries a full alert clone; floods of updates cost allocations
-  (`emit_silent_updates: false` drops updates that route nowhere).
+* An `Updated` action still carries a full alert clone, and so does each destination it
+  routes to. `update_burst` and `update_interval` bound how many of them one alert sends; a
+  flood spread over very many alerts costs up to `update_burst` copies per alert, and then
+  one per alert per interval (bounded by `max_open_alerts`). A held-back update is delayed
+  until the engine is ticked, so it can reach a destination that asked for updates later
+  than the firing by up to the interval plus the caller's tick period.
 * `StateStore` stays synchronous. A database is reached through `CachedStateStore`, either
   with a synchronous `StateBackend` (read-through on a miss) or by the caller draining
   `take_state_writes` with its own asynchronous client; without a backend, a cold start

@@ -19,7 +19,7 @@ use std::task::{Context, Poll, ready};
 use rsh_base::BoxedIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::codec::packet::{HEADER_LEN, PacketHeader, frame, ptype};
+use crate::codec::packet::{HEADER_LEN, PacketHeader, frame, ptype, set_packet_ids};
 
 /// A raw stream shared between the engine and the TLS stack.
 #[derive(Clone)]
@@ -143,6 +143,8 @@ pub(crate) struct PacketTlsIo<S> {
     out_type: u8,
     out_size: usize,
     next_id: u8,
+    /// Every handshake packet carries the first identifier.
+    constant_id: bool,
     max_in: usize,
     hdr: [u8; HEADER_LEN],
     hdr_len: usize,
@@ -172,6 +174,7 @@ impl<S> PacketTlsIo<S> {
             out_type,
             out_size,
             next_id: first_id,
+            constant_id: false,
             max_in,
             hdr: [0; HEADER_LEN],
             hdr_len: 0,
@@ -184,6 +187,14 @@ impl<S> PacketTlsIo<S> {
     }
 }
 
+impl<S> PacketTlsIo<S> {
+    /// Whether every handshake packet carries the same identifier.
+    pub(crate) fn constant_packet_id(mut self, constant: bool) -> Self {
+        self.constant_id = constant;
+        self
+    }
+}
+
 fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
@@ -192,7 +203,7 @@ impl<S: AsyncWrite + Unpin> PacketTlsIo<S> {
     /// Frames staged handshake bytes and writes everything framed.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.staged.is_empty() {
-            let (bytes, next) = frame(
+            let (mut bytes, next) = frame(
                 self.out_type,
                 0,
                 &self.staged,
@@ -200,7 +211,11 @@ impl<S: AsyncWrite + Unpin> PacketTlsIo<S> {
                 0,
                 self.next_id,
             );
-            self.next_id = next;
+            if self.constant_id {
+                set_packet_ids(&mut bytes, self.next_id);
+            } else {
+                self.next_id = next;
+            }
             self.staged.clear();
             if self.framed_pos == self.framed.len() {
                 self.framed.clear();

@@ -83,6 +83,7 @@ fn caps_hold_under_a_flood_of_unique_values() {
         max_values_per_bucket: 50,
         top_k_capacity: 8,
         max_key_bytes: 16,
+        ..StoreLimits::default()
     };
     let store = Arc::new(InMemoryCredStore::new(limits));
     let keys = Arc::new(InMemoryKeyProvider::generate(&env));

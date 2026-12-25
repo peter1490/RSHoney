@@ -1,0 +1,66 @@
+# Lab reference: ProFTPD 1.3.8c as packaged by Debian 13 (proftpd-core
+# 1.3.8.c+dfsg-4+deb13u5, proftpd-mod-crypto for mod_tls), built locally from a
+# digest-pinned debian:trixie-slim and the Debian snapshot archive of 2026-11-23
+# (see Dockerfile).
+#
+# Instance a (persona northwind): ftp  10.231.29.10
+# Published on 127.0.0.1 only, through the gateway:
+#   18290       -> ftp:21            control (AUTH TLS offered)
+#   18291-18294 -> ftp:18291-18294   passive data (PASV answers 127,0,0,1)
+# Network "lab" is internal (no egress). Start with lab/up.sh proftpd-1.3.8c.
+name: rshlab-proftpd-1-3-8c
+
+services:
+  ftp:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    build: .
+    image: rshlab/proftpd:1.3.8c-dfsg-4-deb13u5
+    restart: "no"
+    init: true
+    hostname: nwt-ftp01
+    domainname: northwind-trading.example
+    environment:
+      PROFTPD_EXTRA_CONF: "${RSHLAB_PROFTPD_EXTRA_CONF:-}"
+    volumes:
+      - ../../out/certs/northwind/ftp:/etc/proftpd/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.29.10
+        aliases: [ftp.northwind-trading.example]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/21 && read -t 15 l <&3 && [[ $$l == 220* ]] && printf 'QUIT\\r\\n' >&3"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+
+  gateway:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18290=ftp:21 18291=ftp:18291 18292=ftp:18292 18293=ftp:18293 18294=ftp:18294"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18290-18294:18290-18294"
+    networks:
+      lab:
+        ipv4_address: 10.231.29.2
+      edge: {}
+    depends_on:
+      ftp: { condition: service_healthy }
+
+networks:
+  lab:
+    labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" }
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{ subnet: 10.231.29.0/24 }]
+  edge: { labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" } }

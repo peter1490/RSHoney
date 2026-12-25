@@ -17,7 +17,9 @@ use rsh_proto_tds::codec::login7::{FLAG2_INTEGRATED_SECURITY, Feature, Login7Bui
 use rsh_proto_tds::codec::packet::{frame, ptype};
 use rsh_proto_tds::codec::prelogin::encrypt;
 use rsh_proto_tds::codec::request::encode_sql_batch;
-use rsh_proto_tds::codec::token::Token;
+use rsh_proto_tds::codec::token::{Token, TokenWriter};
+use rsh_proto_tds::codec::types::{ColumnDef, RawValue, TypeInfo, code};
+use rsh_proto_tds::codec::ucs2;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -538,6 +540,90 @@ async fn a_federated_token_is_only_in_its_credential_event() {
     farm.stop().await;
 }
 
+/// The labels of the manifest mark a login record with a federated token or a honey
+/// password, and a bulk load that holds one; the others are not marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_records_and_bulk_loads_are_marked_when_they_hold_a_credential() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+
+    // A plain login: the record's password is zeroed, so nothing marks it.
+    let mut c = connect(&farm).await;
+    let tokens = c.logged_in(SA.0, SA.1).await;
+    assert!(logged(&tokens), "{tokens:?}");
+    // A bulk load without a secret, and one that holds the account's password.
+    for cell in ["nothing secret", SA.1] {
+        let columns = [ColumnDef {
+            user_type: 0,
+            flags: 9,
+            type_info: TypeInfo::ShortLen {
+                ty: code::NVARCHAR,
+                len: 8000,
+                collation: Some(COLL),
+            },
+            table_name: None,
+            name: "note".into(),
+        }];
+        let mut w = TokenWriter::new(V74);
+        w.col_metadata(&columns).unwrap();
+        w.row(&columns, &[RawValue::new(ucs2::encode(cell))])
+            .unwrap();
+        w.done(0xFD, 0, 0, 0);
+        c.send(ptype::BULK_LOAD, &w.into_bytes()).await;
+        let _ = c.read().await;
+    }
+    drop(c);
+
+    // A record with a honey password in another field, and one with a federated token.
+    let mut c = connect(&farm).await;
+    let _ = c.prelogin(encrypt::NOT_SUP).await;
+    let mut login = login_as("someone", "Atk-Mark-1");
+    login.app_name = format!("tool --password {}", SA.1);
+    let _ = c.login(&login).await;
+    drop(c);
+    let mut c = connect(&farm).await;
+    let _ = c.prelogin(encrypt::NOT_SUP).await;
+    let mut login = login_as("", "");
+    let utf16: Vec<u8> = "Atk-Federated-Token"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut data = vec![0x01 << 1];
+    data.extend_from_slice(&u32::try_from(utf16.len()).unwrap().to_le_bytes());
+    data.extend_from_slice(&utf16);
+    login.features = vec![Feature {
+        id: feature::FEDAUTH,
+        data,
+    }];
+    let _ = c.login(&login).await;
+    drop(c);
+
+    let events = farm.wait_summaries(3).await;
+    assert_events_valid(&events);
+    let labels = artifact_labels(&farm, &events);
+    let count = |label: &str| labels.iter().filter(|(_, l)| l == label).count();
+    let marked = |name: &str| format!("{name};{CREDENTIAL_MARK}");
+    assert_eq!(count("tds-login7"), 1, "{labels:?}");
+    assert_eq!(count(&marked("tds-login7")), 2, "{labels:?}");
+    assert_eq!(count("tds-bulk-load"), 1, "{labels:?}");
+    assert_eq!(count(&marked("tds-bulk-load")), 1, "{labels:?}");
+    // The events of the marked objects say it too, and only they.
+    let loads: Vec<&serde_json::Value> = of_dataset(&events, "rshoney.file")
+        .into_iter()
+        .filter(|e| e.pointer("/rshoney/artifact/bulk_load").is_some())
+        .collect();
+    assert_eq!(loads.len(), 2, "{}", dump(&loads));
+    assert_eq!(
+        loads
+            .iter()
+            .filter(|e| str_at(e, "/rshoney/artifact/access") == Some("credential"))
+            .count(),
+        1,
+        "{}",
+        dump(&loads)
+    );
+    farm.stop().await;
+}
+
 /// A login behind a refused one is not served: it carries no decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_login_behind_a_refused_one_carries_no_decision() {
@@ -1006,4 +1092,41 @@ fn arbitrary_bytes_never_panic_and_every_session_ends() {
         );
         farm.stop().await;
     });
+}
+
+/// A connection string with more passwords than the engine reads in one string: the farm
+/// reads the statement in pieces, so each of them has its credential event and is cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_past_the_readers_limit_of_one_string_are_reported_and_cut() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    assert!(logged(&c.logged_in(SA.0, SA.1).await));
+    let keys: Vec<String> = (0..80).map(|i| format!("pwd=Qz{i:02}")).collect();
+    let _ = c.batch(&format!("SELECT '{}'", keys.join(";"))).await;
+    drop(c);
+    let _ = farm.wait_summaries(1).await;
+    let events = farm
+        .wait_for("the batch", |v| db_commands(v, "SQLBatch").len() == 1)
+        .await;
+    assert_events_valid(&events);
+    let reported: Vec<String> = of_dataset(&events, "rshoney.credential")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/credential/mechanism") == Some("tds_statement"))
+        .map(|e| e.to_string())
+        .collect();
+    assert_eq!(reported.len(), 80);
+    for i in 0..80 {
+        let password = format!("Qz{i:02}");
+        assert_eq!(
+            reported.iter().filter(|e| e.contains(&password)).count(),
+            1,
+            "{password}"
+        );
+        for e in &events {
+            if e["event"]["dataset"] != "rshoney.credential" {
+                assert!(!e.to_string().contains(&password), "{password}: {e}");
+            }
+        }
+    }
+    farm.stop().await;
 }

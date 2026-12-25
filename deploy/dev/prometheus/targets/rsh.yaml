@@ -1,11 +1,18 @@
-# Metrics endpoints of RSHoney binaries running on the host.
-# Ports are placeholders until each binary settles its metrics listener;
-# a target that is not running shows as down, which is harmless.
+# Metrics endpoints of RSHoney binaries running on the host, at their default
+# ops ports (rsh-farm 9101, rsh-workers 9102; the local demo uses the same). A
+# target that is not running shows as down, which is harmless. rsh-api's
+# /metrics needs an API key with admin.manage and rsh-edge exports none, so
+# neither is listed.
+#
+# Docker Desktop reaches the host's loopback through host.docker.internal. On a
+# Linux host it does not: host.docker.internal is the docker0 address there, so
+# bind the ops listener to it (`ops: { listen: "172.17.0.1:9102",
+# allow_non_loopback: true }`; the address `docker network inspect bridge`
+# shows). This host and its containers reach it, and so can a neighbour of the
+# host that routes to that address through it (Linux answers for any of its
+# addresses on every interface): the ops listener has no sign-in, so drop it in
+# the host's firewall where the network is not yours alone.
 - targets: ["host.docker.internal:9101"]
-  labels: { service: rsh-api }
+  labels: { service: rsh-farm }
 - targets: ["host.docker.internal:9102"]
   labels: { service: rsh-workers }
-- targets: ["host.docker.internal:9103"]
-  labels: { service: rsh-farm }
-- targets: ["host.docker.internal:9104"]
-  labels: { service: rsh-edge }

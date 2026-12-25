@@ -1,0 +1,9 @@
+Date: Thu, 19 Mar 2026 17:02:00 +0000
+From: John Smith <jsmith@northwind-trading.example>
+To: accounts@fabrikam.example
+Subject: Payment of invoice 2026-118
+Message-ID: <20260319170200.BBBB@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Invoice 2026-118 is scheduled for payment on 30 March.

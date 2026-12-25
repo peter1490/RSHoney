@@ -53,15 +53,17 @@ mod index;
 pub mod link;
 pub mod partition;
 mod profile;
+mod seed;
 mod sketch;
 mod source;
 mod store;
 mod strands;
+mod trim;
 
 pub use actors::{ActorRecord, ActorStatus, LineageKind, LineageRecord, Note};
 pub use behaviour::{BehaviourSketch, SketchParams, TIMING_BUCKETS};
 pub use campaign::{
-    CampaignActor, CampaignRole, CampaignView, Facts, Participation, Resumption, Theme,
+    CampaignActor, CampaignRole, CampaignView, Facts, Left, Participation, Resumption, Theme,
 };
 pub use config::{
     ArtifactRule, BehaviourRule, CONFIG_SCHEMA, CampaignRule, ClusterConfig, ClusteringRule,
@@ -93,6 +95,7 @@ pub use profile::{
     ActorProfile, FingerprintSeen, Sophistication, SourceSummary, TimezoneHint, Tooling, WordList,
     WordListOverlap, credential_digest,
 };
+pub use seed::{PopulationSeed, SeedReport, SeedValue};
 pub use sketch::CountMinSketch;
 pub use source::{EvidenceEntry, SignalCounts, StoredSketch};
 pub use store::{ClusterStore, JournalEntry, JournalError, MemoryStore, StoreError};

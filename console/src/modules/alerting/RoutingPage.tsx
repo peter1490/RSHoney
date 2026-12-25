@@ -85,6 +85,7 @@ import {
   ListQuery,
   RefusedBanner,
   StateBadge,
+  InForceBadge,
   WarningBanner,
   fieldError,
   fromLocalInput,
@@ -443,12 +444,19 @@ function enabledBadge(
   enabled: boolean | null | undefined,
   {
     refused,
+    running,
     expired,
     silences,
-  }: { refused?: string | null | undefined; expired?: boolean; silences?: boolean } = {},
+  }: {
+    refused?: string | null | undefined;
+    running?: boolean;
+    expired?: boolean;
+    silences?: boolean;
+  } = {},
 ) {
   return (
     <StateBadge
+      {...(running !== undefined && { running })}
       enabled={enabled !== false}
       refused={!!refused}
       expired={expired ?? false}
@@ -686,7 +694,12 @@ function RoutesTab() {
         id: 'enabled',
         header: 'State',
         value: (r) => (r.spec.enabled === false ? 'disabled' : 'enabled'),
-        cell: (r) => enabledBadge(r.spec.enabled, { refused: r.refused, silences: true }),
+        cell: (r) =>
+          enabledBadge(r.spec.enabled, {
+            refused: r.refused,
+            running: r.enforced,
+            silences: true,
+          }),
         width: 230,
         sortable: false,
       },
@@ -789,7 +802,7 @@ function DeliveryDialog({ delivery, onClose }: { delivery: Delivery; onClose: ()
             <FragmentPair key={`${k}-${i}`} k={k} v={v} />
           ))}
         </dl>
-        <pre className={styles.code} aria-label="Delivery body">
+        <pre className={styles.code} tabIndex={0} role="region" aria-label="Delivery body">
           {delivery.body}
         </pre>
       </div>
@@ -1245,6 +1258,7 @@ function SuppressionsTab() {
         cell: (s) =>
           enabledBadge(s.spec.enabled, {
             refused: s.refused,
+            running: s.enforced,
             expired: Date.parse(s.spec.expires_at) <= now,
           }),
         width: 100,
@@ -1398,6 +1412,7 @@ function ScannerDialog({
 }
 
 function ScannersTab() {
+  const now = useNowTicking();
   const columns = useMemo<ColumnDef<KnownScannerView>[]>(
     () => [
       { id: 'name', header: 'Organisation', value: (s) => s.spec.name, width: 240, required: true },
@@ -1429,9 +1444,22 @@ function ScannersTab() {
           ),
         width: 168,
       },
+      {
+        id: 'enforced',
+        header: 'State',
+        value: (s) => (s.enforced ? 'in force' : 'not in force'),
+        cell: (s) => (
+          <InForceBadge
+            enforced={s.enforced}
+            expired={!!s.spec.expires_at && Date.parse(s.spec.expires_at) <= now}
+          />
+        ),
+        width: 120,
+        sortable: false,
+      },
       createdColumn<KnownScannerView>(),
     ],
-    [],
+    [now],
   );
   const state = useTabState('scanners', columns);
   const list = useScanners(state.query, state.sort);
@@ -1642,6 +1670,7 @@ function WindowDialog({
 }
 
 function WindowsTab() {
+  const now = useNowTicking();
   const columns = useMemo<ColumnDef<MaintenanceWindowView>[]>(
     () => [
       {
@@ -1694,9 +1723,20 @@ function WindowsTab() {
         sortable: false,
       },
       { id: 'reason', header: 'Reason', value: (w) => w.spec.reason, width: 260, sortable: false },
+      {
+        id: 'enforced',
+        header: 'State',
+        value: (w) => (w.enforced ? 'in force' : 'not in force'),
+        cell: (w) => {
+          const last = w.spec.repeat_every ? w.spec.until : w.spec.end;
+          return <InForceBadge enforced={w.enforced} expired={!!last && Date.parse(last) <= now} />;
+        },
+        width: 120,
+        sortable: false,
+      },
       createdColumn<MaintenanceWindowView>(),
     ],
-    [],
+    [now],
   );
   const state = useTabState('windows', columns, { id: 'start', desc: true });
   const list = useWindows(state.query, state.sort);

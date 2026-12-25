@@ -1,0 +1,81 @@
+# System survey: what a bot or an operator runs first to learn what it landed on.
+group: survey_system
+cases:
+  - uname
+  - uname -a
+  - uname -s
+  - uname -r
+  - uname -m
+  - uname -n
+  - uname -v
+  - uname -o
+  - uname -p
+  - uname -i
+  - uname -mrs
+  - uname -s -v -n -r -m
+  - uname -sr
+  - uname --help | head -n 3
+  - uname -x
+  - arch
+  - hostname
+  - hostname -s
+  - hostname -f
+  - hostname -I
+  - cat /etc/hostname
+  - cat /etc/os-release
+  - cat /etc/issue
+  - cat /etc/issue.net
+  - cat /etc/debian_version
+  - . /etc/os-release; echo $PRETTY_NAME
+  - grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '"'
+  - cat /proc/version
+  - cat /proc/sys/kernel/osrelease
+  - cat /etc/*release | head -n 5
+  - uptime
+  - uptime -p
+  - cat /proc/uptime
+  - cat /proc/loadavg
+  - date
+  - date +%s
+  - date +%Y-%m-%d
+  - "date '+%F %T'"
+  - date -u
+  - date -R
+  - date -d @0
+  - date -d "2024-01-01 12:00:00" +%s
+  - date -r /etc/passwd +%Y
+  - TZ=UTC date +%H
+  - lsb_release -a
+  - hostnamectl
+  - getconf LONG_BIT
+  - getconf PAGE_SIZE
+  - getconf _NPROCESSORS_ONLN
+  - echo $SHELL
+  - echo $0
+  - echo $USER
+  - echo $HOME
+  - echo $PATH
+  - echo $PWD
+  - echo $TERM
+  - echo $LANG
+  - echo $BASH_VERSION
+  - echo $HOSTNAME
+  - echo $UID $EUID
+  - echo $RANDOM | grep -c .
+  - echo $$ | grep -c '^[0-9]*$'
+  - env | grep -c =
+  - env | sort | grep -E '^(HOME|LOGNAME|USER|SHELL|PATH)='
+  - printenv HOME
+  - printenv SHELL PATH
+  - set | grep -c .
+  - locale
+  - cat /etc/shells
+  - which bash sh dash
+  - ls -l /bin/sh
+  - ls -la /usr/bin/bash
+  - readlink -f /bin/sh
+  - file /bin/ls
+  - ls -lh $(which ls)
+  - md5sum /etc/hostname
+  - nproc
+  - nproc --all

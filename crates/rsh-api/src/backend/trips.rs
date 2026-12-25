@@ -12,7 +12,9 @@ use rsh_base::BoxFuture;
 use rsh_core::event::HoneytokenKind;
 use rsh_core::ids::kind as core;
 use rsh_core::{DecoyId, HoneytokenId, SessionId};
-use rsh_store::state::model::TokenTrip as TripRow;
+use rsh_store::state::model::{
+    Honeytoken as TokenRow, TokenState as RowState, TokenTrip as TripRow,
+};
 use rsh_store::state::value::SqlValue;
 use rsh_store::state::{
     Cond, Entity, ListQuery as StateQuery, RowFilter, RowQuery, RowSort, StateStore, StateStoreExt,
@@ -124,7 +126,7 @@ pub(crate) fn trip_of(r: &TripRow) -> Option<TokenTrip> {
             .unwrap_or_default(),
         context: text(d, "context"),
         field,
-        alert_id: None,
+        alert_id: text(d, "alert_id").and_then(|x| x.parse().ok()),
     })
 }
 
@@ -153,7 +155,96 @@ impl StoreTripStore {
     }
 }
 
+/// The actor of what the intake writes, in the rows' history.
+const INTAKE: &str = "honeytoken-intake";
+
+/// The row's detail as [`trip_of`] reads it.
+fn detail_of(t: &TokenTrip) -> Value {
+    serde_json::json!({
+        "class": t.kind.as_str(),
+        "observed_on": t.observed_on.as_str(),
+        "trip_source": t.trip_source.as_str(),
+        "method": t.method.as_str(),
+        "key_standing": t.key_standing.map(|k| k.as_str()),
+        "transformations": t.transformations,
+        "context": t.context,
+        "alert_id": t.alert_id.map(|a| a.to_string()),
+        "observed": {
+            "system": t.observed_system,
+            "field": t.field,
+            "source_ip": t.source_ip.map(|a| a.to_string()),
+        },
+    })
+}
+
 impl TripStore for StoreTripStore {
+    fn record<'a>(&'a self, trip: &'a TokenTrip) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let id = rsh_core::ids::Id::from_uuid(trip.id.uuid())
+                .map_err(|e| StoreError::Unavailable(format!("trip id: {e}")))?;
+            if self
+                .state
+                .get::<TripRow>(id)
+                .await
+                .map_err(store_error)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            let row = TripRow {
+                id,
+                token_id: trip.token_id,
+                tripped_at: trip.at,
+                source_ip: trip.source_ip.map(ipnet::IpNet::from),
+                event_key: None,
+                detail: detail_of(trip),
+            };
+            match self.state.create(INTAKE, &row).await {
+                Ok(_) => {}
+                // Another caller recorded it in between.
+                Err(rsh_store::StoreError::Constraint(_))
+                    if self
+                        .state
+                        .get::<TripRow>(id)
+                        .await
+                        .map_err(store_error)?
+                        .is_some() =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(store_error(e)),
+            }
+            // Planted → tripped, as the workers do; a retired token stays retired.
+            if let Some(mut token) = self
+                .state
+                .get::<TokenRow>(trip.token_id)
+                .await
+                .map_err(store_error)?
+                && token.record.state == RowState::Planted
+            {
+                token.record.state = RowState::Tripped;
+                // A lost race leaves the state to whoever won it.
+                if let Err(e) = self
+                    .state
+                    .update(INTAKE, &token.record, token.meta.revision)
+                    .await
+                {
+                    tracing::warn!(error = %e, "honeytoken not marked tripped");
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    fn find(&self, id: TokenTripId) -> BoxFuture<'_, Result<Option<TokenTrip>, StoreError>> {
+        Box::pin(async move {
+            let id = rsh_core::ids::Id::from_uuid(id.uuid())
+                .map_err(|e| StoreError::Unavailable(format!("trip id: {e}")))?;
+            let row = self.state.get::<TripRow>(id).await.map_err(store_error)?;
+            Ok(row.and_then(|v| trip_of(&v.record)))
+        })
+    }
+
     fn search<'a>(
         &'a self,
         query: &'a ListQuery,

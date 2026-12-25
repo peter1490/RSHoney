@@ -24,9 +24,9 @@ use serde_json::{Value, json};
 use super::exposure;
 use super::holds::Holds;
 use super::model::{
-    KeepPaused, KillSwitch, KillSwitchNotifier, KillSwitchScope, KillSwitchState, LeftOut,
-    NodeApplication, NodeApplicationStatus, NodeKillReport, PendingPublication, PriorState,
-    Published, Signer,
+    KeepPaused, KillNotification, KillSwitch, KillSwitchNotifier, KillSwitchScope, KillSwitchState,
+    LeftOut, NodeApplication, NodeApplicationStatus, NodeKillReport, NodeRuntimeReport,
+    NotificationState, PendingPublication, PriorState, Published, Said, Signer,
 };
 use super::{delivery, leaving, ranges, retire};
 use crate::app::Ctx;
@@ -1347,6 +1347,54 @@ pub async fn note_node_report(ctx: &Ctx, generation: u64, status: &str) {
     }
 }
 
+/// Records what the calling node says it runs (best effort): the desired-state generation it
+/// applies and its sessions in progress. A number it does not say keeps the one it said last,
+/// with the time it said it.
+pub async fn note_node_runtime(ctx: &Ctx, desired: Option<u64>, sessions: Option<u64>) {
+    if desired.is_none() && sessions.is_none() {
+        return;
+    }
+    let Some(node) = ctx.principal().node.as_ref().map(|n| n.label()) else {
+        return;
+    };
+    let now = ctx.now();
+    let written = async {
+        let repo = ctx.port::<dyn Repository<NodeRuntimeReport>>()?;
+        let current = repo.get(&node).await?;
+        let mut next = current
+            .as_ref()
+            .map(|c| c.value.clone())
+            .unwrap_or_default();
+        next.node.clone_from(&node);
+        let mut changed = false;
+        let mut take = |held: &mut Option<Said>, said: Option<u64>| {
+            let Some(value) = said else {
+                return;
+            };
+            let fresh = held.is_some_and(|h| {
+                h.value == value && now.duration_since(h.at).is_some_and(|d| d < REPORT_REFRESH)
+            });
+            if !fresh {
+                *held = Some(Said { value, at: now });
+                changed = true;
+            }
+        };
+        take(&mut next.desired_generation, desired);
+        take(&mut next.active_sessions, sessions);
+        if !changed {
+            return Ok(());
+        }
+        match current {
+            Some(c) => repo.update(&node, c.revision, next).await?,
+            None => repo.insert(&node, next).await?,
+        };
+        Ok::<(), ApiError>(())
+    };
+    if let Err(e) = written.await {
+        tracing::warn!(%node, error = %e, "runtime report of a node not recorded");
+    }
+}
+
 /// What is known about the nodes, to say which of them apply a switch.
 #[derive(Debug)]
 pub struct NodeView {
@@ -1717,6 +1765,7 @@ async fn tell(ctx: &Ctx, mut stored: Versioned<KillSwitch>) -> Versioned<KillSwi
     // What receivers are sent does not speak of itself.
     let mut message = stored.value.clone();
     message.notification_failure = None;
+    message.notification = None;
     let failure = match ctx.port::<dyn KillSwitchNotifier>() {
         Ok(n) => n.notify(&message).await.err().map(|e| {
             tracing::error!(error = %e, id = %message.id, "kill-switch notification not queued");
@@ -1724,15 +1773,38 @@ async fn tell(ctx: &Ctx, mut stored: Versioned<KillSwitch>) -> Versioned<KillSwi
         }),
         Err(_) => Some("no notification channel is configured for kill switches".to_owned()),
     };
-    if failure == stored.value.notification_failure {
-        return stored;
-    }
+    let of = message.state;
+    let note = KillNotification {
+        of,
+        state: if failure.is_some() {
+            NotificationState::NotQueued
+        } else {
+            NotificationState::Queued
+        },
+        at: ctx.now(),
+        detail: None,
+        attempts: None,
+    };
+    let record = |k: &mut KillSwitch| {
+        k.notification_failure = failure.clone();
+        // The sender may have been faster: what it already says of this change stands.
+        let told = k.notification.as_ref().is_some_and(|n| {
+            n.of == of
+                && matches!(
+                    n.state,
+                    NotificationState::Delivered | NotificationState::GivenUp
+                )
+        });
+        if !told {
+            k.notification = Some(note.clone());
+        }
+    };
     let key = message.id.to_string();
-    match edit_switch(ctx, &key, |k| k.notification_failure = failure.clone()).await {
+    match edit_switch(ctx, &key, record).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, id = %message.id, "notification state not recorded");
-            stored.value.notification_failure = failure;
+            record(&mut stored.value);
             stored
         }
     }
@@ -1828,6 +1900,7 @@ pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<KillSwitch, Api
         engaged_at: ctx.now(),
         affected: Vec::new(),
         notification_failure: None,
+        notification: None,
         released_by: None,
         released_at: None,
         release_approval: None,
@@ -2278,6 +2351,7 @@ impl ApprovalExecutor for ReleaseExecutor {
             )
             .await?;
             next.notification_failure = Some(NOT_TOLD_YET.to_owned());
+            next.notification = None;
             repo.update(&req.object_id, cur.revision, next.clone())
                 .await
                 .map_err(|e| match e {

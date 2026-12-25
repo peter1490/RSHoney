@@ -18,6 +18,8 @@ struct Cred {
     decision: AuthDecision,
     verified: Option<bool>,
     path: Option<PasswordPath>,
+    /// Mechanism, secret and verdict of what was sent before a plugin switch.
+    initial: Option<(String, CapturedSecret, Option<bool>)>,
 }
 
 fn creds(ev: &[MyEvent]) -> Vec<Cred> {
@@ -28,12 +30,20 @@ fn creds(ev: &[MyEvent]) -> Vec<Cred> {
                 decision,
                 verified,
                 path,
+                initial,
             } => Some(Cred {
                 mechanism: credential.mechanism.clone(),
                 secret: credential.secret.clone(),
                 decision: decision.clone(),
                 verified: *verified,
                 path: *path,
+                initial: initial.as_ref().map(|i| {
+                    (
+                        i.credential.mechanism.clone(),
+                        i.credential.secret.clone(),
+                        i.verified,
+                    )
+                }),
             }),
             _ => None,
         })
@@ -243,24 +253,26 @@ async fn caching_sha2_full_auth_accepts_pkcs1_v15_and_new_switch_scramble() {
     let (s, ev) = finish(h).await;
     assert_eq!(s.authenticated_as.as_deref(), Some("modern"));
     let c = creds(&ev);
-    // The native response for the greeting scramble is kept, then the clear password.
-    assert_eq!(c.len(), 2);
-    assert_eq!(c[0].mechanism, "mysql_native_password");
-    assert_eq!(c[0].verified, Some(true));
-    assert!(!accepted(&c[0]));
+    // One login is one credential event; the native response for the greeting scramble is
+    // carried on it.
+    assert_eq!(c.len(), 1);
     assert_eq!(
-        c[1].secret,
+        c[0].secret,
         CapturedSecret::Plaintext {
             password: "m0dern".into()
         }
     );
     assert_eq!(
-        c[1].path,
+        c[0].path,
         Some(PasswordPath::Rsa {
             padding: RsaPadding::Pkcs1V15
         })
     );
-    assert!(accepted(&c[1]));
+    assert!(accepted(&c[0]));
+    let (mechanism, secret, verified) = c[0].initial.as_ref().unwrap();
+    assert_eq!(mechanism, "mysql_native_password");
+    assert_eq!(*verified, Some(true));
+    assert!(matches!(secret, CapturedSecret::ChallengeResponse { .. }));
 }
 
 #[tokio::test]
@@ -291,15 +303,19 @@ async fn native_switch_with_same_scramble_and_crackable_capture() {
     assert_eq!((seq, ok[0]), (4, 0));
     let (_, ev) = finish(h).await;
     let c = creds(&ev);
-    assert_eq!(c.len(), 2);
-    assert!(accepted(&c[1]));
-    assert_eq!(c[1].verified, Some(true));
+    assert_eq!(c.len(), 1);
+    assert!(accepted(&c[0]));
+    assert_eq!(c[0].verified, Some(true));
+    assert_eq!(
+        c[0].initial.as_ref().map(|i| i.0.as_str()),
+        Some("caching_sha2_password")
+    );
     let want = format!(
         "$mysqlna${}*{}",
         hex::encode(&g.scramble),
         hex::encode(&resp)
     );
-    match &c[1].secret {
+    match &c[0].secret {
         CapturedSecret::ChallengeResponse { crackable, .. } => {
             assert_eq!(crackable.as_deref(), Some(want.as_str()));
         }
@@ -433,6 +449,69 @@ async fn empty_password_account() {
         CapturedSecret::Plaintext {
             password: String::new()
         }
+    );
+}
+
+/// A client that sends a response for another plugin and leaves when asked to switch: what
+/// it sent is the attempt's only event.
+#[tokio::test]
+async fn a_client_that_leaves_at_the_switch_is_captured_once() {
+    let mut h = start(Opts::new(alpha()));
+    let mut raw = Raw::new(&mut h.client);
+    let (_, g) = raw.read().await.unwrap();
+    let g = parse_greeting(&g);
+    let hello = Hello {
+        caps: cap::BASE,
+        user: "legacy",
+        auth: sha2_scramble("oldpass", &g.scramble),
+        db: None,
+        plugin: Some("caching_sha2_password"),
+        attrs: vec![],
+    };
+    raw.write(&handshake_response(&hello)).await;
+    assert_eq!(raw.read_payload().await[0], 0xfe, "asked to switch");
+    let (_, ev) = finish(h).await;
+    let c = creds(&ev);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].mechanism, "caching_sha2_password");
+    assert!(!accepted(&c[0]));
+    assert!(c[0].initial.is_none());
+}
+
+/// A clear-text password sent for another plugin is cut from later records, as the one
+/// that judges the attempt is.
+#[tokio::test]
+async fn a_password_sent_before_the_switch_is_on_the_one_event() {
+    let mut h = start(Opts::new(alpha()));
+    let mut raw = Raw::new(&mut h.client);
+    let (_, g) = raw.read().await.unwrap();
+    let _ = parse_greeting(&g);
+    let hello = Hello {
+        caps: cap::BASE,
+        user: "legacy",
+        auth: b"not-the-password\0".to_vec(),
+        db: None,
+        plugin: Some("mysql_clear_password"),
+        attrs: vec![],
+    };
+    raw.write(&handshake_response(&hello)).await;
+    let sw = raw.read_payload().await;
+    assert_eq!(sw[0], 0xfe);
+    raw.write(&[0u8; 20]).await;
+    let last = raw.read_payload().await;
+    assert_eq!(last[0], 0xff);
+    let (_, ev) = finish(h).await;
+    let c = creds(&ev);
+    assert_eq!(c.len(), 1, "one login is one attempt");
+    assert_eq!(c[0].mechanism, "mysql_native_password");
+    assert_eq!(
+        c[0].initial.as_ref().map(|i| (i.0.as_str(), &i.1)),
+        Some((
+            "mysql_clear_password",
+            &CapturedSecret::Plaintext {
+                password: "not-the-password".into()
+            }
+        ))
     );
 }
 

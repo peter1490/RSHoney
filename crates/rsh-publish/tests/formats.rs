@@ -690,7 +690,10 @@ fn taxii_errors() {
         (objects.as_str(), "limit=x", 400),
         (objects.as_str(), "next=zz", 400),
         (objects.as_str(), "added_after=yesterday", 400),
-        (objects.as_str(), "match[spec_version]=2.0", 400),
+        (objects.as_str(), "match[version]=all,first", 400),
+        (objects.as_str(), "match[version]=last,last", 400),
+        (objects.as_str(), "match[id]=a&match[id]=b", 400),
+        (objects.as_str(), "limit=1&limit=2", 400),
         (objects.as_str(), "match[version]=newest", 400),
     ] {
         let r = taxii::handle(&cfg, &store, &get(path, query));
@@ -705,6 +708,18 @@ fn taxii_errors() {
     assert_eq!(taxii::handle(&cfg, &store, &get(&missing, "")).status, 404);
     let locked = format!("/intel/collections/{LOCKED}/objects/");
     assert_eq!(taxii::handle(&cfg, &store, &get(&locked, "")).status, 403);
+    // A specification version no object has is an empty result (TAXII 2.1 §3.4.1), which
+    // is also what the reference server medallion 3.0.0 answers.
+    let r = taxii::handle(&cfg, &store, &get(&objects, "match[spec_version]=2.0"));
+    assert_eq!(r.status, 200);
+    assert!(r.json().unwrap().get("objects").is_none());
+    let both = taxii::handle(&cfg, &store, &get(&objects, "match[spec_version]=2.0,2.1"));
+    assert!(both.json().unwrap()["objects"].is_array());
+    // An empty manifest is an empty object (§5.3.1).
+    let manifest = format!("/intel/collections/{COLL}/manifest/");
+    let after = format!("added_after={}", ts(0).to_rfc3339());
+    let r = taxii::handle(&cfg, &store, &get(&manifest, &after));
+    assert_eq!(r.json().unwrap(), serde_json::json!({}));
 }
 
 #[test]
@@ -749,4 +764,169 @@ fn taxii_version_selection_pages_every_version() {
     let last = taxii::handle(&cfg, &store, &get(&path, "")).json().unwrap();
     assert_eq!(last["objects"].as_array().unwrap().len(), 1);
     assert_eq!(last["objects"][0]["modified"], "2025-02-01T00:00:00.000Z");
+}
+
+/// Versions of one object, written so that their text and their time order differ.
+const VERSIONS: [&str; 3] = [
+    "2025-01-01T00:00:00.000Z",
+    "2025-02-01T00:00:00Z",
+    "2025-02-01T00:00:00.5Z",
+];
+
+fn versioned_store() -> (MemoryStore, String) {
+    let mut store = MemoryStore::new();
+    let id = format!("indicator--{}", Uuid::from_u128(7));
+    for (n, modified) in VERSIONS.iter().enumerate() {
+        let bundle = serde_json::to_vec(&serde_json::json!({
+            "type": "bundle",
+            "id": format!("bundle--{}", Uuid::from_u128(8)),
+            "objects": [{"type": "indicator", "id": id, "modified": modified}],
+        }))
+        .unwrap();
+        store
+            .add_bundle(ROOT, COLL, &bundle, ts(i64::try_from(n).unwrap()))
+            .unwrap();
+    }
+    (store, id)
+}
+
+fn modified(r: &taxii::TaxiiResponse) -> Vec<String> {
+    r.json().unwrap()["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| o["modified"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn taxii_versions_are_ordered_by_time_not_text() {
+    let (store, id) = versioned_store();
+    let (cfg, _, _) = taxii_setup();
+    let one = format!("/intel/collections/{COLL}/objects/{id}/");
+    let ask = |query: &str| modified(&taxii::handle(&cfg, &store, &get(&one, query)));
+    let [a, b, c] = VERSIONS;
+    assert_eq!(ask(""), [c]);
+    assert_eq!(ask("match[version]=first"), [a]);
+    assert_eq!(ask("match[version]=last,first"), [a, c]);
+    // A version named in another way of writing the same time.
+    assert_eq!(ask("match[version]=2025-02-01T00:00:00.000Z"), [b]);
+    assert_eq!(ask(&format!("match[version]=first,{c}")), [a, c]);
+    // Only versions the object does not have.
+    let r = taxii::handle(
+        &cfg,
+        &store,
+        &get(&one, "match[version]=2024-01-01T00:00:00Z"),
+    );
+    assert_eq!(r.status, 404);
+
+    let versions = format!("/intel/collections/{COLL}/objects/{id}/versions/");
+    let r = taxii::handle(&cfg, &store, &get(&versions, ""));
+    assert_eq!(r.json().unwrap()["versions"], serde_json::json!(VERSIONS));
+    assert_eq!(
+        r.header("X-TAXII-Date-Added-First"),
+        Some(ts(0).to_rfc3339_micros().as_str())
+    );
+    let first = taxii::handle(&cfg, &store, &get(&versions, "limit=2"))
+        .json()
+        .unwrap();
+    assert_eq!(first["more"], true);
+    let next = format!("limit=2&next={}", first["next"].as_str().unwrap());
+    let rest = taxii::handle(&cfg, &store, &get(&versions, &next))
+        .json()
+        .unwrap();
+    assert_eq!(rest["versions"], serde_json::json!([c]));
+    assert_eq!(rest["more"], false);
+}
+
+#[test]
+fn taxii_delete_removes_what_is_named_and_needs_both_permissions() {
+    use rsh_publish::taxii::{
+        TaxiiHttpRequest, TaxiiStore as _, TaxiiWriteConfig, TokenAuth, TokenAuthConfig,
+        TokenPrincipalConfig, handle_request,
+    };
+    let (mut store, id) = versioned_store();
+    let (cfg, _, _) = taxii_setup();
+    let principal = |name: &str, read: &[&str], write: &[&str]| TokenPrincipalConfig {
+        name: name.into(),
+        token_sha256: TokenAuth::token_digest(name),
+        read: read.iter().map(|s| (*s).to_owned()).collect(),
+        write: write.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let auth = TokenAuth::new(&TokenAuthConfig {
+        realm: "t".into(),
+        principals: vec![
+            principal("both", &["*"], &["*"]),
+            principal("reader", &["*"], &[]),
+            principal("writer", &[], &["*"]),
+            principal("nobody", &[], &[]),
+        ],
+    })
+    .unwrap();
+    let one = format!("/intel/collections/{COLL}/objects/{id}/");
+    let delete = |store: &mut MemoryStore, who: &str, path: &str, query: &str| {
+        handle_request(
+            &cfg,
+            &TaxiiWriteConfig::default(),
+            store,
+            &auth,
+            &TaxiiHttpRequest {
+                method: "DELETE",
+                path,
+                query,
+                accept: Some(TAXII_MEDIA_TYPE),
+                content_type: None,
+                authorization: Some(&format!("Bearer {who}")),
+                body: b"",
+            },
+            ts(100),
+        )
+        .status
+    };
+    let count = |store: &MemoryStore| store.objects(ROOT, &COLL).unwrap().len();
+
+    assert_eq!(delete(&mut store, "reader", &one, ""), 403);
+    assert_eq!(delete(&mut store, "writer", &one, ""), 403);
+    assert_eq!(delete(&mut store, "nobody", &one, ""), 404);
+    assert_eq!(delete(&mut store, "who", &one, ""), 401);
+    // A filter that cannot be applied to a delete must not be ignored.
+    for query in ["match[id]=x", "added_after=2025-01-01T00:00:00Z", "limit=1"] {
+        assert_eq!(delete(&mut store, "both", &one, query), 400, "{query}");
+    }
+    let objects = format!("/intel/collections/{COLL}/objects/");
+    assert_eq!(delete(&mut store, "both", &objects, ""), 405);
+    assert_eq!(count(&store), 3);
+
+    assert_eq!(
+        delete(
+            &mut store,
+            "both",
+            &one,
+            "match[version]=2025-02-01T00:00:00Z"
+        ),
+        200
+    );
+    assert_eq!(count(&store), 2);
+    assert_eq!(delete(&mut store, "both", &one, "match[version]=last"), 200);
+    let left = modified(&taxii::handle(
+        &cfg,
+        &store,
+        &get(&one, "match[version]=all"),
+    ));
+    assert_eq!(left, [VERSIONS[0]]);
+    assert_eq!(delete(&mut store, "both", &one, ""), 200);
+    assert_eq!(count(&store), 0);
+    assert_eq!(delete(&mut store, "both", &one, ""), 404);
+    assert_eq!(taxii::handle(&cfg, &store, &get(&one, "")).status, 404);
+
+    // A deleted version can be added again.
+    let (mut again, _) = versioned_store();
+    assert_eq!(delete(&mut again, "both", &one, ""), 200);
+    let bundle = serde_json::to_vec(&serde_json::json!({
+        "type": "bundle",
+        "id": format!("bundle--{}", Uuid::from_u128(9)),
+        "objects": [{"type": "indicator", "id": id, "modified": VERSIONS[0]}],
+    }))
+    .unwrap();
+    assert_eq!(again.add_bundle(ROOT, COLL, &bundle, ts(5)).unwrap(), 1);
 }

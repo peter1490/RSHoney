@@ -69,6 +69,7 @@ pub async fn run(ctx: &mut Ctx<'_>, a: ApiArgs) -> Result<Exit, CliError> {
     }
     // Everything is checked before any confirmation or byte on the wire.
     call.check(ctx.contract)?;
+    call.user_filter = call.query.iter().any(|(k, _)| k == "q");
     let export = call
         .query
         .iter()
@@ -310,6 +311,7 @@ pub async fn download(
     force: bool,
 ) -> Result<(), CliError> {
     call.check(ctx.contract)?;
+    super::check_filter_fields(ctx, call).await?;
     // The file is created before the request: a path that cannot be written costs no download.
     let mut file = OutFile::create(path, force)?;
     let client = ctx.client()?;

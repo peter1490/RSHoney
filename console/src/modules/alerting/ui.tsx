@@ -352,6 +352,19 @@ export function RefusedBanner({ refused }: { refused: string | null | undefined 
     </Banner>
   );
 }
+/**
+ * Whether the running engines act on a suppression, a known scanner or a maintenance window as
+ * stored (`enforced`). The server says `false` too for one that can have no effect.
+ */
+export function InForceBadge({ enforced, expired }: { enforced: boolean; expired: boolean }) {
+  if (enforced) return <Badge tone="success">In force</Badge>;
+  if (expired) return <Badge tone="neutral">Expired</Badge>;
+  return (
+    <Badge tone="warning" title="The running engines do not act on this record as stored">
+      Not in force
+    </Badge>
+  );
+}
 
 /**
  * Whether a record is meant to act, and what stands in its way. Only a record that nothing is

@@ -846,6 +846,27 @@ async fn handle_validation_and_teardown() {
 }
 
 #[tokio::test]
+async fn an_open_of_a_connection_that_drops_is_closed_and_reported() {
+    let mut r = start();
+    r.client.negotiate(&[0x0311]).await;
+    r.client.anonymous().await;
+    r.client.tree_connect("Public").await;
+    let f = r.client.open("Bienvenue.txt", GENERIC_READ, 0).await;
+    assert_eq!(f.status(), 0);
+    // Gone without a CLOSE, TREE_DISCONNECT or LOGOFF.
+    drop(r.client);
+    r.task
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let events = r.events.lock();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SmbEvent::FileClose { path, .. } if path == "\\Bienvenue.txt"
+    )));
+}
+
+#[tokio::test]
 async fn change_notify_pends_then_cleans_up_or_cancels() {
     let mut r = start();
     r.client.negotiate(&[0x0311]).await;

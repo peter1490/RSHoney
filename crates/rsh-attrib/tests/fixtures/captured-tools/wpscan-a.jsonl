@@ -1,0 +1,2 @@
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nUser-Agent: WPScan v4.2.1 (https://wpscan.com/wordpress-security-scanner)\r\nReferer: http://10.237.77.10/\r\n\r\n", "kind": "http", "run": "wpscan-a", "t_ms": 0}
+{"body": "", "head": "HEAD / HTTP/1.1\r\nHost: 10.237.77.10\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nUser-Agent: WPScan v4.2.1 (https://wpscan.com/wordpress-security-scanner)\r\nReferer: http://10.237.77.10/\r\n\r\n", "kind": "http", "run": "wpscan-a", "t_ms": 0}

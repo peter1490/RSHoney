@@ -1,7 +1,8 @@
 //! Replays the behaviour probes of the lab reference `samba-4.22.11` against the engine.
 //!
-//! `tests/fixtures/captured-samba-4.22.11/behaviour/reference.json` holds, for every case of
-//! `behaviour/cases.py`, the request bytes the probe sent and what `smbd` answered (see
+//! `tests/fixtures/captured-samba-4.22.11/behaviour/reference.json`, `session2.json`,
+//! `session3.json`, `session4.json` and `homes.json` hold, for every case of
+//! `behaviour/cases.py` to `cases5.py`, the request bytes the probe sent and what `smbd` answered (see
 //! `PROVENANCE.md`). Each case runs here against the captured persona and share content, with
 //! its own filesystem and caching scope: the same bytes go in, with this engine's FileIds put
 //! where the reference's were, and the status of every answer, and its body outside the times
@@ -32,111 +33,37 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// `MessageId` of a notification nobody asked for.
 const UNSOLICITED: u64 = u64::MAX;
 
+/// The probe's pauses are not recorded: where an answer depends on a timer, they are put back
+/// before the step, as (case, step label, milliseconds).
+const PAUSES: &[(&str, &str, u64)] = &[
+    // The write time told again two seconds after the first write of a handle.
+    ("notify_write_steps", "write_empty", 2100),
+    // The second round of watches began about two seconds after the write (the probe waits
+    // out each silent watch), when its write time was told.
+    ("bits_write", "v0", 2100),
+];
+
 /// Steps whose answer differs from the reference, with why: (case, step label or number). The
 /// test fails when one of them starts to match, or names no step, so the list stays true.
 const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
-    // The captured persona grants no oplock and no lease (no `files.oplocks` section: grants
-    // were not part of its capture), so nothing is there to break.
-    ("lock_breaks_caching", "c1_read_lease", "no lease granted"),
-    ("lock_breaks_caching", "on_lock", "no lease to break"),
-    ("lock_breaks_caching", "c1_level2", "no oplock granted"),
-    ("lock_breaks_caching", "on_lock2", "no oplock to break"),
-    ("lock_breaks_caching", "c1_read_lease3", "no lease granted"),
-    ("lock_level2_own", "c1_level2", "no oplock granted"),
-    ("lock_level2_own", "on_own_lock", "no oplock to break"),
+    // smbd maps inheritable entries of a directory's list to POSIX default ACLs that its
+    // children inherit; the engine gives children the persona's lists.
+    ("sd_directory", "inherit_after", "default ACLs"),
+    ("sd_directory", "inherit_child_file", "default ACLs"),
+    ("sd_directory", "inherit_child_dir", "default ACLs"),
+    ("sd_directory", "inherit_only_after", "default ACLs"),
+    ("sd_directory", "inherit_only_child_file", "default ACLs"),
+    ("sd_directory", "inherit_only_child_dir", "default ACLs"),
+    // `[printers]` is a print share; only disk shares and IPC$ are served.
     (
-        "lock_caching_grants",
-        "c2_lease_rh_over_lock",
-        "no lease granted",
+        "trees5_paths",
+        "tc_\\\\fs01\\printers",
+        "print share not served",
     ),
-    ("lock_caching_grants", "c1_lease_rh", "no lease granted"),
-    ("lock_caching_grants", "c1_on_lock", "no lease to break"),
-    (
-        "lock_caching_grants",
-        "c1_open3",
-        "smbd holds it for the break acknowledgement",
-    ),
-    ("create_contexts", "lease_ok", "no lease granted"),
-    // smbd answers 0x000C00E9 from the file's Unix mode; the engine gives the share's maximal
-    // access without what `read_only_denies` names.
-    (
-        "create_readonly",
-        "ro_maximum_access",
-        "MAXIMUM_ALLOWED on a read-only file",
-    ),
-    // Below some length between 40 and 55 bytes smbd answers FileNameInformation with a name
-    // length of zero; where that starts was not captured.
-    ("query_file_lengths", "len_9_1", "zero name length"),
-    ("query_file_lengths", "len_9_3", "zero name length"),
-    ("query_file_lengths", "len_9_4", "zero name length"),
-    ("query_file_lengths", "len_9_7", "zero name length"),
-    ("query_file_lengths", "len_9_8", "zero name length"),
-    ("query_file_lengths", "len_9_15", "zero name length"),
-    ("query_file_lengths", "len_9_16", "zero name length"),
-    ("query_file_lengths", "len_9_23", "zero name length"),
-    ("query_file_lengths", "len_9_24", "zero name length"),
-    ("query_file_lengths", "len_9_31", "zero name length"),
-    ("query_file_lengths", "len_9_32", "zero name length"),
-    ("query_file_lengths", "len_9_39", "zero name length"),
-    ("query_file_lengths", "len_9_40", "zero name length"),
-    // smbd makes a directory under a temporary name (`.::TMPNAME:D:pid%random:name`) and
-    // renames it: its watchers are told of both. The engine tells them of the new name.
-    ("notify_bits_mkdir", "42", "temporary directory name"),
-    (
-        "notify_bits_mkdir",
-        "mkdir bit 1 #1",
-        "temporary directory name",
-    ),
-    ("notify_bits_mkdir", "49", "temporary directory name"),
-    (
-        "notify_bits_mkdir",
-        "mkdir bit 2 #1",
-        "temporary directory name",
-    ),
-    ("notify_bits_mkdir", "59", "temporary directory name"),
-    ("notify_bits_mkdir", "65", "temporary directory name"),
-    ("notify_bits_mkdir", "74", "temporary directory name"),
-    ("notify_bits_mkdir", "80", "temporary directory name"),
-    ("notify_records_mkdir", "17", "temporary directory name"),
-    (
-        "notify_records_mkdir",
-        "mkdir again",
-        "temporary directory name",
-    ),
-    // smbd reports the write time again two seconds after the first write of a handle, so
-    // nothing is left to say at its close. The engine has no such timer: it says it at close.
-    (
-        "notify_write_steps",
-        "write_empty",
-        "smbd's delayed write time",
-    ),
-    // A code has one status: smbd refuses a reparse point on a directory for its access.
-    (
-        "ioctl_directory_codes",
-        "reparse_set",
-        "status by target type",
-    ),
-    // smbd checks the size of a snapshot query before saying it keeps none.
-    ("ioctl_other", "snapshots_12", "status by output size"),
-    // The engine keeps no hard link, extended attribute or descriptor a client sets: it
-    // refuses what smbd accepts rather than claim it.
-    ("setinfo_classes", "link", "no hard links"),
-    ("setinfo_classes", "link_again", "no hard links"),
-    ("setinfo_classes", "ea", "no extended attributes"),
-    ("setinfo_security", "same_dacl", "descriptors are not set"),
-    ("setinfo_security", "same_all", "descriptors are not set"),
-    ("setinfo_security", "empty", "descriptors are not set"),
-    ("setinfo_security", "bare", "descriptors are not set"),
-    ("setinfo_security", "truncated", "descriptors are not set"),
-    ("setinfo_security", "after", "descriptors are not set"),
-    // smbd makes a directory under a temporary name that is longer than the one asked for, so
-    // a new directory's name may hold less than a file's; how much less varies with the
-    // process.
-    (
-        "path_limits",
-        "directory name 255",
-        "smbd's temporary directory name",
-    ),
+    // The home directory of the reference holds the three skeleton files of its `bash`
+    // package, which the persona's filesystem does not copy.
+    ("homes5_section", "list_homes", "skeleton files"),
+    ("homes5_section", "list_jsmith", "skeleton files"),
 ];
 
 #[derive(Deserialize)]
@@ -156,6 +83,9 @@ struct ConnSpec {
     share: Option<String>,
     dialects: Vec<u16>,
     user: String,
+    /// `ClientGuid` of the probe's NEGOTIATE, when not the usual one.
+    #[serde(default)]
+    guid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -167,7 +97,7 @@ struct Step {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
-    fids: Vec<(usize, usize)>,
+    fids: Vec<Vec<usize>>,
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
@@ -180,6 +110,36 @@ struct Step {
     of: Option<usize>,
     #[serde(default)]
     tid: Option<u32>,
+    /// The requests of a `compound` step.
+    #[serde(default)]
+    parts: Vec<Part>,
+    /// The frames a `compound` step was answered with.
+    #[serde(default)]
+    frames: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Part {
+    cmd: u16,
+    body: String,
+    related: bool,
+    #[serde(default)]
+    fids: Vec<Vec<usize>>,
+}
+
+/// Puts the engine's identifiers where a captured request names an open: `[offset, handle]`,
+/// or `[offset, handle, 8]` where it names only the persistent half of the identifier.
+fn patch(body: &mut [u8], fids: &[Vec<usize>], handles: &HashMap<usize, [u8; 16]>) {
+    for entry in fids {
+        let [at, handle, ref rest @ ..] = entry[..] else {
+            continue;
+        };
+        let len = rest.first().copied().unwrap_or(16);
+        let to = at.checked_add(len).and_then(|end| body.get_mut(at..end));
+        if let (Some(fid), Some(to)) = (handles.get(&handle).and_then(|f| f.get(..len)), to) {
+            to.copy_from_slice(fid);
+        }
+    }
 }
 
 /// Accepts any `user:NAME:PASSWORD` token as NAME.
@@ -290,12 +250,77 @@ struct Ticket {
     conn: usize,
 }
 
+/// A Samba server draws its domain SID when it is installed. The persona's descriptors and
+/// `reference.json` come from one instance, `session2.json` from another: the second's SID is
+/// written as the first's in what it sent and was answered.
+fn same_domain(mut b: Vec<u8>) -> Vec<u8> {
+    let bytes = |subs: [u32; 3]| {
+        subs.iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let theirs = bytes([2_133_102_761, 2_049_879_460, 2_298_885_778]);
+    let ours = bytes([2_414_724_833, 879_807_123, 4_113_273_901]);
+    let mut at = 0;
+    while at + theirs.len() <= b.len() {
+        if b[at..].starts_with(&theirs) {
+            b[at..at + ours.len()].copy_from_slice(&ours);
+            at += ours.len();
+        } else {
+            at += 1;
+        }
+    }
+    b
+}
+
 fn unhex(s: &str) -> Vec<u8> {
     hex::decode(s).unwrap_or_else(|e| panic!("hex: {e}"))
 }
 
+/// A `CHANGE_NOTIFY` answer as `(action, name)` records, with the two numbers of a temporary
+/// name (the server process's) replaced: their lengths move the offsets too.
+fn without_temporary_numbers(body: &[u8]) -> Vec<u8> {
+    let word = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) as usize)
+    };
+    let mut records = body.get(8..).unwrap_or_default();
+    let mut out = Vec::new();
+    while let (Some(next), Some(action), Some(len)) =
+        (word(records, 0), word(records, 4), word(records, 8))
+    {
+        let units: Vec<u16> = records
+            .get(12..12 + len)
+            .unwrap_or_default()
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let mut name = String::from_utf16_lossy(&units);
+        if let Some(at) = name.find(".::TMPNAME:D:")
+            && let Some((numbers, own)) = name[at + 13..].split_once(':')
+            && numbers
+                .split_once('%')
+                .is_some_and(|(p, u)| p.parse::<u32>().is_ok() && u.parse::<u64>().is_ok())
+        {
+            name = format!("{}.::TMPNAME:D:0%0:{own}", &name[..at]);
+        }
+        out.extend_from_slice(format!("{action} {name};").as_bytes());
+        if next == 0 {
+            break;
+        }
+        records = records.get(next..).unwrap_or_default();
+    }
+    out
+}
+
 /// The answer with the parts the reference varies from run to run zeroed.
 fn masked(command: u16, request: &[u8], status: u32, body: &[u8]) -> Vec<u8> {
+    if command == cmd::CHANGE_NOTIFY
+        && status == 0
+        && body.windows(14).any(|w| w == b"T\0M\0P\0N\0A\0M\0E\0")
+    {
+        return without_temporary_numbers(body);
+    }
     let mut b = body.to_vec();
     let mut zero = |from: usize, to: usize| {
         let end = to.min(b.len());
@@ -309,8 +334,14 @@ fn masked(command: u16, request: &[u8], status: u32, body: &[u8]) -> Vec<u8> {
         c if c == cmd::CREATE && ok => {
             zero(8, 48);
             zero(64, 80);
+            // QFid: the file's index and the device of the server's disk.
+            if let Some(at) = body.windows(4).position(|w| w == b"QFid") {
+                zero(at + 8, at + 24);
+            }
         }
         c if c == cmd::CLOSE && ok => zero(8, 48),
+        // An oplock break and the answer to its acknowledgement name the FileId.
+        c if c == cmd::OPLOCK_BREAK && body.first() == Some(&24) => zero(8, 24),
         // IOCTL: the FileId, and what names a file or an open in the output, which starts
         // at byte 48 of the answer.
         c if c == cmd::IOCTL && body.len() >= 48 && request.len() >= 8 => {
@@ -319,15 +350,21 @@ fn masked(command: u16, request: &[u8], status: u32, body: &[u8]) -> Vec<u8> {
                 .get(4..8)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             match code {
-                // Object id: the file's index, twice.
+                // Object id: the device (a container's mount) and the file's index, twice.
                 Some(0x0009_00C0) => {
-                    zero(48 + 8, 48 + 16);
-                    zero(48 + 40, 48 + 48);
+                    zero(48, 48 + 16);
+                    zero(48 + 32, 48 + 48);
                 }
                 // Resume key: the FileId.
                 Some(0x0014_0078) => zero(48, 64),
-                // Network interfaces: the server's address.
-                Some(0x0014_01FC) => zero(48 + 28, 48 + 32),
+                // Network interfaces: the interface's index (a container's network) and the
+                // server's address.
+                Some(0x0014_01FC) => {
+                    zero(48 + 4, 48 + 8);
+                    zero(48 + 28, 48 + 32);
+                }
+                // A bind acknowledgement: the association group.
+                Some(0x0011_C017) if body.get(48 + 2) == Some(&12) => zero(48 + 20, 48 + 24),
                 _ => {}
             }
         }
@@ -342,6 +379,8 @@ fn masked(command: u16, request: &[u8], status: u32, body: &[u8]) -> Vec<u8> {
                 (1, 6) => &[(0, 8)],
                 // FileAllInformation: the times and the index.
                 (1, 18) => &[(0, 32), (64, 72)],
+                // FileStreamInformation: the allocation size of the first stream.
+                (1, 22) => &[(16, 24)],
                 // FileFsVolumeInformation: the creation time.
                 (2, 1) => &[(0, 8)],
                 // FileFsSizeInformation and FileFsFullSizeInformation: free space.
@@ -355,10 +394,38 @@ fn masked(command: u16, request: &[u8], status: u32, body: &[u8]) -> Vec<u8> {
         }
         _ => {}
     }
-    if command == cmd::QUERY_DIRECTORY && ok && request.get(2) == Some(&12) {
-        return sorted_names(&b);
+    if command == cmd::QUERY_DIRECTORY && ok {
+        match request.get(2) {
+            Some(&12) => return sorted_names(&b),
+            Some(&class @ (1 | 2 | 3 | 37 | 38)) => mask_entries(class, &mut b),
+            _ => {}
+        }
     }
     b
+}
+
+/// The times, the allocation size and the file's index of every entry of a listing.
+fn mask_entries(class: u8, body: &mut [u8]) {
+    let mut at = 8;
+    while at < body.len() {
+        let index = match class {
+            37 => 96..104,
+            38 => 72..80,
+            _ => 0..0,
+        };
+        for field in [8..40, 48..56, index] {
+            if let Some(part) = body.get_mut(at + field.start..at + field.end) {
+                part.fill(0);
+            }
+        }
+        match body
+            .get(at..at + 4)
+            .map(|n| u32::from_le_bytes([n[0], n[1], n[2], n[3]]))
+        {
+            Some(0) | None => break,
+            Some(next) => at = at.saturating_add(next as usize),
+        }
+    }
 }
 
 /// A `FileNamesInformation` answer with its names in order: a server lists a directory as its
@@ -393,6 +460,80 @@ fn sorted_names(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What is compared of one response of a compound: its command, status, the direction and
+/// related flags, its length with padding, whether it names the tree and the session of the
+/// first response of its frame, and its masked body.
+type Compounded = (u16, u32, u32, usize, bool, bool, Vec<u8>);
+
+/// The responses of `frames`, each frame apart, for the requests `parts`.
+fn compounded(frames: &[Vec<u8>], parts: &[Part]) -> Vec<Vec<Compounded>> {
+    let mut at = 0;
+    frames
+        .iter()
+        .map(|frame| {
+            let responses = common::split_compound(frame);
+            let first = responses
+                .first()
+                .map_or((0, 0), |r| (r.tree_id(), r.session_id()));
+            responses
+                .iter()
+                .map(|r| {
+                    let asked = parts.get(at).map_or_else(Vec::new, |p| unhex(&p.body));
+                    at += 1;
+                    let body = same_domain(r.body().to_vec());
+                    (
+                        r.command(),
+                        r.status(),
+                        r.flags() & 0x5,
+                        r.raw.len(),
+                        r.tree_id() == first.0,
+                        r.session_id() == first.1,
+                        masked(r.command(), &asked, r.status(), &body),
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Sends the requests of a `compound` step in one frame, and collects the frames that answer
+/// them all.
+async fn compound(
+    conn: &mut Connection,
+    step: &Step,
+    handles: &HashMap<usize, [u8; 16]>,
+) -> Vec<Vec<u8>> {
+    let mut chain = Vec::new();
+    let mut waiting = HashSet::new();
+    for (i, part) in step.parts.iter().enumerate() {
+        let mut body = unhex(&part.body);
+        patch(&mut body, &part.fids, handles);
+        waiting.insert(conn.client.message_id);
+        let mut m = conn.client.message(part.cmd, &body, part.related);
+        if i + 1 < step.parts.len() {
+            m.resize(m.len().next_multiple_of(8), 0);
+            let next = u32::try_from(m.len()).unwrap_or(0);
+            m[20..24].copy_from_slice(&next.to_le_bytes());
+        }
+        chain.extend(m);
+    }
+    conn.client.send_frame(&chain).await;
+    let mut frames = Vec::new();
+    while !waiting.is_empty() {
+        let got = tokio::time::timeout(PATIENCE, conn.client.recv_frame()).await;
+        let Ok(Some((_, payload))) = got else {
+            break;
+        };
+        for r in common::split_compound(&payload) {
+            if r.status() != 0x0103 {
+                waiting.remove(&r.message_id());
+            }
+        }
+        frames.push(payload);
+    }
+    frames
+}
+
 /// The status as the probe writes it, or what came instead of one.
 fn status_text(a: Option<&Answer>, closed: bool) -> String {
     match a {
@@ -425,15 +566,18 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
             session_id: case.case.clone(),
             tls: None,
         };
-        tasks.push(tokio::spawn(serve_connection(
+        tasks.push(Some(tokio::spawn(serve_connection(
             far,
             conn,
             persona.clone(),
             handler.clone(),
             env.clone(),
-        )));
+        ))));
         let mut client = Client::new(near);
-        client.negotiate(&spec.dialects).await;
+        let guid: [u8; 16] = spec.guid.as_deref().map_or([0x11; 16], |g| {
+            unhex(g).try_into().expect("a ClientGuid of 16 bytes")
+        });
+        client.negotiate_as(&spec.dialects, guid).await;
         let r = client.login(&spec.user, "x", None).await;
         assert_eq!(r.status(), 0, "{}: logon", case.case);
         client.sign = None;
@@ -441,11 +585,11 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
             let r = client.tree_connect(share).await;
             assert_eq!(r.status(), 0, "{}: tree connect {share}", case.case);
         }
-        conns.push(Connection {
+        conns.push(Some(Connection {
             client,
             queue: Vec::new(),
             closed: false,
-        });
+        }));
     }
 
     let mut handles: HashMap<usize, [u8; 16]> = HashMap::new();
@@ -458,19 +602,42 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
     };
     for (index, step) in case.steps.iter().enumerate() {
         let name = step.label.clone().unwrap_or_else(|| index.to_string());
+        for (_, _, ms) in PAUSES
+            .iter()
+            .filter(|(c, s, _)| *c == case.case && *s == name)
+        {
+            tokio::time::sleep(Duration::from_millis(*ms)).await;
+        }
         let body = step.body.as_deref().map(|h| {
-            let mut b = unhex(h);
-            for (at, handle) in &step.fids {
-                if let (Some(fid), Some(part)) = (handles.get(handle), b.get_mut(*at..at + 16)) {
-                    part.copy_from_slice(fid);
-                }
-            }
+            let mut b = same_domain(unhex(h));
+            patch(&mut b, &step.fids, &handles);
             b
         });
+        if step.op == "compound" {
+            let conn = live(&mut conns, step.conn);
+            let frames = compound(conn, step, &handles).await;
+            let theirs: Vec<Vec<u8>> = step.frames.iter().map(|f| unhex(f)).collect();
+            let want = compounded(&theirs, &step.parts);
+            let have = compounded(&frames, &step.parts);
+            out.checked += 1;
+            let entry = KNOWN_DIFFERENCES
+                .iter()
+                .position(|(c, s, _)| *c == case.case && *s == name);
+            out.met.extend(entry);
+            match (want != have, entry.is_some()) {
+                (true, false) => out.failures.push(format!(
+                    "{} {name}: compound:\n      smbd   {want:?}\n      engine {have:?}",
+                    case.case
+                )),
+                (false, true) => out.matched_known.push(format!("{} {name}", case.case)),
+                _ => {}
+            }
+            continue;
+        }
         let (command, answer, closed) = match step.op.as_str() {
             "call" | "send" => {
                 let command = step.cmd.expect("cmd");
-                let conn = conns.get_mut(step.conn).expect("connection");
+                let conn = live(&mut conns, step.conn);
                 let mid = conn.client.message_id;
                 let tree = conn.client.tree_id;
                 if let Some(t) = step.tid {
@@ -480,7 +647,10 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
                     .client
                     .message(command, &body.unwrap_or_default(), false);
                 conn.client.tree_id = tree;
-                conn.client.send_frame(&m).await;
+                // What the probe sent after the server had hung up got nothing.
+                if !conn.closed {
+                    conn.client.send_frame(&m).await;
+                }
                 let wait = if step.status.as_deref() == Some("silent") {
                     SILENCE
                 } else {
@@ -504,7 +674,7 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
             }
             "cancel" => {
                 let t = tickets[&step.of.expect("of")];
-                let conn = conns.get_mut(t.conn).expect("connection");
+                let conn = live(&mut conns, t.conn);
                 let next = conn.client.message_id;
                 conn.client.message_id = t.mid;
                 let mut m = conn.client.message(cmd::CANCEL, &[4, 0, 0, 0], false);
@@ -519,7 +689,7 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
             "final" => {
                 let t = tickets[&step.of.expect("of")];
                 let command = case.steps[step.of.expect("of")].cmd.expect("cmd");
-                let conn = conns.get_mut(t.conn).expect("connection");
+                let conn = live(&mut conns, t.conn);
                 let wait = if step.status.as_deref() == Some("silent") {
                     SILENCE
                 } else {
@@ -527,8 +697,17 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
                 };
                 (command, conn.take(t.mid, wait).await, conn.closed)
             }
+            "drop" => {
+                // The client goes away without a LOGOFF: its server has seen it end before
+                // the next step, as the probe waited for that.
+                drop(conns.get_mut(step.conn).and_then(Option::take));
+                if let Some(t) = tasks.get_mut(step.conn).and_then(Option::take) {
+                    let _ = tokio::time::timeout(PATIENCE, t).await;
+                }
+                continue;
+            }
             "notification" => {
-                let conn = conns.get_mut(step.conn).expect("connection");
+                let conn = live(&mut conns, step.conn);
                 let wait = if step.status.as_deref() == Some("silent") {
                     SILENCE
                 } else {
@@ -553,7 +732,7 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
             // A `final` step answers the request of the step it names.
             let asked = step.of.map_or(step, |i| &case.steps[i]);
             let asked = unhex(asked.body.as_deref().unwrap_or(""));
-            let want = masked(command, &asked, a.status, &unhex(reference));
+            let want = masked(command, &asked, a.status, &same_domain(unhex(reference)));
             let have = masked(command, &asked, a.status, &a.body);
             if want != have {
                 difference = Some(format!(
@@ -576,36 +755,94 @@ async fn run_case(case: &Case, persona: Arc<SmbPersona>) -> Outcome {
         }
     }
     drop(conns);
-    for t in tasks {
+    for t in tasks.into_iter().flatten() {
         let _ = tokio::time::timeout(PATIENCE, t).await;
     }
     out
 }
 
+fn live(conns: &mut [Option<Connection>], index: usize) -> &mut Connection {
+    conns
+        .get_mut(index)
+        .and_then(Option::as_mut)
+        .expect("a connection that was not dropped")
+}
+
+/// The cases of all probe sessions.
 fn fixture() -> Fixture {
-    let p = captured::fixture_dir().join("behaviour/reference.json");
-    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    let mut all = Fixture { cases: Vec::new() };
+    for name in [
+        "behaviour/reference.json",
+        "behaviour/session2.json",
+        "behaviour/session3.json",
+        "behaviour/session4.json",
+        "behaviour/homes.json",
+    ] {
+        let p = captured::fixture_dir().join(name);
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        let one: Fixture =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        all.cases.extend(one.cases);
+    }
+    all
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engine_answers_the_probes_as_smbd_did() {
     let persona = Arc::new(captured::smb_persona().unwrap_or_else(|e| panic!("{e}")));
+    let oplocks = persona.files.oplocks.expect("an oplock section");
+    assert_eq!(oplocks.ack_timeout_ms, 35_000, "the captured break timeout");
+    // The cases that let a break time out do not wait that long for it.
+    let impatient = {
+        let mut p = (*persona).clone();
+        if let Some(o) = p.files.oplocks.as_mut() {
+            o.ack_timeout_ms = 1_000;
+        }
+        Arc::new(p)
+    };
+    // `homes5_section` was taken on a host whose disk, which the volume queries report, is
+    // of another size: that one value is the instance's, not the persona's.
+    let other_disk = {
+        let mut p = (*persona).clone();
+        if let Some(h) = p.homes.as_mut() {
+            h.volume.total_allocation_units = 264_212_084;
+        }
+        Arc::new(p)
+    };
     let filter = std::env::var("RSH_SMB_CASE").unwrap_or_default();
     let mut tasks = Vec::new();
+    // Cases that hang on what happens within two seconds of a write run one at a time, once
+    // the others are done: beside hundreds of them a loaded machine can take longer.
+    let mut timed = Vec::new();
     for case in fixture().cases {
         if !case.case.starts_with(&filter) {
             continue;
         }
-        let persona = persona.clone();
-        tasks.push(tokio::spawn(async move { run_case(&case, persona).await }));
+        let persona = if case.case.ends_with("_timeout") {
+            impatient.clone()
+        } else if case.case == "homes5_section" {
+            other_disk.clone()
+        } else {
+            persona.clone()
+        };
+        if case.case.starts_with("notify_write_time") {
+            timed.push((case, persona));
+        } else {
+            tasks.push(tokio::spawn(async move { run_case(&case, persona).await }));
+        }
     }
-    let cases = tasks.len();
+    let cases = tasks.len() + timed.len();
+    let mut outcomes = Vec::new();
+    for t in tasks {
+        outcomes.push(t.await.unwrap_or_else(|e| panic!("{e}")));
+    }
+    for (case, persona) in timed {
+        outcomes.push(run_case(&case, persona).await);
+    }
     let mut failures = Vec::new();
     let mut checked = 0;
     let mut met = HashSet::new();
-    for t in tasks {
-        let o = t.await.unwrap_or_else(|e| panic!("{e}"));
+    for o in outcomes {
         checked += o.checked;
         met.extend(o.met);
         failures.extend(o.failures);

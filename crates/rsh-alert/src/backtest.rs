@@ -220,6 +220,8 @@ impl Runner {
         let mut cfg = config.clone();
         let mutes = std::mem::take(&mut cfg.mutes);
         let windows = std::mem::take(&mut cfg.maintenance);
+        // A backtest counts what each rule would raise: nothing is coalesced.
+        cfg.update_burst = 0;
         let mut engine = Engine::with_config(
             pack.clone(),
             Box::new(MemoryStateStore::default()),

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The alert rules: metric names, test coverage and runbooks (check-names.py),
-# then `promtool check rules`, `promtool test rules` and `promtool check config`
-# (the compose stack's Prometheus) in the pinned Prometheus image, with no
-# network. Exit 77 = skipped.
+# The alert rules and dashboards: metric names against the code, test coverage
+# and runbooks (check-names.py), then `promtool check rules` (the dashboards'
+# queries included), `promtool test rules` and `promtool check config` (the
+# compose stack's Prometheus) in the pinned Prometheus image, with no network.
+# Exit 77 = skipped.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,6 +21,10 @@ if ! docker image inspect "$IMG" >/dev/null 2>&1; then
 fi
 
 K8S="$DEPLOY/k8s/base/monitoring"
+work=$(mktemp -d "${TMPDIR:-/tmp}/rsh-deploy-promtool.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+python3 -B "$DEPLOY/tools/dashboards.py" --rules >"$work/dashboards.rules.yaml"
+chmod 0755 "$work" && chmod 0644 "$work/dashboards.rules.yaml"
 docker run --rm --name "rsh-deploy-promtool-$$" --network none --memory 512m --user 65534:65534 \
   --cap-drop ALL --security-opt no-new-privileges \
   -v "$RULES:/t/rsh-alerts.rules.yaml:ro" -v "$HERE/rsh-alerts.test.yaml:/t/rsh-alerts.test.yaml:ro" \
@@ -27,11 +32,12 @@ docker run --rm --name "rsh-deploy-promtool-$$" --network none --memory 512m --u
   -v "$DEPLOY/compose/config/targets.rules.yaml:/t/compose-targets.rules.yaml:ro" \
   -v "$HERE/compose-targets.test.yaml:/t/compose-targets.test.yaml:ro" \
   -v "$K8S/rsh-scrape.yaml:/t/rsh-scrape.yaml:ro" \
+  -v "$work/dashboards.rules.yaml:/t/dashboards.rules.yaml:ro" \
   -v "$DEPLOY/compose/config/prometheus.yaml:/etc/prometheus/prometheus.yml:ro" \
   -v "$RULES:/etc/prometheus/rsh-alerts.rules.yaml:ro" \
   -v "$DEPLOY/compose/config/targets.rules.yaml:/etc/prometheus/targets.rules.yaml:ro" \
   -w /t --entrypoint sh "$IMG" -ec '
-    promtool check rules rsh-alerts.rules.yaml rsh-targets.rules.yaml compose-targets.rules.yaml
+    promtool check rules rsh-alerts.rules.yaml rsh-targets.rules.yaml compose-targets.rules.yaml dashboards.rules.yaml
     for t in rsh-alerts rsh-targets compose-targets; do promtool test rules "$t.test.yaml"; done
     promtool check config /etc/prometheus/prometheus.yml
     # The scrape file the cluster lists under scrape_config_files (syntax only:

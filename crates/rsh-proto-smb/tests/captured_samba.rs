@@ -25,11 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 /// Probes whose response differs from the reference, with the cause. The test fails if one of
 /// them starts matching, so this list stays true.
-const KNOWN_DIFFERENCES: &[(&str, &str)] = &[(
-    "ss-spnego-no-token",
-    "rsh-proto-ntlm answers a NegTokenInit without mechToken with negState request-mic (3); \
-     Samba answers accept-incomplete (1). NTLM/SPNEGO is rsh-proto-ntlm's, not this crate's.",
-)];
+const KNOWN_DIFFERENCES: &[(&str, &str)] = &[];
 
 #[derive(Deserialize)]
 struct Fixture {

@@ -39,6 +39,14 @@ pub const PDUTYPE2_FONTLIST: u8 = 0x27;
 pub const PDUTYPE2_FONTMAP: u8 = 0x28;
 /// `PDUTYPE2_BITMAPCACHE_PERSISTENT_LIST`.
 pub const PDUTYPE2_PERSISTENT_KEY_LIST: u8 = 0x2B;
+/// `PDUTYPE2_UPDATE`.
+pub const PDUTYPE2_UPDATE: u8 = 0x02;
+/// `PDUTYPE2_SHUTDOWN_DENIED`.
+pub const PDUTYPE2_SHUTDOWN_DENIED: u8 = 0x25;
+/// `UPDATETYPE_SYNCHRONIZE`.
+pub const UPDATETYPE_SYNCHRONIZE: u16 = 0x0003;
+/// `FASTPATH_UPDATETYPE_SYNCHRONIZE`.
+pub const FASTPATH_UPDATETYPE_SYNCHRONIZE: u8 = 0x03;
 
 /// `CTRLACTION_REQUEST_CONTROL`.
 pub const CTRLACTION_REQUEST_CONTROL: u16 = 0x0001;
@@ -133,10 +141,139 @@ pub enum ClientDataDetail {
         list_flags: u16,
         entry_size: u16,
     },
+    /// Keyboard and mouse input (slow-path Input PDU or fast-path input PDU).
+    Input {
+        /// The events came in a fast-path PDU (which has no Share Data Header: `share_id`
+        /// and `stream_id` are then zero).
+        fast_path: bool,
+        events: Vec<InputEvent>,
+    },
     /// Anything else: the payload length only.
     Other {
         payload_len: usize,
     },
+}
+
+/// One input event ([MS-RDPBCGR] 2.2.8.1.1.3.1.1 and 2.2.8.1.2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum InputEvent {
+    /// A key by scancode.
+    Scancode {
+        flags: u16,
+        code: u16,
+    },
+    /// A key by Unicode code unit.
+    Unicode {
+        flags: u16,
+        code: u16,
+    },
+    Mouse {
+        flags: u16,
+        x: u16,
+        y: u16,
+    },
+    ExtendedMouse {
+        flags: u16,
+        x: u16,
+        y: u16,
+    },
+    /// Lock key state.
+    Sync {
+        toggle_flags: u32,
+    },
+    /// A message type the decoder does not know.
+    Other {
+        message_type: u16,
+    },
+}
+
+/// `KBDFLAGS_RELEASE` of a slow-path keyboard event.
+pub const KBDFLAGS_RELEASE: u16 = 0x8000;
+
+/// Decodes the events of a slow-path Input PDU (`PDUTYPE2_INPUT` payload).
+pub fn parse_slow_input(payload: &[u8]) -> Result<Vec<InputEvent>, DecodeError> {
+    let mut r = Reader::new(payload);
+    let count = r.u16_le("input numEvents")?;
+    let _pad = r.u16_le("input pad2Octets")?;
+    let mut events = Vec::new();
+    for _ in 0..count {
+        let _time = r.u32_le("input eventTime")?;
+        let message_type = r.u16_le("input messageType")?;
+        let a = r.u16_le("input data")?;
+        let b = r.u16_le("input data")?;
+        let c = r.u16_le("input data")?;
+        events.push(match message_type {
+            0x0000 => InputEvent::Sync {
+                toggle_flags: u32::from(b) | (u32::from(c) << 16),
+            },
+            0x0004 => InputEvent::Scancode { flags: a, code: b },
+            0x0005 => InputEvent::Unicode { flags: a, code: b },
+            0x8001 => InputEvent::Mouse {
+                flags: a,
+                x: b,
+                y: c,
+            },
+            0x8002 => InputEvent::ExtendedMouse {
+                flags: a,
+                x: b,
+                y: c,
+            },
+            other => InputEvent::Other {
+                message_type: other,
+            },
+        });
+    }
+    Ok(events)
+}
+
+/// Decodes `count` events of a fast-path input PDU (after any signature).
+pub fn parse_fast_path_input(data: &[u8], count: u8) -> Result<Vec<InputEvent>, DecodeError> {
+    let mut r = Reader::new(data);
+    let mut events = Vec::new();
+    for _ in 0..count {
+        let header = r.u8("fast-path eventHeader")?;
+        let flags = header & 0x1F;
+        // FASTPATH_INPUT_KBDFLAGS_RELEASE is 0x01, EXTENDED 0x02, EXTENDED1 0x04: reported
+        // as the slow-path flags 0x8000, 0x0100 and 0x0200.
+        let key_flags = (if flags & 0x01 != 0 {
+            KBDFLAGS_RELEASE
+        } else {
+            0
+        }) | (if flags & 0x02 != 0 { 0x0100 } else { 0 })
+            | (if flags & 0x04 != 0 { 0x0200 } else { 0 });
+        events.push(match header >> 5 {
+            0 => InputEvent::Scancode {
+                flags: key_flags,
+                code: u16::from(r.u8("fast-path keyCode")?),
+            },
+            1 => InputEvent::Mouse {
+                flags: r.u16_le("fast-path pointerFlags")?,
+                x: r.u16_le("fast-path xPos")?,
+                y: r.u16_le("fast-path yPos")?,
+            },
+            2 => InputEvent::ExtendedMouse {
+                flags: r.u16_le("fast-path pointerFlags")?,
+                x: r.u16_le("fast-path xPos")?,
+                y: r.u16_le("fast-path yPos")?,
+            },
+            3 => InputEvent::Sync {
+                toggle_flags: u32::from(flags),
+            },
+            4 => InputEvent::Unicode {
+                flags: key_flags,
+                code: r.u16_le("fast-path unicodeCode")?,
+            },
+            6 => {
+                let _timestamp = r.u32_le("fast-path timestamp")?;
+                InputEvent::Other { message_type: 6 }
+            }
+            other => {
+                return Err(r.invalid("fast-path eventCode", format!("{other}")));
+            }
+        });
+    }
+    Ok(events)
 }
 
 /// A client slow-path PDU of the activation phase.
@@ -178,14 +315,25 @@ fn read_header(r: &mut Reader<'_>) -> Result<ShareControlHeader, DecodeError> {
 fn parse_confirm_active(
     r: &mut Reader<'_>,
     header: ShareControlHeader,
+    ignore_combined_length: bool,
 ) -> Result<ConfirmActive, DecodeError> {
     let share_id = r.u32_le("confirm active shareId")?;
     let originator_id = r.u16_le("confirm active originatorId")?;
     let len_src = r.u16_le("confirm active lengthSourceDescriptor")?;
     let len_caps = r.u16_le("confirm active lengthCombinedCapabilities")?;
     let src = r.take(usize::from(len_src), "confirm active sourceDescriptor")?;
-    let caps = r.take(usize::from(len_caps), "confirm active capabilitySets")?;
     let mut oddities = Vec::new();
+    let caps = if ignore_combined_length {
+        if usize::from(len_caps) != r.remaining() {
+            oddities.push(format!(
+                "lengthCombinedCapabilities {len_caps}, {} bytes present",
+                r.remaining()
+            ));
+        }
+        r.take_rest()
+    } else {
+        r.take(usize::from(len_caps), "confirm active capabilitySets")?
+    };
     if !r.is_empty() {
         oddities.push(format!("{} bytes after the capability sets", r.remaining()));
     }
@@ -269,6 +417,15 @@ fn parse_data_pdu(r: &mut Reader<'_>) -> Result<ClientDataPdu, DecodeError> {
             grant_id: p.u16_le("control grantId")?,
             control_id: p.u32_le("control controlId")?,
         },
+        PDUTYPE2_INPUT => match parse_slow_input(payload) {
+            Ok(events) => ClientDataDetail::Input {
+                fast_path: false,
+                events,
+            },
+            Err(_) => ClientDataDetail::Other {
+                payload_len: payload.len(),
+            },
+        },
         PDUTYPE2_FONTLIST => ClientDataDetail::FontList {
             number_fonts: p.u16_le("font list numberFonts")?,
             total_num_fonts: p.u16_le("font list totalNumFonts")?,
@@ -290,6 +447,16 @@ fn parse_data_pdu(r: &mut Reader<'_>) -> Result<ClientDataPdu, DecodeError> {
 
 /// Parses a client slow-path PDU (after any security header).
 pub fn parse_client_share_pdu(data: &[u8]) -> Result<ClientSharePdu, DecodeError> {
+    parse_client_share_pdu_with(data, false)
+}
+
+/// [`parse_client_share_pdu`] for a server that does not look at
+/// `lengthCombinedCapabilities` when `ignore_combined_length`: the capability sets are all that
+/// follows the source descriptor.
+pub fn parse_client_share_pdu_with(
+    data: &[u8],
+    ignore_combined_length: bool,
+) -> Result<ClientSharePdu, DecodeError> {
     let mut r = Reader::new(data);
     let header = read_header(&mut r)?;
     if header.total_length == FLOW_PDU_MARKER {
@@ -297,7 +464,7 @@ pub fn parse_client_share_pdu(data: &[u8]) -> Result<ClientSharePdu, DecodeError
     }
     match header.kind() {
         PDUTYPE_CONFIRMACTIVE => Ok(ClientSharePdu::ConfirmActive(Box::new(
-            parse_confirm_active(&mut r, header)?,
+            parse_confirm_active(&mut r, header, ignore_combined_length)?,
         ))),
         PDUTYPE_DATA => Ok(ClientSharePdu::Data(parse_data_pdu(&mut r)?)),
         _ => Ok(ClientSharePdu::Other { header }),

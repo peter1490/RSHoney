@@ -153,6 +153,17 @@ pub fn frame(
     (out, id)
 }
 
+/// Gives every packet of a framed message the same identifier.
+pub(crate) fn set_packet_ids(framed: &mut [u8], id: u8) {
+    let mut at = 0;
+    while let Some(h) = framed.get(at..).and_then(PacketHeader::parse) {
+        if let Some(b) = framed.get_mut(at + 6) {
+            *b = id;
+        }
+        at = at.saturating_add(usize::from(h.length).max(HEADER_LEN));
+    }
+}
+
 /// A reassembled client message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
@@ -209,6 +220,7 @@ pub enum FramingError {
 pub struct Assembler {
     max_message: usize,
     pending: Option<Message>,
+    any_type_continues: bool,
 }
 
 impl Assembler {
@@ -217,7 +229,16 @@ impl Assembler {
         Self {
             max_message,
             pending: None,
+            any_type_continues: false,
         }
+    }
+
+    /// Whether a packet of another type goes on with the message being assembled, which
+    /// keeps the type of its first packet, instead of being a [`FramingError::TypeChanged`].
+    #[must_use]
+    pub fn any_type_continues(mut self, yes: bool) -> Self {
+        self.any_type_continues = yes;
+        self
     }
 
     /// Bytes held for an incomplete message.
@@ -242,7 +263,7 @@ impl Assembler {
         payload: &[u8],
     ) -> Result<Option<Message>, FramingError> {
         let mut msg = match self.pending.take() {
-            Some(m) if m.ptype != header.ptype => {
+            Some(m) if m.ptype != header.ptype && !self.any_type_continues => {
                 return Err(FramingError::TypeChanged {
                     first: m.ptype,
                     now: header.ptype,

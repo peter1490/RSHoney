@@ -4,8 +4,8 @@
 //! the widely used "EVE" layout (`event_type: alert`, an `alert` object with `gid`,
 //! `signature_id`, `rev`, `signature`, `category`, `severity`, `metadata`, optional
 //! `references`; flow addresses at top level; an optional `http` object). The field names
-//! are documented in `SIGNATURES.md`; they were written from the format's public
-//! documentation, not captured from a running sensor.
+//! are documented in `SIGNATURES.md` and checked against records of Suricata 7.0.10 and
+//! 8.0.8 (`tests/fixtures/captured-suricata`).
 //!
 //! [`IdsMapping`] turns rule metadata and reference fields into vulnerability identifiers and
 //! ATT&CK techniques. [`IdsAlertIndex`] joins alerts to observations by flow and time.
@@ -266,7 +266,8 @@ pub fn parse_timestamp_ms(s: &str) -> Option<u64> {
 }
 
 /// How alert fields map to identifiers. Every key is configurable; the defaults follow the
-/// common metadata conventions of public rule sets (unverified against a captured sensor).
+/// metadata conventions of the Emerging Threats open rules and the reference URLs a sensor
+/// builds from its `reference.config`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdsMapping {
@@ -276,6 +277,9 @@ pub struct IdsMapping {
     pub technique_metadata_keys: Vec<String>,
     /// Reference types whose values are CVE identifiers (`cve,2021-44228`).
     pub cve_reference_types: Vec<String>,
+    /// Parts of reference URLs after which a CVE identifier follows. Suricata 8 writes each
+    /// reference as a URL built from its `reference.config`, not as `type,value`.
+    pub cve_reference_urls: Vec<String>,
     /// Also extract CVE identifiers from the rule message.
     pub extract_from_message: bool,
     /// Confidence when the identifier comes from metadata or references.
@@ -298,6 +302,15 @@ impl Default for IdsMapping {
             vuln_metadata_keys: vec!["cve".into()],
             technique_metadata_keys: vec!["mitre_technique_id".into()],
             cve_reference_types: vec!["cve".into()],
+            cve_reference_urls: [
+                "cvename.cgi?name=",
+                "cvedetails.com/cve/",
+                "cve.org/cverecord?id=",
+                "nvd.nist.gov/vuln/detail/",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
             extract_from_message: true,
             structured_confidence: crate::defaults::IDS_STRUCTURED_CONFIDENCE,
             message_confidence: crate::defaults::IDS_MESSAGE_CONFIDENCE,
@@ -307,6 +320,52 @@ impl Default for IdsMapping {
             ignore_rules: Vec::new(),
         }
     }
+}
+
+/// Most identifiers taken from one value.
+const MAX_CVES_PER_VALUE: usize = 16;
+
+/// Every `year-number` pair of a value that is known to hold CVE identifiers, as
+/// `CVE-YYYY-NNNN`. Public rules write them in many ways: `CVE_2021_44228`, `cve_2018_12636`,
+/// `2017-9798`, `CAN-2001-0540`, `CVE_2014-7169`, and several in one value
+/// (`CVE_2021_25296_CVE_2021_25297`).
+fn cve_values(value: &str) -> Vec<String> {
+    let b = value.as_bytes();
+    let digits = |from: usize| -> usize {
+        b.get(from..)
+            .map_or(0, |r| r.iter().take_while(|c| c.is_ascii_digit()).count())
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() && out.len() < MAX_CVES_PER_VALUE {
+        let year_len = digits(i);
+        if year_len == 0 {
+            i += 1;
+            continue;
+        }
+        let sep = i + year_len;
+        let number = sep + 1;
+        let number_len = digits(number);
+        if year_len == 4
+            && matches!(b.get(sep), Some(b'-' | b'_'))
+            && (4..=12).contains(&number_len)
+            && let (Some(y), Some(n)) = (b.get(i..sep), b.get(number..number + number_len))
+            && (y.starts_with(b"19") || y.starts_with(b"20"))
+        {
+            let id = format!(
+                "CVE-{}-{}",
+                String::from_utf8_lossy(y),
+                String::from_utf8_lossy(n)
+            );
+            if !out.contains(&id) {
+                out.push(id);
+            }
+            i = number + number_len;
+        } else {
+            i += year_len;
+        }
+    }
+    out
 }
 
 /// Extracts `CVE-YYYY-NNNN` identifiers from free text.
@@ -354,40 +413,70 @@ impl IdsMapping {
         list.iter().any(|x| *x == full || *x == sid)
     }
 
+    /// The CVE identifiers one reference names: `type,value` with a CVE type, or a URL of one
+    /// of `cve_reference_urls`.
+    fn reference_cves(&self, reference: &str) -> Vec<String> {
+        if let Some((kind, value)) = reference.split_once(',')
+            && self
+                .cve_reference_types
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(kind.trim()))
+        {
+            let cves = cve_values(value);
+            return if cves.is_empty() {
+                vec![normalize_vuln_id(value.trim())]
+            } else {
+                cves
+            };
+        }
+        let lower = reference.to_ascii_lowercase();
+        for part in &self.cve_reference_urls {
+            if part.is_empty() {
+                continue;
+            }
+            if let Some(at) = lower.find(&part.to_ascii_lowercase())
+                && let Some(rest) = lower.get(at.saturating_add(part.len())..)
+            {
+                return cve_values(rest);
+            }
+        }
+        Vec::new()
+    }
+
     /// Turns an alert into a contribution, or `None` when the rule is ignored.
     pub fn contribution(&self, a: &IdsAlert) -> Option<Contribution> {
         if Self::rule_listed(&self.ignore_rules, a) {
             return None;
         }
         let mut structured: Vec<String> = Vec::new();
+        let add = |list: &mut Vec<String>, id: String| {
+            if !id.is_empty() && !list.contains(&id) {
+                list.push(id);
+            }
+        };
         for key in &self.vuln_metadata_keys {
             for v in a.metadata.get(key).map(Vec::as_slice).unwrap_or(&[]) {
-                let n = normalize_vuln_id(v);
-                if !n.is_empty() && !structured.contains(&n) {
-                    structured.push(n);
+                let cves = cve_values(v);
+                if cves.is_empty() {
+                    add(&mut structured, normalize_vuln_id(v));
+                } else {
+                    for id in cves {
+                        add(&mut structured, id);
+                    }
                 }
             }
         }
         let mut refs = Vec::new();
         for r in &a.references {
-            let (kind, value) = r.split_once(',').unwrap_or(("", r.as_str()));
-            let kind = kind.trim().to_ascii_lowercase();
-            if self
-                .cve_reference_types
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(&kind))
-            {
-                let value = value.trim();
-                let id = if value.to_ascii_uppercase().starts_with("CVE") {
-                    normalize_vuln_id(value)
-                } else {
-                    normalize_vuln_id(&format!("CVE-{value}"))
-                };
-                if !structured.contains(&id) {
-                    structured.push(id);
+            let values = self.reference_cves(r);
+            if values.is_empty() {
+                if !r.trim().is_empty() && !refs.contains(r) {
+                    refs.push(r.clone());
                 }
-            } else if !r.trim().is_empty() && !refs.contains(r) {
-                refs.push(r.clone());
+            } else {
+                for id in values {
+                    add(&mut structured, id);
+                }
             }
         }
         let from_message = if self.extract_from_message {
@@ -592,5 +681,28 @@ mod tests {
             vec!["CVE-2021-44228".to_owned(), "CVE-2023-12345".to_owned()]
         );
         assert!(cves_in_text("XCVE-2021-1234").is_empty());
+    }
+
+    #[test]
+    fn cve_values_of_rule_fields() {
+        for (value, want) in [
+            ("CVE_2021_44228", vec!["CVE-2021-44228"]),
+            ("cve_2018_12636", vec!["CVE-2018-12636"]),
+            ("2017_9798", vec!["CVE-2017-9798"]),
+            ("CAN-2001-0540", vec!["CVE-2001-0540"]),
+            ("CVE_2014-7169", vec!["CVE-2014-7169"]),
+            (
+                "CVE_2021_25296_CVE_2021_25297",
+                vec!["CVE-2021-25296", "CVE-2021-25297"],
+            ),
+            ("2021-1234, 2021-1234", vec!["CVE-2021-1234"]),
+            ("12021-1234", vec![]),
+            ("2021-12", vec![]),
+            ("3000-1234", vec![]),
+            ("GHSA-abcd-efgh", vec![]),
+            ("", vec![]),
+        ] {
+            assert_eq!(cve_values(value), want, "{value}");
+        }
     }
 }

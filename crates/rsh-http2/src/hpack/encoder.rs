@@ -20,6 +20,9 @@ pub enum SizeUpdatePolicy {
     FirstBlockAndOnChange,
     /// Never. Non-compliant if the size changes; models encoders that never signal.
     Never,
+    /// At the start of the next header block after each `SETTINGS_HEADER_TABLE_SIZE` the
+    /// peer sends, changed or not, and at no other time.
+    OnPeerSetting,
 }
 
 /// Whether a string literal is Huffman-coded.
@@ -66,9 +69,15 @@ pub struct FieldRule {
     /// Allow a fully indexed representation when a table holds the exact field.
     #[serde(default)]
     pub indexed: Option<bool>,
-    /// Allow the name to be referenced from a table.
+    /// Whether the name may be referenced from a table: `false` always sends it as a
+    /// literal; `true` references a static-table name even when the policy's
+    /// `static_name` is false (a server that indexes the names of some fields only).
     #[serde(default)]
     pub name_ref: Option<bool>,
+    /// A value shorter than this many bytes is sent never indexed, whatever `literal`
+    /// says (nghttp2 does so for a short `cookie`).
+    #[serde(default)]
+    pub never_indexed_below: Option<u32>,
 }
 
 /// HPACK encoder behaviour of a persona.
@@ -95,6 +104,14 @@ pub struct HpackEncoderPolicy {
     /// Fields whose entry size (name + value + 32) exceeds this are not inserted: their
     /// incremental-indexing representation becomes without-indexing.
     pub max_entry_size: u32,
+    /// The same for entries larger than the current dynamic table. Absent: they are sent
+    /// with incremental indexing anyway (which empties the table).
+    #[serde(default)]
+    pub unindexed_when_too_large: bool,
+    /// The same for entries larger than this percentage of the current dynamic table
+    /// (nghttp2 stops at three quarters). Absent: no share of the table is a bound.
+    #[serde(default)]
+    pub max_entry_percent: Option<u8>,
     /// Overrides by field name; the first matching rule applies.
     #[serde(default)]
     pub rules: Vec<FieldRule>,
@@ -135,6 +152,8 @@ pub struct Encoder {
     /// Smallest size the table passed through since the last signal.
     pending_min: Option<usize>,
     first_block: bool,
+    /// The peer has sent its table size since the last header block.
+    peer_setting: bool,
 }
 
 /// Initial `SETTINGS_HEADER_TABLE_SIZE` of every HTTP/2 endpoint.
@@ -151,6 +170,7 @@ impl Encoder {
             peer_view: DEFAULT_TABLE_SIZE,
             pending_min,
             first_block: true,
+            peer_setting: false,
         }
     }
 
@@ -161,6 +181,7 @@ impl Encoder {
 
     /// Applies the peer's `SETTINGS_HEADER_TABLE_SIZE`.
     pub fn set_peer_table_size(&mut self, peer: u32) {
+        self.peer_setting = true;
         let eff = (self.policy.max_table_size.min(peer)) as usize;
         if eff != self.table.max_size() {
             self.table.set_max_size(eff);
@@ -182,6 +203,17 @@ impl Encoder {
         match self.policy.size_update {
             SizeUpdatePolicy::Never => {
                 self.pending_min = None;
+            }
+            SizeUpdatePolicy::OnPeerSetting => {
+                if std::mem::take(&mut self.peer_setting) {
+                    if let Some(min) = self.pending_min.take()
+                        && min < current
+                    {
+                        encode_int(dst, min, 5, 0x20);
+                    }
+                    encode_int(dst, current, 5, 0x20);
+                    self.peer_view = current;
+                }
             }
             SizeUpdatePolicy::OnChange | SizeUpdatePolicy::FirstBlockAndOnChange => {
                 let force =
@@ -207,7 +239,11 @@ impl Encoder {
     fn encode_field(&mut self, f: &EncField<'_>, dst: &mut BytesMut) {
         let p = &self.policy;
         let rule = self.rule(f.name).cloned();
-        let literal = if f.sensitive {
+        let short = rule
+            .as_ref()
+            .and_then(|r| r.never_indexed_below)
+            .is_some_and(|n| f.value.len() < n as usize);
+        let literal = if f.sensitive || short {
             LiteralKind::NeverIndexed
         } else {
             rule.as_ref()
@@ -219,20 +255,26 @@ impl Encoder {
             .as_ref()
             .and_then(|r| r.indexed)
             .unwrap_or(literal != LiteralKind::NeverIndexed);
-        let allow_name = rule.as_ref().and_then(|r| r.name_ref).unwrap_or(true);
+        let name_ref = rule.as_ref().and_then(|r| r.name_ref);
 
         if allow_indexed && let Some(idx) = self.find_exact(f.name, f.value) {
             encode_int(dst, idx, 7, 0x80);
             return;
         }
-        let name_idx = if allow_name {
-            self.find_name(f.name)
-        } else {
-            None
+        let name_idx = match name_ref {
+            Some(false) => None,
+            forced => self.find_name(f.name, forced == Some(true)),
         };
         let mut kind = literal;
         let entry = DynamicTable::entry_size(f.name, f.value);
-        if kind == LiteralKind::IncrementalIndexing && entry > p.max_entry_size as usize {
+        let over_share = p.max_entry_percent.is_some_and(|percent| {
+            entry.saturating_mul(100) > self.table.max_size().saturating_mul(percent.into())
+        });
+        if kind == LiteralKind::IncrementalIndexing
+            && (over_share
+                || entry > p.max_entry_size as usize
+                || (p.unindexed_when_too_large && entry > self.table.max_size()))
+        {
             kind = LiteralKind::WithoutIndexing;
         }
         let (n, flags) = match kind {
@@ -268,9 +310,13 @@ impl Encoder {
         }
     }
 
-    fn find_name(&self, name: &[u8]) -> Option<usize> {
+    fn find_name(&self, name: &[u8], forced: bool) -> Option<usize> {
         let p = &self.policy;
-        let s = || p.static_name.then(|| static_name(name)).flatten();
+        let s = || {
+            (p.static_name || forced)
+                .then(|| static_name(name))
+                .flatten()
+        };
         let d = || {
             p.dynamic_name
                 .then(|| self.table.find_name(name))
@@ -322,6 +368,8 @@ mod tests {
             dynamic_name: true,
             prefer: TablePreference::Static,
             max_entry_size: 4096,
+            unindexed_when_too_large: false,
+            max_entry_percent: None,
             rules: vec![],
         }
     }
@@ -450,6 +498,7 @@ mod tests {
             huffman: Some(HuffmanPolicy::Always),
             indexed: None,
             name_ref: Some(false),
+            never_indexed_below: None,
         });
         let mut e = Encoder::new(p);
         let mut b = BytesMut::new();
@@ -505,5 +554,61 @@ mod tests {
         let mut b = BytesMut::new();
         e.encode(&[], &mut b);
         assert_eq!(hex(&b), "203f45");
+    }
+
+    /// Whether the field that `encode` wrote last was added to the table.
+    fn inserted(e: &mut Encoder, name: &str, value: &str) -> bool {
+        let before = e.table().find_exact(name.as_bytes(), value.as_bytes());
+        assert_eq!(before, None, "a new value");
+        e.encode(&fields(&[(name, value)]), &mut BytesMut::new());
+        e.table()
+            .find_exact(name.as_bytes(), value.as_bytes())
+            .is_some()
+    }
+
+    #[test]
+    fn a_share_of_the_table_bounds_what_is_indexed() {
+        let mut p = rfc_policy(HuffmanPolicy::Shorter);
+        p.max_table_size = 4096;
+        p.max_entry_percent = Some(75);
+        let mut e = Encoder::new(p);
+        // An entry is name + value + 32: 3072 is three quarters of 4096, 3073 is more.
+        assert!(inserted(&mut e, "x-a", &"v".repeat(3072 - 35)));
+        assert!(!inserted(&mut e, "x-b", &"v".repeat(3073 - 35)));
+        // The share is of the table now in use.
+        e.set_peer_table_size(1000);
+        assert!(inserted(&mut e, "x-c", &"v".repeat(750 - 35)));
+        assert!(!inserted(&mut e, "x-d", &"v".repeat(751 - 35)));
+        e.set_peer_table_size(0);
+        assert!(!inserted(&mut e, "x-e", "v"));
+    }
+
+    #[test]
+    fn a_short_value_is_never_indexed() {
+        let mut p = rfc_policy(HuffmanPolicy::Never);
+        p.max_table_size = 4096;
+        p.rules.push(FieldRule {
+            name: "cookie".into(),
+            literal: None,
+            huffman: None,
+            indexed: None,
+            name_ref: None,
+            never_indexed_below: Some(20),
+        });
+        let mut e = Encoder::new(p);
+        let (short, long) = ("a".repeat(19), "a".repeat(20));
+        let first = |e: &mut Encoder, v: &str| {
+            let mut b = BytesMut::new();
+            e.encode(&fields(&[("cookie", v)]), &mut b);
+            let mut d = Decoder::new(4096);
+            d.decode(&b, 1 << 20).expect("decode").fields[0].representation
+        };
+        assert_eq!(first(&mut e, &short), FieldRepresentation::NeverIndexed);
+        assert_eq!(first(&mut e, &short), FieldRepresentation::NeverIndexed);
+        assert_eq!(
+            first(&mut e, &long),
+            FieldRepresentation::IncrementalIndexing
+        );
+        assert_eq!(e.table().len(), 1);
     }
 }

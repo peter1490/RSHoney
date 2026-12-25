@@ -26,6 +26,8 @@ use crate::error::LabError;
 
 /// Most bytes of one connection kept for reading back.
 const WIRE_CAP: usize = 1 << 20;
+/// Bytes of a ticket kept to find what all of a server's tickets begin with.
+pub(crate) const TICKET_HEAD: usize = 48;
 /// Most tickets remembered.
 const MAX_TICKETS: usize = 16;
 /// Most certificates and extensions read from one message.
@@ -103,6 +105,8 @@ pub(crate) struct Ticket {
     /// TLS 1.3 only.
     pub nonce_len: u8,
     pub len: u16,
+    /// Its first bytes, zeros past its end.
+    pub head: [u8; TICKET_HEAD],
 }
 
 /// What one complete handshake showed.
@@ -122,6 +126,9 @@ pub(crate) struct Handshake {
     pub flight_messages: usize,
     /// A ChangeCipherSpec record came from the server.
     pub ccs: bool,
+    /// TLS 1.2: the session id of the ServerHello and the ticket, whole, to offer again.
+    pub session_id: Vec<u8>,
+    pub tls12_ticket: Vec<u8>,
 }
 
 /// A client that keeps its session for the next handshake.
@@ -284,20 +291,39 @@ fn ticket(body: &[u8], tls13: bool) -> Option<Ticket> {
     } else {
         0
     };
-    let len = u16::try_from(c.vec(2)?.len()).ok()?;
+    let value = c.vec(2)?;
+    let len = u16::try_from(value.len()).ok()?;
+    let mut head = [0u8; TICKET_HEAD];
+    for (to, from) in head.iter_mut().zip(value) {
+        *to = *from;
+    }
     Some(Ticket {
         lifetime,
         nonce_len,
         len,
+        head,
     })
+}
+
+/// The ticket of a TLS 1.2 NewSessionTicket, whole.
+fn ticket_value(body: &[u8]) -> Option<Vec<u8>> {
+    let mut c = Cursor(body);
+    c.uint(4)?;
+    c.vec(2).map(<[u8]>::to_vec)
 }
 
 fn read_tls12(rx: &[u8], out: &mut Handshake) {
     let f = wire::flight(rx);
     out.ccs = f.ccs;
+    if let Some(sh) = &f.server_hello {
+        out.session_id.clone_from(&sh.session_id);
+    }
     for (kind, body) in &f.messages {
         match kind {
-            4 => out.tickets.extend(ticket(body, false)),
+            4 => {
+                out.tickets.extend(ticket(body, false));
+                out.tls12_ticket = ticket_value(body).unwrap_or_default();
+            }
             11 => out.certificates = certificates(body, false),
             _ => {}
         }

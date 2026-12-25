@@ -23,6 +23,7 @@ import type {
   SessionDetail,
 } from '@/api/schemas';
 import { useAuth, type Decision } from '@/auth';
+import { ACTION_LABEL, CHECK_FIRST } from '@/domain/sessionActions';
 import {
   Button,
   Dialog,
@@ -67,16 +68,6 @@ const ORDER: readonly SessionAction[] = [
   'end_session',
 ];
 
-export const ACTION_LABEL: Record<SessionAction, string> = {
-  replay_in_lab: 'Replay in lab',
-  draft_rule: 'Draft detection rule',
-  open_case: 'Open case',
-  block_source: 'Block source',
-  watch: 'Watch',
-  end_session: 'End session',
-  hand_over_to_twin: 'Hand over to twin',
-};
-
 const ACTION_ICON: Record<SessionAction, ReactNode> = {
   replay_in_lab: <FlaskConical size={14} aria-hidden="true" />,
   draft_rule: <Siren size={14} aria-hidden="true" />,
@@ -108,17 +99,6 @@ const CONFIRM_TEXT: Record<ConfirmedAction, { title: string; description: string
 };
 
 const DAY_S = 86_400;
-
-/** What to look at before asking again for something that may have been done. */
-const CHECK_FIRST: Record<SessionAction, string> = {
-  replay_in_lab: 'Look for its findings before replaying it again.',
-  draft_rule: 'Look at the rule drafts before trying again.',
-  open_case: 'Look at the cases before trying again: a second try opens a second case.',
-  block_source: 'The address may already be in the feeds: look at them before trying again.',
-  watch: 'Look at your pins before trying again.',
-  end_session: 'Look at the kill switches before trying again.',
-  hand_over_to_twin: 'The session may already be with a twin: look before trying again.',
-};
 
 /** Decision for an action: allowed when any of its permissions is. */
 export function decideAction(decide: (p: Permission) => Decision, action: SessionAction): Decision {

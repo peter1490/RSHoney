@@ -1,0 +1,3 @@
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", "kind": "http", "run": "requests-spoof", "t_ms": 0}
+{"body": "757365723d61646d696e26706173733d61646d696e", "head": "POST /login HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 21\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n", "kind": "http", "run": "requests-spoof", "t_ms": 0}
+{"ja4": "t13i1711h1_ab0a1bf427ad_882d495ac381", "kind": "tls", "run": "requests-spoof", "t_ms": 2}

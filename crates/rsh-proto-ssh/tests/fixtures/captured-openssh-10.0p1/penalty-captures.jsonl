@@ -1,0 +1,201 @@
+{"experiment": "authfail"}
+{"src": 101, "kind": "password-wrong", "n": 1, "result": "admitted", "data": "", "t": 3.406}
+{"src": 101, "kind": "password-wrong", "n": 2, "result": "admitted", "data": "", "t": 7.018}
+{"src": 101, "kind": "password-wrong", "n": 3, "result": "admitted", "data": "", "t": 10.63}
+{"src": 101, "kind": "password-wrong", "n": 4, "result": "admitted", "data": "", "t": 14.239}
+{"src": 101, "kind": "password-wrong", "n": 5, "result": "admitted", "data": "", "t": 17.846}
+{"src": 101, "kind": "password-wrong", "n": 6, "result": "admitted", "data": "", "t": 21.43}
+{"src": 101, "kind": "password-wrong", "n": 7, "result": "admitted", "data": "", "t": 25.019}
+{"src": 101, "kind": "password-wrong", "n": 8, "result": "admitted", "data": "", "t": 28.631}
+{"src": 101, "kind": "password-wrong", "n": 9, "result": "admitted", "data": "", "t": 32.203}
+{"src": 101, "kind": "password-wrong", "n": 10, "result": "refused", "data": "Not allowed at this time\r\n", "t": 32.403}
+{"src": 101, "other_address": "admitted", "t": 32.713}
+{"src": 101, "expired_after": 16.85, "t": 49.561}
+{"src": 101, "kind": "password-wrong", "n": 1, "result": "admitted", "data": "", "t": 52.958}
+{"src": 101, "kind": "password-wrong", "n": 2, "result": "admitted", "data": "", "t": 56.538}
+{"src": 101, "kind": "password-wrong", "n": 3, "result": "admitted", "data": "", "t": 60.131}
+{"src": 101, "kind": "password-wrong", "n": 4, "result": "admitted", "data": "", "t": 63.754}
+{"src": 101, "kind": "password-wrong", "n": 5, "result": "admitted", "data": "", "t": 67.326}
+{"src": 101, "kind": "password-wrong", "n": 6, "result": "admitted", "data": "", "t": 70.934}
+{"src": 101, "kind": "password-wrong", "n": 7, "result": "admitted", "data": "", "t": 74.522}
+{"src": 101, "kind": "password-wrong", "n": 8, "result": "admitted", "data": "", "t": 78.102}
+{"src": 101, "kind": "password-wrong", "n": 9, "result": "admitted", "data": "", "t": 81.686}
+{"src": 101, "kind": "password-wrong", "n": 10, "result": "refused", "data": "Not allowed at this time\r\n", "t": 81.896}
+{"experiment": "noauth"}
+{"src": 103, "kind": "kex-only", "n": 1, "result": "admitted", "data": "", "t": 0.025}
+{"src": 103, "kind": "kex-only", "n": 2, "result": "admitted", "data": "", "t": 0.112}
+{"src": 103, "kind": "kex-only", "n": 3, "result": "admitted", "data": "", "t": 0.195}
+{"src": 103, "kind": "kex-only", "n": 4, "result": "admitted", "data": "", "t": 0.272}
+{"src": 103, "kind": "kex-only", "n": 5, "result": "admitted", "data": "", "t": 0.359}
+{"src": 103, "kind": "kex-only", "n": 6, "result": "admitted", "data": "", "t": 0.442}
+{"src": 103, "kind": "kex-only", "n": 7, "result": "admitted", "data": "", "t": 0.55}
+{"src": 103, "kind": "kex-only", "n": 8, "result": "admitted", "data": "", "t": 0.631}
+{"src": 103, "kind": "kex-only", "n": 9, "result": "admitted", "data": "", "t": 0.723}
+{"src": 103, "kind": "kex-only", "n": 10, "result": "admitted", "data": "", "t": 0.803}
+{"src": 103, "kind": "kex-only", "n": 11, "result": "admitted", "data": "", "t": 0.901}
+{"src": 103, "kind": "kex-only", "n": 12, "result": "admitted", "data": "", "t": 0.987}
+{"src": 103, "kind": "kex-only", "n": 13, "result": "admitted", "data": "", "t": 1.075}
+{"src": 103, "kind": "kex-only", "n": 14, "result": "admitted", "data": "", "t": 1.167}
+{"src": 103, "kind": "kex-only", "n": 15, "result": "admitted", "data": "", "t": 1.259}
+{"src": 103, "kind": "kex-only", "n": 16, "result": "admitted", "data": "", "t": 1.35}
+{"src": 103, "kind": "kex-only", "n": 17, "result": "admitted", "data": "", "t": 1.451}
+{"src": 103, "kind": "kex-only", "n": 18, "result": "refused", "data": "Not allowed at this time\r\n", "t": 1.502}
+{"src": 103, "expired_after": 16.85, "t": 18.356}
+{"experiment": "none-only"}
+{"src": 104, "kind": "none", "n": 1, "result": "admitted", "data": "", "t": 0.066}
+{"src": 104, "kind": "none", "n": 2, "result": "admitted", "data": "", "t": 0.197}
+{"src": 104, "kind": "none", "n": 3, "result": "admitted", "data": "", "t": 0.327}
+{"src": 104, "kind": "none", "n": 4, "result": "admitted", "data": "", "t": 0.456}
+{"src": 104, "kind": "none", "n": 5, "result": "admitted", "data": "", "t": 0.576}
+{"src": 104, "kind": "none", "n": 6, "result": "admitted", "data": "", "t": 0.704}
+{"src": 104, "kind": "none", "n": 7, "result": "admitted", "data": "", "t": 0.82}
+{"src": 104, "kind": "none", "n": 8, "result": "admitted", "data": "", "t": 0.962}
+{"src": 104, "kind": "none", "n": 9, "result": "admitted", "data": "", "t": 1.097}
+{"src": 104, "kind": "none", "n": 10, "result": "admitted", "data": "", "t": 1.23}
+{"src": 104, "kind": "none", "n": 11, "result": "admitted", "data": "", "t": 1.361}
+{"src": 104, "kind": "none", "n": 12, "result": "admitted", "data": "", "t": 1.539}
+{"src": 104, "kind": "none", "n": 13, "result": "admitted", "data": "", "t": 1.673}
+{"src": 104, "kind": "none", "n": 14, "result": "admitted", "data": "", "t": 1.796}
+{"src": 104, "kind": "none", "n": 15, "result": "admitted", "data": "", "t": 1.923}
+{"src": 104, "kind": "none", "n": 16, "result": "admitted", "data": "", "t": 2.066}
+{"src": 104, "kind": "none", "n": 17, "result": "admitted", "data": "", "t": 2.196}
+{"src": 104, "kind": "none", "n": 18, "result": "admitted", "data": "", "t": 2.317}
+{"src": 104, "kind": "none", "n": 19, "result": "admitted", "data": "", "t": 2.455}
+{"src": 104, "kind": "none", "n": 20, "result": "refused", "data": "Not allowed at this time\r\n", "t": 2.506}
+{"experiment": "publickey"}
+{"src": 105, "kind": "publickey-unknown", "n": 1, "result": "admitted", "data": "", "t": 0.082}
+{"src": 105, "kind": "publickey-unknown", "n": 2, "result": "admitted", "data": "", "t": 0.37}
+{"src": 105, "kind": "publickey-unknown", "n": 3, "result": "admitted", "data": "", "t": 0.665}
+{"src": 105, "kind": "publickey-unknown", "n": 4, "result": "admitted", "data": "", "t": 0.958}
+{"src": 105, "kind": "publickey-unknown", "n": 5, "result": "refused", "data": "Not allowed at this time\r\n", "t": 1.159}
+{"src": 105, "expired_after": 19.4, "t": 20.557}
+{"experiment": "banner-only"}
+{"src": 106, "n": 1, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 0.337}
+{"src": 106, "n": 2, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 0.705}
+{"src": 106, "n": 3, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 1.075}
+{"src": 106, "n": 4, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 1.437}
+{"src": 106, "n": 5, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 1.813}
+{"src": 106, "n": 6, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 2.175}
+{"src": 106, "n": 7, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 2.552}
+{"src": 106, "n": 8, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 2.94}
+{"src": 106, "n": 9, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 3.306}
+{"src": 106, "n": 10, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 3.669}
+{"src": 106, "n": 11, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 4.033}
+{"src": 106, "n": 12, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 4.393}
+{"src": 106, "n": 13, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 4.75}
+{"src": 106, "n": 14, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 5.113}
+{"src": 106, "n": 15, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 5.477}
+{"src": 106, "n": 16, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 5.836}
+{"src": 106, "n": 17, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 6.201}
+{"src": 106, "n": 18, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 6.565}
+{"src": 106, "n": 19, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 6.928}
+{"src": 106, "n": 20, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 7.293}
+{"src": 106, "n": 21, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 7.664}
+{"src": 106, "n": 22, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 8.035}
+{"src": 106, "n": 23, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 8.397}
+{"src": 106, "n": 24, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 8.758}
+{"src": 106, "n": 25, "result": "refused", "data": "Not allowed at this time\r\n", "t": 8.809}
+{"src": 106, "expired_after": 16.85, "t": 25.657}
+{"experiment": "success"}
+{"src": 107, "kind": "password-wrong", "n": 1, "result": "admitted", "data": "", "t": 3.397}
+{"src": 107, "kind": "password-wrong", "n": 2, "result": "admitted", "data": "", "t": 6.986}
+{"src": 107, "kind": "password-wrong", "n": 3, "result": "admitted", "data": "", "t": 10.565}
+{"src": 107, "success": "admitted", "t": 10.977}
+{"src": 107, "kind": "password-wrong", "n": 1, "result": "admitted", "data": "", "t": 14.359}
+{"src": 107, "kind": "password-wrong", "n": 2, "result": "admitted", "data": "", "t": 16.278}
+{"src": 107, "kind": "password-wrong", "n": 3, "result": "admitted", "data": "", "t": 19.861}
+{"src": 107, "kind": "password-wrong", "n": 4, "result": "admitted", "data": "", "t": 23.443}
+{"src": 107, "kind": "password-wrong", "n": 5, "result": "admitted", "data": "", "t": 27.054}
+{"experiment": "grace-parallel"}
+{"src": 109, "n": 1, "result": "admitted", "t": 0.317}
+{"src": 109, "n": 2, "result": "admitted", "t": 0.632}
+{"src": 109, "n": 1, "closed_after": 122.2, "t": 122.823}
+{"src": 109, "n": 2, "closed_after": 0.9, "t": 123.679}
+{"src": 109, "after": "refused", "data": "Not allowed at this time\r\n", "t": 124.18}
+{"src": 110, "other": "admitted", "t": 124.488}
+{"src": 109, "expired_after": 18.83, "t": 143.318}
+{"experiment": "maxstartups"}
+{"trial": 0, "held": 55, "outcomes": "11111111111100111101011110001011011100101000110100100001010010010001011100101110100100101011010000101000000100", "t": 17.319}
+{"trial": 1, "held": 62, "outcomes": "11111111111010111011110110111011110101001011001111101011111000100010000111001010100111001011011011000000000000", "t": 38.594}
+{"trial": 2, "held": 59, "outcomes": "11111111111111110101100111111111000110000101101100110001010010001101111100110100100011110100000100011000000000", "t": 59.109}
+{"trial": 3, "held": 61, "outcomes": "11111111111111111001110111111111101100011010010000101010111101100101001010100111000000110100010100010100000010", "t": 80.52}
+{"trial": 4, "held": 56, "outcomes": "11111111111111110110110101111010001010110011111100000101000111100001011101000010001001010001101000100001000000", "t": 100.032}
+{"trial": 5, "held": 64, "outcomes": "11111111110110010010010111111101100110101110100011010110101011001010110000011011100101111111100100001001010011", "t": 122.02}
+{"trial": 6, "held": 57, "outcomes": "11111111111101011101000001101011000011110110011001110111001000100111011110000011000010011000100111100100010000", "t": 141.871}
+{"trial": 7, "held": 61, "outcomes": "11111111111100110000111110010101101100111101000110011011111111111100000011000110100100001101010100100001101000", "t": 162.904}
+{"experiment": "authed-frees"}
+{"authenticated": 12, "t": 2.233}
+{"pending_after_authenticated": "1111111111", "t": 5.4}
+{"experiment": "grace"}
+{"src": 108, "n": 1, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 0.326}
+{"src": 108, "n": 1, "closed_after": 120.7, "sent": "", "t": 121.02}
+{"src": 108, "n": 2, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 121.481}
+{"src": 108, "n": 2, "closed_after": 122.4, "sent": "", "t": 243.849}
+{"src": 108, "n": 3, "result": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 244.181}
+{"src": 108, "n": 3, "closed_after": 122.1, "sent": "", "t": 366.252}
+{"src": 108, "after": "admitted", "data": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\r\n", "t": 366.558}
+{"src": 108, "expired_after": 0.31, "t": 366.867}
+{"experiment": "publickey-nouser"}
+{"src": 111, "kind": "publickey-nouser", "n": 1, "result": "admitted", "data": "", "t": 0.096}
+{"src": 111, "kind": "publickey-nouser", "n": 2, "result": "admitted", "data": "", "t": 0.23}
+{"src": 111, "kind": "publickey-nouser", "n": 3, "result": "admitted", "data": "", "t": 0.358}
+{"src": 111, "kind": "publickey-nouser", "n": 4, "result": "admitted", "data": "", "t": 0.53}
+{"src": 111, "kind": "publickey-nouser", "n": 5, "result": "admitted", "data": "", "t": 0.666}
+{"src": 111, "kind": "publickey-nouser", "n": 6, "result": "admitted", "data": "", "t": 0.81}
+{"src": 111, "kind": "publickey-nouser", "n": 7, "result": "admitted", "data": "", "t": 0.946}
+{"src": 111, "kind": "publickey-nouser", "n": 8, "result": "admitted", "data": "", "t": 1.122}
+{"src": 111, "kind": "publickey-nouser", "n": 9, "result": "admitted", "data": "", "t": 1.237}
+{"src": 111, "kind": "publickey-nouser", "n": 10, "result": "admitted", "data": "", "t": 1.358}
+{"src": 111, "kind": "publickey-nouser", "n": 11, "result": "admitted", "data": "", "t": 1.495}
+{"src": 111, "kind": "publickey-nouser", "n": 12, "result": "admitted", "data": "", "t": 1.63}
+{"src": 111, "kind": "publickey-nouser", "n": 13, "result": "admitted", "data": "", "t": 1.762}
+{"src": 111, "kind": "publickey-nouser", "n": 14, "result": "admitted", "data": "", "t": 1.895}
+{"src": 111, "kind": "publickey-nouser", "n": 15, "result": "admitted", "data": "", "t": 2.026}
+{"src": 111, "kind": "publickey-nouser", "n": 16, "result": "admitted", "data": "", "t": 2.15}
+{"src": 111, "kind": "publickey-nouser", "n": 17, "result": "admitted", "data": "", "t": 2.286}
+{"src": 111, "kind": "publickey-nouser", "n": 18, "result": "admitted", "data": "", "t": 2.462}
+{"src": 111, "kind": "publickey-nouser", "n": 19, "result": "admitted", "data": "", "t": 2.599}
+{"src": 111, "kind": "publickey-nouser", "n": 20, "result": "refused", "data": "Not allowed at this time\r\n", "t": 2.65}
+{"src": 111, "expired_after": 17.85, "t": 20.503}
+{"experiment": "password-nouser"}
+{"src": 112, "kind": "password-nouser", "n": 1, "result": "admitted", "data": "", "t": 2.865}
+{"src": 112, "kind": "password-nouser", "n": 2, "result": "admitted", "data": "", "t": 5.785}
+{"src": 112, "kind": "password-nouser", "n": 3, "result": "admitted", "data": "", "t": 8.709}
+{"src": 112, "kind": "password-nouser", "n": 4, "result": "admitted", "data": "", "t": 11.617}
+{"src": 112, "kind": "password-nouser", "n": 5, "result": "admitted", "data": "", "t": 14.517}
+{"src": 112, "kind": "password-nouser", "n": 6, "result": "admitted", "data": "", "t": 17.425}
+{"src": 112, "kind": "password-nouser", "n": 7, "result": "admitted", "data": "", "t": 20.369}
+{"src": 112, "kind": "password-nouser", "n": 8, "result": "refused", "data": "Not allowed at this time\r\n", "t": 20.42}
+{"src": 112, "expired_after": 18.85, "t": 39.267}
+{"experiment": "password-change"}
+{"src": 113, "kind": "password-change", "n": 1, "result": "admitted", "data": "", "t": 0.436}
+{"src": 113, "kind": "password-change", "n": 2, "result": "admitted", "data": "", "t": 0.908}
+{"src": 113, "kind": "password-change", "n": 3, "result": "admitted", "data": "", "t": 1.394}
+{"src": 113, "kind": "password-change", "n": 4, "result": "admitted", "data": "", "t": 1.87}
+{"src": 113, "kind": "password-change", "n": 5, "result": "admitted", "data": "", "t": 2.343}
+{"src": 113, "kind": "password-change", "n": 6, "result": "admitted", "data": "", "t": 2.795}
+{"src": 113, "kind": "password-change", "n": 7, "result": "admitted", "data": "", "t": 3.255}
+{"src": 113, "kind": "password-change", "n": 8, "result": "admitted", "data": "", "t": 3.712}
+{"src": 113, "kind": "password-change", "n": 9, "result": "admitted", "data": "", "t": 4.183}
+{"src": 113, "kind": "password-change", "n": 10, "result": "admitted", "data": "", "t": 4.7}
+{"src": 113, "kind": "password-change", "n": 11, "result": "admitted", "data": "", "t": 5.168}
+{"src": 113, "kind": "password-change", "n": 12, "result": "admitted", "data": "", "t": 5.654}
+{"src": 113, "kind": "password-change", "n": 13, "result": "admitted", "data": "", "t": 6.13}
+{"src": 113, "kind": "password-change", "n": 14, "result": "admitted", "data": "", "t": 6.629}
+{"src": 113, "kind": "password-change", "n": 15, "result": "admitted", "data": "", "t": 7.119}
+{"src": 113, "kind": "password-change", "n": 16, "result": "admitted", "data": "", "t": 7.626}
+{"src": 113, "kind": "password-change", "n": 17, "result": "admitted", "data": "", "t": 8.147}
+{"src": 113, "kind": "password-change", "n": 18, "result": "admitted", "data": "", "t": 8.668}
+{"src": 113, "kind": "password-change", "n": 19, "result": "admitted", "data": "", "t": 9.17}
+{"src": 113, "kind": "password-change", "n": 20, "result": "admitted", "data": "", "t": 9.629}
+{"src": 113, "kind": "password-change", "n": 21, "result": "admitted", "data": "", "t": 10.144}
+{"src": 113, "kind": "password-change", "n": 22, "result": "admitted", "data": "", "t": 10.633}
+{"src": 113, "kind": "password-change", "n": 23, "result": "admitted", "data": "", "t": 11.124}
+{"src": 113, "kind": "password-change", "n": 24, "result": "admitted", "data": "", "t": 11.618}
+{"src": 113, "kind": "password-change", "n": 25, "result": "admitted", "data": "", "t": 12.116}
+{"src": 113, "kind": "password-change", "n": 26, "result": "admitted", "data": "", "t": 12.569}
+{"src": 113, "kind": "password-change", "n": 27, "result": "admitted", "data": "", "t": 13.031}
+{"src": 113, "kind": "password-change", "n": 28, "result": "admitted", "data": "", "t": 13.53}
+{"src": 113, "kind": "password-change", "n": 29, "result": "admitted", "data": "", "t": 14.018}
+{"src": 113, "kind": "password-change", "n": 30, "result": "refused", "data": "Not allowed at this time\r\n", "t": 14.069}
+{"src": 113, "expired_after": 16.89, "t": 30.961}

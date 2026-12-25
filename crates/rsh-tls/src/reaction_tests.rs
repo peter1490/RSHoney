@@ -197,6 +197,15 @@ fn the_new_fields_are_absent_from_a_persona_that_does_not_set_them() {
         "ticket_key_name_len",
         "tls12_missing_supported_groups",
         "tls12_unoffered_ecdsa_curve",
+        "empty_server_name",
+        "malformed_status_request",
+        "tls12_pre_shared_key",
+        "rsa_premaster_length",
+        "recognised_extensions",
+        "refused_extension",
+        "second_hello",
+        "tls13_resumption_lifetime_remaining",
+        "anonymous",
     ] {
         let written = yaml
             .lines()
@@ -626,5 +635,264 @@ proptest! {
                 prop_assert_eq!(hello.random.len(), 32);
             }
         }
+    }
+}
+
+// ----- A second ClientHello -----
+
+/// What the second hello of a retry may not do, where the persona says so.
+#[tokio::test]
+async fn the_second_hello_is_held_to_the_persona_rules() {
+    let shares = |h: Hello| {
+        h.set(key_share(&[
+            (29, &Client13::new().key.public),
+            (23, &[4u8; 65]),
+        ]))
+    };
+    let early = |h: Hello| h.set((ext::EARLY_DATA, Vec::new()));
+    let without_versions = |h: Hello| h.without(ext::SUPPORTED_VERSIONS);
+    let oversized = |h: Hello| h.set((ext::MAX_FRAGMENT_LENGTH, vec![9]));
+
+    let mut persona = interop();
+    persona.reactions.second_hello_violation = Some(Reaction::alert(71));
+    persona.reactions.second_hello_without_versions = Some(Reaction::alert(70));
+    persona.reactions.invalid_max_fragment_length = Some(Reaction::alert(72));
+    persona.validate().expect("valid persona");
+    assert_eq!(retried(persona.clone(), shares, &[]).await, Some(71));
+    assert_eq!(retried(persona.clone(), early, &[]).await, Some(71));
+    assert_eq!(
+        retried(persona.clone(), without_versions, &[]).await,
+        Some(70)
+    );
+    // The rules for a first hello's extension bodies reach the second one too.
+    assert_eq!(retried(persona, oversized, &[]).await, Some(72));
+
+    // Unset, as before: more shares and early_data are taken, no version is a bad exchange.
+    assert_eq!(retried(interop(), shares, &[]).await, None);
+    assert_eq!(retried(interop(), early, &[]).await, None);
+    assert_eq!(
+        retried(interop(), without_versions, &[]).await,
+        Some(ILLEGAL_PARAMETER)
+    );
+}
+
+// ----- Extension types a server reads -----
+
+#[tokio::test]
+async fn the_persona_lists_the_extension_types_it_reads_and_refuses() {
+    let with = |extensions: &[u16]| {
+        let mut hello = Hello::tls12(&[SUITE]);
+        for t in extensions {
+            hello.extensions.push((*t, Vec::new()));
+        }
+        hello.record()
+    };
+    let first = |out: &[u8]| {
+        (
+            out.first().copied(),
+            out.get(5).copied(),
+            out.get(6).copied(),
+        )
+    };
+    let mut persona = interop();
+    persona.reactions.duplicate_unknown_extension = Some(Reaction::Continue);
+    persona.reactions.duplicate_extension = Some(Reaction::alert(47));
+
+    // record_size_limit is read by default; next_protocol_negotiation is not.
+    let server = Server::new(persona.clone());
+    let (out, _) = answer(&server, &with(&[28, 28])).await;
+    assert_eq!(first(&out), (Some(content::ALERT), Some(2), Some(47)));
+    let (out, _) = answer(&server, &with(&[13172, 13172])).await;
+    assert_eq!(out.first(), Some(&content::HANDSHAKE));
+
+    persona.recognised_extensions.retain(|t| t.0 != 28);
+    persona
+        .recognised_extensions
+        .push(crate::codes::ExtensionType(13172));
+    persona.refused_extensions = vec![crate::codes::ExtensionType(14)];
+    persona.reactions.refused_extension = Some(Reaction::alert(47));
+    let server = Server::new(persona);
+    let (out, _) = answer(&server, &with(&[28, 28])).await;
+    assert_eq!(out.first(), Some(&content::HANDSHAKE));
+    let (out, _) = answer(&server, &with(&[13172, 13172])).await;
+    assert_eq!(first(&out), (Some(content::ALERT), Some(2), Some(47)));
+    let (out, _) = answer(&server, &with(&[14])).await;
+    assert_eq!(first(&out), (Some(content::ALERT), Some(2), Some(47)));
+
+    let mut unanswerable = interop();
+    unanswerable.refused_extensions = vec![crate::codes::ExtensionType(14)];
+    assert!(unanswerable.validate().is_err());
+}
+
+// ----- Plain bytes read as they arrive -----
+
+/// What the server writes to `bytes` while the client keeps its side open, `None` if it
+/// writes nothing and keeps waiting.
+async fn prompt_answer(server: &Server, bytes: &[u8]) -> Option<Vec<u8>> {
+    let (mut ours, theirs) = tokio::io::duplex(64 * 1024);
+    let task = server.start(theirs);
+    ours.write_all(bytes).await.expect("send");
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        ours.read_to_end(&mut out),
+    )
+    .await;
+    drop(ours);
+    let _ = within("server", task).await;
+    read.is_ok().then_some(out)
+}
+
+#[tokio::test]
+async fn a_server_that_reads_the_first_byte_refuses_what_is_no_request_at_once() {
+    let mut persona = interop();
+    persona.reactions.not_tls = respond("plain");
+    persona.reactions.not_tls_prefixed = vec![PrefixedReaction {
+        prefixes: vec!["GET ".to_owned()],
+        reaction: respond("get"),
+    }];
+    persona.limits.handshake_timeout_ms = 60_000;
+    let waiting = Server::new(persona.clone());
+    persona.reactions.first_byte = Some(crate::persona::FirstByteRule {
+        tls: vec![22],
+        tls_high_bit: true,
+        not_a_record: Reaction::Close,
+        high_bit: None,
+    });
+    let routing = Server::new(persona);
+    for sent in [
+        &b"\x05\x01\x00\x00"[..],
+        b"\x00\x00\x00\x10",
+        b"\x05",
+        b"a",
+        b"GE\t",
+        b"\r\n\x01",
+    ] {
+        assert_eq!(
+            prompt_answer(&routing, sent).await.as_deref(),
+            Some(&b"plain"[..]),
+            "{sent:?}"
+        );
+    }
+    // What may still become a request is waited for, and without the rule so is everything.
+    for sent in [&b"G"[..], b"GET ", b"\r\n", b"GETX"] {
+        assert_eq!(prompt_answer(&routing, sent).await, None, "{sent:?}");
+    }
+    assert_eq!(prompt_answer(&waiting, b"\x05\x01\x00\x00").await, None);
+}
+
+#[tokio::test]
+async fn a_method_rule_may_name_the_whole_method() {
+    let mut persona = interop();
+    persona.reactions.not_tls = respond("plain");
+    persona.reactions.http_methods = Some(crate::persona::HttpMethodRules {
+        named: vec![crate::persona::NamedMethodReaction {
+            methods: vec!["TRACE".to_owned(), "CONNECT".to_owned()],
+            reaction: respond("named"),
+        }],
+        prefixed: Vec::new(),
+        any: Some(respond("any")),
+    });
+    persona.validate().expect("valid persona");
+    let server = Server::new(persona);
+    for (sent, want) in [
+        (&b"TRACE / HTTP/1.0\r\n\r\n"[..], &b"named"[..]),
+        (b"CONNECT a:1 HTTP/1.0\r\n\r\n", b"named"),
+        (b"TRACEX / HTTP/1.0\r\n\r\n", b"any"),
+        (b"CONNEX / HTTP/1.0\r\n\r\n", b"any"),
+        (b"PUT / HTTP/1.0\r\n\r\n", b"any"),
+    ] {
+        let (out, _) = answer(&server, sent).await;
+        assert_eq!(out, want, "{}", String::from_utf8_lossy(sent));
+    }
+}
+
+// ----- Ticket lifetimes -----
+
+#[tokio::test]
+async fn a_ticket_issued_on_resumption_may_live_only_as_long_as_the_session() {
+    for (remaining, want) in [(false, 300), (true, 295)] {
+        let mut persona = psk_persona();
+        persona.sessions.tls13_ticket_lifetime = 300;
+        persona.sessions.tls13_resumption_lifetime_remaining = remaining;
+        let server = Server::new(persona);
+        let client = Client13::new();
+        let first = first_ticket(&server, &client).await;
+        assert_eq!(first.lifetime, 300);
+        server.env.advance(std::time::Duration::from_secs(5));
+        let again = offer13(&server, &client, client.hello(), &first, 5_000).await;
+        assert!(again.resumed());
+        assert_eq!(again.tickets[0].lifetime, want, "remaining {remaining}");
+    }
+}
+
+// ----- Hellos and key exchanges refused by what they plainly hold -----
+
+#[tokio::test]
+async fn a_persona_may_refuse_what_its_product_refuses_in_a_tls12_hello() {
+    let base = || Hello::tls12(&[SUITE]);
+    let mut persona = interop();
+    persona.reactions.empty_server_name = Some(Reaction::alert(50));
+    persona.reactions.malformed_status_request = Some(Reaction::alert(71));
+    persona.reactions.tls12_pre_shared_key = Some(Reaction::alert(40));
+    persona.validate().expect("valid persona");
+    let server = Server::new(persona);
+    let plain = Server::new(interop());
+    let cases = [
+        (
+            "an empty server_name",
+            base().set((ext::SERVER_NAME, Vec::new())),
+            50,
+        ),
+        (
+            "a status_request cut short",
+            base().set((ext::STATUS_REQUEST, vec![1, 0])),
+            71,
+        ),
+        (
+            "an empty status_request",
+            base().set((ext::STATUS_REQUEST, Vec::new())),
+            71,
+        ),
+        (
+            "pre_shared_key",
+            base().set((ext::PRE_SHARED_KEY, Vec::new())),
+            40,
+        ),
+    ];
+    for (name, hello, alert) in cases {
+        let (out, _) = answer(&server, &hello.record()).await;
+        assert_eq!(out.get(5..7), Some(&[2, alert][..]), "{name}");
+        let (out, _) = answer(&plain, &hello.record()).await;
+        assert_eq!(out.first(), Some(&content::HANDSHAKE), "{name}, unset");
+    }
+    // A well-formed request, and one of a type the server does not know, are served.
+    for body in [vec![1, 0, 0, 0, 0], vec![7, 1, 2]] {
+        let hello = base().set((ext::STATUS_REQUEST, body));
+        let (out, _) = answer(&server, &hello.record()).await;
+        assert_eq!(out.first(), Some(&content::HANDSHAKE));
+    }
+}
+
+#[tokio::test]
+async fn an_encrypted_premaster_of_an_impossible_length_may_be_refused() {
+    let mut persona = interop();
+    persona
+        .cipher_suites
+        .push(crate::codes::CipherSuite(0x009c));
+    persona.reactions.rsa_premaster_length = Some(Reaction::alert(51));
+    let server = Server::new(persona.clone());
+    let hello = Hello::tls12(&[0x009c]);
+    // The fixture's RSA key is 2048 bits.
+    for length in [0usize, 257] {
+        let end = bad_key_exchange(&server, &hello, &vec16(&vec![0; length])).await;
+        assert!(matches!(end, End::Alert(2, 51)), "{length}: {end:?}");
+    }
+    // Lengths a ciphertext can have go on to the Finished, decrypted or not.
+    persona.limits.handshake_timeout_ms = 1500;
+    let server = Server::new(persona);
+    for length in [1usize, 256] {
+        let end = bad_key_exchange(&server, &hello, &vec16(&vec![1; length])).await;
+        assert!(!matches!(end, End::Alert(2, _)), "{length}: {end:?}");
     }
 }

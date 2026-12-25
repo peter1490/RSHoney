@@ -1,0 +1,1 @@
+{"body": "", "head": "GET /item?id=1 HTTP/1.1\r\nCache-Control: no-cache\r\nUser-Agent: sqlmap/1.8.4#stable (https://sqlmap.org)\r\nHost: 10.237.77.10\r\nAccept: */*\r\nAccept-Encoding: gzip,deflate\r\nConnection: close\r\n\r\n", "kind": "http", "run": "sqlmap-a", "t_ms": 0}

@@ -21,6 +21,7 @@ pub(crate) mod shell;
 pub(crate) mod telemetry;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, Transport};
@@ -39,7 +40,7 @@ use self::departed::Departed;
 use self::descriptor::{CaptureSpec, KIND_SSH_PERSONA, ServiceDescriptor};
 use self::files::ActorFiles;
 use self::forward::Forwarding;
-use self::input::{ExecInputs, Holding, Recorded};
+use self::input::{ExecInputs, Holding, Recorded, TypedInputs};
 use self::refused::RefusedData;
 use self::shell::{CommandLine, ConnRuntime, RunEnd};
 use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
@@ -216,15 +217,18 @@ impl SshInstance {
         };
         let refused = Arc::new(RefusedData::new(self.capture.max_forward_bytes));
         let inputs = Arc::new(ExecInputs::new(self.capture.max_file_bytes));
+        let typed = Arc::new(TypedInputs::default());
         let left = Arc::new(Departed::default());
         let handler = Arc::new(Handler {
             refused: refused.clone(),
             inputs: inputs.clone(),
+            typed: typed.clone(),
             keys: self.keys.clone(),
             auth: self.auth.clone(),
             backend: Backend {
                 rt: rt.clone(),
                 inputs: inputs.clone(),
+                typed: typed.clone(),
                 left: left.clone(),
                 gone_within: self.gone_within,
             },
@@ -245,6 +249,9 @@ impl SshInstance {
             ));
             let end = tokio::select! {
                 r = &mut engine => match r {
+                    // Cancelled, and the client answered the closing channels before the
+                    // cancellation was seen here.
+                    _ if ctx.cancel.is_cancelled() => "cancelled".to_owned(),
                     Ok(summary) => close_reason(summary.end.as_ref()),
                     Err(e) => {
                         tracing::debug!(error = %e, "ssh session failed");
@@ -270,6 +277,7 @@ impl SshInstance {
             left.finish(self.gone_within.saturating_add(self.grace))
                 .await;
             inputs.report(&refused, rt.telemetry()).await;
+            typed.report(rt.telemetry()).await;
             refused.report(rt.telemetry()).await;
             rt.finish().await;
             rt.telemetry().close().await;
@@ -320,6 +328,8 @@ struct Handler {
     refused: Arc<RefusedData>,
     /// What the client sent to the standard input of commands.
     inputs: Arc<ExecInputs>,
+    /// What the client typed on `shell` channels.
+    typed: Arc<TypedInputs>,
 }
 
 impl SshHandler for Handler {
@@ -343,7 +353,10 @@ impl SshHandler for Handler {
             SshEvent::ChannelOpen {
                 server_channel: Some(channel),
                 ..
-            } => self.inputs.retire(*channel),
+            } => {
+                self.inputs.retire(*channel);
+                self.typed.retire(*channel);
+            }
             SshEvent::ChannelData {
                 channel,
                 stream: DataStream::Stdin,
@@ -351,6 +364,9 @@ impl SshHandler for Handler {
                 refused,
             } => {
                 let input = self.inputs.add(*channel, data, *refused);
+                if !*refused {
+                    self.typed.add(*channel, data);
+                }
                 if !input && *refused {
                     self.refused.add(*channel, data);
                 }
@@ -389,6 +405,7 @@ impl SshHandler for Handler {
 struct Backend {
     rt: Arc<ConnRuntime>,
     inputs: Arc<ExecInputs>,
+    typed: Arc<TypedInputs>,
     /// The command lines that go on after their channel.
     left: Arc<Departed>,
     gone_within: Duration,
@@ -477,6 +494,8 @@ impl SessionBackend for Backend {
                 }))
             }
             SessionKind::Shell => {
+                // Before the engine hands the channel any data.
+                let typing = self.typed.open(channel);
                 let left = self.left.clone();
                 let within = request.pty.is_none().then_some(self.gone_within);
                 Ok(Box::pin(async move {
@@ -507,10 +526,14 @@ impl SessionBackend for Backend {
                             }
                             std::future::pending::<()>().await;
                         };
-                        tokio::select! {
-                            end = task_rt.interactive_outliving(channel, &user, pty, window, gone, Some(Holding::new(&uploads)), stdin, stdout) => end,
+                        let end = tokio::select! {
+                            end = task_rt.interactive_outliving(channel, &user, pty, window, gone, Some(Holding::new(&uploads)), Some(typing.took), stdin, stdout) => end,
                             () = follow => Ok(RunEnd::Done(None)),
+                        };
+                        if matches!(end, Ok(RunEnd::Done(_))) {
+                            typing.done.store(true, Ordering::Release);
                         }
+                        end
                     };
                     exit_status(left.run(within, line).await, &rt)
                 }))

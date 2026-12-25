@@ -1,4 +1,4 @@
-//! The engine set up like the vsftpd-3.0.5 lab reference: its accounts, their Unix
+//! The engine set up like the FTP lab references (vsftpd-3.0.5, proftpd-1.3.8c): its accounts, their Unix
 //! identities, and a rustls upgrader that reports session resumption on data connections.
 //! Shared by `tests/vsftpd_parity.rs` (in memory) and `examples/lab_candidate.rs` (TCP).
 #![allow(dead_code)]
@@ -13,14 +13,21 @@ use rsh_base::{
 };
 use rsh_proto_ftp::{DataTlsUpgrader, FsSeed, FtpPersona, UnixIdentity, UpgradedData};
 
-/// The lab gateway's address: the reference saw every client as this.
+/// The vsftpd lab gateway's address: the reference saw every client as this.
 pub const OWN_IP: &str = "10.231.9.2";
 /// Name in the lab certificate.
 pub const SNI: &str = "ftp.northwind-trading.example";
 
 /// `tests/fixtures/captured-vsftpd-3.0.5`.
 pub fn fixture_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/captured-vsftpd-3.0.5")
+    fixtures("captured-vsftpd-3.0.5")
+}
+
+/// A directory of `tests/fixtures`.
+pub fn fixtures(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 /// The captured persona, validated.
@@ -30,7 +37,12 @@ pub fn persona() -> FtpPersona {
 
 /// A persona of the fixture directory, validated.
 pub fn persona_file(name: &str) -> FtpPersona {
-    let text = std::fs::read_to_string(fixture_dir().join(name)).expect("persona");
+    persona_at(&fixture_dir().join(name))
+}
+
+/// A persona file, validated.
+pub fn persona_at(path: &Path) -> FtpPersona {
+    let text = std::fs::read_to_string(path).expect("persona");
     let p: FtpPersona = serde_yaml_ng::from_str(&text).expect("persona parses");
     p.validate().expect("persona validates");
     p
@@ -38,7 +50,12 @@ pub fn persona_file(name: &str) -> FtpPersona {
 
 /// The captured filesystem.
 pub fn seed() -> FsSeed {
-    let text = std::fs::read_to_string(fixture_dir().join("fs.yaml")).expect("fs seed");
+    seed_at(&fixture_dir().join("fs.yaml"))
+}
+
+/// A filesystem seed file.
+pub fn seed_at(path: &Path) -> FsSeed {
+    let text = std::fs::read_to_string(path).expect("fs seed");
     serde_yaml_ng::from_str(&text).expect("fs seed parses")
 }
 
@@ -54,7 +71,7 @@ pub fn writable_seed() -> FsSeed {
     s
 }
 
-/// The lab accounts: `jsmith` and `upload` (Dockerfile of the reference).
+/// The lab accounts: `jsmith` and `upload` (Dockerfiles of the references).
 pub struct LabAccounts;
 
 impl AuthPolicy for LabAccounts {

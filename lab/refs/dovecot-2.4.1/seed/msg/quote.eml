@@ -1,0 +1,34 @@
+Return-Path: <mlopez@northwind-trading.example>
+Date: Thu, 19 Mar 2026 16:30:00 +0000
+From: Maria Lopez <mlopez@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Subject: Fwd: supplier quote
+Message-ID: <20260319163000.E5F6@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="fwd-2026-0319"
+
+--fwd-2026-0319
+Content-Type: text/plain; charset=us-ascii
+
+FYI, the quote we talked about is attached.
+
+--fwd-2026-0319
+Content-Type: message/rfc822
+Content-Disposition: inline
+
+Date: Thu, 19 Mar 2026 10:11:12 +0000
+From: Ahmed Hassan <ahassan@tailwind-supplies.example>
+To: Maria Lopez <mlopez@northwind-trading.example>
+Subject: supplier quote
+Message-ID: <20260319101112.7777@tailwind-supplies.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Hello Maria,
+
+Our price for 400 pallet wraps is 3.10 per unit, valid for 30 days.
+
+Regards,
+Ahmed
+
+--fwd-2026-0319--

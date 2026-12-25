@@ -37,6 +37,7 @@ import {
   SENSOR_CATALOG,
   TEMPLATE_CATALOG,
   TWIN_POOL_CATALOG,
+  HONEYPOT_TAG_CATALOG,
 } from './catalog';
 import {
   assemble,
@@ -56,6 +57,7 @@ import {
   ROTATION_OVERLAP_SECONDS,
 } from './vocab';
 import { nothingCovered, poll, served, switchHolds } from './killSwitchMock';
+import { honeypotTagHandlers, rotationAdvice, standingTags, tagLabel } from './honeypotMock';
 import { facesInternet, needsExposureApproval, publicAddress } from './addresses';
 
 const DAY = 86_400_000;
@@ -534,7 +536,8 @@ export default defineMock((ctx) => {
     const t = store.decoyTelemetry.get(d.id);
     const reasons: string[] = [];
     if (d.lifecycle === 'burned') reasons.push('marked burned');
-    if (t && t.tags.length > 0) reasons.push(`tagged as a honeypot: ${t.tags.join(', ')}`);
+    const tags = standingTags(store, d.id).map(tagLabel);
+    if (tags.length > 0) reasons.push(`tagged as a honeypot: ${tags.slice(0, 5).join(', ')}`);
     if (reasons.length > 0) return { burn: 'burned', reasons };
     if (t && t.sessions24h >= HEALTH_POLICY.min_sessions_for_share) {
       const share = Math.floor((Math.min(t.scanner24h, t.sessions24h) * 1000) / t.sessions24h);
@@ -723,6 +726,8 @@ export default defineMock((ctx) => {
       .map((d) => {
         const { burn, reasons } = burnOf(d);
         const t = store.decoyTelemetry.get(d.id);
+        const standing = standingTags(store, d.id);
+        const rotation = rotationAdvice(d, standing);
         return {
           id: d.id,
           name: d.name ?? null,
@@ -731,13 +736,14 @@ export default defineMock((ctx) => {
           exposure: d.exposure,
           lifecycle: d.lifecycle,
           sensor_group: d.sensor_group,
+          ...(rotation ? { rotation } : {}),
           telemetry: t
             ? {
                 sessions_24h: t.sessions24h,
                 scanner_sessions_24h: t.scanner24h,
                 degraded_answers_24h: t.degraded24h,
                 last_session_at: t.lastSession === null ? null : iso(t.lastSession),
-                honeypot_tags: [...t.tags],
+                honeypot_tags: standing.map(tagLabel),
               }
             : null,
         };
@@ -1232,8 +1238,11 @@ export default defineMock((ctx) => {
       listNodeCredentials: NODE_CREDENTIAL_CATALOG,
       listKillSwitches: KILL_SWITCH_CATALOG,
       listCampaignTemplates: TEMPLATE_CATALOG,
+      listHoneypotTags: HONEYPOT_TAG_CATALOG,
     },
     handlers: {
+      ...honeypotTagHandlers(store, ctx),
+
       // Decoys
       listDecoys: (req) => listPage(req, store.decoys.values(), DECOY_SPEC),
       getDecoy: (req) => ok(found(store.decoys, req.path.id, 'decoy')),

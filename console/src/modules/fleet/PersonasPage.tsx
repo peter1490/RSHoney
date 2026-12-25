@@ -442,7 +442,9 @@ export function PersonaPage() {
           {Object.keys(p.facts ?? {}).length === 0 ? (
             <p className={styles.muted}>No product-specific fact.</p>
           ) : (
-            <pre className={styles.code}>{JSON.stringify(p.facts, null, 2)}</pre>
+            <pre className={styles.code} tabIndex={0} role="region" aria-label="Facts as JSON">
+              {JSON.stringify(p.facts, null, 2)}
+            </pre>
           )}
         </Card>
       </div>

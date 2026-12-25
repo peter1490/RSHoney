@@ -293,6 +293,164 @@ pub fn parse_connection_request(tpdu: &[u8]) -> Result<ConnectionRequest, Connec
     })
 }
 
+/// The rules of a server that walks the variable part of a Connection Request one structure
+/// at a time instead of expecting it in the order of [MS-RDPBCGR] 2.2.1.1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRules {
+    /// `RDP_NEG_REQ.flags` values the server accepts.
+    pub negotiation_flags: Vec<u8>,
+    /// Largest `requestedProtocols` accepted, compared as a signed 32-bit integer (so a
+    /// value with the top bit set passes).
+    pub max_requested_protocols: i32,
+}
+
+/// Bytes a correlation info structure needs after its type byte.
+const CORRELATION_BODY_LEN: usize = 35;
+/// Bytes a negotiation request needs after its type byte.
+const NEGOTIATION_BODY_LEN: usize = 7;
+
+/// Parses a Connection Request the way [`ScanRules`] describes.
+///
+/// The TPDU code must be exactly `0xE0` and the length indicator must cover the whole TPDU.
+/// The variable part is then read structure by structure: a byte `0x01` starts a negotiation
+/// request (the last one wins), `0x06` correlation information, `C` a cookie or routing
+/// token that runs to the next CR LF, and any other byte is skipped. A CR that is not
+/// followed by LF consumes the byte after it as well.
+pub fn parse_connection_request_scanned(
+    tpdu: &[u8],
+    rules: &ScanRules,
+) -> Result<ConnectionRequest, ConnectionRequestError> {
+    use ConnectionRequestError::{Negotiation, Tpdu};
+    let mut r = Reader::new(tpdu);
+    let li = r.u8("x224 length indicator").map_err(Tpdu)?;
+    if li == u8::MAX || usize::from(li).checked_add(1) != Some(tpdu.len()) {
+        return Err(Tpdu(r.invalid(
+            "x224 length indicator",
+            format!("{li} does not match TPDU length {}", tpdu.len()),
+        )));
+    }
+    let code = r.u8("x224 code").map_err(Tpdu)?;
+    if code != TPDU_CONNECTION_REQUEST {
+        return Err(Tpdu(
+            r.invalid("x224 code", format!("0x{code:02x} is not CR")),
+        ));
+    }
+    let dst_ref = r.u16_be("x224 dst-ref").map_err(Tpdu)?;
+    let src_ref = r.u16_be("x224 src-ref").map_err(Tpdu)?;
+    let class_option = r.u8("x224 class").map_err(Tpdu)?;
+
+    let mut cookie = None;
+    let mut routing_token = None;
+    let mut negotiation = None;
+    let mut correlation = None;
+    let mut trailing = Vec::new();
+    let mut oddities = Vec::new();
+    let mut negotiations = 0usize;
+    while !r.is_empty() {
+        let kind = r.u8("x224 variable part").map_err(Tpdu)?;
+        match kind {
+            TYPE_RDP_NEG_REQ => {
+                if r.remaining() < NEGOTIATION_BODY_LEN {
+                    return Err(Negotiation(r.invalid("rdp_neg_req", "too short")));
+                }
+                let flags = r.u8("rdp_neg_req flags").map_err(Negotiation)?;
+                if !rules.negotiation_flags.contains(&flags) {
+                    return Err(Negotiation(
+                        r.invalid("rdp_neg_req flags", format!("0x{flags:02x}")),
+                    ));
+                }
+                let length = r.u16_le("rdp_neg_req length").map_err(Negotiation)?;
+                if length != 8 {
+                    return Err(Negotiation(
+                        r.invalid("rdp_neg_req length", format!("{length} != 8")),
+                    ));
+                }
+                let requested_protocols = r.u32_le("rdp_neg_req protocols").map_err(Negotiation)?;
+                let signed = i32::from_le_bytes(requested_protocols.to_le_bytes());
+                if signed > rules.max_requested_protocols {
+                    return Err(Negotiation(r.invalid(
+                        "rdp_neg_req protocols",
+                        format!("0x{requested_protocols:08x}"),
+                    )));
+                }
+                negotiations = negotiations.saturating_add(1);
+                negotiation = Some(NegotiationRequest {
+                    flags,
+                    length,
+                    requested_protocols,
+                });
+            }
+            TYPE_RDP_CORRELATION_INFO => {
+                if r.remaining() < CORRELATION_BODY_LEN {
+                    return Err(Tpdu(r.invalid("correlation info", "too short")));
+                }
+                let flags = r.u8("correlation flags").map_err(Tpdu)?;
+                let length = r.u16_le("correlation length").map_err(Tpdu)?;
+                let correlation_id = r.array::<16>("correlation id").map_err(Tpdu)?;
+                let reserved = r.array::<16>("correlation reserved").map_err(Tpdu)?;
+                correlation = Some(CorrelationInfo {
+                    flags,
+                    length,
+                    correlation_id,
+                    reserved,
+                });
+            }
+            b'C' => {
+                let rest = r.rest();
+                let mut at = 0usize;
+                let mut end = None;
+                while let Some(&b) = rest.get(at) {
+                    at = at.saturating_add(1);
+                    if b == b'\r'
+                        && let Some(&next) = rest.get(at)
+                    {
+                        at = at.saturating_add(1);
+                        if next == b'\n' {
+                            end = Some(at.saturating_sub(2));
+                            break;
+                        }
+                    }
+                }
+                if let Some(end) = end {
+                    let mut line = vec![b'C'];
+                    line.extend_from_slice(rest.get(..end.min(MAX_TOKEN_LINE)).unwrap_or_default());
+                    if let Some(id) = line.strip_prefix(COOKIE_PREFIX) {
+                        cookie = Some(String::from_utf8_lossy(id).into_owned());
+                    } else {
+                        routing_token = Some(line);
+                    }
+                } else {
+                    oddities.push("cookie line without CR LF".to_owned());
+                }
+                r.skip(at, "x224 cookie").map_err(Tpdu)?;
+            }
+            other => trailing.push(other),
+        }
+    }
+    if negotiations > 1 {
+        oddities.push(format!("{negotiations} negotiation requests"));
+    }
+    if !trailing.is_empty() {
+        oddities.push(format!("{} unrecognised bytes skipped", trailing.len()));
+    }
+    let routing = routing_token.as_deref().map(RoutingToken::interpret);
+    Ok(ConnectionRequest {
+        length_indicator: li,
+        credit: code & 0x0F,
+        dst_ref,
+        src_ref,
+        class_option,
+        cookie,
+        routing_token,
+        routing,
+        negotiation,
+        correlation,
+        trailing,
+        oddities,
+    })
+}
+
 /// The negotiation structure appended to a Connection Confirm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -352,6 +510,15 @@ pub fn encode_disconnect_request(dst_ref: u16, src_ref: u16, reason: u8) -> Vec<
 
 /// Returns the user data of a class-0 Data TPDU carrying a complete TSDU.
 pub fn parse_data(tpdu: &[u8]) -> Result<&[u8], DecodeError> {
+    let (eot, data) = parse_data_any_eot(tpdu)?;
+    if eot & 0x80 == 0 {
+        return Err(Reader::new(tpdu).invalid("x224 data eot", "segmented TSDU not supported"));
+    }
+    Ok(data)
+}
+
+/// [`parse_data`] without looking at the `EOT` octet, which is returned.
+pub fn parse_data_any_eot(tpdu: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
     let mut r = Reader::new(tpdu);
     let li = r.u8("x224 data length indicator")?;
     let code = r.u8("x224 data code")?;
@@ -362,10 +529,7 @@ pub fn parse_data(tpdu: &[u8]) -> Result<&[u8], DecodeError> {
         return Err(r.invalid("x224 data length indicator", format!("{li} != 2")));
     }
     let eot = r.u8("x224 data eot")?;
-    if eot & 0x80 == 0 {
-        return Err(r.invalid("x224 data eot", "segmented TSDU not supported"));
-    }
-    Ok(r.take_rest())
+    Ok((eot, r.take_rest()))
 }
 
 /// Encodes a Data TPDU around `payload` (without TPKT header).

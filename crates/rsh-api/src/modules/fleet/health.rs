@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use super::delivery::{self, NodeContent};
 use super::model::{
-    DEVELOPMENT_RELEASES_LABEL, NodeKillReport, ProfileVersion, Published, ReleaseChannel,
+    DEVELOPMENT_RELEASES_LABEL, NodeKillReport, NodeRuntimeReport, ProfileVersion, Published,
+    ReleaseChannel, Said,
 };
-use super::{exposure, leaving, state};
+use super::{exposure, leaving, state, tags};
 use crate::app::Ctx;
 use crate::error::ApiError;
 use crate::macros::api_enum;
@@ -50,6 +51,9 @@ pub struct DecoyTelemetry {
     /// Public tags calling the address a honeypot (search engine, source).
     #[serde(default)]
     pub honeypot_tags: Vec<String>,
+    /// Sessions in progress: connections opened in the last hour and not closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sessions: Option<u64>,
 }
 
 /// What the telemetry knows of one node.
@@ -85,9 +89,13 @@ pub struct TelemetrySnapshot {
     #[serde(default)]
     pub nodes: BTreeMap<String, NodeTelemetry>,
     /// The source cannot know which desired-state generation a node applied: no node is then
-    /// judged behind.
+    /// judged behind on its word.
     #[serde(default)]
     pub applied_generation_unreported: bool,
+    /// The source counted every decoy's sessions in progress: a decoy it says nothing about
+    /// has none.
+    #[serde(default)]
+    pub sessions_counted: bool,
 }
 
 /// Source of fleet telemetry.
@@ -214,6 +222,14 @@ pub struct DecoyBurnHealth {
     pub burn: BurnStatus,
     /// Why.
     pub reasons: Vec<String>,
+    /// What to do about a decoy that was found out: a public honeypot tag or a burned mark
+    /// triggers rotation (absent otherwise, and while the decoy rotates).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<tags::RotationAdvice>,
+    /// Public tags calling the decoy a honeypot: standing findings and what the telemetry
+    /// brought.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub honeypot_tags: Vec<String>,
     /// Telemetry (absent when none was reported).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<DecoyTelemetry>,
@@ -329,12 +345,7 @@ pub fn burn_of(
     }
     let tags = t.map(|t| t.honeypot_tags.as_slice()).unwrap_or_default();
     if !tags.is_empty() {
-        let shown: Vec<String> = tags
-            .iter()
-            .take(5)
-            .map(|s| crate::error::clip(s, 80))
-            .collect();
-        reasons.push(format!("tagged as a honeypot: {}", shown.join(", ")));
+        reasons.push(tagged_reason(tags));
     }
     if !reasons.is_empty() {
         return (BurnStatus::Burned, reasons);
@@ -377,6 +388,16 @@ pub fn burn_of(
         );
     }
     (BurnStatus::Ok, Vec::new())
+}
+
+/// The reason a tagged decoy gives.
+fn tagged_reason(tags: &[String]) -> String {
+    let shown: Vec<String> = tags
+        .iter()
+        .take(5)
+        .map(|s| crate::error::clip(s, 80))
+        .collect();
+    format!("tagged as a honeypot: {}", shown.join(", "))
 }
 
 /// Health of a node.
@@ -429,6 +450,52 @@ pub fn node_status(
         );
     }
     (NodeHealthStatus::Ok, Vec::new())
+}
+
+/// The number a node said, while it says something about now.
+fn recent(said: Option<Said>, within_seconds: i64, now: Timestamp) -> Option<Said> {
+    said.filter(|s| now.unix_seconds().saturating_sub(s.at.unix_seconds()) < within_seconds)
+}
+
+/// `telemetry` with what the node itself said it runs, and whether it said which generation
+/// it applies.
+fn with_runtime(
+    telemetry: Option<NodeTelemetry>,
+    said: Option<&NodeRuntimeReport>,
+    within_seconds: i64,
+    now: Timestamp,
+) -> (Option<NodeTelemetry>, bool) {
+    let desired = said.and_then(|r| recent(r.desired_generation, within_seconds, now));
+    let sessions = said.and_then(|r| recent(r.active_sessions, within_seconds, now));
+    if desired.is_none() && sessions.is_none() {
+        return (telemetry, false);
+    }
+    let mut t = telemetry.unwrap_or_default();
+    if let Some(d) = desired {
+        t.applied_generation = (d.value > 0).then_some(d.value);
+        t.last_report_at = t.last_report_at.max(Some(d.at));
+    }
+    if let Some(a) = sessions {
+        t.active_sessions = Some(a.value);
+        t.last_report_at = t.last_report_at.max(Some(a.at));
+    }
+    (Some(t), desired.is_some())
+}
+
+/// The sessions in progress of the decoys that have an address on `sensor`. `None` when no
+/// decoy has one: nothing then says what the sensor carries.
+fn sensor_sessions(sensor: &Sensor, decoys: &[Decoy], snap: &TelemetrySnapshot) -> Option<u64> {
+    let mut bound = decoys
+        .iter()
+        .filter(|d| d.sensor_group == sensor.group)
+        .filter(|d| d.addresses.iter().any(|a| sensor.addresses.contains(a)))
+        .peekable();
+    bound.peek()?;
+    Some(
+        bound
+            .filter_map(|d| snap.decoys.get(&d.id.to_string())?.active_sessions)
+            .fold(0, u64::saturating_add),
+    )
 }
 
 /// Most reasons of one kind about a node's content.
@@ -702,13 +769,40 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         .collect();
     let mut totals = HealthTotals::default();
     let mut decoys = Vec::new();
-    for (_, v) in repo_of::<Decoy>(&ctx)?.scan(SCAN).await? {
-        let d = v.value.spec;
-        if d.lifecycle == LifecycleState::Retired {
-            continue;
+    let served: Vec<Decoy> = repo_of::<Decoy>(&ctx)?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, v)| v.value.spec)
+        .filter(|d| d.lifecycle != LifecycleState::Retired)
+        .collect();
+    let mut tagged = tags::standing(&ctx, &served).await?;
+    for d in &served {
+        let mut t = snap.decoys.get(&d.id.to_string()).cloned();
+        let found = tagged.remove(&d.id).unwrap_or_default();
+        let since = found.iter().map(tags::HoneypotTag::since).min();
+        let mut honeypot_tags = t
+            .as_ref()
+            .map(|t| t.honeypot_tags.clone())
+            .unwrap_or_default();
+        honeypot_tags.extend(found.iter().map(tags::HoneypotTag::label));
+        // A finding is judged with what was reported; it is not itself a report: a decoy
+        // nobody reported on keeps no telemetry.
+        if let Some(t) = &mut t {
+            t.honeypot_tags.clone_from(&honeypot_tags);
         }
-        let t = snap.decoys.get(&d.id.to_string());
-        let (burn, mut reasons) = burn_of(&d, t, &policy, now);
+        let judged = match &t {
+            Some(t) => Some(t.clone()),
+            None => (!honeypot_tags.is_empty()).then(|| DecoyTelemetry {
+                honeypot_tags: honeypot_tags.clone(),
+                ..DecoyTelemetry::default()
+            }),
+        };
+        let (burn, mut reasons) = burn_of(d, judged.as_ref(), &policy, now);
+        if !d.lifecycle.is_exposed() && !honeypot_tags.is_empty() {
+            reasons.push(tagged_reason(&honeypot_tags));
+        }
+        let rotation = tags::rotation_advice(d.lifecycle, !honeypot_tags.is_empty(), since);
         if let Some(node) = d.labels.get(FARM_NODE_LABEL)
             && exposure::deployed(d.lifecycle)
             && !registered.contains(node)
@@ -736,7 +830,9 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             exposure: d.exposure,
             burn,
             reasons,
-            telemetry: t.cloned(),
+            rotation,
+            honeypot_tags,
+            telemetry: t,
         });
     }
     let mut nodes = Vec::new();
@@ -756,15 +852,40 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         .into_iter()
         .map(|(_, v)| (v.value.node.clone(), v.value))
         .collect();
+    let runtime: BTreeMap<String, NodeRuntimeReport> = ctx
+        .port::<dyn Repository<NodeRuntimeReport>>()?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, v)| (v.value.node.clone(), v.value))
+        .collect();
+    // What a node said longer ago than it takes to call it stale says nothing about now.
+    let within =
+        i64::try_from(policy.node_stale_after_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
+    // The generation a node has had time to apply.
+    let due = publication.as_ref().and_then(|p| p.due(now));
     for (_, v) in repo_of::<Sensor>(&ctx)?.scan(SCAN).await? {
         let s = v.value.spec;
         if s.state == NodeState::Retired {
             continue;
         }
         let id = s.id.to_string();
-        let t = snap.nodes.get(&id);
-        let (status, reasons) = judge(s.state, t);
-        let kill_list_status = kill_word(kills.get(&format!("sensor:{id}")), now);
+        let key = format!("sensor:{id}");
+        let (mut t, said) =
+            with_runtime(snap.nodes.get(&id).cloned(), runtime.get(&key), within, now);
+        if let Some(t) = t.as_mut().filter(|_| snap.sessions_counted)
+            && t.active_sessions.is_none()
+        {
+            t.active_sessions = sensor_sessions(&s, &served, &snap);
+        }
+        // A sensor that says which generation it applies is judged by it, whatever the
+        // telemetry knows.
+        let (status, reasons) = if said {
+            node_status(s.state, t.as_ref(), due, &policy, now)
+        } else {
+            judge(s.state, t.as_ref())
+        };
+        let kill_list_status = kill_word(kills.get(&key), now);
         nodes.push(NodeHealth {
             kind: NodeKind::Sensor,
             id,
@@ -773,7 +894,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             state: s.state,
             status,
             reasons,
-            telemetry: t.cloned(),
+            telemetry: t,
             content: None,
             content_age_seconds: None,
             leaving: false,
@@ -848,6 +969,19 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
                 crate::error::clip(why, 200)
             ));
         }
+        // What the node's own reports add to what the telemetry shows of it.
+        let (mut shown, _) = with_runtime(
+            t.cloned(),
+            runtime.get(&format!("farm_node:{}", n.name)),
+            within,
+            now,
+        );
+        if let Some(t) = shown.as_mut()
+            && t.applied_generation.is_none()
+            && age.is_some_and(|a| a < CONTENT_STALE_SECONDS)
+        {
+            t.applied_generation = content.as_ref().and_then(|c| c.report.desired_generation);
+        }
         nodes.push(NodeHealth {
             kind: NodeKind::FarmNode,
             id: n.name.clone(),
@@ -856,7 +990,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             state: n.state,
             status,
             reasons,
-            telemetry: t.cloned(),
+            telemetry: shown,
             content,
             content_age_seconds: age,
             leaving: false,
@@ -999,6 +1133,7 @@ mod tests {
             scanner_sessions_24h: scanners,
             degraded_answers_24h: 0,
             honeypot_tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+            active_sessions: None,
         };
         assert_eq!(
             burn_of(&active, Some(&t(10, 0, 999_000, &["x"])), &p, now).0,

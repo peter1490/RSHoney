@@ -23,6 +23,7 @@ use rsh_clishell::{
     ShellSession,
 };
 use rsh_profile::{ScopeKey, StateKey, StateStore};
+use rsh_vfs::Manifest;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, OnceCell, watch};
@@ -31,17 +32,22 @@ use tokio_util::sync::CancellationToken;
 use super::actorfs::{SharedFs, Workspace, World};
 use super::departed::Gone;
 use super::descriptor::{
-    CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
+    CaptureSpec, EngineChoice, FilesystemSpec, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
     KIND_SHELL_DIALECT, KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
 };
-use super::input::Holding;
+use super::input::{Holding, TookLog};
 use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
+use crate::catalog::world::content::FillerStore;
+use crate::catalog::world::files;
+use crate::catalog::world::{Collection, DecoyWorld};
 use crate::services::DecoyContext;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::state::MAX_VALUE_BYTES;
 
 /// State-store profile the per-actor CLI configurations are kept under.
 const CLI_STATE_PROFILE: &str = "rsh-farm/cli";
+/// Largest world file kept whole in a filesystem's blob cache.
+const MAX_WORLD_BLOB_CACHE: u64 = 32 << 20;
 
 enum Prepared {
     Shell {
@@ -109,6 +115,45 @@ fn merge(dst: &mut Value, src: &Value) {
     }
 }
 
+/// What a filesystem is built from: its manifest, its section and the store of the files
+/// without text.
+type WorldTree = (Manifest, FilesystemSpec, Option<Arc<FillerStore>>);
+
+/// The manifest of a filesystem with what the decoy's world adds to it, the filesystem
+/// section to build it with and the store of the files without text.
+fn world_tree(
+    ctx: &DecoyContext<'_>,
+    fs: &FilesystemSpec,
+    manifest: &str,
+    warnings: &mut Vec<String>,
+) -> Result<WorldTree, String> {
+    let mut manifest = Manifest::from_yaml(manifest).map_err(|e| format!("manifest: {e}"))?;
+    let mut fs = fs.clone();
+    let Some(world) = fs.world.clone() else {
+        return Ok((manifest, fs, None));
+    };
+    let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)?;
+    let merged = files::merge(
+        &view,
+        &world,
+        &[
+            Collection::FileTrees,
+            Collection::Shells,
+            Collection::LogStreams,
+        ],
+        &mut manifest,
+        None,
+    )
+    .map_err(|e| format!("filesystem.world: {e}"))?;
+    fs.config.limits.blob_cache_bytes = fs
+        .config
+        .limits
+        .blob_cache_bytes
+        .max(merged.largest.min(MAX_WORLD_BLOB_CACHE));
+    warnings.extend(merged.warnings);
+    Ok((manifest, fs, Some(merged.blobs)))
+}
+
 impl CommandLine {
     /// Loads the dialect, the filesystem or configuration model, and the settings the
     /// descriptor names.
@@ -152,9 +197,11 @@ impl CommandLine {
                     ),
                     None => None,
                 };
+                let (manifest, fs, blobs) = world_tree(ctx, fs, &manifest, &mut warnings)?;
                 Some(Arc::new(World::build(
-                    fs,
-                    &manifest,
+                    &fs,
+                    manifest,
+                    blobs,
                     special.as_deref(),
                     &decoy,
                     ctx.shared.state.clone(),
@@ -421,6 +468,8 @@ impl HoneytokenHook for TokenHook {
 /// before its event so the file event can reference the stored body.
 struct CaptureObserver {
     channel: u32,
+    /// Where what this command line takes of its input is noted (`shell` channels).
+    took: Option<TookLog>,
     telemetry: Telemetry,
     fs: Option<SharedFs>,
     max_file: usize,
@@ -428,6 +477,9 @@ struct CaptureObserver {
 
 impl ShellObserver for CaptureObserver {
     fn on_event(&self, record: &EventRecord) {
+        if let Some(took) = &self.took {
+            took.lock().record(&record.event);
+        }
         if let (ShellEvent::FileWritten { path, .. }, Some(fs)) = (&record.event, &self.fs)
             && let Some((data, truncated)) = fs.content(path, self.max_file)
         {
@@ -606,7 +658,7 @@ impl ConnRuntime {
             .clone()
     }
 
-    fn hooks(&self, channel: u32, fs: Option<SharedFs>) -> Hooks {
+    fn hooks(&self, channel: u32, fs: Option<SharedFs>, took: Option<TookLog>) -> Hooks {
         Hooks {
             fetch: Arc::new(DenyFetch(self.cmd.download.clone())),
             honeytokens: match &self.cmd.tokens {
@@ -616,6 +668,7 @@ impl ConnRuntime {
             auth: self.cmd.auth.clone(),
             observer: Arc::new(CaptureObserver {
                 channel,
+                took,
                 telemetry: self.telemetry.clone(),
                 fs,
                 max_file: self.cmd.capture.max_file_bytes,
@@ -631,6 +684,7 @@ impl ConnRuntime {
         username: &str,
         pty: Option<TermSize>,
         window: Option<watch::Receiver<TermSize>>,
+        took: Option<TookLog>,
     ) -> Result<ShellSession, String> {
         let options = || SessionOptions {
             pty,
@@ -690,7 +744,7 @@ impl ConnRuntime {
                     let params = SessionParams {
                         conn: self.conn.clone(),
                         env: self.env.clone(),
-                        hooks: self.hooks(channel, Some(fs.clone())),
+                        hooks: self.hooks(channel, Some(fs.clone()), took.clone()),
                         limits: self.cmd.limits.clone(),
                     };
                     match ShellSession::shell(
@@ -720,7 +774,7 @@ impl ConnRuntime {
                 let params = SessionParams {
                     conn: self.conn.clone(),
                     env: self.env.clone(),
-                    hooks: self.hooks(channel, None),
+                    hooks: self.hooks(channel, None, took),
                     limits: self.cmd.limits.clone(),
                 };
                 Ok(ShellSession::cli(
@@ -768,7 +822,7 @@ impl ConnRuntime {
                 let params = SessionParams {
                     conn: self.conn.clone(),
                     env: self.env.clone(),
-                    hooks: self.hooks(channel, Some(fs.clone())),
+                    hooks: self.hooks(channel, Some(fs.clone()), took),
                     limits: self.cmd.limits.clone(),
                 };
                 ShellSession::cmd(dialect.clone(), persona, Box::new(fs), params, options())
@@ -811,13 +865,15 @@ impl ConnRuntime {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        self.interactive_outliving(channel, username, pty, window, None, None, input, output)
-            .await
+        self.interactive_outliving(
+            channel, username, pty, window, None, None, None, input, output,
+        )
+        .await
     }
 
     /// [`ConnRuntime::interactive`] for a session that, with `gone`, outlives its client: it
     /// is told when that has left and ends once it has read what the client sent. What it
-    /// holds of that is accounted in `held`.
+    /// holds of that is accounted in `held`, and what it takes of it is noted in `took`.
     #[allow(clippy::too_many_arguments)]
     pub async fn interactive_outliving<R, W>(
         &self,
@@ -827,6 +883,7 @@ impl ConnRuntime {
         window: Option<watch::Receiver<TermSize>>,
         gone: Option<Gone>,
         held: Option<Holding>,
+        took: Option<TookLog>,
         input: R,
         output: W,
     ) -> Result<RunEnd, String>
@@ -839,7 +896,7 @@ impl ConnRuntime {
         }
         let _guard = self.active.enter();
         // The command line's futures are large: keep them on the heap.
-        let mut session = Box::pin(self.open(channel, username, pty, window)).await?;
+        let mut session = Box::pin(self.open(channel, username, pty, window, took)).await?;
         if let Some(gone) = &gone {
             session.outlive(gone.left.clone());
         }
@@ -886,7 +943,7 @@ impl ConnRuntime {
             return Ok(RunEnd::Cancelled);
         }
         let _guard = self.active.enter();
-        let mut session = Box::pin(self.open(channel, username, pty, None)).await?;
+        let mut session = Box::pin(self.open(channel, username, pty, None, None)).await?;
         if let Some(gone) = &gone {
             session.outlive(gone.left.clone());
         }

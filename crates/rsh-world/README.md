@@ -3,7 +3,7 @@
 Build-time generator and checker for the fictional worlds that sit behind RSHoney decoys:
 organisation, sites, address plan, people, hosts, certificates, flows, partners and content
 (mailboxes, file shares, CMS, network-device configuration, directory, DNS zones, shell
-histories, process lists, logs). A world comes from a seed and a `WorldSpec`, is internally consistent,
+histories, process lists, logs, and the operating-system files of lived-in hosts). A world comes from a seed and a `WorldSpec`, is internally consistent,
 is frozen into a versioned artefact with a content hash, and is checked so that nothing in it
 contradicts itself or points at a real organisation or person.
 
@@ -35,6 +35,11 @@ let options = CheckOptions::from_packs(&packs);   // add DenyLists::from_yaml_st
 let findings: Vec<Finding> = check(&world, &options);   // sorted, most severe first
 assert!(!has_errors(&findings));
 
+// The files of a lived-in host (hosts built from a captured operating-system image).
+let fs: HostFs = HostFs::of(&world, &host_id)?;
+for e in fs.entries() { /* path, kind, mode, uid, gid, size, mtime, target, content */ }
+let text: Option<&str> = fs.read("/var/log/auth.log");
+
 // Freezing, diffing, refreshing.
 let frozen: FrozenWorld = freeze(&world)?;        // canonical JSON + SHA-256
 let bytes = frozen.to_file_bytes();               // {"rsh_world":1,"sha256":"…","world":…}
@@ -53,7 +58,9 @@ imported::apply(&mut world, &id, &ImportTarget::Document { … })?;   // approve
 Modules: `rng` (own xoshiro256\*\* seeded per labelled stream through SHA-256), `calendar`
 (zones, DST, holidays, working hours), `net` (IPv4 networks, allocation), `naming`, `text`
 (template engine), `packs`, `catalog`, `spec`, `model`, `generate/*`, `tokens`, `persona`,
-`check/*`, `freeze`, `refresh`, `imported`.
+`check/*`, `freeze`, `refresh`, `imported`, and for captured systems `image` (packages,
+files, users of a capture and its layers), `system` (what a host installed and when),
+`logfmt` (line layouts), `hostfs` (the files of a host).
 
 ## Determinism
 
@@ -102,22 +109,41 @@ bytes as before they existed (they are not serialised).
 
 - `content.dns_zones`: `content.dns_zones` of the world holds `DnsZone { id, name, view:
   internal|public, host, records: [DnsRecord { name, data }] }` with `data` one of `a`,
-  `aaaa`, `ptr`, `mx { preference, exchange }`, `cname`. Internal view: the directory domain
+  `aaaa`, `ptr`, `mx { preference, exchange }`, `cname`, `ns`, `txt`, `srv { priority, weight,
+  port, target }`. Internal view: the directory domain
   (every host, the domain name itself at the domain controllers, service aliases), the
   organisation's side of its public domain (split horizon: DMZ servers and published names
   at private addresses, MX to the mail server), and reverse zones per /24 and /64. Public
-  view: the published names and the mail exchanger at public addresses only. `host` is the
-  domain controller that answers (absent for the public zone). SOA, NS, serials, timers and
-  TTLs are not generated: they belong to the persona of the server that answers. Aliases,
+  view: the published names, the mail exchanger and the mail domain's texts at public addresses
+  only. Inside zones name their server (NS at the domain controller), the directory domain and
+  the mail domain have the SRV records of the services their roles offer, and the mail domain
+  has SPF and DMARC texts in both views (`services`, `texts`, `name_servers` in the `dns`
+  section of the naming pack). `host` is the domain controller that answers (absent for the
+  public zone). SOA, serials, timers and TTLs are not generated: they belong to the persona of
+  the server that answers. Aliases,
   the MX preference and the roles behind the two domain names come from `dns` in the naming
   pack. A host that serves zones gets `dns-<zone>` content roots in its persona.
 - `content.network_devices`: routers and switches get a `DeviceConfig` (interfaces, zones,
   default route, administrators with honeytoken password hashes, DNS/NTP, syslog, SNMP);
   switches list their site's VLANs, routers a route to each other site's subnets.
 - `ipv6.device_policies`: firewall and VPN configurations get `addresses6`,
-  `address_groups6` and `policies6` mirroring the IPv4 ones, numbered after them. The private
+  `address_groups6` and `policies6` mirroring the IPv4 ones, numbered after them, and every
+  device `routes6` mirroring the IPv4 routes that have an IPv6 form. The private
   prefix is unique-local, so policies towards the Internet are not mirrored; policies from
   outside reach the servers' public addresses; VPN pool rules have no IPv6 form.
+
+**Captured catalogue: Debian 13** (`catalogs/debian-13/`): a pinned `debian:trixie` image
+with the usual server packages (openssh-server, rsyslog, cron, sudo and, one layer each,
+postfix, vsftpd, samba, mariadb-server, postgresql, redis-server, apache2, nginx, slapd)
+installed from a dated snapshot archive, booted with systemd and driven by clients;
+`PROVENANCE.md` says where each part comes from, `NOTICE.md` the licences, and
+`capture/` holds the scripts (`debian-13/capture.sh`, which also runs `started.sh`,
+`cron.sh`, `history.py`, then
+`python3 -I reduce.py CAPTURE HISTORY CRON catalogs/debian-13`; the reducer is reproducible:
+the same captures give the same bytes). The traffic mix, shell histories, administrators' home
+files (an SSH key, its client configuration) and which role gets which application are
+written by the crate (`capture/debian_profile.py`). It is 1.7 MiB of
+YAML; a 60-person world built from it stays under 16 MiB frozen.
 
 **Background hosts.** Besides the decoys, `content.background_hosts` non-decoy servers (jump
 hosts first, then a deterministic sample; never workstations, network devices or printers)
@@ -141,6 +167,22 @@ quill-cms, kestrel-netos for switches and routers, wren-wlc and wren-ap for wire
 plover-print for printers). Host roles include `wireless_controller`, `access_point` and
 `printer` besides the servers, firewalls, VPN gateways, routers, switches and workstations.
 
+**Optional fields for captured systems.** A catalogue without them builds the same world,
+byte for byte, as before they existed.
+
+- `image` on an operating system: the captured system (`base`: packages, files with mode,
+  owner, size, time and text, users, groups, shadow line shapes), the capture reference and
+  date, package version `history` (`[package, version, date]`, in date order per package) and
+  the first lines its services sent (`banners`).
+- `overlay` on an application: what installing it adds to that system (the same shape as
+  `base`, plus `removed_packages`, the `requested` packages and, when the application's version
+  is that of another one than the first of `requested`, `version_package`).
+- `role_applications`: which application a server of each role runs.
+- On a log descriptor: `layout` (how a line is written), `boot` (lines written at a start),
+  `schedule` (lines at fixed minutes), `includes` (streams of any product that the same file
+  also holds, such as `mail` in the system log), and on an event `follow` (lines that follow
+  it, such as a session's end) and `account` (a real login account of the host).
+
 ### Data packs (`data/`, YAML, embedded; operator-replaceable)
 
 `countries/{fr,gb,us}.yaml` (time-zone rule, holidays, working hours, given names, surnames,
@@ -158,6 +200,59 @@ FileTypes, yaml)`; packs are validated on load.
 Template syntax: `{slot.path}` with slots such as `{to.given}`, `{org.name}`,
 `{target.hostname}`, `{month}`; alternatives `[a|b|c]`; honeytoken markers
 `{{token:slot-00001}}` are replaced by `fill_tokens`.
+
+## Lived-in hosts
+
+For every decoy and background server whose operating system has an `image`, the world holds a
+`HostSystem` (`content.host_systems`): which layers, the package runs (installation, each
+application, upgrades) with the date whose versions each installed, the added accounts with
+their groups, and local mail. `content.system_images` keeps the captured images those
+hosts use, once, pruned to the packages they install.
+
+`HostFs::of(world, host)` puts the files together, as a pure function of the world: the
+captured tree (without bytes where the capture has none, but with its size, and with the
+directories a daemon makes only when it first runs: the mail queues, for one), the accounts
+(`passwd`, `group`, `shadow`, `gshadow`), homes with skeleton files, shell histories and the
+files the catalogue's shell templates give an account (SSH keys and client settings), mail
+spools in mbox form (welcome mail of each account, and on a mail server the organisation's
+messages), file shares under `/srv/samba` and `/var/www` with their owners, `/etc/hostname`,
+`hosts`, `resolv.conf`, `network/interfaces` (IPv4 and, on a dual-stack world, IPv6),
+`machine-id`, `localtime`, `postfix/main.cf`, `samba/smb.conf`, `aliases`,
+`debian_version`, the `dpkg` database (`status`, one `info/<package>.list` per package with
+the paths the host has of it) with `dpkg.log` and `apt/history.log` for the runs, and
+logs in each daemon's own line format, rotated by period (a period without lines is not
+rotated, as with `notifempty`). A log descriptor without a path has no file of its own: its
+lines reach the files whose descriptor `includes` it (the system log takes mariadb's and
+slapd's start lines that way), and `clock` formats the time a daemon writes inside its own
+message. Field templates of a log can also use `noepoch` and `revision`, the parts of the
+package version, `boot_pid`, the process of the stream's daemon since the newest start of the
+host, and `user8`, a login name padded as `sudo` writes it. The delivery lines of
+`mail.log` (Postfix) or `exim4/mainlog` (hosts whose Exim was not replaced) are not log
+entries of the world: `HostFs::of` writes them from the messages in the host's mailboxes. A
+package named after its version (the kernel) gets the name and files of each version the
+host has had, and keeps the older ones. Paths that are not absolute and
+normalised are left out, and at most 100 000 entries are built.
+
+Versions follow the runs: a package has the version that the history had on the date of the
+newest run that installed or upgraded it. So `dpkg`, `apt` history, the service banners in the
+persona (`facts.banners`, only while the package has the captured version) and
+`InstalledSoftware` agree, and `/etc/debian_version` matches the patch level. What an
+application brings includes what `apt` installs with it by default (recommended packages).
+
+### How `rsh-farm` takes `world:` roots
+
+`derive_persona` lists content roots `world:<world-id>/<collection>/<entity>`. For a host with
+files it adds one named `system`, collection `host_systems`, mounted at `/`: build it with
+`HostFs::of(&world, &host_id)` and map each `FsEntry` to the virtual filesystem (`user_name`
+and `group_name` name the numbers; `content: None` is a file of `size` bytes whose content was
+not captured). That tree already holds the host's shares, home directories, mail spools,
+shell histories and logs, so a decoy that mounts `system` mounts no other file collection over
+it. The other collections (`file_trees`, `mailboxes`, `shells`, `log_streams`, `directory`,
+`principals`) are unchanged; log streams of captured hosts carry their `layout` (the same
+placeholders as the farm's layouts) and `includes`. A stream with an empty `path` has no
+file of its own, only the files that include it (today the farm warns that its path is not
+absolute and leaves it out). Fill the token slots before
+`HostFs::of`, as for every other collection: password hashes, keys and notes are slots.
 
 ## Timelines
 
@@ -189,6 +284,14 @@ directory: `attributes`; DNS zones: `records`, appended only), and checks that t
 undone or backdated, a boot or logon never goes back, a share only gains entries (folders may
 only see their modification time advance), processes change only on a reboot.
 
+On captured systems a refresh also applies the upgrade of a patch installed since the last
+reference time (a `PackageRun`, which moves the versions in `dpkg`, the logs and the
+applications; a patch installed after a newer point release leaves the newer level) and gives
+the accounts, groups and mail of arrivals. Device configurations gain the VPN users of
+arrivals and lose those of leavers. Active people's home directories gain files at the rate of
+the past (at most eight a tree), and the IT share gets a new note about one time in two
+months (the `it_share` templates, numbered when one exists).
+
 ## Honeytokens
 
 Slots (`password`, `password_hash`, `psk`, `snmp_community`, `ssh_key`, `api_key`, `url`,
@@ -218,8 +321,14 @@ Each finding carries a `Rule`, a `Severity` and an exact path such as
 `ImplausibleDistribution`, `Placeholder`, `DenyListed`, `NonFictionalDomain`, `TokenUnfilled`,
 `TokenMarkerDangling`, `TokenPlacementOrphan`, `ImportedUnreviewed`, `ImportedHashMismatch`,
 `ManagerCycle`, `DisabledActivity`, `LimitExceeded`, `Dns` (every inside host resolves,
-addresses belong to a host on that side, PTR, MX and CNAME targets resolve, an alias stands
-alone, zones are the organisation's own). One finding per rule and path (the most
+addresses belong to a host on that side, PTR, MX, CNAME, NS and SRV targets resolve, texts fit
+a record, an alias stands alone, zones are the organisation's own), `HostFiles` (the built
+files of each lived-in host, at most 256 hosts: accounts, groups and shadow agree; every entry
+has a directory, a known owner and no future time; each added account has its home and mail;
+`dpkg` has the versions the host runs and each application its package, and `dpkg.log` installs
+nothing before the date the history gives that version; the log lines of
+every lived-in host fall between its installation and the reference time, and boot messages
+agree with its last boot). One finding per rule and path (the most
 severe wins), capped by `CheckOptions::max_findings`.
 
 `Placeholder` matches the phrases of `placeholders.yaml` on whole words, case- and
@@ -243,35 +352,114 @@ different seeds differ), every naming pattern, no error-level finding on 300 ran
 seed/spec combinations (`RSH_WORLD_CASES=300 cargo test --test properties`), content refers
 only to its own world, one mutation test per rule, deny lists and reserved names, token
 slots filled and traced, personas accepted by rsh-core's checker, freeze/load/diff/refresh,
-DNS zones, router/switch configurations and IPv6 policies (`tests/dns_devices.rs`, including
-random seeds and sizes),
+DNS zones, router/switch configurations, IPv6 policies and routes (`tests/dns_devices.rs`,
+including random seeds and sizes), the captured catalogue end to end (`tests/debian.rs`:
+checker, determinism, bounds, versions against banners and applications, logs against install
+and boot times, homes and mail, shell history commands existing on the host, dual stack,
+refresh, random seeds, sectors, countries, sizes and ages, mutations the checker must find,
+hostile host systems and damaged catalogues; a host for each of the nine applications, with
+its daemon's runtime directories, start lines and configuration checksums),
 and bounds for 4 000 people / ~3 800 hosts (debug build: about 1 s to generate, under 50 MiB
 peak; asserted at 30 s and 384 MiB).
 
-**Not verified against any real system.** No product fact lives in the crate; the test
-catalogue is fictional. Calendars, holidays, DST rules, name lists, organisation habits
-(department mixes, mail volumes, working hours, renewal lead times, naming conventions) were
-written for this crate from general knowledge and are plausible, not measured. Substitute
-holidays are not modelled.
+**Compared with a real system** (Debian 13, `capture/debian-13/verify.sh`, which lays the
+files of one generated host of each application over the pinned image with that
+application's package), run on 2026-12-24 on a 60-person world (seed 7, the hosts that
+`examples/export-host.rs` writes):
+
+| generated host | paths both systems have | differing kind, mode, owner or group | paths in package lists that no real list has | packages in both / with another version |
+|---|---|---|---|---|
+| postfix | 3037 | 0 | 0 of 2370 | 168 / 0 |
+| samba | 3424 | 0 | 0 of 2644 | 245 / 0 |
+| apache2 | 3393 | 0 | 0 of 2673 | 186 / 0 |
+| nginx | 2531 | 0 | 0 of 2193 | 148 / 20 |
+| postgresql | 3716 | 0 | 0 of 2649 | 197 / 30 |
+| mariadb | 3114 | 0 | 0 of 2507 | 205 / 0 |
+| redis | 2524 | 0 | 0 of 2185 | 151 / 0 |
+| slapd | 2680 | 0 | 0 of 2316 | 163 / 0 |
+| vsftpd | 2541 | 0 | 0 of 2202 | 152 / 19 |
+
+This run was made before the kernel history, the redis log's owner and the mail changes of
+the same day and was not repeated (on a host behind the newest point release the kernel
+paths now carry an older version's name, which the real lists will not have).
+A host with other versions is one or more point releases behind the pinned image. With the
+generated files applied, `pwck`, `grpck`, `dpkg -l`, `sshd -t` and `ifup --no-act` succeed on
+all nine, and so does the check of each daemon: `postfix check`, `testparm`, `apache2ctl
+configtest`, `nginx -t` (without its IPv6 listener: the containers have no IPv6),
+`pg_lsclusters` with a `postgresql.conf` present (that reads little of the configuration),
+`mariadbd --help --verbose` (reads the option files), `slaptest`, and three seconds of
+`redis-server` and `vsftpd` (IPv4 only) without them giving up. `dpkg --audit` reports the
+missing `md5sums` files (see Known gaps). The programs judge the form and the agreement of
+the files; nothing there shows that a generated history is likely.
+
+**Captured** (`catalogs/debian-13/PROVENANCE.md`): packages and versions, files with owners,
+modes, sizes and times, `/etc` text, users and groups, service banners, log line layouts.
+**Assumed**: the traffic mix (which requests, logins and `sudo` commands; the size of each
+access-log answer is Apache's captured one for `/`, the size of nginx's default page, or each
+server's captured one for a missing page), shell histories and home
+files, which role runs what,
+application uids,
+the `/etc/network/interfaces` stanzas and `resolv.conf`, `machine-id` form, the mbox and
+welcome mail, the boot lines' order within a minute, that IPv4 is preferred to unique-local
+IPv6 (so inside clients appear with IPv4 addresses). The fictional test catalogue is not
+compared with anything, and calendars, holidays, DST rules, name lists, organisation habits
+(department mixes, mail volumes, working hours, renewal lead times, naming conventions) and
+the DNS record choices are written for this crate from general knowledge and are plausible,
+not measured. Substitute holidays are not modelled.
 
 ## Known gaps
 
-- IPv6, background hosts, shell files with `ssh_key` slots, wireless and printer roles,
-  refresh evolution, DNS zones and the new device configurations are tested against the
-  fictional test catalogue only; no real catalogue has exercised them yet.
-- DNS: no SRV, TXT or NS records, no delegation, no public reverse zones; only servers'
-  and workstations' own names, the published names and the pack's aliases. Nothing here
-  answers queries: an integration has to load the zones into a DNS decoy.
-- Network devices have no routing protocols, ACLs or port assignments; there are no IPv6
-  routes. Wireless controllers, access points and printers get addresses, names, patches and
-  directory entries, but no device configuration, shell or log material.
-- Device configurations do not change at a refresh.
+- Only Debian 13 has a captured catalogue. No other distribution, no embedded (OpenWrt) or
+  appliance catalogue: wireless controllers, access points, printers, routers, switches,
+  firewalls and the device configurations are still exercised by the fictional test
+  catalogue only.
+- Lived-in host files: no `/etc/fstab` (the image's is unconfigured) and no `/proc`, `/sys`
+  or `/dev`; `wtmp`, `btmp`, `lastlog` and the journal have no records; the package database
+  has no `md5sums` (`dpkg --audit` reports each package, `dpkg -V` has nothing to check) and
+  no `Conffiles` in `dpkg -s`; host keys, certificates and binaries have a size but no bytes.
+- What a running daemon writes besides its directories and logs (pid files, sockets, the
+  copies postfix keeps in its chroot) is not built.
+- Logs: samba, mariadb and slapd write only what their start says (samba to `log.smbd` and
+  `log.nmbd`, the others to the system log); their logs have no lines for client activity.
+  nginx's `error.log` stays empty.
+  No `systemd-logind` session lines (a container numbers sessions differently);
+  rotated logs are plain `.1`, never `.gz`. A quiet daemon's start lines can be in `.1`
+  or, once two later batches exist, nowhere.
+- The version history has one point per point release, so a security upload between two
+  point releases shows from the later one.
+- Logs of a captured host cover only `log_tail_days`; a quiet daemon's file can be empty.
+- Mail logs hold one delivery per message in a mailbox, SMTP ones as submitted from
+  localhost: no rejected clients, bounces or queue runs. `rsh-farm` writes logs from the
+  world's log entries, so its `mail.log` has the daemon's start only.
+- Kernels other than the captured one have its file names under their version, with its
+  file sizes. The `linux-image-amd64` metapackage is not listed.
+- A log line that is the same on every message of a kind (`delay=0.05`) stays so; `sudo`'s
+  terminal is not tied to an ssh session.
+- Weekly logs rotate on Thursdays (logrotate: Sunday); `dpkg.log` and apt's logs never
+  rotate, although their rules say monthly.
+- `dpkg.log` and apt's history have no removal (`Remove:`) or trigger lines, and `status` has
+  none of `Source`, `Replaces`, `Recommends`, `Suggests`, `Breaks`, `Conflicts`, `Homepage` or
+  the long description.
+- The two process numbers of a `vsftpd` session (`CONNECT`, `LOGIN`) are unrelated.
+- The process list and the logs give different pids for the same daemon (`ps` against
+  `redis-server.log` or `mail.log`).
+- A world file from the operator is not bounded in every way when a host's files are built
+  from it: many thousand package runs take seconds (the work is runs times history rows), and
+  every mail delivery is held with its own copy of the body before a mailbox is cut to 1 MiB
+  (20 messages of 1 MB to 26 accounts: about 500 MB). In review nothing in the product built
+  host files from a world it had not generated itself.
+- The checker has no rule for mail logs against mailboxes, daemon process numbers, the order
+  of a daemon's lines or log owners; `tests/debian.rs` asserts them on generated worlds.
+- DNS: no delegation, no public reverse zones; nothing here answers queries: an integration
+  has to load the zones into a DNS decoy.
+- Network devices have no routing protocols, ACLs or port assignments.
 - Refresh: departures leave mailboxes, home directories and workstations in place (as many
-  organisations do) and never touch IT staff, heads or service-account owners; a release
-  line never moves to a new major version; existing home directories and the IT notes do not
-  grow. Generation itself still fails when the specification's history does not fit
+  organisations do) and never touch IT staff, heads or service-account owners; a release line
+  never moves to a new major version; a device configuration changes only in its VPN users.
+  Generation itself still fails when the specification's history does not fit
   `limits.max_log_entries`, and so does a limit too small for one segment of each stream.
 - Personas reference content by `world:` roots; the integration layer maps them to virtual
-  filesystems, mail stores, directories and DNS servers.
+  filesystems, mail stores, directories and DNS servers. `rsh-farm` does not yet take the
+  `host_systems` collection.
 - Directory attributes use neutral keys; mapping to a product schema belongs in the catalogue
   or the directory engine.

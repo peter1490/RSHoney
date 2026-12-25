@@ -94,6 +94,9 @@ fn listen(
             while let Ok((stream, peer)) = tcp.accept().await {
                 let mut conn = rsh_base::ConnInfo::for_test();
                 conn.peer = peer;
+                if let Ok(local) = stream.local_addr() {
+                    conn.local = local;
+                }
                 let (p, h, e) = (persona.clone(), handler.clone(), env.clone());
                 tokio::spawn(async move {
                     if kpasswd {

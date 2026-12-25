@@ -234,11 +234,14 @@ pub(crate) enum Cipher {
         explicit: ExplicitNonce,
     },
     /// TLS 1.0–1.2 CBC. `chained_iv` holds the TLS 1.0 implicit IV; TLS 1.1+ use explicit IVs.
+    /// `etm`: encrypt-then-MAC (RFC 7366) was negotiated, so the MAC follows the ciphertext
+    /// and covers it, instead of being encrypted with the content.
     Cbc {
         key: BlockKey,
         mac: HashAlg,
         mac_key: Vec<u8>,
         chained_iv: Option<Vec<u8>>,
+        etm: bool,
     },
     /// TLS 1.3.
     Aead13 {
@@ -362,24 +365,27 @@ impl DirState {
                 mac,
                 mac_key,
                 chained_iv,
+                etm,
             } => {
                 let mut data = plaintext.to_vec();
-                let tag = hmac(
-                    *mac,
-                    mac_key,
-                    &[&aad12(seq, ctype, version, plaintext.len()), plaintext],
-                );
-                data.extend_from_slice(&tag);
+                if !*etm {
+                    let tag = hmac(
+                        *mac,
+                        mac_key,
+                        &[&aad12(seq, ctype, version, plaintext.len()), plaintext],
+                    );
+                    data.extend_from_slice(&tag);
+                }
                 let bl = key.block_len();
                 let rem = data.len().saturating_add(1).checked_rem(bl).unwrap_or(0);
                 let pad = bl.saturating_sub(rem).checked_rem(bl).unwrap_or(0);
                 let pad_byte = u8::try_from(pad).map_err(|_| RecordError::Internal)?;
                 data.extend(std::iter::repeat_n(pad_byte, pad.saturating_add(1)));
-                match chained_iv {
+                let mut body = match chained_iv {
                     Some(iv) => {
                         let last = key.cbc_encrypt(iv, &mut data);
                         *iv = last;
-                        (ctype, data)
+                        data
                     }
                     None => {
                         let mut iv = vec![0u8; bl];
@@ -387,9 +393,19 @@ impl DirState {
                         key.cbc_encrypt(&iv, &mut data);
                         let mut body = iv;
                         body.extend_from_slice(&data);
-                        (ctype, body)
+                        body
                     }
+                };
+                if *etm {
+                    // RFC 7366 §3: over the explicit IV and the ciphertext.
+                    let tag = hmac(
+                        *mac,
+                        mac_key,
+                        &[&aad12(seq, ctype, version, body.len()), &body],
+                    );
+                    body.extend_from_slice(&tag);
                 }
+                (ctype, body)
             }
             Cipher::Aead13 { key, iv } => {
                 let mut data = plaintext.to_vec();
@@ -448,9 +464,29 @@ impl DirState {
                 mac,
                 mac_key,
                 chained_iv,
+                etm,
             } => {
                 let bl = key.block_len();
-                let mac_len = mac.output_len();
+                // Encrypt-then-MAC: the MAC is checked first and is not part of the
+                // ciphertext; otherwise it is inside, before the padding.
+                let (body, mac_len) = if *etm {
+                    let cut = body
+                        .len()
+                        .checked_sub(mac.output_len())
+                        .ok_or(RecordError::BadMac)?;
+                    let (covered, got) = body.split_at_checked(cut).ok_or(RecordError::BadMac)?;
+                    let want = hmac(
+                        *mac,
+                        mac_key,
+                        &[&aad12(seq, ctype, version, covered.len()), covered],
+                    );
+                    if !ct_eq(got, &want) {
+                        return Err(RecordError::BadMac);
+                    }
+                    (covered, 0)
+                } else {
+                    (body, mac.output_len())
+                };
                 let (iv, ct) = match chained_iv {
                     Some(iv) => (iv.clone(), body),
                     None => (
@@ -485,15 +521,18 @@ impl DirState {
                     data.len().saturating_sub(mac_len)
                 };
                 let content = data.get(..content_end).unwrap_or(&[]);
-                let got = data
-                    .get(content_end..content_end.saturating_add(mac_len))
-                    .unwrap_or(&[]);
-                let want = hmac(
-                    *mac,
-                    mac_key,
-                    &[&aad12(seq, ctype, version, content.len()), content],
-                );
-                if !(ct_eq(got, &want) && ok) {
+                let authentic = *etm || {
+                    let got = data
+                        .get(content_end..content_end.saturating_add(mac_len))
+                        .unwrap_or(&[]);
+                    let want = hmac(
+                        *mac,
+                        mac_key,
+                        &[&aad12(seq, ctype, version, content.len()), content],
+                    );
+                    ct_eq(got, &want)
+                };
+                if !(authentic && ok) {
                     return Err(RecordError::BadMac);
                 }
                 let content = content.to_vec();
@@ -540,13 +579,14 @@ mod tests {
             (Bulk::Camellia128Cbc, 16),
             (Bulk::Camellia256Cbc, 32),
         ] {
-            for chained in [true, false] {
+            for (chained, etm) in [(true, false), (false, false), (true, true), (false, true)] {
                 let bl = bulk.block_len();
                 let mk = || Cipher::Cbc {
                     key: BlockKey::new(bulk, &vec![7u8; klen]).expect("key"),
                     mac: HashAlg::Sha1,
                     mac_key: vec![9u8; 20],
                     chained_iv: if chained { Some(vec![1u8; bl]) } else { None },
+                    etm,
                 };
                 let mut tx = DirState {
                     cipher: mk(),
@@ -572,6 +612,63 @@ mod tests {
                     assert_eq!((t, p), (23, msg));
                 }
             }
+        }
+    }
+
+    fn etm_state(chained: bool) -> DirState {
+        DirState {
+            cipher: Cipher::Cbc {
+                key: BlockKey::new(Bulk::Aes128Cbc, &[7u8; 16]).expect("key"),
+                mac: HashAlg::Sha256,
+                mac_key: vec![9u8; 32],
+                chained_iv: chained.then(|| vec![1u8; 16]),
+                etm: true,
+            },
+            seq: 0,
+        }
+    }
+
+    /// RFC 7366: the MAC is over the IV and the ciphertext and is not itself encrypted, so a
+    /// record with any bit changed is refused, and a MAC-then-encrypt reader cannot read it.
+    #[test]
+    fn encrypt_then_mac_authenticates_the_ciphertext() {
+        for chained in [true, false] {
+            let rec = etm_state(chained)
+                .seal_record(23, 0x0302, b"twenty bytes exactly", &mut no_rng)
+                .expect("seal");
+            let body = rec.get(5..).expect("body");
+            // Explicit IV (TLS 1.1 on), two blocks of content and padding, 32 bytes of MAC.
+            assert_eq!(body.len(), if chained { 32 + 32 } else { 16 + 32 + 32 });
+            for i in 0..body.len() {
+                let mut bad = body.to_vec();
+                if let Some(b) = bad.get_mut(i) {
+                    *b ^= 1;
+                }
+                assert_eq!(
+                    etm_state(chained).open_record(23, 0x0302, &bad),
+                    Err(RecordError::BadMac),
+                    "byte {i}"
+                );
+            }
+            let mut mte = etm_state(chained);
+            if let Cipher::Cbc { etm, .. } = &mut mte.cipher {
+                *etm = false;
+            }
+            assert_eq!(
+                mte.open_record(23, 0x0302, body),
+                Err(RecordError::BadMac),
+                "chained {chained}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn encrypt_then_mac_never_panics_on_arbitrary_records(
+            body in proptest::collection::vec(proptest::num::u8::ANY, 0..200),
+            chained: bool,
+        ) {
+            let _ = etm_state(chained).open_record(23, 0x0303, &body);
         }
     }
 

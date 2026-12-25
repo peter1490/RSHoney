@@ -239,3 +239,46 @@ fn fixtures_validate_and_round_trip_through_json() {
     .replace("descriptor:", "descriptr:");
     assert!(serde_yaml_ng::from_str::<rsh_proto_rdp::RdpPersona>(&text).is_err());
 }
+
+#[test]
+fn captured_personas_validate_round_trip_and_bound_their_lists() {
+    for name in ["persona", "persona-tls", "persona-tls-nokey", "persona-rdp"] {
+        let p = persona(&format!("captured-xrdp-0.10.1/{name}"));
+        p.validate().unwrap();
+        let json = serde_json::to_string(&p).unwrap();
+        let back: rsh_proto_rdp::RdpPersona = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, p, "{name}");
+    }
+    let good = persona("captured-xrdp-0.10.1/persona");
+    let changes: &[fn(&mut rsh_proto_rdp::RdpPersona)] = &[
+        |p| {
+            let b = p.before_client_info.as_mut().unwrap();
+            b.ignored_exchange_lengths = vec![72; 17];
+        },
+        |p| {
+            let a = p.activation.as_mut().unwrap();
+            a.dynamic_channels.as_mut().unwrap().static_channel = "drdynvc-".to_owned();
+        },
+        |p| {
+            let a = p.activation.as_mut().unwrap();
+            let d = a.dynamic_channels.as_mut().unwrap();
+            d.channels[0].data_on_open = vec![0; 1501];
+        },
+        |p| {
+            let a = p.activation.as_mut().unwrap();
+            let d = a.dynamic_channels.as_mut().unwrap();
+            d.capability_versions = vec![2; 17];
+        },
+        |p| {
+            let a = p.activation.as_mut().unwrap();
+            let c = a.reading.capability_reading.as_mut().unwrap();
+            let one = c.minimum_data[0];
+            c.minimum_data = vec![one; 65];
+        },
+    ];
+    for change in changes {
+        let mut p = good.clone();
+        change(&mut p);
+        assert!(p.validate().is_err());
+    }
+}

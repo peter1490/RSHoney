@@ -704,15 +704,15 @@ pub async fn run_psql(
     let _guard = Container(name.clone());
     let pass_env = format!("PGPASSWORD={password}");
     let mut cmd = tokio::process::Command::new("docker");
+    cmd.args(["run", "--rm", "--name", &name, "--memory", "128m"]);
+    // The farm listens on loopback: on Linux only a container of the host's network reaches
+    // it; Docker Desktop forwards the host's name to the host's loopback.
+    if cfg!(target_os = "linux") {
+        cmd.args(["--network", "host"]);
+    } else {
+        cmd.args(["--add-host", "host.docker.internal:host-gateway"]);
+    }
     cmd.args([
-        "run",
-        "--rm",
-        "--name",
-        &name,
-        "--memory",
-        "128m",
-        "--add-host",
-        "host.docker.internal:host-gateway",
         "-e",
         &pass_env,
         "-e",
@@ -778,4 +778,13 @@ pub fn commands<'a>(v: &'a [serde_json::Value], needle: &str) -> Vec<&'a serde_j
                 .contains(&n)
         })
         .collect()
+}
+
+/// The name a container of [`run_psql`] reaches the farm by.
+pub fn psql_host() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "127.0.0.1"
+    } else {
+        "host.docker.internal"
+    }
 }

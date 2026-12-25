@@ -128,6 +128,8 @@ pub struct Ipv6Chain<'a> {
     pub fragment: Option<FragmentHeader>,
     /// Segments left of the first routing header, if any.
     pub routing_segments_left: Option<u8>,
+    /// Type of the first routing header and the index in the packet where it starts.
+    pub routing: Option<(u8, usize)>,
     /// A hop-by-hop header appeared other than first.
     pub misplaced_hop_by_hop: bool,
     /// Index in the packet of the next-header byte naming `protocol`.
@@ -149,6 +151,12 @@ pub enum OptionVerdict {
         /// Also report when the packet was sent to a multicast address.
         multicast: bool,
     },
+    /// Drop it and report an erroneous header field (parameter problem, code 0) at
+    /// `pointer`.
+    FieldError {
+        /// Offset of the field from the start of the packet.
+        pointer: u32,
+    },
     /// A Hop-by-Hop header that is not the first one.
     MisplacedHopByHop {
         /// Offset of the next-header byte that names it.
@@ -156,9 +164,40 @@ pub enum OptionVerdict {
     },
 }
 
+/// What a receiver asks of the options of one header.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OptionRules<'a> {
+    /// Option types accepted besides Pad1 and PadN.
+    pub recognised: &'a [u8],
+    /// Most bytes of padding in a row.
+    pub max_padding: Option<u8>,
+    /// PadN may hold zeroes only.
+    pub zero_padding: bool,
+    /// Most options other than padding in one header.
+    pub max_options: Option<u8>,
+    /// Report a Jumbo Payload option of 65,535 or less in a Hop-by-Hop header.
+    pub report_small_jumbo: bool,
+}
+
 /// Examines the options of the packet's Hop-by-Hop and Destination Options headers, up to a
 /// fragment header that is not atomic. Pad1 (0) and PadN (1) are always known, the rest only when listed.
 pub fn check_options(p: &Ipv6Packet<'_>, max_headers: usize, recognised: &[u8]) -> OptionVerdict {
+    check_options_with(
+        p,
+        max_headers,
+        &OptionRules {
+            recognised,
+            ..OptionRules::default()
+        },
+    )
+}
+
+/// [`check_options`] with the limits a receiver puts on the lists themselves.
+pub fn check_options_with(
+    p: &Ipv6Packet<'_>,
+    max_headers: usize,
+    rules: &OptionRules<'_>,
+) -> OptionVerdict {
     let buf = p.packet;
     let mut nh = p.next_header;
     let mut at = HEADER_LEN;
@@ -202,12 +241,19 @@ pub fn check_options(p: &Ipv6Packet<'_>, max_headers: usize, recognised: &[u8]) 
         }
         if nh == next::HOP_BY_HOP || nh == next::DEST_OPTS {
             let mut o = at.saturating_add(2);
+            // Padding in a row, and options other than padding.
+            let (mut padding, mut options) = (0usize, 0usize);
+            let too_much = |padding: usize| rules.max_padding.is_some_and(|m| padding > m.into());
             while o < end {
                 let Some(&kind) = buf.get(o) else {
                     return OptionVerdict::Discard;
                 };
                 if kind == 0 {
                     o += 1;
+                    padding += 1;
+                    if too_much(padding) {
+                        return OptionVerdict::Discard;
+                    }
                     continue;
                 }
                 let Some(&olen) = buf.get(o.saturating_add(1)).filter(|_| o + 1 < end) else {
@@ -217,7 +263,38 @@ pub fn check_options(p: &Ipv6Packet<'_>, max_headers: usize, recognised: &[u8]) 
                 if after > end {
                     return OptionVerdict::Discard;
                 }
-                if kind != 1 && !recognised.contains(&kind) {
+                if kind == 1 {
+                    padding += after - o;
+                    let data = buf.get(o + 2..after).unwrap_or(&[]);
+                    if too_much(padding) || (rules.zero_padding && data.iter().any(|&b| b != 0)) {
+                        return OptionVerdict::Discard;
+                    }
+                    o = after;
+                    continue;
+                }
+                padding = 0;
+                options += 1;
+                if rules.max_options.is_some_and(|m| options > m.into()) {
+                    return OptionVerdict::Discard;
+                }
+                if kind == 0xc2 && rules.report_small_jumbo && nh == next::HOP_BY_HOP {
+                    // RFC 2675 §2: four bytes of length, at 4n+2 from the start.
+                    let value = buf
+                        .get(o + 2..after)
+                        .and_then(|v| <[u8; 4]>::try_from(v).ok());
+                    return match value {
+                        Some(v)
+                            if (o - at) % 4 == 2
+                                && u32::from_be_bytes(v) <= u32::from(u16::MAX) =>
+                        {
+                            OptionVerdict::FieldError {
+                                pointer: u32::try_from(o + 2).unwrap_or(u32::MAX),
+                            }
+                        }
+                        _ => OptionVerdict::Discard,
+                    };
+                }
+                if !rules.recognised.contains(&kind) {
                     let pointer = u32::try_from(o).unwrap_or(u32::MAX);
                     match kind >> 6 {
                         1 => return OptionVerdict::Discard,
@@ -248,6 +325,16 @@ pub fn check_options(p: &Ipv6Packet<'_>, max_headers: usize, recognised: &[u8]) 
 
 /// Walks the extension headers of `p`, at most `max_headers` of them.
 pub fn walk<'a>(p: &Ipv6Packet<'a>, max_headers: usize) -> Result<Ipv6Chain<'a>, WireError> {
+    walk_until(p, max_headers, &[])
+}
+
+/// [`walk`], stopping at the first header whose number is in `unprocessed`, which counts as
+/// the upper layer.
+pub fn walk_until<'a>(
+    p: &Ipv6Packet<'a>,
+    max_headers: usize,
+    unprocessed: &[u8],
+) -> Result<Ipv6Chain<'a>, WireError> {
     let buf = p.packet;
     let mut nh = p.next_header;
     let mut nh_index = 6usize;
@@ -255,8 +342,12 @@ pub fn walk<'a>(p: &Ipv6Packet<'a>, max_headers: usize) -> Result<Ipv6Chain<'a>,
     let mut kinds = Vec::new();
     let mut fragment = None;
     let mut routing_segments_left = None;
+    let mut routing = None;
     let mut misplaced_hop_by_hop = false;
     while let next::HOP_BY_HOP | next::ROUTING | next::DEST_OPTS | next::AH | next::FRAGMENT = nh {
+        if unprocessed.contains(&nh) {
+            break;
+        }
         if kinds.len() >= max_headers {
             return Err(WireError::BadHeaderLength);
         }
@@ -292,6 +383,7 @@ pub fn walk<'a>(p: &Ipv6Packet<'a>, max_headers: usize) -> Result<Ipv6Chain<'a>,
         };
         if nh == next::ROUTING && routing_segments_left.is_none() {
             routing_segments_left = Some(h[3]);
+            routing = Some((h[2], at));
         }
         if buf.len() < at.saturating_add(len) {
             return Err(WireError::Truncated);
@@ -308,6 +400,7 @@ pub fn walk<'a>(p: &Ipv6Packet<'a>, max_headers: usize) -> Result<Ipv6Chain<'a>,
         payload_at: at,
         fragment,
         routing_segments_left,
+        routing,
         misplaced_hop_by_hop,
         next_header_index: nh_index,
     })
@@ -350,6 +443,41 @@ pub fn build(out: &Ipv6Out, payload: &[u8]) -> Vec<u8> {
     pkt.extend_from_slice(&out.dst.octets());
     pkt.extend_from_slice(payload);
     pkt
+}
+
+/// Splits `payload` into the fragments of one datagram of at most `mtu` bytes each, with the
+/// fragment identification `id` (RFC 8200 §4.5). `out.next_header` names the fragmented
+/// protocol.
+pub(crate) fn fragments(out: &Ipv6Out, payload: &[u8], mtu: u16, id: u32) -> Vec<Vec<u8>> {
+    let payload = payload
+        .get(..payload.len().min(usize::from(u16::MAX)))
+        .unwrap_or(&[]);
+    // Every fragment but the last carries a multiple of 8 bytes.
+    let last = usize::from(mtu).saturating_sub(HEADER_LEN + 8).max(8);
+    let room = last & !7;
+    let header = Ipv6Out {
+        next_header: next::FRAGMENT,
+        ..*out
+    };
+    let mut pieces = Vec::with_capacity(payload.len() / room + 1);
+    let mut rest = payload;
+    let mut offset = 0u16;
+    loop {
+        let more = rest.len() > last;
+        let (piece, after) = rest.split_at(if more { room } else { rest.len() });
+        let mut body = Vec::with_capacity(8 + piece.len());
+        body.extend_from_slice(&[out.next_header, 0]);
+        // The offset counts 8-byte units from bit 3 up; bit 0 says more fragments follow.
+        body.extend_from_slice(&(offset.saturating_mul(8) | u16::from(more)).to_be_bytes());
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(piece);
+        pieces.push(build(&header, &body));
+        offset = offset.saturating_add(u16::try_from(room / 8).unwrap_or(u16::MAX));
+        rest = after;
+        if !more {
+            return pieces;
+        }
+    }
 }
 
 /// The solicited-node multicast address of `a` (RFC 4291 §2.7.1).

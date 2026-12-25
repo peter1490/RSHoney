@@ -81,7 +81,7 @@ let scanner = minter.scanner(env.clone())                                  // Ar
 let report: ScanReport = scanner.scan(bytes);                              // trips + ScanStats
 let mut s: ScanStream = scanner.stream(); s.feed(chunk); s.finish();       // bounded streaming
 scanner.check_credential(&captured_credential) -> Vec<TokenTrip>;          // rsh_base::CapturedCredential
-scanner.check_credential_report(&captured_credential) -> CredentialReport;  // { trips, not_all_tried }
+scanner.check_credential_report(&captured_credential) -> CredentialReport;  // { trips, not_all_tried, not_tried }
 scanner.check_credential_async(captured_credential).await -> CredentialReport; // spawn_blocking
 scanner.decode_canary_hit("x4f…q.cdn-telemetry.example") -> Vec<TokenTrip>;
 scanner.verify_candidate(kind, role, bytes) -> Option<TokenTrip>;
@@ -100,6 +100,8 @@ let reg = FileRegistry::open(path)?;                    // or open_with(path, Fi
 reg.put(rec)?; reg.get(&token_id)?; reg.remove(&token_id)?; reg.records()?; reg.active_set(now)?;
 reg.prune_expired(now)?; reg.by_placement(kind, placement)?; reg.compact()?;  // trait RegistryStore (compact: FileRegistry)
 scanner.with_challenge_budget(4096)                     // candidates tried per challenge-response credential
+    .with_sealed_key_budget(1536, 48)                   // bcrypt rounds for encrypted keys: burst, per second
+    .with_kerberos_iterations(vec![10_000])             // counts the decoy KDCs announce, besides the defaults
     .with_derivation_budget(2_000_000)                  // key-derivation rounds one exchange may cost
     .with_shared_derivation_budget(20_000_000, 2_000_000); // rounds of all exchanges: burst, per second
 ```
@@ -120,7 +122,11 @@ no longer the file that was locked; open the registry again. The empty lock file
 
 **What `open` accepts (Unix).** Journal and lock file must be regular files of the process's
 effective user, and the lock file must not be a symbolic link (the journal may be: it is
-resolved first). Access that group or others have is removed at once, and a leftover
+resolved first). The directory that holds the journal (after links are resolved) must belong
+to the process's effective user or to root, and must not be writable by everybody unless it
+has the sticky bit; a directory its group can write to is logged and used. A journal that does
+not exist yet is not created in a directory that is refused. Access that group
+or others have to a file is removed at once, and a leftover
 `<journal>.compact.tmp` is deleted. Files are opened without blocking, so a FIFO or a device
 planted there fails the open instead of hanging it. If an append fails and removing the
 partial line fails too, the next change rewrites the journal instead of appending to it.
@@ -139,22 +145,31 @@ blob, its base64 and its fingerprint are scanned for key carriers) and challenge
 captures: `cram-md5`, `apop`, `ntlmv2`/`netntlmv2`, `ntlmv1`, `ntlmv1-ess`, `lm`,
 `mysql_native_password`, `caching_sha2_password`, `postgres-md5`, `scram-sha-1|256|512[-plus]`,
 `http-digest-<algorithm>` and `kerberos-pa-enc-timestamp-<etype>` (rc4-hmac, aes128/256 with
-SHA-1); the module documentation of `challenge` gives the shape of each. A response is
+SHA-1 and with SHA-2); the module documentation of `challenge` gives the shape of each. SCRAM
+passwords are tried as they are and, where SASLprep changes them, prepared. LM is computed for
+ASCII passwords, cut at 14 characters as the clients that send a response for longer ones do. A response is
 verified against candidate honey passwords: those re-sealed from the sibling carriers of a
 user name that verified by MAC, then the active set's passwords (unexpired, those of records
 naming the offered user first), within `challenge_budget` candidates and `derivation_budget`
 key-derivation rounds, compared in constant time.
 
-**"No match" or "not tried".** `CredentialReport::not_all_tried` is set when a budget ran out,
-when a field scan was truncated, and when the exchange cannot be computed: an unknown scheme,
-a challenge or response over 64 KiB, SCRAM without a server-first message, with what reads as
-two (a client naming its extensions `r`, `s`, `i`) or with more than 1,000,000 iterations, HTTP Digest `qop=auth-int` or a capture that does not split into its
-fields, or one that splits in more than 64 ways (the first 64 are tried). Without the flag, an
+**"No match" or "not tried".** `CredentialReport::not_all_tried` is set when something that
+could have matched was not tried, and `not_tried` (`NotTried`, serialised in snake case) says
+why: `budget`, `unknown_scheme`, `oversized` (challenge or response over 64 KiB),
+`digest_body_not_captured` (HTTP Digest `qop=auth-int`: the response covers the request body,
+which the capture does not carry), `capture` (a Digest capture that does not split into its
+fields, or splits in more than 64 ways, of which the first 64 are tried), `scram_server_first`
+(no server-first message, or what reads as two: a client naming its extensions `r`, `s`, `i`),
+`scram_iterations` (zero or more than 1,000,000), `lm_password` (a candidate with characters
+that depend on the client's code page), `scan_truncated` and `failed`. Without the flag, an
 empty result means that no candidate the scanner knows made the response; with it, it means
 only that none of those tried did. `check_credential` returns the trips without the flag.
 
-**Cost.** A candidate costs the SCRAM iteration count, 4096 for Kerberos AES, one round per
-way of splitting a Digest capture, and one otherwise. Candidates that cost more than one round
+**Cost.** A candidate costs the SCRAM iteration count (twice where SASLprep changes the
+password), for Kerberos AES the sum of the counts tried (4096 for SHA-1, 32768 for SHA-2, and
+those added with `with_kerberos_iterations`, at most four), one round per way of splitting a
+Digest capture, and one otherwise. With the default derivation budget that is 488 candidates
+for Kerberos SHA-1 and 61 for SHA-2. Candidates that cost more than one round
 also draw on a token bucket that the scanner and its clones share (20,000,000 rounds at once,
 refilled at 2,000,000 per second of `Env::monotonic`), so that many requests together cannot
 take more than that; single-round schemes are not affected by it.
@@ -192,18 +207,26 @@ Kinds (`type` tag):
   `"{label}.cdn.example"`). `rules` is a `PolicyRules` (`min_length`, `max_length`,
   `require_lower/upper/digit/symbol`) checked against the format at build time.
 * `jwt`: `jti` (format), `jti_tier?`, `algorithm: HS256|HS384|HS512|RS256|RS384|RS512|
-  ES256|ES384|EdDSA`, `header`, `claims` (`{ name, value }` or `{ name, from: jti|issued_at|
+  ES256|ES384|ES512|EdDSA`, `header`, `claims` (`{ name, value }` or `{ name, from: jti|issued_at|
   not_before|expiry }`, in that order), `lifetime_secs`, `signing_secret?` (HS* only: its
   UTF-8 bytes are the HMAC key; otherwise derived from the platform key, see
   `Minter::kind_secret`), `rsa_bits?` (RS* only: 2048, 3072, 4096). RS*/ES*/EdDSA keys are derived
   per platform key; `Minter::decoy_key_pair` hands the decoy application its key pair.
 * `private_key`: `algorithm: ed25519_pkcs8 | ed25519_openssh | rsa_pkcs1 | rsa_pkcs8 |
-  rsa_openssh | ecdsa_p256_sec1 | ecdsa_p256_pkcs8 | ecdsa_p256_openssh`, `bits?` (RSA: 2048,
-  3072, 4096), `comment?` (OpenSSH), `line_width?` (64; 70 for OpenSSH). The carrier is the
-  Ed25519 seed, the P-256 scalar (d − 1) or, for RSA, the top 258 bits of the modulus
+  rsa_openssh | ecdsa_p256_sec1 | ecdsa_p256_pkcs8 | ecdsa_p256_openssh` and the same three
+  forms for `p384` and `p521`, `bits?` (RSA: 2048, 3072, 4096), `comment?` (OpenSSH),
+  `line_width?` (64; 70 for OpenSSH), `passphrase?` and `kdf_rounds?` (OpenSSH only:
+  the key is written encrypted as `ssh-keygen` writes it, `aes256-ctr` with `bcrypt`, 24 rounds
+  unless set, 1 to 64; the passphrase is a secret of the deployment). The carrier is the
+  Ed25519 seed, the EC scalar (d − 1) or, for RSA, the top 258 bits of the modulus
   (`0b11 ‖ carrier`, primes drawn so that n starts with them), so the **public key alone**
   identifies the token. Each key also yields an exact `public_key` value (base64 of the SSH
   public blob) for `authorized_keys`. The PEM parses but the key belongs to nobody.
+  The scanner opens an encrypted key with the descriptor's passphrase when its rounds are the
+  descriptor's or what `ssh-keygen` writes by itself (16 up to OpenSSH 9.2, 24 in 9.6 and
+  10.0); derivations are bounded (see Scanner). One re-encrypted under another passphrase,
+  or with other rounds (`ssh-keygen -a`), is recognised only through its public half (RSA by its modulus, the others
+  through the active set).
 * `password_hash`: `hash: { scheme: sha512_crypt{rounds?, salt_len} | sha256_crypt{rounds?,
   salt_len} | md5_crypt | bcrypt{cost, variant: 2a|2b|2y} | pbkdf2_sha256{iterations,
   salt_len} | yescrypt{n_log2, r, p, salt_bytes} | argon2{variant: argon2id|argon2i|argon2d,
@@ -241,8 +264,18 @@ active-set trip.
 **Bounded by `ScanLimits`** (defaults): `max_depth 3`, `min_wrapped_len 16`,
 `max_decoded_bytes 4 MiB`, `max_candidates 2M`, `max_windows_per_run 256`,
 `max_boundaries_per_run 4096`, `max_slide 0`, `max_trips 10 000`, `context_bytes 24`,
-`window_size 1 MiB`, `overlap 64 KiB`. When a budget runs out, the scan sets
-`stats.truncated` and logs at `debug`. `ScanStream` buffers at most `window_size + overlap`.
+`window_size 1 MiB`, `overlap 64 KiB`, `max_key_derivations 4`. When a budget runs out, the
+scan sets `stats.truncated` and logs at `debug`. `ScanStream` buffers at most
+`window_size + overlap`.
+
+**Encrypted keys** cost a bcrypt derivation each (tens of milliseconds), and the input
+chooses how many there are. A window makes at most `max_key_derivations`, all layers and
+kinds together, and all scans of a scanner and its clones draw on a bucket of bcrypt rounds
+(1,536 at once and 48 a second, `with_sealed_key_budget`). `ScanStats.key_derivations` counts
+those made, `keys_not_tried` the keys left closed, with `truncated` set; a credential check
+then says `NotTried::Budget`. Someone who floods the scanner with sealed blobs can therefore
+delay the recognition of a sealed key: the public half and the active set do not depend on
+the budget.
 
 ## SIEM export
 
@@ -263,9 +296,13 @@ only to a SIEM you trust, or don't export them at all.
 Checked against independent implementations:
 
 * **Challenge–response** (`tests/credentials.rs`, `tests/fixtures/vectors.json`, 108
-  exchanges): smtplib (CRAM-MD5), poplib (APOP), impacket (NTLMv1, NTLMv1-ESS, LM, NTLMv2,
-  Kerberos RC4 and AES), PyMySQL (both MySQL plugins), passlib (PostgreSQL md5), scramp
-  (SCRAM, both capture shapes), requests (HTTP Digest).
+  exchanges, and `vectors-extra.json`, 30): smtplib (CRAM-MD5), poplib (APOP), impacket
+  (NTLMv1, NTLMv1-ESS, LM including passwords over 14 characters, NTLMv2, Kerberos RC4 and
+  AES), PyMySQL (both MySQL plugins), passlib (PostgreSQL md5), scramp 1.4.5 (SCRAM, both
+  capture shapes, and SASLprep of a soft hyphen, a no-break space and a Roman numeral),
+  requests (HTTP Digest), MIT libkrb5 1.20.1 (Debian `1.20.1-2+deb12u5`, the four AES types,
+  default and another iteration count). The exchanges without SASLprep of a password it
+  changes are the RFC 5802 formula computed with hashlib.
 * **The registry's lock and file checks** (`tests/store.rs`, Linux and macOS): reopening
   while other processes are started, a removed lock file, planted FIFOs, links and a device,
   an append cut short by a file size limit, and a torn line that reaches past the limit.
@@ -277,10 +314,12 @@ Checked against independent implementations:
   (sha512/sha256/md5 crypt, yescrypt), argon2-cffi (all three variants), python-bcrypt,
   passlib (PBKDF2-SHA256 Django format, MySQL 4.1), impacket (NTLM). `tests/hashes.rs` also
   compares with `openssl passwd`.
-* **Private keys** (`tests/keys.rs`, OpenSSL 3.0.13 and `ssh-keygen`): all eight algorithms
-  parse, and the public key derived by the tool is the one the token is recognised by; RSA
-  2048 and 3072.
-* **JWT signatures** (`tests/keys.rs`): HS256/384/512, RS256/384/512, ES256/384 and EdDSA
+* **Private keys** (`tests/keys.rs`, OpenSSL 3.0.13 and `ssh-keygen` of OpenSSH 9.6p1): all
+  fourteen algorithms parse, and the public key derived by the tool is the one the token is
+  recognised by; RSA 2048 and 3072. Encrypted OpenSSH keys of Ed25519, RSA and the three EC
+  curves open with `ssh-keygen -y -P` and not with a wrong passphrase, and are still
+  recognised after `ssh-keygen -p` has written them again under its own salt.
+* **JWT signatures** (`tests/keys.rs`): HS256/384/512, RS256/384/512, ES256/384/512 and EdDSA
   verify with `openssl`, and the decoy's key pair and JWK match each other.
 * CRC-32, Luhn and PBKDF2-HMAC-SHA256 (RFC 7914) match published values.
 
@@ -319,18 +358,21 @@ From `tests/false_positive.rs`, measured on one run:
   exponent and primes of decoy RSA keys stay in memory until freed (they protect nothing
   real, but the derivation secret is the platform key's). HMAC states, derived keys and
   HS* signing keys are zeroised.
-* No ES512, encrypted OpenSSH keys, or P-384/P-521 private keys.
 * Challenge–response: a response is only matched against known candidate passwords, so a
   honey password of a placement whose user name was not seen and that is absent from the
-  active set is not found. Kerberos AES assumes the default 4096 PBKDF2 iterations; the
-  SHA-2 encryption types and the FAST encrypted challenge are not supported; HTTP Digest
-  `qop=auth-int` cannot be checked (the body is not captured); SCRAM passwords are not
-  SASLprep-normalised; LM covers ASCII passwords of at most 14 characters.
+  active set is not found. The Kerberos capture holds the salt but not the string-to-key
+  parameters: a count other than the default has to be configured
+  (`with_kerberos_iterations`), and the report does not say when a count is unknown. The FAST
+  encrypted challenge is not supported, and HTTP Digest `qop=auth-int` cannot be checked. LM
+  is not computed for non-ASCII passwords.
+* Encrypted keys are OpenSSH `aes256-ctr`/`bcrypt` only; encrypted PKCS#8 and legacy
+  `DEK-Info` PEM are neither written nor opened. A key sealed again with rounds other than
+  the descriptor's, 16 or 24 is not opened.
 * The registry lock is advisory: it stops another `FileRegistry`, not other programs, and
   is only as good as the file system's locking. Outside Unix there are no owner, mode or
   file-type checks and the journal itself is not locked. The check that a file was not
-  replaced is made before each change, not atomically with it. The directory's permissions
-  are not checked.
+  replaced is made before each change, not atomically with it. Only the journal's own
+  directory is checked, not those above it, and only its owner and mode (no ACL).
 * Records stored `without_values` cannot be candidates for a challenge–response, and do not
   set `not_all_tried`.
 * `max_slide` defaults to 0, so a token glued to more characters of its own alphabet

@@ -1,0 +1,29 @@
+Return-Path: <accounts@fabrikam.example>
+Date: Wed, 18 Mar 2026 08:45:10 +0100
+From: "Fabrikam Accounts" <accounts@fabrikam.example>
+Sender: billing@fabrikam.example
+Reply-To: accounts@fabrikam.example
+To: jsmith@northwind-trading.example
+Subject: Invoice 2026-118
+Message-ID: <20260318074510.99F1@fabrikam.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="----=_Part_118"
+
+------=_Part_118
+Content-Type: text/plain; charset=us-ascii
+Content-Disposition: inline
+
+Dear Mr Smith,
+
+Please find attached invoice 2026-118 for the March delivery.
+
+------=_Part_118
+Content-Type: application/pdf; name="invoice-2026-118.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="invoice-2026-118.pdf"; size=190
+
+JVBERi0xLjQKJSBGaWN0aW9uYWwgaW52b2ljZSBkb2N1bWVudCBmb3IgdGhlIGxhYiBtYWlsYm94
+CjEgMCBvYmogPDwgL1R5cGUgL0NhdGFsb2cgPj4gZW5kb2JqCnRyYWlsZXIgPDwgL1Jvb3QgMSAw
+IFIgPj4KJSVFT0YK
+
+------=_Part_118--

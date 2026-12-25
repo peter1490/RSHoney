@@ -17,6 +17,7 @@ pub mod counted;
 pub mod lab;
 pub mod model;
 pub mod ports;
+pub mod registry;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -32,7 +33,9 @@ use serde_json::{Value, json};
 
 use crate::app::{ApiJson, ApiPath, ApiQuery, Ctx, ListReq, Registrar, tagged};
 use crate::audit::{AuditEvent, digest_of};
-use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
+use crate::authz::approvals::{
+    ApprovalExecutor, ApprovalKind, ApprovalRequest, ApprovalStatus, Prepared,
+};
 use crate::authz::{Access, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
@@ -42,19 +45,22 @@ use crate::inventory::FIDELITY_LAB;
 use crate::list::eval::select;
 use crate::list::export::ListSource;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
+use crate::modules::fleet::delivery::{BundleObjects, BundleRelease};
 use crate::modules::fleet::exposure::{self, DecoyChange};
 use crate::modules::fleet::model::{ProfileVersion, ReleaseChannel, publish_channel_change};
+use crate::modules::sessions::marks;
 use crate::modules::shared::{Resource, Stored, View, load, repo_of, repo_source};
 use crate::store::{Repository, StoreError, Versioned};
 use lab::model::{DriftSummary, LabPresence};
+use lab::settlement_entry;
 use model::{
     BundleRecord, CloseMiss, CorpusSet, DiffQuery, GateOverride, GateState, GateStatus, LabJob,
-    LabJobState, Miss, MissClosure, MissResolution, MissStats, MissStatus, MissView, OverrideInput,
-    OverrideStatus, ProfileDiff, ProfileScorecard, ProfileSummary, PromoteVersion,
+    LabJobState, Miss, MissClosure, MissResolution, MissStats, MissStatus, MissView, NotReplayable,
+    OverrideInput, OverrideStatus, ProfileDiff, ProfileScorecard, ProfileSummary, PromoteVersion,
     PromotionOutcome, PromotionStatus, ReplayAccepted, ReplayMiss, ScorecardQuery, SetVulnPacks,
     SignatureStatus, VersionScore, VersionSummary,
 };
-use ports::{FidelityLab, MemoryLab, MemoryProfileRegistry, ProfileRegistry};
+use ports::{FidelityLab, MemoryLab, ProfileRegistry};
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -76,7 +82,16 @@ pub const MAX_PACKS: usize = 64;
 
 /// Registers the routes and ports.
 pub fn register(r: &mut Registrar) {
-    r.port(|| Arc::new(MemoryProfileRegistry::default()) as Arc<dyn ProfileRegistry>);
+    // The registry is the uploaded releases, read as they are stored.
+    let releases = r.repository::<BundleRelease>("bundle_release", 100_000);
+    let objects = r.port(|| Arc::new(BundleObjects::memory()));
+    let trust = r.port(|| Arc::new(registry::BundleTrust::default()));
+    let derived = r.repository::<registry::Derived>("profile_record", 10_000);
+    r.port(move || {
+        Arc::new(registry::ReleaseRegistry::new(
+            releases, derived, objects, trust,
+        )) as Arc<dyn ProfileRegistry>
+    });
     r.port(|| Arc::new(MemoryLab::default()) as Arc<dyn FidelityLab>);
     r.repository::<CorpusSet>("corpus_set", 10_000);
     r.repository::<Miss>("miss", 100_000);
@@ -158,14 +173,20 @@ pub fn register(r: &mut Registrar) {
             .describe(
                 "Queues a replay of the raw request against the reference in the lab (no egress, \
                  reverted afterwards) and returns the job. Refused with `conflict` for a closed \
-                 miss or while a replay is queued, and with `policy_violation` when the raw \
-                 request was not kept.",
+                 miss or while a replay is queued, and with `policy_violation` when no request \
+                 that can be replayed was kept (`not_replayable` of the miss says why). A kept \
+                 request marked `credential` needs `credentials.cleartext` as well, and \
+                 the replay is recorded as a reveal.",
             )
             .path_param::<MissId>("id", "Miss identifier.")
             .body::<ReplayMiss>()
             .body_example(json!({"reference": "unpatched"}))
             .ok::<ReplayAccepted>(202, "The queued job and the miss.")
-            .errors(&[ErrorCode::Conflict, ErrorCode::PolicyViolation])
+            .errors(&[
+                ErrorCode::Conflict,
+                ErrorCode::PolicyViolation,
+                ErrorCode::GrantRequired,
+            ])
             .error(crate::error::ErrorCode::NotConfigured),
         replay_miss,
     );
@@ -401,6 +422,7 @@ fn miss_view(id: &str, v: Versioned<Miss>) -> MissView {
     MissView {
         etag: etag("miss", id, v.revision),
         revision: v.revision,
+        not_replayable: v.value.request.not_replayable(),
         miss: v.value,
     }
 }
@@ -414,10 +436,66 @@ fn unknown_gate() -> GateState {
     }
 }
 
+/// `v` with what its platform approval has since decided: an override rejected or withdrawn
+/// through `/api/v1/approvals` (which knows nothing of this record) is closed the first time
+/// anything reads it, so that a new one can be requested.
+async fn settle_override(
+    ctx: &Ctx,
+    v: Versioned<GateOverride>,
+) -> Result<Versioned<GateOverride>, ApiError> {
+    if v.value.status != OverrideStatus::Pending {
+        return Ok(v);
+    }
+    let id = v.value.id;
+    let Some(approval) = ctx.state.approvals().repo().get(&id.to_string()).await? else {
+        return Ok(v);
+    };
+    let status = match approval.value.status {
+        ApprovalStatus::Rejected => OverrideStatus::Rejected,
+        ApprovalStatus::Cancelled => OverrideStatus::Cancelled,
+        _ => return Ok(v),
+    };
+    let mut next = v.value.clone();
+    next.status = status;
+    next.comment = approval.value.decision_comment.clone();
+    let mut entry = settlement_entry(
+        &ctx.state,
+        ctx.now(),
+        "profiles.version.override_settle",
+        "gate_override",
+        id.to_string(),
+        id,
+    );
+    entry.detail = Some(json!({
+        "status": status.as_str(),
+        "decided_by": approval.value.decided_by,
+    }));
+    if let Err(e) = ctx.state.audit_log().append(entry).await {
+        tracing::error!(error = %e, "audit write failed: override left pending");
+        return Err(ApiError::new(ErrorCode::AuditUnavailable));
+    }
+    let repo = overrides(ctx)?;
+    match repo.update(&id.to_string(), v.revision, next).await {
+        Ok(v) => Ok(v),
+        // Settled meanwhile by another read.
+        Err(StoreError::Conflict { .. }) => Ok(repo.get(&id.to_string()).await?.unwrap_or(v)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Every gate override, those decided through the platform approval closed.
+async fn settled_overrides(ctx: &Ctx) -> Result<Vec<Versioned<GateOverride>>, ApiError> {
+    let mut out = Vec::new();
+    for (_, v) in overrides(ctx)?.scan(SCAN).await? {
+        out.push(settle_override(ctx, v).await?);
+    }
+    Ok(out)
+}
+
 /// The latest gate override of each version, by `name@version`.
 async fn latest_overrides(ctx: &Ctx) -> Result<HashMap<String, GateOverride>, ApiError> {
     let mut out: HashMap<String, GateOverride> = HashMap::new();
-    for (_, o) in overrides(ctx)?.scan(SCAN).await? {
+    for o in settled_overrides(ctx).await? {
         let o = o.value;
         let key = o.version.to_string();
         if out
@@ -662,9 +740,21 @@ async fn replay_miss(
         return Err(ApiError::new(ErrorCode::Conflict)
             .detail("a replay of this miss is already queued or running"));
     }
-    let Some(request_sha256) = m.request.request_sha256 else {
-        return Err(ApiError::new(ErrorCode::PolicyViolation)
-            .detail("the raw request of this miss was not kept: there is nothing to replay"));
+    let not_replayable = m.request.not_replayable();
+    let (Some(request_sha256), None) = (m.request.request_sha256, not_replayable) else {
+        let why = match not_replayable {
+            Some(NotReplayable::Rebuilt) => {
+                "the kept request was rebuilt (HTTP/2 has no such bytes on the wire): it is not \
+                 the client's request"
+            }
+            Some(NotReplayable::Cut) => {
+                "the kept request is cut: a replay would not be the client's request"
+            }
+            Some(NotReplayable::NotKept) | None => {
+                "the raw request of this miss was not kept: there is nothing to replay"
+            }
+        };
+        return Err(ApiError::new(ErrorCode::PolicyViolation).detail(why));
     };
     let job = LabJob {
         id: LabReplayId::generate(ctx.env()),
@@ -688,6 +778,23 @@ async fn replay_miss(
     let lab = ctx.port::<dyn FidelityLab>()?;
     if !lab.available().await? {
         return Err(ApiError::not_configured(FIDELITY_LAB));
+    }
+    // The lab is handed the bytes: with a credential in them, that is reading it.
+    if m.request.access.as_deref() == Some("credential") {
+        let decision = ctx
+            .require(Permission::CleartextPasswords)
+            .await
+            .map_err(|e| {
+                e.detail("the kept request holds a credential: replaying it hands it to the lab")
+            })?;
+        marks::reveal(
+            &ctx,
+            &decision,
+            "miss",
+            &key,
+            json!({ "replay": true, "request_sha256": request_sha256.to_string() }),
+        )
+        .await?;
     }
     ctx.audit(
         AuditEvent::object("miss", &key)
@@ -1070,7 +1177,7 @@ async fn request_override(
     let now = ctx.now();
     let version = &cur.value.spec.profile;
     let repo = overrides(ctx)?;
-    for (_, p) in repo.scan(SCAN).await? {
+    for p in settled_overrides(ctx).await? {
         let p = p.value;
         if p.status == OverrideStatus::Pending
             && p.expires_at > now
@@ -1162,6 +1269,7 @@ async fn execute_override(
             "no such override request",
         ));
     };
+    let req = settle_override(ctx, req).await?;
     let ov = &req.value;
     if ov.version != cur.value.spec.profile || ov.to != to {
         return Err(ApiError::invalid_field(
@@ -1174,7 +1282,7 @@ async fn execute_override(
         OverrideStatus::Executed => {
             return Err(ApiError::new(ErrorCode::ApprovalAlreadyExecuted).approval(id));
         }
-        OverrideStatus::Failed => {
+        OverrideStatus::Failed | OverrideStatus::Rejected | OverrideStatus::Cancelled => {
             return Err(ApiError::new(ErrorCode::ApprovalNotPending).approval(id));
         }
     }
@@ -1652,6 +1760,8 @@ mod tests {
                 excerpt: String::new(),
                 request_sha256: None,
                 access: None,
+                form: None,
+                truncated: None,
             },
             near_route: None,
             proposed: None,

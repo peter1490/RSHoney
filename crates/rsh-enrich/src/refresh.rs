@@ -206,6 +206,9 @@ pub struct AcceptedList {
     pub report: ParseReport,
     /// Bytes to persist, when the spec asks for it.
     pub persist: Option<Vec<u8>>,
+    /// The text of the list, when it is small enough to keep
+    /// ([`ListSource::keep_lines_bytes`]).
+    pub text: Option<String>,
 }
 
 /// The refresh schedule of the lists that have a [`RefreshSpec`].
@@ -413,6 +416,8 @@ impl ListRefresher {
                 ));
             }
         }
+        let text = (u64::try_from(body.len()).unwrap_or(u64::MAX) <= src.keep_lines_bytes)
+            .then(|| text.into_owned());
         let mut meta = src.meta.clone();
         meta.updated_at = time::OffsetDateTime::from_unix_timestamp(now).ok();
         let list = NetList {
@@ -424,6 +429,7 @@ impl ListRefresher {
             list,
             report,
             persist: spec.persist.then_some(body),
+            text,
         })
     }
 

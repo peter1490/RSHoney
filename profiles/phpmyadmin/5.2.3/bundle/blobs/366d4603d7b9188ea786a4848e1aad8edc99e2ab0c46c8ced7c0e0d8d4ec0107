@@ -1,0 +1,14 @@
+<br />
+<b>Warning</b>:  Undefined array key "PMA_VERBOSE" in <b>/etc/phpmyadmin/config.inc.php</b> on line <b>116</b><br />
+<br />
+<b>Warning</b>:  Undefined array key "PMA_PORT" in <b>/etc/phpmyadmin/config.inc.php</b> on line <b>117</b><br />
+<br />
+<b>Warning</b>:  Undefined array key "PMA_SSL" in <b>/etc/phpmyadmin/config.inc.php</b> on line <b>118</b><br />
+<br />
+<b>Warning</b>:  Undefined array key "PMA_SSL_VERIFY" in <b>/etc/phpmyadmin/config.inc.php</b> on line <b>119</b><br />
+<br />
+<b>Warning</b>:  Undefined array key "PMA_SSL_CA" in <b>/etc/phpmyadmin/config.inc.php</b> on line <b>120</b><br />
+<br />
+<b>Warning</b>:  Undefined array key "PMA_SSL_KEY" in <b>/etc/phpmyadmin/config.inc.php</b> on line <b>121</b><br />
+<br />
+<b>Warning</b>:  Undefined array key "PMA_SSL_CERT" in <b>/etc/phpmyadmin/config.inc.php</b> on line <b>122</b><br />

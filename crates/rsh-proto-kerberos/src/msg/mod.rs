@@ -105,6 +105,8 @@ pub mod flags {
     pub const CNAME_IN_ADDL_TKT: u32 = 14;
     /// canonicalize (RFC 6806) / name-canonicalize ticket flag.
     pub const CANONICALIZE: u32 = 15;
+    /// request-anonymous (RFC 8062).
+    pub const REQUEST_ANONYMOUS: u32 = 16;
     /// disable-transited-check.
     pub const DISABLE_TRANSITED_CHECK: u32 = 26;
     /// renewable-ok.

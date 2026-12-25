@@ -12,6 +12,7 @@
 //!   webhook events.
 
 pub mod feed;
+mod outcome;
 pub mod watch;
 
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::app::{AppState, PortMap};
 use crate::ids::{DeliveryId, WebhookId};
+use crate::modules::detection::alerts::Alert;
 use crate::modules::detection::webhooks::{
     Delivery, WebhookRecord, WebhookSender, derived_id, signed_headers, webhook_secret_context,
 };
@@ -39,6 +41,8 @@ use crate::modules::live::pins::{PinNotification, PinNotifier};
 use crate::modules::reports::schedule::{ReportEventPayload, ReportNotifier};
 use crate::store::{Repository, StoreError};
 
+pub use outcome::DEAD_LETTER_RULE;
+use outcome::Outcomes;
 pub use watch::{EventWatcher, WatchCursor, WatchReport};
 
 /// The destination of pin and kill-switch notifications.
@@ -78,8 +82,8 @@ pub struct DeliveryConfig {
     pub miss_surge: u64,
 }
 
-/// [`OutboxStore`] over the API's repository port.
-struct RepoOutbox(Arc<dyn Repository<OutboxEntry>>);
+/// [`OutboxStore`] over the API's repository port; an entry given up is reported.
+struct RepoOutbox(Arc<dyn Repository<OutboxEntry>>, Arc<Outcomes>);
 
 fn text(e: StoreError) -> String {
     e.to_string()
@@ -131,7 +135,14 @@ impl OutboxStore for RepoOutbox {
     ) -> BoxFuture<'a, Result<Option<u64>, String>> {
         Box::pin(async move {
             match self.0.update(&entry.id, revision, entry.clone()).await {
-                Ok(v) => Ok(Some(v.revision)),
+                Ok(v) => {
+                    // Every path to a dead letter is an update, and a dead letter is not
+                    // updated again (queuing it again clears the mark).
+                    if entry.dead.is_some() {
+                        self.1.given_up(entry).await;
+                    }
+                    Ok(Some(v.revision))
+                }
                 Err(StoreError::Conflict { .. } | StoreError::NotFound) => Ok(None),
                 Err(e) => Err(text(e)),
             }
@@ -156,6 +167,7 @@ struct ApiTransport {
     secrets: Arc<dyn SecretBox>,
     notifications: Option<NotificationTarget>,
     env: Arc<dyn Env>,
+    outcomes: Arc<Outcomes>,
 }
 
 fn later(why: &str) -> Attempt {
@@ -207,7 +219,10 @@ impl ApiTransport {
             .post(&url, &headers, entry.body.clone().into_bytes())
             .await
         {
-            Ok(status) => Attempt::Sent { status },
+            Ok(status) => {
+                self.outcomes.delivered(entry).await;
+                Attempt::Sent { status }
+            }
             Err(e) => Attempt::Failed(e),
         }
     }
@@ -363,6 +378,11 @@ pub(crate) fn install(
         return Err("delivery needs the outbox, webhook and secret ports".into());
     };
     let notifies = config.notifications.is_some();
+    let outcomes = Arc::new(Outcomes {
+        alerts: ports.get::<dyn Repository<Alert>>(),
+        switches: ports.get::<dyn Repository<KillSwitch>>(),
+        env: env.clone(),
+    });
     let client = config.client.clone();
     let transport = Arc::new(ApiTransport {
         client: config.client,
@@ -370,11 +390,12 @@ pub(crate) fn install(
         secrets,
         notifications: config.notifications,
         env: env.clone(),
+        outcomes: outcomes.clone(),
     });
     let mut policy = config.policy;
     policy.urgent_events.push(KILL_SWITCH_EVENT.to_owned());
     let outbox = Outbox::new(
-        Arc::new(RepoOutbox(entries)),
+        Arc::new(RepoOutbox(entries, outcomes)),
         transport,
         env.clone(),
         policy,

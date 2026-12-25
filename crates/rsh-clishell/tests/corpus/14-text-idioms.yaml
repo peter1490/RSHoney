@@ -1,0 +1,111 @@
+# awk, sed, grep, find, xargs and friends as droppers and survey scripts use them.
+group: text_idioms
+cases:
+  - 'echo ''a:b:c'' | awk -F: ''{print $2}'''
+  - echo 'a b c' | awk '{print $NF, NF}'
+  - printf '1 2\n3 4\n' | awk '{s+=$1} END {print s}'
+  - echo x | awk '{printf "%05.1f\n", 3.14159}'
+  - echo 'abc123def' | awk '{match($0, /[0-9]+/); print substr($0, RSTART, RLENGTH)}'
+  - awk 'BEGIN { "uname -r" | getline v; print v }'
+  - awk 'BEGIN { "echo one two" | getline; print $2 }'
+  - awk 'BEGIN { while (("cat /etc/hostname" | getline l) > 0) print "host=" l }'
+  - awk 'BEGIN { getline l < "/etc/hostname"; print l }'
+  - awk 'BEGIN { print "b\na" | "sort" }'
+  - awk 'BEGIN { print "x" > "/tmp/aw" }'; cat /tmp/aw
+  - awk 'BEGIN { print "y" >> "/tmp/aw2" }'; cat /tmp/aw2
+  - awk 'BEGIN { system("id -un") }'
+  - awk '{print toupper($1)}' /etc/hostname
+  - awk 'NR==1' /etc/passwd
+  - awk '/root/ {c++} END {print c+0}' /etc/passwd
+  - 'echo 1.5 | awk ''{printf "%d %.2f %s %x\n", $1, $1, $1, 255}'''
+  - echo 'k=v' | awk 'BEGIN{FS="="} {a[$1]=$2} END{for (i in a) print i"->"a[i]}'
+  - echo hello | sed 's/l/L/g'
+  - echo hello | sed -e 's/h/H/' -e 's/o/O/'
+  - echo hello | sed 'y/el/EL/'
+  - printf 'a\nb\nc\n' | sed -n '2p'
+  - printf 'a\nb\nc\n' | sed '1d'
+  - printf 'a\nb\nc\n' | sed '$!N;s/\n/ /'
+  - printf 'a\nb\nc\n' | sed 'N;P;D'
+  - printf 'a\nb\n' | sed 'G'
+  - printf 'a\nb\n' | sed -n 'h;x;p'
+  - printf 'a\nb\n' | sed -n '1h;2{H;x;p}'
+  - "printf 'a\\nb\\nc\\n' | sed -n ':a;N;$!ba;s/\\n/,/g;p'"
+  - printf 'aaa\n' | sed ':x;s/a/b/;t x'
+  - printf 'aaa\n' | sed -e 's/z/y/' -e 'T' -e 's/a/c/'
+  - printf 'a\nb\nc\n' | sed 'b;s/a/x/'
+  - printf 'a\nb\nc\n' | sed -n 'n;p'
+  - printf '1\n2\n3\n4\n5\n' | sed -n '1~2p'
+  - printf '1\n2\n3\n4\n5\n' | sed -n '2,+1p'
+  - printf 'x\n' | sed 'w /tmp/w'; cat /tmp/w
+  - echo in > /tmp/r; printf 'a\n' | sed '1r /tmp/r'
+  - printf 'a\n' | sed '{s/a/b/}'
+  - echo 'path=/usr/bin' | sed 's#path=##'
+  - echo '  x  ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+  - echo 'abc' | sed -E 's/(a)(b)/\2\1/'
+  - echo 'Hello World' | sed 's/\(\w*\) \(\w*\)/\2 \1/'
+  - echo 'abc' | sed 's/b/\U&/'
+  - sed -n '/^root/p' /etc/passwd
+  - sed -i 's/^root:/root:/' /etc/passwd; echo $?
+  - grep -E '^(root|daemon)' /etc/passwd
+  - grep -v '^#' /etc/hosts
+  - grep -rl root /etc/passwd /etc/group
+  - grep -rn 'PRETTY' /etc/os-release
+  - grep -i -o 'DEBIAN' /etc/os-release | head -n 2
+  - grep -x daemon /etc/group; echo $?
+  - grep -q root /etc/passwd && echo found
+  - grep -c '' /etc/passwd
+  - grep -n nologin /etc/passwd | head -n 3
+  - grep -A1 '^daemon' /etc/passwd
+  - grep -B1 '^bin' /etc/passwd
+  - grep -w sys /etc/passwd
+  - echo 'a1b22c333' | grep -oE '[0-9]+'
+  - echo foo | grep -P '\w+'
+  - echo foo | egrep 'o+'
+  - echo foo | fgrep o
+  - printf 'b\na\nc\n' | sort
+  - printf '10\n2\n33\n' | sort -n
+  - printf 'x 2\ny 10\n' | sort -k2 -n -r
+  - printf 'a\na\nb\n' | uniq -c | sort -rn
+  - echo 'a,b,c' | cut -d, -f2-
+  - echo abcdef | cut -c2-4
+  - echo hello | tr -d 'l'
+  - echo 'a   b' | tr -s ' '
+  - echo HeLLo | tr '[:upper:]' '[:lower:]'
+  - echo abc | wc -c
+  - wc /etc/hostname
+  - head -c 10 /etc/passwd; echo
+  - tail -n 2 /etc/passwd
+  - head -n -20 /etc/passwd | wc -l
+  - tail -n +17 /etc/passwd | wc -l
+  - nl /etc/hostname
+  - paste -d, /etc/hostname /etc/hostname
+  - printf 'a\nb\n' | paste -s -d+ -
+  - echo '1+2' | bc
+  - seq 3
+  - seq -w 8 11
+  - seq -s, 1 5
+  - yes | head -n 3
+  - printf 'a b c\n' | xargs -n1
+  - printf 'a\nb\n' | xargs -I{} echo "<{}>"
+  - echo 1 2 3 4 5 | xargs -n2 echo
+  - printf 'a b\nc d\n' | xargs -L1 echo row
+  - printf 'a\nb\nc\n' | xargs -P4 -n1 echo | sort
+  - printf 'a\nEND\nb\n' | xargs -E END echo
+  - echo "/etc/hostname /etc/issue" | xargs ls
+  - echo | xargs -r echo nothing
+  - find /etc/ssh -maxdepth 1 | sort
+  - find /etc -maxdepth 1 -name 'os*'
+  - find /etc -maxdepth 1 -type l | sort | head -n 3
+  - find /usr/bin -name 'ba*' -type f | sort
+  - find / -maxdepth 2 -name passwd 2>/dev/null
+  - find / -perm -4000 -type f 2>/dev/null | sort | head
+  - find /tmp -type f -mmin -5 | head
+  - find /etc -name '*.conf' | head -n 3 | xargs ls -l | wc -l
+  - find /root -newer /etc/passwd | head
+  - find /nonexistent
+  - find /etc/hostname -exec cat {} \;
+  - find /etc/hostname /etc/issue -exec echo {} +
+  - find /var/log -type d | sort
+  - find /etc -maxdepth 1 -name 'host*' -printf '%f %s\n' | sort
+  - find /etc -maxdepth 1 \( -name hosts -o -name hostname \) -print | sort
+  - find /etc -maxdepth 1 ! -type d -name '*.conf' | wc -l

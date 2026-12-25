@@ -7,8 +7,8 @@ import { paths } from '@/app/paths';
 import { useNowTicking } from '@/app/time';
 import { Button, IconButton, describeError } from '@/components';
 import { labPresenceText } from '@/domain/lab';
+import { ACTION_LABEL } from '@/domain/sessionActions';
 import { formatTimestamp } from '@/lib/format';
-import { ACTION_LABEL } from './SessionActions';
 import styles from './session.module.css';
 
 /**

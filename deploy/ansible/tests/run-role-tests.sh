@@ -19,6 +19,7 @@ for img in "$TOOLS" "$TARGET"; do
   docker image inspect "$img" >/dev/null 2>&1 || { echo "SKIP: image $img not present"; exit 77; }
 done
 
+LOGS=${TMPDIR:-/tmp}
 fail=0
 for role in "${ROLES[@]}"; do
   name="rsh-deploy-target-$role"
@@ -36,7 +37,7 @@ for role in "${ROLES[@]}"; do
         grep -Eq 'changed=0 .*failed=0' /tmp/second &&
         ansible-playbook -i tests/inventory.yml --limit $name roles/$role/molecule/default/verify.yml"
   }
-  if run >"/tmp/rsh-deploy-role-$role.log" 2>&1; then echo "PASS role $role (converged twice, idempotent, verified)"; else echo "FAIL role $role (log: /tmp/rsh-deploy-role-$role.log)"; fail=1; fi
+  if run >"$LOGS/rsh-deploy-role-$role.log" 2>&1; then echo "PASS role $role (converged twice, idempotent, verified)"; else echo "FAIL role $role (log: $LOGS/rsh-deploy-role-$role.log)"; fail=1; fi
   docker rm -f "$name" >/dev/null 2>&1
 done
 exit $fail

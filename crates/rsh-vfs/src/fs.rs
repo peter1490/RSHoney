@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use rsh_base::Env;
@@ -85,6 +86,17 @@ struct Slot {
     evicted: bool,
     /// Loading failed for a reason that may be transient: never overwrite the stored copy.
     persist_blocked: bool,
+    /// Set while a save is storing blobs with the world released: one at a time.
+    saving: Arc<AtomicBool>,
+}
+
+/// Clears [`Slot::saving`], also when the save is abandoned.
+struct Saving(Arc<AtomicBool>);
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 type SlotGuard = OwnedMutexGuard<Slot>;
@@ -94,6 +106,34 @@ struct BlobCache {
     map: HashMap<Sha256, Bytes>,
     order: VecDeque<Sha256>,
     bytes: u64,
+}
+
+/// Blobs fetched for an edit that is about to copy them up: kept until the edit is done, so
+/// that it does not fetch with the world locked, whatever the cache holds.
+type Pins = parking_lot::Mutex<HashMap<Sha256, (u32, Bytes)>>;
+
+/// Releases one pin when dropped.
+struct BlobPin<'a> {
+    pins: &'a Pins,
+    sha: Sha256,
+}
+
+impl Drop for BlobPin<'_> {
+    fn drop(&mut self) {
+        let mut pins = self.pins.lock();
+        if let Some((count, _)) = pins.get_mut(&self.sha) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pins.remove(&self.sha);
+            }
+        }
+    }
+}
+
+/// What an edit is about to change.
+enum CopySource<'a> {
+    Path(&'a VPath, &'a str),
+    Handle(&'a FileHandle),
 }
 
 /// A virtual filesystem: one immutable base layer and one copy-on-write overlay per actor
@@ -108,6 +148,7 @@ pub struct Vfs {
     providers: HashMap<String, Arc<dyn ContentProvider>>,
     worlds: parking_lot::Mutex<HashMap<String, Arc<AsyncMutex<Slot>>>>,
     blob_cache: parking_lot::Mutex<BlobCache>,
+    pinned_blobs: Pins,
     /// Blobs being fetched, so that concurrent readers of one blob share one fetch.
     blob_fetches: parking_lot::Mutex<HashMap<Sha256, Arc<OnceCell<Bytes>>>>,
     /// Source of [`OverlayState::epoch`] values (handles of an earlier state are refused).
@@ -189,6 +230,7 @@ impl VfsBuilder {
             providers: self.providers,
             worlds: parking_lot::Mutex::new(HashMap::new()),
             blob_cache: parking_lot::Mutex::new(BlobCache::default()),
+            pinned_blobs: Pins::default(),
             blob_fetches: parking_lot::Mutex::default(),
             epochs: std::sync::atomic::AtomicU64::new(1),
         })
@@ -954,6 +996,7 @@ impl Vfs {
                             state: None,
                             evicted: false,
                             persist_blocked: false,
+                            saving: Arc::default(),
                         }))
                     })
                     .clone()
@@ -1135,34 +1178,28 @@ impl Vfs {
         if let Some(st) = guard.state.as_mut() {
             self.flush_all_uploads(&key, &actor, st);
         }
-        self.persist_slot(&key, &actor, &mut guard, true).await;
+        self.persist_slot(&key, &actor, &mut guard, true, &HashSet::new())
+            .await;
         guard.evicted = true;
         guard.state = None;
         self.worlds.lock().remove(&key);
     }
 
-    async fn persist_slot(&self, key: &str, actor: &Actor, slot: &mut SlotGuard, force: bool) {
-        if slot.persist_blocked {
+    async fn persist_slot(
+        &self,
+        key: &str,
+        actor: &Actor,
+        slot: &mut SlotGuard,
+        force: bool,
+        stored: &HashSet<Sha256>,
+    ) {
+        if !self.persist_due(slot, force) {
             return;
         }
         let now = self.now();
         let Some(st) = slot.state.as_mut() else {
             return;
         };
-        if !st.dirty {
-            return;
-        }
-        if !force {
-            if !self.config.persist.write_through {
-                return;
-            }
-            if let Some(last) = st.last_persist {
-                let since = u64::try_from(now.secs.saturating_sub(last.secs)).unwrap_or(0);
-                if since < self.config.persist.min_interval_secs {
-                    return;
-                }
-            }
-        }
         let snap = overlay::snapshot(
             st,
             &self.base,
@@ -1170,6 +1207,7 @@ impl Vfs {
             key,
             self.config.persist.externalise_over,
             self.blobs.as_ref(),
+            stored,
         )
         .await;
         let result = match snap {
@@ -1195,7 +1233,8 @@ impl Vfs {
     /// Saves the actor's overlay now if it changed.
     pub async fn persist(&self, actor: &Actor) -> Result<(), VfsError> {
         let (key, mut slot) = self.open_world(actor).await?;
-        self.persist_slot(&key, actor, &mut slot, true).await;
+        self.persist_slot(&key, actor, &mut slot, true, &HashSet::new())
+            .await;
         Ok(())
     }
 
@@ -1211,7 +1250,8 @@ impl Vfs {
         for (k, s) in slots {
             let mut g = s.lock_owned().await;
             if !g.evicted {
-                self.persist_slot(&k, &actor, &mut g, true).await;
+                self.persist_slot(&k, &actor, &mut g, true, &HashSet::new())
+                    .await;
             }
         }
     }
@@ -1223,7 +1263,8 @@ impl Vfs {
         if let Some(st) = slot.state.as_mut() {
             self.flush_all_uploads(&key, actor, st);
         }
-        self.persist_slot(&key, actor, &mut slot, true).await;
+        self.persist_slot(&key, actor, &mut slot, true, &HashSet::new())
+            .await;
         slot.evicted = true;
         slot.state = None;
         self.worlds.lock().remove(&key);
@@ -1291,11 +1332,67 @@ impl Vfs {
         count
     }
 
-    async fn after_op(&self, key: &str, actor: &Actor, slot: &mut SlotGuard, force: bool) {
+    /// Saves what an operation changed, when that is due. Large file contents are put into
+    /// the blob store with the world released, so that a slow store does not stall it.
+    async fn after_op(&self, key: &str, actor: &Actor, mut slot: SlotGuard, force: bool) {
         if force && !self.config.persist.write_through {
             return;
         }
-        self.persist_slot(key, actor, slot, force).await;
+        if !self.persist_due(&slot, force) {
+            return;
+        }
+        let pending = match (self.config.persist.externalise_over, slot.state.as_ref()) {
+            (Some(limit), Some(st)) => st.unstored_content(limit),
+            _ => Vec::new(),
+        };
+        if pending.is_empty() {
+            self.persist_slot(key, actor, &mut slot, force, &HashSet::new())
+                .await;
+            return;
+        }
+        // Whoever is storing already saves the latest state when it is done.
+        if slot.saving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let saving = Saving(slot.saving.clone());
+        drop(slot);
+        let mut stored = HashSet::new();
+        for data in pending {
+            // A failure is met again, and reported, by the snapshot.
+            if let Ok(sha) = self.blobs.put(data).await {
+                stored.insert(sha);
+            }
+        }
+        let Some(world) = self.worlds.lock().get(key).cloned() else {
+            return;
+        };
+        let mut slot = world.lock_owned().await;
+        // Cleared with the world held: a change made from here on saves itself.
+        drop(saving);
+        if !slot.evicted {
+            self.persist_slot(key, actor, &mut slot, force, &stored)
+                .await;
+        }
+    }
+
+    /// Whether a save is due now.
+    fn persist_due(&self, slot: &SlotGuard, force: bool) -> bool {
+        let Some(st) = slot.state.as_ref() else {
+            return false;
+        };
+        if slot.persist_blocked || !st.dirty {
+            return false;
+        }
+        if force {
+            return true;
+        }
+        if !self.config.persist.write_through {
+            return false;
+        }
+        st.last_persist.is_none_or(|last| {
+            let since = u64::try_from(self.now().secs.saturating_sub(last.secs)).unwrap_or(0);
+            since >= self.config.persist.min_interval_secs
+        })
     }
 
     /// Space used by the actor's overlay.
@@ -1367,6 +1464,7 @@ impl Vfs {
             &key,
             self.config.persist.externalise_over,
             self.blobs.as_ref(),
+            &HashSet::new(),
         )
         .await
         .map_err(|_| VfsError::Io)
@@ -1376,9 +1474,6 @@ impl Vfs {
     // Resolution
     // -----------------------------------------------------------------------------------------
 
-    /// Error for an intermediate component that is not a directory: `ENOTDIR` on Unix,
-    /// "path not found" on Windows. When the target itself must be a directory (list,
-    /// chdir, rmdir), both flavours report [`VfsError::NotADirectory`].
     /// Whether a read of an entry with `m` updates its access time.
     fn atime_due(&self, m: &Metadata) -> bool {
         if self.config.read_only {
@@ -1397,6 +1492,56 @@ impl Vfs {
         }
     }
 
+    /// Moves the access time of the entry `r` names, when it is due. Best effort: a quota
+    /// that refuses the copy-up leaves the time as it was.
+    fn touch_entry(&self, st: &mut OverlayState, r: &Resolved) {
+        if let Some(m) = &r.meta
+            && self.atime_due(m)
+            && self.check_nodes(st, st.copy_up_cost(&r.keys)).is_ok()
+        {
+            let now = self.now();
+            let _ = self.update_meta(st, &r.keys, |m| m.atime = now);
+        }
+    }
+
+    /// The same for a read through a handle on an unchanged base file: the entry becomes
+    /// the overlay's, as when the file is opened for writing, and the handle follows it.
+    /// A file renamed or removed since it was opened is left as it is.
+    fn touch_base_handle(&self, st: &mut OverlayState, hid: u64, names: &[String], id: NodeId) {
+        let keys: Vec<String> = names.iter().map(|n| self.rules().fold(n)).collect();
+        let due = matches!(
+            node_at(&self.base, st, &keys),
+            Some(NRef::Base(found, b))
+                if found == id && b.link_group.is_none() && self.atime_due(&b.meta)
+        );
+        if !due || self.check_nodes(st, st.copy_up_cost(&keys)).is_err() {
+            return;
+        }
+        let now = self.now();
+        let Ok(shared) = st.make_shared(&self.base, &keys, names) else {
+            return;
+        };
+        // The copy-up moves every handle on the base file to the shared inode and counts
+        // them there; one that is still on the base file is moved and counted here.
+        let moved = st
+            .handles
+            .get(&hid)
+            .is_some_and(|h| h.target == HandleTarget::Shared(shared));
+        if let Some(i) = st.inodes.get_mut(&shared) {
+            if !moved {
+                i.open = i.open.saturating_add(1);
+            }
+            i.meta.atime = now;
+        }
+        if let Some(h) = st.handles.get_mut(&hid) {
+            h.target = HandleTarget::Shared(shared);
+        }
+        st.dirty = true;
+    }
+
+    /// Error for an intermediate component that is not a directory: `ENOTDIR` on Unix,
+    /// "path not found" on Windows. When the target itself must be a directory (list,
+    /// chdir, rmdir), both flavours report [`VfsError::NotADirectory`].
     fn not_dir_error(&self) -> VfsError {
         match self.rules().flavor {
             Flavor::Unix => VfsError::NotADirectory,
@@ -1759,6 +1904,16 @@ impl Vfs {
         }
     }
 
+    /// Whether a path operation is refused before its paths are looked up. Linux looks
+    /// them up first: a missing source is `ENOENT` and an existing destination `EEXIST`
+    /// on a read-only file system too (see `tests/reference_fs.rs`).
+    fn writable_before_lookup(&self) -> Result<(), VfsError> {
+        match self.rules().flavor {
+            Flavor::Unix => Ok(()),
+            Flavor::Windows => self.writable(),
+        }
+    }
+
     fn writable(&self) -> Result<(), VfsError> {
         if self.config.read_only {
             Err(VfsError::ReadOnlyFilesystem)
@@ -1964,7 +2119,56 @@ impl Vfs {
     // -----------------------------------------------------------------------------------------
 
     fn cached_blob(&self, sha: &Sha256) -> Option<Bytes> {
+        if let Some((_, data)) = self.pinned_blobs.lock().get(sha) {
+            return Some(data.clone());
+        }
         self.blob_cache.lock().map.get(sha).cloned()
+    }
+
+    /// Fetches the blob an edit of `source` will copy up before the world is locked for
+    /// the edit, so that a slow store does not stall the others of a shared world. Best
+    /// effort: on any failure the edit meets the same one itself.
+    async fn prefetch(&self, actor: &Actor, source: CopySource<'_>) -> Option<BlobPin<'_>> {
+        if !self.base.has_blobs() {
+            return None;
+        }
+        let (sha, size) = {
+            let (world, slot) = self.open_world(actor).await.ok()?;
+            let st = slot.state.as_ref()?;
+            let content = match source {
+                CopySource::Path(cwd, path) => {
+                    let mut anomalies = BTreeSet::new();
+                    let r = self
+                        .resolve_any(st, actor, cwd, path, true, &mut anomalies)
+                        .ok()?;
+                    if !r.found || r.stream.is_some() {
+                        return None;
+                    }
+                    node_at(&self.base, st, &r.keys)?.base_content()?
+                }
+                CopySource::Handle(h) => {
+                    let oh = self.handle_ref(st, &world, h).ok()?;
+                    if !oh.write || oh.stream.is_some() {
+                        return None;
+                    }
+                    self.handle_view(st, oh).ok()?.base_content()?
+                }
+            };
+            match &self.base.node(content).ok()?.kind {
+                BaseKind::File(BaseContent::Blob { sha, size }) => (*sha, *size),
+                _ => return None,
+            }
+        };
+        let data = self.fetch_blob(&sha, size).await.ok()?;
+        self.pinned_blobs
+            .lock()
+            .entry(sha)
+            .and_modify(|(count, _)| *count = count.saturating_add(1))
+            .or_insert((1, data));
+        Some(BlobPin {
+            pins: &self.pinned_blobs,
+            sha,
+        })
     }
 
     /// The blob `sha` from the cache or the blob store. Readers asking for the same blob
@@ -2561,7 +2765,7 @@ impl Vfs {
             rec.size = Some(s.size);
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -2618,7 +2822,7 @@ impl Vfs {
             rec.size = Some(len64(v.len()));
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -2666,6 +2870,8 @@ impl Vfs {
                 stat,
             });
         }
+        // Reading a directory is a read of it.
+        self.touch_entry(st, &r);
         Ok(out)
     }
 
@@ -2686,9 +2892,8 @@ impl Vfs {
         let located = self
             .read_inner(&mut slot, &world, actor, cwd, path, &mut rec)
             .await;
-        self.after_op(&world, actor, &mut slot, false).await;
-        // A blob is fetched without holding the world, so it does not stall others.
-        drop(slot);
+        // Releases the world: a blob is fetched without holding it.
+        self.after_op(&world, actor, slot, false).await;
         let res = match located {
             Ok(l) => self.deliver(&world, actor, l, offset, len).await,
             Err(e) => Err(e),
@@ -2742,14 +2947,9 @@ impl Vfs {
             (None, Some(id)) => self.locate_base(st, world, actor, id).await?,
             (None, None) => return Err(VfsError::Io),
         };
-        if let Some(m) = &r.meta
-            && self.atime_due(m)
-        {
-            // Best effort: a quota that refuses the copy-up leaves the time as it was.
-            let now = self.now();
-            if self.check_nodes(st, st.copy_up_cost(&r.keys)).is_ok() {
-                let _ = self.update_meta(st, &r.keys, |m| m.atime = now);
-            }
+        // A read of no bytes is not an access (ext4).
+        if rec.len != Some(0) {
+            self.touch_entry(st, &r);
         }
         Ok(Located {
             content,
@@ -2766,19 +2966,22 @@ impl Vfs {
         path: &str,
     ) -> Result<String, VfsError> {
         let mut rec = self.rec(OpKind::ReadLink, path);
-        let (world, slot) = self.open_world(actor).await?;
+        let (world, mut slot) = self.open_world(actor).await?;
         let res = (|| {
-            let st = slot.state.as_ref().ok_or(VfsError::Io)?;
+            let st = slot.state.as_mut().ok_or(VfsError::Io)?;
             let r = self.resolve(st, actor, cwd, path, false, &mut rec.anomalies)?;
             rec.resolved = Some(r.display.clone());
             if !r.found {
                 return Err(VfsError::NotFound);
             }
-            node_at(&self.base, st, &r.keys)
+            let target = node_at(&self.base, st, &r.keys)
                 .and_then(|n| n.symlink_target().map(str::to_owned))
-                .ok_or(VfsError::InvalidArgument)
+                .ok_or(VfsError::InvalidArgument)?;
+            self.touch_entry(st, &r);
+            Ok(target)
         })();
         self.finish(&world, actor, rec, &res);
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -2800,7 +3003,7 @@ impl Vfs {
             rec.size = Some(s.size);
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -2938,6 +3141,10 @@ impl Vfs {
     ) -> Result<u64, VfsError> {
         let mut rec = self.rec(OpKind::Truncate, path);
         rec.len = Some(size);
+        let _pin = match size {
+            0 => None,
+            _ => self.prefetch(actor, CopySource::Path(cwd, path)).await,
+        };
         let (world, mut slot) = self.open_world(actor).await?;
         let res = async {
             self.writable()?;
@@ -2956,7 +3163,7 @@ impl Vfs {
             rec.size = Some(*s);
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -2975,6 +3182,11 @@ impl Vfs {
         let mut rec = self.rec(op, path);
         rec.offset = offset;
         rec.len = Some(len64(data.len()));
+        let _pin = if truncate_first || data.is_empty() {
+            None
+        } else {
+            self.prefetch(actor, CopySource::Path(cwd, path)).await
+        };
         let (world, mut slot) = self.open_world(actor).await?;
         let res = async {
             self.writable()?;
@@ -3018,7 +3230,7 @@ impl Vfs {
             rec.size = Some(*s);
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -3506,7 +3718,7 @@ impl Vfs {
             self.emit_uploads(&world, actor, ups);
             Ok(())
         })();
-        self.after_op(&world, actor, &mut slot, true).await;
+        self.after_op(&world, actor, slot, true).await;
         res
     }
 
@@ -3540,7 +3752,7 @@ impl Vfs {
             }
             self.flush_session_uploads(&world, actor, st);
         }
-        self.after_op(&world, actor, &mut slot, true).await;
+        self.after_op(&world, actor, slot, true).await;
         Ok(())
     }
 
@@ -3555,13 +3767,14 @@ impl Vfs {
         let mut rec = self.rec(OpKind::Mkdir, path);
         let (world, mut slot) = self.open_world(actor).await?;
         let res = (|| {
-            self.writable()?;
+            self.writable_before_lookup()?;
             let st = slot.state.as_mut().ok_or(VfsError::Io)?;
             let r = self.resolve(st, actor, cwd, path, false, &mut rec.anomalies)?;
             rec.resolved = Some(r.display.clone());
             if r.found {
                 return Err(VfsError::AlreadyExists);
             }
+            self.writable()?;
             self.check_parent_write(actor, &r)?;
             self.check_new_location(&r)?;
             self.check_nodes(st, st.copy_up_cost(r.parent_keys()).saturating_add(1))?;
@@ -3585,7 +3798,7 @@ impl Vfs {
             Ok(())
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -3604,7 +3817,7 @@ impl Vfs {
         ));
         let (world, mut slot) = self.open_world(actor).await?;
         let res = (|| {
-            self.writable()?;
+            self.writable_before_lookup()?;
             if target.is_empty() || target.contains('\0') {
                 return Err(VfsError::InvalidArgument);
             }
@@ -3623,6 +3836,7 @@ impl Vfs {
                     Flavor::Windows => VfsError::InvalidName,
                 });
             }
+            self.writable()?;
             self.check_parent_write(actor, &r)?;
             self.check_new_location(&r)?;
             self.check_nodes(st, st.copy_up_cost(r.parent_keys()).saturating_add(1))?;
@@ -3642,7 +3856,7 @@ impl Vfs {
             Ok(())
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -3672,7 +3886,7 @@ impl Vfs {
         let mut rec = self.rec(op, path);
         let (world, mut slot) = self.open_world(actor).await?;
         let res = (|| {
-            self.writable()?;
+            self.writable_before_lookup()?;
             let st = slot.state.as_mut().ok_or(VfsError::Io)?;
             let r = self.resolve_any(st, actor, cwd, path, false, &mut rec.anomalies)?;
             rec.resolved = Some(r.stream_display());
@@ -3692,6 +3906,7 @@ impl Vfs {
             if !r.found {
                 return Err(VfsError::NotFound);
             }
+            self.writable()?;
             let is_dir = r.ftype == Some(FileType::Dir);
             match op {
                 OpKind::Unlink => {
@@ -3743,7 +3958,7 @@ impl Vfs {
             Ok(())
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -3889,7 +4104,7 @@ impl Vfs {
             Ok(())
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -3929,22 +4144,23 @@ impl Vfs {
         ));
         let (world, mut slot) = self.open_world(actor).await?;
         let res = (|| {
-            self.writable()?;
+            self.writable_before_lookup()?;
+            let unix = self.rules().flavor == Flavor::Unix;
             let st = slot.state.as_mut().ok_or(VfsError::Io)?;
             let src = self.resolve(st, actor, cwd, existing, true, &mut rec.anomalies)?;
             rec.resolved = Some(src.display.clone());
             if !src.found {
                 return Err(VfsError::NotFound);
             }
-            match src.ftype {
-                Some(FileType::File) => {}
-                Some(FileType::Dir) => {
-                    return Err(match self.rules().flavor {
-                        Flavor::Unix => VfsError::NotPermitted,
-                        Flavor::Windows => VfsError::PermissionDenied,
-                    });
-                }
-                _ => return Err(VfsError::InvalidArgument),
+            // Linux refuses a directory only after it has looked at the new name.
+            let kind = match src.ftype {
+                Some(FileType::File) => Ok(()),
+                Some(FileType::Dir) if unix => Err(VfsError::NotPermitted),
+                Some(FileType::Dir) => Err(VfsError::PermissionDenied),
+                _ => Err(VfsError::InvalidArgument),
+            };
+            if !unix {
+                kind?;
             }
             let dst = self.resolve(st, actor, cwd, new, false, &mut rec.anomalies)?;
             rec.target_resolved = Some(dst.display.clone());
@@ -3952,12 +4168,15 @@ impl Vfs {
                 return Err(VfsError::AlreadyExists);
             }
             if dst.trailing_sep || dst.last_is_dot {
-                return Err(match self.rules().flavor {
-                    Flavor::Unix => VfsError::NotADirectory,
-                    Flavor::Windows => VfsError::InvalidName,
+                return Err(if unix {
+                    VfsError::NotFound
+                } else {
+                    VfsError::InvalidName
                 });
             }
+            self.writable()?;
             self.check_parent_write(actor, &dst)?;
+            kind?;
             self.check_new_location(&dst)?;
             self.check_nodes(
                 st,
@@ -3988,7 +4207,7 @@ impl Vfs {
             Ok(())
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -4085,7 +4304,7 @@ impl Vfs {
             rec.size = Some(s.size);
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -4327,12 +4546,18 @@ impl Vfs {
                 (None, Some(id)) => self.locate_base(st, &world, actor, id).await?,
                 (None, None) => return Err(VfsError::Io),
             };
-            if let HandleTarget::Shared(id) = oh.target
-                && let Some(i) = st.inodes.get_mut(&id)
-                && self.atime_due(&i.meta)
-            {
-                i.meta.atime = self.now();
-                st.dirty = true;
+            if len > 0 {
+                match oh.target {
+                    HandleTarget::Shared(id) => {
+                        if let Some(i) = st.inodes.get_mut(&id)
+                            && self.atime_due(&i.meta)
+                        {
+                            i.meta.atime = self.now();
+                            st.dirty = true;
+                        }
+                    }
+                    HandleTarget::Base(id) => self.touch_base_handle(st, h.id, &oh.names, id),
+                }
             }
             Ok(Located {
                 content,
@@ -4341,8 +4566,7 @@ impl Vfs {
             })
         }
         .await;
-        self.after_op(&world, actor, &mut slot, false).await;
-        drop(slot);
+        self.after_op(&world, actor, slot, false).await;
         let res = match located {
             Ok(l) => self.deliver(&world, actor, l, offset, len).await,
             Err(e) => Err(e),
@@ -4363,6 +4587,10 @@ impl Vfs {
         offset: Option<u64>,
         data: &[u8],
     ) -> Result<u64, VfsError> {
+        let _pin = match data {
+            [] => None,
+            _ => self.prefetch(actor, CopySource::Handle(h)).await,
+        };
         let (world, mut slot) = self.open_world(actor).await?;
         let mut rec = self.rec(OpKind::Write, &self.handle_display(&slot, &world, h));
         rec.offset = offset;
@@ -4387,12 +4615,16 @@ impl Vfs {
             rec.size = Some(*s);
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
     /// Sets the length of the file (or stream) through a handle opened for writing.
     pub async fn set_len(&self, actor: &Actor, h: &FileHandle, size: u64) -> Result<u64, VfsError> {
+        let _pin = match size {
+            0 => None,
+            _ => self.prefetch(actor, CopySource::Handle(h)).await,
+        };
         let (world, mut slot) = self.open_world(actor).await?;
         let mut rec = self.rec(OpKind::Truncate, &self.handle_display(&slot, &world, h));
         rec.len = Some(size);
@@ -4400,6 +4632,9 @@ impl Vfs {
             self.writable()?;
             let st = slot.state.as_mut().ok_or(VfsError::Io)?;
             let oh = self.handle_ref(st, &world, h)?.clone();
+            if !oh.write && self.rules().flavor == Flavor::Unix {
+                return Err(VfsError::InvalidArgument);
+            }
             self.handle_edit(st, &world, actor, h.id, &oh, ContentEdit::SetLen(size))
                 .await
         }
@@ -4408,7 +4643,7 @@ impl Vfs {
             rec.size = Some(*s);
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -4454,7 +4689,7 @@ impl Vfs {
             self.close_handle(st, &world, actor, h.id)
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -4593,7 +4828,7 @@ impl Vfs {
             Ok(r.meta.as_ref().and_then(|m| m.security.clone()))
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 
@@ -4695,7 +4930,7 @@ impl Vfs {
             Ok(())
         })();
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
+        self.after_op(&world, actor, slot, false).await;
         res
     }
 }

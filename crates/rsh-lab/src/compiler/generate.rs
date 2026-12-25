@@ -46,6 +46,14 @@ pub enum Generated {
     ChunkLength,
     /// The value of another field of the same connection (resolved by the flow builder).
     Echo { source: String },
+    /// The field is a piece of a value the client sent in its body: the whole value is
+    /// written back, with the fixed bytes `before` and `after` around the field.
+    Within {
+        part: String,
+        before: Vec<u8>,
+        after: Vec<u8>,
+        note: String,
+    },
 }
 
 /// Where a field sits in the response.
@@ -363,6 +371,86 @@ fn form_parts(v: &HttpRequestView) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// Most XML elements of one body a reflected value is looked for in.
+const MAX_ELEMENTS: usize = 256;
+
+/// The leaf elements of an XML body as the runtime gives them to `req.xml.<name>`: the text of
+/// the first element of each name that holds no element, as sent.
+fn xml_parts(v: &HttpRequestView) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let body: &[u8] = &v.body;
+    if !body.trim_ascii_start().starts_with(b"<") {
+        return out;
+    }
+    let mut at = 0usize;
+    while let Some(open) = body
+        .get(at..)
+        .and_then(|r| r.iter().position(|&c| c == b'<'))
+        .and_then(|i| at.checked_add(i))
+    {
+        at = open.saturating_add(1);
+        if out.len() >= MAX_ELEMENTS {
+            break;
+        }
+        let rest = body.get(at..).unwrap_or(&[]);
+        let Some(end) = rest.iter().position(|&c| c == b'>') else {
+            break;
+        };
+        let name = rest.get(..end).unwrap_or(&[]);
+        if !is_param_name(name) {
+            continue;
+        }
+        let text = rest.get(end.saturating_add(1)..).unwrap_or(&[]);
+        let Some(stop) = text.iter().position(|&c| c == b'<') else {
+            continue;
+        };
+        let close = [b"</", name, b">"].concat();
+        let expr = format!("req.xml.{}", String::from_utf8_lossy(name));
+        if text.get(stop..).is_some_and(|t| t.starts_with(&close))
+            && !out.iter().any(|(n, _)| *n == expr)
+        {
+            out.push((expr, text.get(..stop).unwrap_or(&[]).to_vec()));
+        }
+    }
+    out
+}
+
+/// A source name with the bytes before and after its value.
+type Around = (String, Vec<u8>, Vec<u8>);
+
+/// The form field or XML element that holds `source` with the same bytes around it in every
+/// run: (expression, bytes before, bytes after).
+fn locate_within(
+    source: &str,
+    step: usize,
+    runs: &[RunReq<'_>],
+) -> Option<(String, Vec<u8>, Vec<u8>)> {
+    let mut candidates: Option<Vec<Around>> = None;
+    for r in runs {
+        let srcs = sources(r.run, step);
+        let value = &srcs.iter().find(|(s, _)| s == source)?.1;
+        let value = value.as_bytes();
+        if value.is_empty() {
+            return None;
+        }
+        let here: Vec<(String, Vec<u8>, Vec<u8>)> = request_parts(r)
+            .into_iter()
+            .filter(|(e, _)| e.starts_with("req.form.") || e.starts_with("req.xml."))
+            .filter_map(|(e, part)| {
+                let at = crate::util::find(&part, value)?;
+                let before = part.get(..at)?.to_vec();
+                let after = part.get(at.checked_add(value.len())?..)?.to_vec();
+                (!before.is_empty() || !after.is_empty()).then_some((e, before, after))
+            })
+            .collect();
+        candidates = Some(match candidates {
+            None => here,
+            Some(prev) => prev.into_iter().filter(|c| here.contains(c)).collect(),
+        });
+    }
+    candidates?.into_iter().next()
+}
+
 /// A header, query or form name an expression can carry.
 fn is_param_name(n: &[u8]) -> bool {
     !n.is_empty()
@@ -415,6 +503,7 @@ fn request_parts(r: &RunReq<'_>) -> Vec<(String, Vec<u8>)> {
         }
     }
     out.extend(form_parts(v));
+    out.extend(xml_parts(v));
     out.push(("req.method".into(), v.method.to_vec()));
     out.push(("req.version".into(), v.version.to_vec()));
     out.push(("req.body".into(), v.body.to_vec()));
@@ -1031,7 +1120,30 @@ pub async fn generate(input: &GenInput<'_>, namer: &mut Namer) -> Result<Generat
                 },
                 other => match other.strip_prefix("form:") {
                     Some(name) => format!("req.form.{name}"),
-                    None => locate(source, f.step, input.runs)?,
+                    None => match locate(source, f.step, input.runs) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let found = locate_within(source, f.step, input.runs)
+                                .filter(|_| flt.is_empty());
+                            let Some((part, before, after)) = found else {
+                                return Err(e);
+                            };
+                            let escaped =
+                                if part.starts_with("req.form.") && input.place == Place::Body {
+                                    " | html"
+                                } else {
+                                    ""
+                                };
+                            return Ok(Generated::Within {
+                                note: format!(
+                                    "reflects {part}{escaped}, the drawn value being part of it"
+                                ),
+                                part: format!("{part}{escaped}"),
+                                before,
+                                after,
+                            });
+                        }
+                    },
                 },
             };
             // What a client typed into a form comes back with its markup escaped, as any web
@@ -1103,3 +1215,38 @@ pub async fn generate(input: &GenInput<'_>, namer: &mut Namer) -> Result<Generat
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod xml_tests {
+    use super::*;
+
+    #[test]
+    fn leaf_elements_of_an_xml_body_are_request_parts() {
+        let view = HttpRequestView::new("POST", bytes::Bytes::from_static(b"/xmlrpc.php"))
+            .with_body(bytes::Bytes::from_static(
+                b"<?xml version=\"1.0\"?><methodCall><methodName>a.b</methodName>\
+                  <params><param><value>1</value></param></params></methodCall>",
+            ));
+        assert_eq!(
+            xml_parts(&view),
+            vec![
+                ("req.xml.methodName".to_owned(), b"a.b".to_vec()),
+                ("req.xml.value".to_owned(), b"1".to_vec()),
+            ]
+        );
+        let other = HttpRequestView::new("POST", bytes::Bytes::from_static(b"/"))
+            .with_body(bytes::Bytes::from_static(b"log=<a>b</a>"));
+        assert!(xml_parts(&other).is_empty());
+        // The name of an outer element is not the text of the leaf of that name.
+        let nested = HttpRequestView::new("POST", bytes::Bytes::from_static(b"/")).with_body(
+            bytes::Bytes::from_static(b"<r><name><first>q</first></name><name>VALUE</name></r>"),
+        );
+        assert_eq!(
+            xml_parts(&nested),
+            vec![
+                ("req.xml.first".to_owned(), b"q".to_vec()),
+                ("req.xml.name".to_owned(), b"VALUE".to_vec()),
+            ]
+        );
+    }
+}

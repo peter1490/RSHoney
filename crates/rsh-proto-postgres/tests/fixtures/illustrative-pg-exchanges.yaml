@@ -120,8 +120,8 @@ exchanges:
   - id: unconvertible
     match: { normalized: "select addr from peers" }
     results:
-      - columns: [{ name: addr, type_oid: 3614, type_size: -1 }]
-        rows: [["'host':1"]]
+      - columns: [{ name: addr, type_oid: 1033, type_size: 16 }]
+        rows: [["postgres=r/postgres"]]
         tag: SELECT 1
 
   - id: copy-in

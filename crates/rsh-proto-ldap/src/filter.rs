@@ -88,6 +88,18 @@ fn context_class() -> Class {
 
 impl Filter {
     /// An unknown filter element, kept as received.
+    /// What stands for a filter that stopped a positional reading: all the bytes from where
+    /// it began, so that nothing sent is lost.
+    pub(crate) fn unread(bytes: &[u8]) -> Filter {
+        Filter::Unknown {
+            tag: bytes.first().map_or(0, |b| u32::from(b & 0x1f)),
+            constructed: bytes.first().is_some_and(|b| b & 0x20 != 0),
+            content: Octets(bytes.to_vec()),
+            class: Class::Context,
+            raw: Octets(bytes.to_vec()),
+        }
+    }
+
     fn unknown(tlv: &Tlv<'_>) -> Filter {
         Filter::Unknown {
             tag: tlv.tag.number,

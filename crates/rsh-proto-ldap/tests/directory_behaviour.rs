@@ -16,7 +16,7 @@ use rsh_proto_ldap::msg::{
 };
 use rsh_proto_ldap::persona::{
     ControlKind, ControlSpec, CookieFormat, Diagnostic, ExtendedKind, OperationalWrites,
-    ResultSpec, Situation, WriteAccess,
+    ResultSpec, Situation, Visibility, WriteAccess,
 };
 use rsh_proto_ldap::{LdapEvent, LdapPersona, MemDirectory, Octets, Outcome, ProtocolOp};
 use tokio::io::DuplexStream;
@@ -1193,6 +1193,64 @@ async fn an_added_account_signs_in_for_its_author() {
     assert_eq!(c.bind(RENAMED, "Added-Pass-3").await.code, 49);
 }
 
+/// In a shared scope a written password is everybody's, and the accounts below a renamed
+/// subtree take their passwords with them.
+#[tokio::test]
+async fn a_shared_scope_gives_everybody_the_written_password() {
+    let mut s = typed(|p| {
+        p.writes.access = Some(serde_yaml_ng::from_str::<WriteAccess>(ACCESS).expect("access"));
+        p.access.privileged_principals = vec!["admin".into()];
+        p.writes.visibility = Visibility::Shared;
+        p.writes.rename_subtrees = true;
+    });
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(BOB, "Bob-Pass-1").await.code, 0);
+    assert_eq!(
+        answer(&mut c, password(None, Some("New-Pass-9")), None)
+            .await
+            .0,
+        0
+    );
+    let author = s.conn.peer;
+    s.conn.peer = "192.0.2.77:40000".parse().expect("address");
+    assert_ne!(s.conn.peer.ip(), author.ip());
+    for (password, code) in [("New-Pass-9", 0), ("Bob-Pass-1", 49)] {
+        let (mut c, _t) = s.start();
+        assert_eq!(c.bind(BOB, password).await.code, code, "{password}");
+    }
+
+    // An account under a new unit, which is then renamed.
+    const UNIT: &str = "ou=temp,ou=people,dc=corp,dc=example";
+    const INSIDE: &str = "uid=new,ou=temp,ou=people,dc=corp,dc=example";
+    const MOVED: &str = "uid=new,ou=kept,ou=people,dc=corp,dc=example";
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind("admin", "Admin-Pass-1").await.code, 0);
+    let unit = add(
+        UNIT,
+        vec![
+            pa("objectClass", &["organizationalUnit"]),
+            pa("ou", &["temp"]),
+        ],
+    );
+    assert_eq!(answer(&mut c, unit, None).await.0, 0);
+    let account = add(
+        INSIDE,
+        vec![
+            pa("objectClass", &["person", "account"]),
+            pa("cn", &["New"]),
+            pa("sn", &["New"]),
+            pa("uid", &["new"]),
+            pa("userPassword", &["Added-Pass-3"]),
+        ],
+    );
+    assert_eq!(answer(&mut c, account, None).await.0, 0);
+    assert_eq!(answer(&mut c, rename(UNIT, "ou=kept"), None).await.0, 0);
+    for (name, code) in [(MOVED, 0), (INSIDE, 49)] {
+        let (mut c, _t) = s.start();
+        assert_eq!(c.bind(name, "Added-Pass-3").await.code, code, "{name}");
+    }
+}
+
 /// A long password is written whole: it is the one that signs in, and the old one is not.
 #[tokio::test]
 async fn a_long_written_password_signs_in() {
@@ -1208,4 +1266,26 @@ async fn a_long_written_password_signs_in() {
         let (mut c, _t) = s.start();
         assert_eq!(c.bind(BOB, password).await.code, code, "{}", password.len());
     }
+}
+
+#[tokio::test]
+async fn a_renamed_entry_still_passes_the_schema_checks() {
+    let s = typed(|p| {
+        finer_codes(p);
+        diagnostics(p);
+        p.writes.schema_checks = true;
+    });
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(BOB, "Bob-Pass-1").await.code, 0);
+    let moved = "uid=bobby,ou=people,dc=corp,dc=example";
+    assert_eq!(answer(&mut c, rename(BOB, "uid=bobby"), None).await.0, 0);
+    // What the engine notes on a moved entry is not an attribute the schema is asked about.
+    assert_eq!(
+        answer(&mut c, modify(moved, 2, "description", &["after"]), None).await,
+        said(0, "")
+    );
+    assert_eq!(
+        answer(&mut c, rename(moved, "uid=Bobby"), None).await,
+        said(0, "")
+    );
 }

@@ -78,11 +78,15 @@ services:
       # Re-apply later with `just dev-migrate`.
       - ./init/clickhouse:/docker-entrypoint-initdb.d:ro
     ulimits:
+      # A daemon that cannot give this many refuses to start the container:
+      # set CLICKHOUSE_NOFILE in .env to what it can (README.md).
       nofile:
-        soft: 262144
-        hard: 262144
+        soft: ${CLICKHOUSE_NOFILE:-262144}
+        hard: ${CLICKHOUSE_NOFILE:-262144}
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
+      # By the service's name: at a first start the image runs a temporary server on
+      # loopback only while it runs the init SQL, and that one must not count.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://clickhouse:8123/ping"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -296,6 +300,7 @@ services:
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana-dashboards:ro
+      - ../k8s/base/monitoring/dashboards:/var/lib/rsh-platform-dashboards:ro
       - grafana-data:/var/lib/grafana
     read_only: true
     tmpfs:

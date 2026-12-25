@@ -47,6 +47,14 @@ function captureWithheld(
 }
 
 /** The custody record of a session: its recording manifest, seal, chain and audit trail. */
+/** An RFC 3339 time with nine fraction digits, as the recorder's manifest writes it. */
+function nanoTime(t: string): string {
+  return t.replace(
+    /(?:\.(\d{1,9}))?Z$/,
+    (_, f: string | undefined) => `.${(f ?? '').padEnd(9, '0')}Z`,
+  );
+}
+
 function custodyOf(
   ctx: MockContext,
   row: MockSession,
@@ -93,8 +101,8 @@ function custodyOf(
       format: 'rsh-recording/1',
       software: 'rsh-recorder 0.1.0',
       manifest_session_id: id,
-      started_at: row.summary.started_at.replace('Z', '.000000000Z'),
-      finished_at: (row.summary.ended_at ?? row.summary.started_at).replace('Z', '.000000000Z'),
+      started_at: nanoTime(row.summary.started_at),
+      finished_at: nanoTime(row.summary.ended_at ?? row.summary.started_at),
       end_reason: 'peer_closed',
       limits_hit: 0,
       storage_failures: 0,

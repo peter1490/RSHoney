@@ -33,6 +33,23 @@ configMapGenerator:
       disableNameSuffixHash: true
       labels:
         app.kubernetes.io/part-of: rsh
+  # Grafana dashboards of the platform (deploy/tools/dashboards.py), for the
+  # cluster's Grafana (a sidecar that loads ConfigMaps labelled
+  # grafana_dashboard, or mount them).
+  - name: rsh-grafana-dashboards
+    namespace: monitoring
+    files:
+      - monitoring/dashboards/rsh-farm.json
+      - monitoring/dashboards/rsh-tunnel.json
+      - monitoring/dashboards/rsh-pipeline.json
+      - monitoring/dashboards/rsh-sinks.json
+      - monitoring/dashboards/rsh-api.json
+      - monitoring/dashboards/rsh-bus.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/part-of: rsh
+        grafana_dashboard: "1"
   - name: rsh-scrape-config
     namespace: monitoring
     files:

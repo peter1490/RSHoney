@@ -1,0 +1,56 @@
+id: rsh-reader-bodies
+info:
+  name: rsh-reader-bodies
+  author: rsh-attrib
+  severity: info
+variables:
+  cmd: "ls -la /tmp; echo (x) *!"
+http:
+    - raw:
+      - |
+        POST /rsh/b01 HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: application/x-www-form-urlencoded
+
+        cmd={{url_encode(cmd)}}&z=1
+      - |
+        POST /rsh/b02 HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: multipart/form-data; boundary=rshBOUNDARY
+
+        --rshBOUNDARY
+        Content-Disposition: form-data; name="file"; filename="rshfile.php"
+        
+        rsh-upload-content
+        --rshBOUNDARY--
+      - |
+        POST /rsh/b03 HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: application/json
+
+        {
+          "rshaction": "rsh.runCommand",
+          "arg": "id"
+        }
+      - |
+        POST /rsh/b04 HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: text/xml
+
+        <?xml version="1.0"?>
+        <methodCall><methodName>rsh.getThing</methodName></methodCall>
+      - |
+        POST /rsh/b05 HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: application/x-www-form-urlencoded
+
+        username={{url_encode('a b')}}&password=rshpw
+      - |
+        POST /rsh/b06 HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: application/x-www-form-urlencoded
+
+        x={{base64('line1\r\nline2')}}&y={{hex_encode('a b')}}&z={{md5('x y')}}
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

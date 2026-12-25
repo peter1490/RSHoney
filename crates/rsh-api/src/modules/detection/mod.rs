@@ -29,7 +29,9 @@ use crate::contract::{ModuleInfo, ModuleStatus, Op, schema_of};
 use crate::error::ErrorCode;
 use crate::ids::{DeliveryId, DetectionJobId, RuleDraftId, WebhookId};
 use crate::list::{ListSpec, NoParams};
-use crate::modules::shared::crud_served;
+use crate::modules::shared::{
+    Resource, create_resource, crud_served, delete_resource, get_resource, replace_resource,
+};
 use crate::outbound::feed::{ChangeFeed, MemoryChangeFeed};
 use alerts::{Alert, AlertView, Assign, Close, LinkCase, Suppression, alert_fields};
 use live::LoadedView;
@@ -52,6 +54,62 @@ const READ: Access = Access::Permission(Permission::Read);
 const TRIAGE: Access = Access::Permission(Permission::CasesWrite);
 const RULES: Access = Access::Permission(Permission::DetectionWrite);
 const ADMIN: Access = Access::Permission(Permission::AdminManage);
+
+/// The alert rules: [`shared::crud_served`](crate::modules::shared::crud_served) with a list of
+/// its own, which reads both forms of `exclusive`.
+fn register_rules(r: &mut Registrar) {
+    const BASE: &str = "/api/v1/detection/rules";
+    const ITEM: &str = "/api/v1/detection/rules/{id}";
+    let spec = ListSpec {
+        fields: <rules::AlertRule as Resource>::fields,
+        default_sort: "id",
+    };
+    r.add(
+        Op::get(BASE, "listAlertRules", READ)
+            .summary("List alert rules")
+            .list::<rules::AlertRuleView, NoParams>(spec),
+        rules::list,
+    );
+    r.add(
+        Op::post(BASE, "createAlertRule", RULES)
+            .summary("Create an alert rule (rsh-alert rule format)")
+            .describe(<rules::AlertRule as Resource>::WRITE_NOTE)
+            .body::<rules::AlertRule>()
+            .ok::<rules::AlertRuleView>(201, "Created.")
+            .etag()
+            .errors(&[ErrorCode::AlreadyExists, ErrorCode::PolicyViolation]),
+        create_resource::<rules::AlertRule>,
+    );
+    r.add(
+        Op::get(ITEM, "getAlertRule", READ)
+            .summary("Get an alert rule")
+            .path_param::<String>("id", "Identifier.")
+            .ok::<rules::AlertRuleView>(200, "The resource.")
+            .etag(),
+        get_resource::<rules::AlertRule>,
+    );
+    r.add(
+        Op::put(ITEM, "replaceAlertRule", RULES)
+            .summary("Replace an alert rule (the version increases when the logic changes)")
+            .describe(<rules::AlertRule as Resource>::WRITE_NOTE)
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .body::<rules::AlertRule>()
+            .ok::<rules::AlertRuleView>(200, "Replaced.")
+            .etag()
+            .errors(&[ErrorCode::PolicyViolation, ErrorCode::ApprovalRequired]),
+        replace_resource::<rules::AlertRule>,
+    );
+    r.add(
+        Op::delete(ITEM, "deleteAlertRule", RULES)
+            .summary("Delete an alert rule")
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .no_content("Deleted.")
+            .error(ErrorCode::InUse),
+        delete_resource::<rules::AlertRule>,
+    );
+}
 
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
@@ -320,28 +378,7 @@ fn register_content(r: &mut Registrar) {
     r.resource_repository::<routing::MaintenanceWindow>(10_000);
     r.resource_repository::<routing::KnownScanner>(10_000);
 
-    crud_served::<rules::AlertRule, rules::AlertRule, rules::AlertRuleView>(
-        r,
-        "/api/v1/detection/rules",
-        "/api/v1/detection/rules/{id}",
-        [
-            "listAlertRules",
-            "createAlertRule",
-            "getAlertRule",
-            "replaceAlertRule",
-            "deleteAlertRule",
-        ],
-        [
-            "List alert rules",
-            "Create an alert rule (rsh-alert rule format)",
-            "Get an alert rule",
-            "Replace an alert rule (the version increases when the logic changes)",
-            "Delete an alert rule",
-        ],
-        Permission::Read,
-        Permission::DetectionWrite,
-        "id",
-    );
+    register_rules(r);
     r.add(
         Op::post(
             "/api/v1/detection/rules/{id}/backtest",

@@ -171,6 +171,18 @@ fn is_ident_char(b: u8) -> bool {
 
 /// Splits `input` into tokens. At most `max_tokens` tokens are produced.
 pub fn tokenize(input: &[u8], dialect: &Dialect, max_tokens: usize) -> Tokens {
+    tokenize_for_server(input, dialect, max_tokens, None)
+}
+
+/// [`tokenize`] as a server of version `server` (`80413` for 8.4.13) reads the statement:
+/// the content of `/*!NNNNN … */` with a number above its own is a comment. With `None`
+/// every executable comment is code.
+pub fn tokenize_for_server(
+    input: &[u8],
+    dialect: &Dialect,
+    max_tokens: usize,
+    server: Option<u32>,
+) -> Tokens {
     let mut out = Tokens::default();
     let mut lx = Lexer {
         input,
@@ -178,6 +190,7 @@ pub fn tokenize(input: &[u8], dialect: &Dialect, max_tokens: usize) -> Tokens {
         dialect,
         out: &mut out,
         max_tokens,
+        server,
     };
     lx.run(input.len());
     out
@@ -189,6 +202,7 @@ struct Lexer<'a, 'o> {
     dialect: &'a Dialect,
     out: &'o mut Tokens,
     max_tokens: usize,
+    server: Option<u32>,
 }
 
 impl Lexer<'_, '_> {
@@ -211,6 +225,24 @@ impl Lexer<'_, '_> {
 
     fn lossy(&self, r: Range<usize>) -> String {
         String::from_utf8_lossy(self.input.get(r).unwrap_or_default()).into_owned()
+    }
+
+    /// Whether the byte at `pos`, inside an operator that began at `start`, belongs to what
+    /// follows the operator. A dialect with `@` variables writes `=@a` without a space, and a
+    /// sign after a comparison (`=-1`, `<>-1`, `:=-1`) belongs to the value; `->` and `->>`
+    /// start with the sign and stay whole.
+    fn operand_starts_at(&self, start: usize, pos: usize) -> bool {
+        if !self.dialect.at_variables {
+            return false;
+        }
+        match self.at(pos) {
+            Some(b'@') => true,
+            Some(b'+' | b'-') => self
+                .at(pos.saturating_sub(1))
+                .filter(|_| pos > start)
+                .is_some_and(|c| matches!(c, b'=' | b'<' | b'>')),
+            _ => false,
+        }
     }
 
     /// Tokenises up to `end` (exclusive).
@@ -289,6 +321,7 @@ impl Lexer<'_, '_> {
                             .is_some_and(|c| OPERATOR_CHARS.contains(&c))
                         && !(self.pos > start && self.comment_starts_at(self.pos))
                         && !(self.dialect.question_params && self.at(self.pos) == Some(b'?'))
+                        && !(self.pos > start && self.operand_starts_at(start, self.pos))
                     {
                         self.pos += 1;
                     }
@@ -369,6 +402,16 @@ impl Lexer<'_, '_> {
         }
         if self.pos - digits_start > 6 {
             self.pos = digits_start;
+        }
+        let version = (self.pos - digits_start >= 5)
+            .then(|| self.lossy(digits_start..self.pos).parse::<u32>().ok())
+            .flatten();
+        if let (Some(server), Some(version)) = (self.server, version)
+            && version > server
+        {
+            self.pos = digits_start;
+            self.skip_block_comment(end);
+            return true;
         }
         let mut close = self.pos;
         let mut found = false;

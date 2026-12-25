@@ -52,6 +52,7 @@ import {
 } from './ui';
 import { NODE_STATES, NODE_STATE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
+import { generationText } from '@/domain/generation';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
 
@@ -465,11 +466,17 @@ export function SensorPage() {
                 ],
                 [
                   'Applied generation',
-                  node.telemetry?.applied_generation != null
-                    ? formatInt(node.telemetry.applied_generation)
+                  generationText(
+                    node.telemetry?.applied_generation,
+                    health.data?.published_generation,
+                  ) ?? '—',
+                ],
+                [
+                  'Sessions in progress',
+                  node.telemetry?.active_sessions != null
+                    ? formatInt(node.telemetry.active_sessions)
                     : '—',
                 ],
-                ['Sessions in progress', formatInt(node.telemetry?.active_sessions ?? 0)],
                 ['Why', node.reasons.join('; ') || '—'],
               ]}
             />

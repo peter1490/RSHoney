@@ -75,6 +75,8 @@ closed_enum! {
         AccountEmailDomainMismatch => "account_email_domain_mismatch",
         /// Two address entries share an IP.
         DuplicateAddress => "duplicate_address",
+        /// A rule of a consistency descriptor ([`super::check_rules`]) does not hold.
+        RuleViolated => "rule_violated",
     }
 }
 

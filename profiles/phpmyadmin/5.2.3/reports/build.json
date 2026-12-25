@@ -1,0 +1,4897 @@
+{
+  "schema": "rsh-lab/build@1",
+  "bundle": "profiles/phpmyadmin/5.2.3/bundle",
+  "bundle_digest": "8e93bb9222303d3253d0cb6318035a6e491857e94e9ba4ee6c7ce79991df3b2c",
+  "replica": "127.0.0.1:35085",
+  "floor_us": 0,
+  "floor_mode": "",
+  "sets": [
+    {
+      "set": "phpmyadmin",
+      "captures": "lab/out/replica-phpmyadmin/phpmyadmin-5.2.3-replica-replica-20261224T125407Z-8211",
+      "rep_captures": [
+        "lab/out/replica-phpmyadmin/phpmyadmin-5.2.3-replica-replica-20261224T125407Z-8211",
+        "lab/out/replica-phpmyadmin/phpmyadmin-5.2.3-replica-replica-20261224T125953Z-3295"
+      ],
+      "probes": 754,
+      "byte_parity": "747/754",
+      "timing": "not measured",
+      "verdict": "fail",
+      "components": [
+        "bytes: failed",
+        "tools: not measured (waived)",
+        "timing: not measured",
+        "fingerprints: failed",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    }
+  ],
+  "held_out": [
+    {
+      "set": "phpmyadmin-holdout",
+      "captures": "lab/out/replica-phpmyadmin/phpmyadmin-5.2.3-replica-replica-20261224T130543Z-fa24",
+      "rep_captures": [
+        "lab/out/replica-phpmyadmin/phpmyadmin-5.2.3-replica-replica-20261224T130543Z-fa24",
+        "lab/out/replica-phpmyadmin/phpmyadmin-5.2.3-replica-replica-20261224T130559Z-e923"
+      ],
+      "probes": 38,
+      "byte_parity": "12/38",
+      "timing": "not measured",
+      "verdict": "fail",
+      "components": [
+        "bytes: failed",
+        "tools: not measured (waived)",
+        "timing: not measured",
+        "fingerprints: not measured (waived)",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    }
+  ],
+  "held_out_probes": [
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "pma-index",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "mysqladmin-head",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": ": connection outcome differs (expected fin by Server, got open by None)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "phpmyadmin2",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "route-variables",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "route-structure-is",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "lang-es-query",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "root-no-cache",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "root-dnt",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "css-plain",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "readme-query-ka",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "changelog-head-ka",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "favicon-ten-ka",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "robots-iphost",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "package-ims",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 304 Not Modified\\r\\n, got HTTP/1.1 200 OK\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "readme-encoded",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "changelog-dot",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "index-double-slash",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "missing-bak",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "missing-nested-php",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "missing-ten-ka",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/headers : missing header keep-alive (expected -, got -)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "patch-root",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "search-root",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "js-noslash-ten",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": ": connection outcome differs (expected fin by Server, got open by None)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "forbidden-img",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 403 Forbidden\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "forbidden-composer",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 403 Forbidden\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "autoload-real",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "doc-glossary",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "logo-left",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "url-php-other",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 302 Found\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "setup-servers",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "fail-six",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "fail-sixteen",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "fail-written-user",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "post-without-get",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "tls-changelog-ten",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "tls-doc-head",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "tls-missing-asp",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/h/content-length/0 : bytes differ at byte 0 (expected Content-Length: 331\\r\\n, got Content-Length: 330\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin-holdout",
+      "probe": "tls-fail-ten",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/h/set-cookie/0 : bytes differ at byte 0 (expected Set-Cookie: __Secure-phpMyAdmin_https=⟨random HexLower len 32 Hex⟩; path=/; secure; HttpOnly; SameSi…, got Set-Cookie: phpMyAdmin=bc2392b97cb14d264b4cc8ba7c454846; path=/; HttpOnly; SameSite=Strict\\r\\n)"
+    }
+  ],
+  "probes": [
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-short",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-eight",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-twelve",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-empty-password",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-admin",
+      "tier": "failed",
+      "compiled": "failed"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-cookie-order",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-cookie-alone",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-no-token",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/h/set-cookie/0 [fail-no-token/3/m0/h/set-cookie/0/0]: bytes differ at byte 23 (expected 9b499c2802b63a455892eb396f15c35d; path=/; HttpOnly; SameSite=Strict\\r\\n, got 28f85b62bb33a9d0d6aa827997736d6b; path=/; HttpOnly; SameSite=Strict\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-bare",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-server-only",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-session-no-token",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/body : bytes differ at line 1, byte 0 (expected 481b\\r\\n<!doctype html>\\n<html lang=\"en\" dir=\"ltr\">\\n<head>\\n  <meta charset=\"utf-8\">\\n  <meta name=…, got 49f1\\r\\n<!doctype html>\\n<html lang=\"en\" dir=\"ltr\">\\n<head>\\n  <meta charset=\"utf-8\">\\n  <meta name=\"viewp…(+18842 bytes))"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-stale-cookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-bad-token",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/body : bytes differ at line 1, byte 0 (expected 481b\\r\\n<!doctype html>\\n<html lang=\"en\" dir=\"ltr\">\\n<head>\\n  <meta charset=\"utf-8\">\\n  <meta name=…, got 49f1\\r\\n<!doctype html>\\n<html lang=\"en\" dir=\"ltr\">\\n<head>\\n  <meta charset=\"utf-8\">\\n  <meta name=\"viewp…(+18842 bytes))"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-empty-user",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-server-two",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-no-cookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-twice",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fail-quote",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/body : bytes differ at line 1, byte 0 (expected 4a08\\r\\n<!doctype html>\\n<html lang=\"en\" dir=\"ltr\">\\n<head>\\n  <meta charset=\"utf-8\">\\n  <meta name=…, got 4a09\\r\\n<!doctype html>\\n<html lang=\"en\" dir=\"ltr\">\\n<head>\\n  <meta charset=\"utf-8\">\\n  <meta name=\"viewp…(+18866 bytes))"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "changelog",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "package-json",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-json",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-lock",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "yarn-lock",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "license",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "robots",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "create-tables-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "installed-json",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "login-twig",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "config-sample",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "config-default",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "vendor-config",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "vendor-autoload",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "show-config-errors",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "url-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "url-php-external",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "changelog-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "changelog-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "changelog-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "package-json-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "package-json-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "package-json-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-json-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-json-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-json-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "license-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "license-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "license-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "robots-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "robots-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "robots-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "changelog-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "package-json-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "sql-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-ten",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-ten-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-range",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-query",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "changelog-post",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-options",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-gz",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-gz-browser",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-gz-go",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-index",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-index-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-index-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-index-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-index-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-intro",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-intro-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-intro-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-intro-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-intro-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-search",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-search-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-search-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-search-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-search-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-doctools",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-doctools-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-doctools-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-doctools-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-doctools-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-options",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-options-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-options-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-options-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-options-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-if-none-match",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-if-modified-since",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "theme-css-if-none-match",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "theme-css-if-modified-since",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "favicon-if-none-match",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "favicon-if-modified-since",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "jquery-if-none-match",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "jquery-if-modified-since",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-etag-stale",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-ims-old",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-root-ka-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-lang-query-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-lang-query-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "index-lang-query-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "index-lang-query-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-session-expired-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-session-expired-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui-css-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui-css-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-css-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-css-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint-css-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint-css-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint-css-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint-css-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-migrate-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-migrate-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sprintf-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sprintf-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-ajax-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-ajax-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-keyhandler-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-keyhandler-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-name-conflict-fixes-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-name-conflict-fixes-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-bootstrap-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-bootstrap-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-js-cookie-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-js-cookie-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-validate-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-validate-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-timepicker-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-timepicker-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-debounce-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-debounce-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-menu-resizer-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-menu-resizer-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-cross-framing-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-cross-framing-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-messages-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-messages-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-config-js-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-config-js-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-doclinks-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-doclinks-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-functions-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-functions-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-navigation-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-navigation-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-indexes-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-indexes-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-common-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-common-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-page-settings-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-page-settings-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-tracekit-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-tracekit-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-error-report-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-error-report-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-drag-drop-import-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-drag-drop-import-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-shortcuts-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-shortcuts-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-console-js-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-console-js-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-lint-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-lint-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-js-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-js-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-mode-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-mode-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-runmode-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-runmode-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-hint-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-hint-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-logo-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-logo-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-dot-gif-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-dot-gif-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-error-png-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-error-png-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-b-help-png-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-b-help-png-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-notice-png-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-notice-png-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-success-png-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-success-png-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-favicon-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-favicon-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-lock-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-lock-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "yarn-lock-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "yarn-lock-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "create-tables-sql-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "create-tables-sql-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "installed-json-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "installed-json-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "login-twig-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "login-twig-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "config-sample-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "config-sample-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "config-default-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "config-default-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "vendor-config-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "vendor-config-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "vendor-autoload-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "vendor-autoload-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "show-config-errors-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "show-config-errors-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "url-php-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "url-php-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "url-php-external-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "url-php-external-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "changelog-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "package-json-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "package-json-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-json-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "composer-json-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "license-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "license-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "robots-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "robots-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-query-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "readme-query-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-index-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-index-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-intro-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-intro-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-search-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-search-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-doctools-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-doctools-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-options-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-options-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "doc-root-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-js-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-libraries-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-libraries-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-templates-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-templates-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-vendor-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-vendor-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-themes-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-themes-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-tmp-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-tmp-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-sql-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-sql-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-doc-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-doc-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-locale-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-locale-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-server-status-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-server-status-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-htaccess-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-htaccess-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-htpasswd-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-htpasswd-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-js-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-libraries-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-libraries-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-doc-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-doc-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-doc-html-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-sql-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-sql-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-templates-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-templates-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-pmahomme-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-pmahomme-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-pmahomme-img-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-pmahomme-img-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-setup-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-setup-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-databases-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-databases-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-export-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-export-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-version-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-version-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-structure-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-structure-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-ajax-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-ajax-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "lfi-db-sql-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "lfi-db-sql-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "lfi-server-sql-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "lfi-server-sql-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-head-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-head-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "bad-percent-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "bad-percent-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "bad-percent-hex-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "bad-percent-hex-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "encoded-traversal-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "encoded-traversal-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "encoded-slash-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "encoded-slash-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "dot-segment-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "dot-segment-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "double-slash-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "double-slash-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "options-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "options-star",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "trace-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "put-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "delete-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "foo-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "propfind-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "trace-missing",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "options-missing",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "put-missing",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "post-root-empty",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "post-root-junk",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-0-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-0-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-0-missing",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-0-forbidden",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-0-noslash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-1-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-1-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-1-missing",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-1-forbidden",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "iphost-1-noslash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "localhost-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "localhost-missing",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "no-host",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "bad-percent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "bad-percent-hex",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "encoded-traversal",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "encoded-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "dot-segment",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "double-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "long-target",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "long-header",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "bad-version",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "lowercase-method",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "garbage-line",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-on-http",
+      "tier": "policy",
+      "compiled": "policy"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "pipelined",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "line-8100",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "line-8200",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "field-8100",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "field-8200",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fields-100",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "fields-101",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "requests-on-one-connection",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "idle-keepalive",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "idle-silent",
+      "tier": "policy",
+      "compiled": "policy"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "idle-partial",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-phpmyadmin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-phpmyadmin-b",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-pma",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-mysql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-dbadmin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-phpmyadmin-c",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-phpmyadmin-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-setup",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-setup-b",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-setup-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-scripts-setup-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-phpmyadmin-scripts-setup-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-env",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-git-config",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-config-inc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-config-inc-php-bak",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-config-inc-php-c",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-xmlrpc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-phpinfo-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-server-info",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-vendor-phpunit-phpunit-src-util-php-eval-stdin-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-cgi-bin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-hnap1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-manager-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-actuator-health",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-boaform-admin-formlogin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-backup-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-dump-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "absent-api-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-libraries",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-templates",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-vendor",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-themes",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-tmp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-doc",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-locale",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-server-status",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-htaccess",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-htpasswd",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-libraries",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-doc",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-doc-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-templates",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-pmahomme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-themes-pmahomme-img",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-doc-html-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-doc-html-ten",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-js-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "noslash-js-ten",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-setup",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-databases",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-export",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-version",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-structure",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-ajax",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "lfi-db-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "lfi-server-sql",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "path-info",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-plain-8",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-plain-10",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-plain-12",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-php-8",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-php-10",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-html-8",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-txt-8",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-dir-8",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-png-6",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-plain-8-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-php-10-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-plain-12-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-html-8-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-dir-10-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-txt-8-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-php-12-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-plain-8-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-php-10-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-plain-12-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-html-8-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-dir-10-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-txt-8-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-php-12-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-query-8-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-query-10-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-query-12-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-query-8-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-query-10-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-query-12-no-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-ka",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-absent-conn",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-head",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-head-ka",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-post",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-ten",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-gzip",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-query",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "missing-deep",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "forbidden-ten",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-head-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-head-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-head-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "index-php-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "index-php-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "index-php-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-root-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "route-root-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-curl",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-python",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-lang-query",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "index-lang-query",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-fr",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-en",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-us",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-us-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-us9",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-unknown",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-fr-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-en-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-accept-language-unknown-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-cookie-foreign",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-cookie-foreign-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "index-cookie-foreign-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-cookie-lang",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-cookie-lang-fr",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-cookie-order",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-cookie-stale",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-cookie-junk",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-pma-auth-cookies",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-session-expired",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-credentials-query",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-ten",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-ten-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-ten-nohost",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-head-ten",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "root-revisit",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/h/set-cookie/0 [root-revisit/3/m0/h/set-cookie/0/0]: bytes differ at byte 23 (expected 964c9cece43612c8a60a4983514487fd; path=/; HttpOnly; SameSite=Strict\\r\\n, got f3e128f5e287e16a75043bf1ff73f7c8; path=/; HttpOnly; SameSite=Strict\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui-css-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-css-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint-css-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint-css-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-migrate",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-migrate-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sprintf",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sprintf-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-ajax",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-ajax-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-keyhandler",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-keyhandler-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-ui-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-name-conflict-fixes",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-name-conflict-fixes-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-bootstrap",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-bootstrap-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-js-cookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-js-cookie-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-validate",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-validate-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-timepicker",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-timepicker-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-debounce",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-debounce-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-menu-resizer",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-menu-resizer-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-cross-framing",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-cross-framing-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-messages",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-messages-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-messages-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-messages-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-messages-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-config-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-config-js-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-doclinks",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-doclinks-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-functions",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-functions-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-navigation",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-navigation-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-indexes",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-indexes-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-common",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-common-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-page-settings",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-page-settings-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-tracekit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-tracekit-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-error-report",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-error-report-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-drag-drop-import",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-drag-drop-import-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-shortcuts",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-shortcuts-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-console-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-console-js-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-lint",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-lint-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-codemirror-js-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-mode",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-mode-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-runmode",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-runmode-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-show-hint-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-hint",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-sql-hint-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-lint-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-favicon",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-favicon-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-logo",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-logo-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-dot-gif",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-dot-gif-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-error-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-error-png-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-b-help-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-b-help-png-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-notice-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-notice-png-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-success-png",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-s-success-png-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-theme-css-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-jquery-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-favicon-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-favicon-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "asset-favicon-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-curl",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-ten",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-iphost",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-revisit",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/h/set-cookie/0 [tls-root-revisit/3/m0/h/set-cookie/0/0]: bytes differ at byte 38 (expected 681a29d732c13a31ae51a89dedbefc4f; path=/; secure; HttpOnly; SameSite=Strict\\r\\n, got 8ca8ad166eefd53447d570797a9e019f; path=/; secure; HttpOnly; SameSite=Strict\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-favicon",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-theme-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-theme-css-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-theme-css-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-theme-css-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-theme-css-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-jquery",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-jquery-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-jquery-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-jquery-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-jquery-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-logo",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-changelog",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-robots",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-doc-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-doc-root-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-doc-root-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-doc-root-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-doc-root-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-package-json",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-messages",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-messages-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-messages-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-messages-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-messages-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-noslash-doc",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-noslash-themes",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-forbidden-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-forbidden-libraries",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-options-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-trace-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-index-php-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-index-php-form-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-route-root-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-route-root-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-head-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-head-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-cookie-lang-fr",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-cookie-foreign",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-cookie-foreign-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-cookie-back",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-root-python",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-forbidden-js-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-forbidden-libraries-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-forbidden-js-no-conn",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-forbidden-libraries-no-conn",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-noslash-doc-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-noslash-themes-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-phpmyadmin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-phpmyadmin-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-setup-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-setup-index-php-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-env",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-env-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-config-inc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-absent-config-inc-php-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-missing-plain-8",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-missing-php-10",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-missing-dir-8",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-missing-txt-10",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-missing-head",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-short",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-eight",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-twelve",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-empty-password",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-admin",
+      "tier": "failed",
+      "compiled": "failed"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-cookie-order",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-cookie-alone",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-no-token",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/h/set-cookie/0 [tls-fail-no-token/3/m0/h/set-cookie/0/0]: bytes differ at byte 38 (expected ffbdd94464c4d5ec0903bd9241504d3e; path=/; secure; HttpOnly; SameSite=Strict\\r\\n, got d8241f54aee71297782c1181dd41bc18; path=/; secure; HttpOnly; SameSite=Strict\\r\\n)"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-bare",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-empty-user",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-no-cookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-server-only",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-fail-stale-cookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-favicon-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-favicon-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-theme-css-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-theme-css-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-jquery-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-jquery-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-logo-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-logo-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-readme-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-readme-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-changelog-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-changelog-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-robots-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-robots-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-doc-root-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-doc-root-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-package-json-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-package-json-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-messages-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-messages-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-noslash-doc-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-noslash-themes-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "tls-route-root-ka-form-absent",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-root-curl",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-doc-root-gz",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-doc-root-identity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-doc-root-gz-browser",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-doc-root-gz-go",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-root-cookie-lang-fr",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-phpmyadmin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-phpmyadmin-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-setup-index-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-setup-index-php-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-env",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-env-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-config-inc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-absent-config-inc-php-ka",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-missing-txt-10",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "phpmyadmin",
+      "probe": "clear-doc-root-form-close",
+      "tier": "exact",
+      "compiled": "exact"
+    }
+  ],
+  "skipped": [],
+  "not_measured": [
+    "tools: build runs no external tool",
+    "detectors: rsh-lab runs no honeypot detector",
+    "timing: response times were not measured"
+  ],
+  "answers": 1798,
+  "misses": 0,
+  "verdict": "fail",
+  "timing": false,
+  "checks": [
+    [
+      "tools",
+      "not_measured",
+      "build runs no external tool"
+    ],
+    [
+      "bytes",
+      "failed",
+      "747/754 probes byte-identical after normalisation; replica answers 1798, misses 0"
+    ],
+    [
+      "fingerprints",
+      "failed",
+      "1120/1126 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: phpmyadmin/fail-bad-token http_server_headers@3"
+    ],
+    [
+      "detectors",
+      "not_measured",
+      "rsh-lab runs no honeypot detector"
+    ],
+    [
+      "consistency",
+      "passed",
+      "8/8 relations between 2 services kept"
+    ],
+    [
+      "timing",
+      "not_measured",
+      "response times were not measured"
+    ],
+    [
+      "generalisation",
+      "failed",
+      "12/38 held-out probes, which the compiler never saw, byte-identical after normalisation"
+    ]
+  ],
+  "release_gate": "failed",
+  "release_reasons": [
+    "tools: not measured (build runs no external tool)",
+    "bytes: failed (747/754 probes byte-identical after normalisation; replica answers 1798, misses 0)",
+    "fingerprints: failed (1120/1126 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: phpmyadmin/fail-bad-token http_server_hea)",
+    "detectors: not measured (rsh-lab runs no honeypot detector)",
+    "timing: not measured (response times were not measured)",
+    "generalisation: failed (12/38 held-out probes, which the compiler never saw, byte-identical after normalisation)"
+  ]
+}

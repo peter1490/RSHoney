@@ -1,0 +1,14 @@
+{"body": "", "head": "GET / HTTP/1.0\r\n\r\n", "kind": "http", "run": "nmap-b", "t_ms": 116}
+{"ja4": "ts3i200000_1a40976cc687_e3b0c44298fc", "kind": "tls", "run": "nmap-b", "t_ms": 117}
+{"ja4": "t13i681000_13e0e9e1c501_8e6e362c5eac", "kind": "tls", "run": "nmap-b", "t_ms": 6129}
+{"hassh": "a20aced7c9824fd804f59e68dd801ad3", "ident": "SSH-2.0-Nmap_SSH2_Enum_Algos", "kind": "ssh", "run": "nmap-b", "t_ms": 12153}
+{"body": "", "head": "GET /nmaplowercheck1798075376 HTTP/1.1\r\nConnection: close\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\n\r\n", "kind": "http", "run": "nmap-b", "t_ms": 12154}
+{"ident": "SSH-1.5-Nmap-SSH1-Hostkey", "kind": "ssh", "run": "nmap-b", "t_ms": 12154}
+{"kind": "line", "lines": ["USER anonymous", "PASS IEUser@"], "run": "nmap-b", "t_ms": 12170}
+{"body": "", "head": "OPTIONS / HTTP/1.1\r\nConnection: close\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\n\r\n", "kind": "http", "run": "nmap-b", "t_ms": 12170}
+{"body": "", "head": "JIOJ / HTTP/1.1\r\nConnection: close\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\n\r\n", "kind": "http", "run": "nmap-b", "t_ms": 12225}
+{"hassh": "e788c657d1a22971d5026526ffd2e918", "ident": "SSH-2.0-Nmap-SSH2-Hostkey", "kind": "ssh", "run": "nmap-b", "t_ms": 12239}
+{"body": "", "head": "HEAD / HTTP/1.1\r\nConnection: close\r\nHost: 10.237.77.10\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\n\r\n", "kind": "http", "run": "nmap-b", "t_ms": 12456}
+{"body": "", "head": "POST / HTTP/1.1\r\nConnection: close\r\nHost: 10.237.77.10\r\nContent-Length: 0\r\nUser-Agent: Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\r\n\r\n", "kind": "http", "run": "nmap-b", "t_ms": 12675}
+{"ja4": "t13i020500_62ed6f6ca7ad_71ed766e320a", "kind": "tls", "run": "nmap-b", "t_ms": 51830}
+{"ja4": "t12i020300_3a2dc91f6e3f_99875426d20b", "kind": "tls", "run": "nmap-b", "t_ms": 52363}

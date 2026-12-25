@@ -1,0 +1,12 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The mailbox seed of the one-world tests: nothing of its own but the folder names the
+# product uses; accounts and messages are the world's.
+delimiter: "/"
+empty_uid_validity: 1700000000
+accounts: {}
+world:
+  roots: [mailboxes]
+  folders: { inbox: INBOX, sent: Sent, drafts: Drafts, deleted: Trash, archive: Archive }
+  special_use: { sent: '\Sent', drafts: '\Drafts', deleted: '\Trash' }
+  uid_validity: 1700000100

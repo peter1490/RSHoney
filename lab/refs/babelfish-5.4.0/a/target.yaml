@@ -1,0 +1,36 @@
+# Lab target (babelfish-5.4.0, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh babelfish-5.4.0; see lab/refs/babelfish-5.4.0/README.md.
+# facts: identity-bearing values only (what the variability analysis binds varying bytes to).
+ref: babelfish-5.4.0
+variant: A
+description: "Babelfish for PostgreSQL 5.4.0 (TDS), persona northwind (sql01.northwind-trading.example)"
+product:
+  name: babelfish
+  version: "5.4.0"
+  image: jonathanpotts/babelfishpg:BABEL_5_4_0__PG_17_7@sha256:ff2777cf3f4b43b7ede0a79504109dffe603face6f467cf82c8b218d899ea861
+  os: "Ubuntu 22.04, container, PostgreSQL 17.7"
+  config: "image default start (single-db mode, no TLS), lab password; see lab-start.sh"
+  deployment:
+    compose: lab/refs/babelfish-5.4.0/compose.yaml
+    service: sql
+    network: rshlab-babelfish-5-4-0_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_tds: sql:1433
+host: sql01.northwind-trading.example
+services:
+  mssql: { host: "127.0.0.1", port: 18260 }
+facts:
+  hostname: nwt-sql01
+  fqdn: sql01.northwind-trading.example
+  domain: northwind-trading.example
+  server_name: BABELFISH
+  instance_name: MSSQLSERVER
+  organisation: "Northwind Trading Ltd"
+  databases:
+    - northwind
+  values:
+    - babelfish_user
+    - NWT-2026-0312
+    - NWT-2026-0313
+    - "Kestrel Analytics"
+    - "Harbour Foods Ltd"

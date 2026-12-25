@@ -34,7 +34,47 @@ enum Token {
 }
 
 fn is_blank(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+/// A dotted quad whose parts may have leading zeros (`127.000.000.001`), as the decimal
+/// numbers they spell.
+pub(crate) fn ipv4(text: &str) -> Option<Ipv4Addr> {
+    let mut parts = text.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 16 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let digits = part.trim_start_matches('0');
+        *slot = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().ok()?
+        };
+    }
+    parts.next().is_none().then(|| Ipv4Addr::from(out))
+}
+
+/// A dotted quad as the C library reads it (`inet_aton`): a part with a leading `0` is octal,
+/// so `010` is 8 and `008` is no address at all.
+pub(crate) fn ipv4_of_c(text: &str) -> Option<Ipv4Addr> {
+    let mut parts = text.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 16 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let radix = if part.len() > 1 && part.starts_with('0') {
+            8
+        } else {
+            10
+        };
+        *slot = u8::from_str_radix(part, radix).ok()?;
+    }
+    parts.next().is_none().then(|| Ipv4Addr::from(out))
 }
 
 /// Splits `text` at blanks that are outside quotes and angle brackets (the first word of the
@@ -208,6 +248,11 @@ fn single_address(tokens: Vec<Token>) -> Result<Vec<Token>, ()> {
     }
 }
 
+/// Whether `byte` is one of the operators that route an address inside its local part.
+fn routes(byte: Option<&u8>) -> bool {
+    matches!(byte, Some(b'%' | b'!'))
+}
+
 /// Reads a path: `token` is the whole word after `FROM:` or `TO:`, or the VRFY argument.
 /// Outer brackets and a source route are removed. An empty address is returned as such.
 pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
@@ -228,7 +273,9 @@ pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
     for token in address {
         match token {
             Token::Word(w) => {
-                if after_word {
+                // A literal and the routing operator next to it make one word
+                // (`user%[192.0.2.1]`, `[192.0.2.1]!user`).
+                if after_word && !(routes(joined.last()) || routes(w.first())) {
                     return Err(());
                 }
                 after_word = true;
@@ -254,8 +301,13 @@ pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
     if rest.len() < joined.len() && !rest.contains('@') {
         return Err(());
     }
+    // A second route that ends the address leaves nothing to check (`<@a:@b:>`).
+    let checked = rest
+        .strip_prefix('@')
+        .and_then(|a| a.split_once(':'))
+        .map_or(rest, |(_, after)| after);
     let mut domain_non_ascii = false;
-    if let Some((_, domain)) = rest.rsplit_once('@') {
+    if let Some((_, domain)) = checked.rsplit_once('@') {
         domain_non_ascii = !domain.is_ascii();
         if !valid_domain(domain) {
             return Err(());
@@ -268,21 +320,21 @@ pub(crate) fn read_mailbox(token: &[u8]) -> Result<Mailbox, ()> {
 }
 
 /// A host name (labels of letters, digits, `-` and `_`, or non-ASCII; not all digits and
-/// dots; a final dot allowed) or an `[IPv4]` or `[IPv6:...]` literal.
+/// dots) or an `[IPv4]` or `[IPv6:...]` literal, either with a final dot.
 fn valid_domain(domain: &str) -> bool {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
     if let Some(literal) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']')) {
         return match literal.split_at_checked(5) {
             Some((tag, rest)) if tag.eq_ignore_ascii_case("IPv6:") => {
                 rest.parse::<Ipv6Addr>().is_ok()
             }
-            _ => literal.parse::<Ipv4Addr>().is_ok(),
+            _ => ipv4(literal).is_some(),
         };
     }
-    let name = domain.strip_suffix('.').unwrap_or(domain);
-    !name.is_empty()
-        && name.len() <= MAX_HOSTNAME
-        && !name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && name.split('.').all(|label| {
+    !domain.is_empty()
+        && domain.len() <= MAX_HOSTNAME
+        && !domain.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && domain.split('.').all(|label| {
             (1..=MAX_LABEL).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
@@ -334,6 +386,7 @@ mod tests {
             ("<@a,@b:c@d>", "c@d"),
             ("<@a>", "@a"),
             ("<@a:>", ""),
+            ("<@a:@b:>", "@b:"),
             ("<>", ""),
             ("<(a)>", ""),
             ("<,>", ""),

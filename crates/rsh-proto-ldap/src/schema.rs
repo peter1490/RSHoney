@@ -7,7 +7,7 @@
 //! comparison kind. Nothing here is product knowledge: it is all loaded from a descriptor.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,14 @@ pub enum RuleKind {
     /// The value chain reaches the asserted DN, following the same attribute through the
     /// referenced entries (a bounded transitive closure).
     InChain,
+    /// The value is the asserted DN or lies below it.
+    DnSubtree,
+    /// The value lies directly below the asserted DN.
+    DnOneLevel,
+    /// The value lies below the asserted DN.
+    DnSubordinate,
+    /// The asserted DN lies below the value.
+    DnSuperior,
 }
 
 /// How a password attribute's written values are decoded for credential capture.
@@ -113,6 +121,163 @@ pub struct AttributeTypeDef {
     /// Only consulted where the persona lists the options it knows.
     #[serde(default)]
     pub binary_transfer: bool,
+    /// The server has an equality index on the type (matters to `search.entry_order:
+    /// index`).
+    #[serde(default)]
+    pub indexed: bool,
+    /// Assertion values written in this text form are read as the binary value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_form: Option<TextForm>,
+    /// Assertion values (compared without case) that stand for another value, as Active
+    /// Directory reads `(objectCategory=person)` as the DN of a schema class.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub value_aliases: BTreeMap<String, String>,
+    /// What a value of this syntax must look like beyond it: an assertion value that does
+    /// not is undefined, and a compare of it is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_form: Option<ValueForm>,
+    /// An equality assertion naming a class also matches the classes below it
+    /// (`structuralObjectClass`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subclasses_match: bool,
+    /// The attribute is made up when an entry is returned: a filter finds it present and
+    /// no value equal to anything (`subschemaSubentry`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presence_only: bool,
+}
+
+/// See [`AttributeTypeDef::value_form`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueForm {
+    /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in hexadecimal digits.
+    Uuid,
+    /// A change sequence number: `YYYYmmddHHMMSS[.ffffff]Z#cccccc#sss#mmmmmm`.
+    Csn,
+    /// ASCII characters only (IA5String); the empty value is one.
+    Ia5,
+    /// The name or numeric OID of an object class the schema knows.
+    ObjectClass,
+    /// `TRUE` or `FALSE`.
+    Boolean,
+    /// PrintableString (RFC 4517 §3.2): letters, digits, space and `'()+,-./:=?`, not empty.
+    PrintableString,
+}
+
+impl ValueForm {
+    fn holds(self, v: &[u8]) -> bool {
+        match self {
+            Self::Uuid => {
+                v.len() == 36
+                    && v.iter().enumerate().all(|(i, b)| match i {
+                        8 | 13 | 18 | 23 => *b == b'-',
+                        _ => b.is_ascii_hexdigit(),
+                    })
+            }
+            Self::Csn => is_csn(v),
+            Self::Ia5 => v.is_ascii(),
+            // Judged by the schema, which knows the classes.
+            Self::ObjectClass => true,
+            Self::Boolean => matches!(v, b"TRUE" | b"FALSE"),
+            Self::PrintableString => {
+                !v.is_empty()
+                    && v.iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b" '()+,-./:=?".contains(b))
+            }
+        }
+    }
+}
+
+fn is_csn(v: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(v) else {
+        return false;
+    };
+    let mut parts = text.split('#');
+    let (Some(time), Some(count), Some(sid), Some(modification), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let time = time.strip_suffix('Z').is_some_and(|t| {
+        let (whole, fraction) = t.split_once('.').map_or((t, None), |(a, b)| (a, Some(b)));
+        whole.len() == 14 && digits(whole) && fraction.is_none_or(digits)
+    });
+    time && hex(count, 6) && (hex(sid, 3) || hex(sid, 2)) && hex(modification, 6)
+}
+
+/// A text form of a binary value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextForm {
+    /// A security identifier written `S-1-5-21-...` (MS-DTYP 2.4.2).
+    Sid,
+    /// A GUID written `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, braces allowed.
+    Guid,
+}
+
+impl TextForm {
+    /// The binary value `text` stands for; `None` when it is not of this form.
+    pub fn decode(self, text: &[u8]) -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(text).ok()?;
+        match self {
+            TextForm::Sid => decode_sid(text),
+            TextForm::Guid => decode_guid(text),
+        }
+    }
+}
+
+fn decode_sid(text: &str) -> Option<Vec<u8>> {
+    let mut parts = text.split('-');
+    if !parts.next()?.eq_ignore_ascii_case("S") {
+        return None;
+    }
+    let revision: u8 = parts.next()?.parse().ok()?;
+    let authority: u64 = parts.next()?.parse().ok()?;
+    let mut subs = Vec::new();
+    for p in parts {
+        if subs.len() == 15 {
+            return None;
+        }
+        subs.push(p.parse::<u32>().ok()?);
+    }
+    let mut out = vec![revision, u8::try_from(subs.len()).ok()?];
+    out.extend_from_slice(authority.to_be_bytes().get(2..)?);
+    for s in subs {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    Some(out)
+}
+
+fn decode_guid(text: &str) -> Option<Vec<u8>> {
+    let text = text
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .unwrap_or(text);
+    let groups: Vec<&str> = text.split('-').collect();
+    if groups.len() != 5
+        || groups.iter().map(|g| g.len()).ne([8, 4, 4, 4, 12])
+        || !groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(16);
+    for (i, g) in groups.iter().enumerate() {
+        let mut bytes = hex::decode(g).ok()?;
+        // The first three fields are little-endian in the binary form.
+        if i < 3 {
+            bytes.reverse();
+        }
+        out.extend(bytes);
+    }
+    Some(out)
 }
 
 fn yes() -> bool {
@@ -137,6 +302,12 @@ impl AttributeTypeDef {
             substrings: true,
             no_user_modification: false,
             binary_transfer: false,
+            indexed: false,
+            text_form: None,
+            value_aliases: BTreeMap::new(),
+            value_form: None,
+            subclasses_match: false,
+            presence_only: false,
         }
     }
 }
@@ -197,6 +368,10 @@ pub struct MatchingRuleDef {
     #[serde(default)]
     pub names: Vec<String>,
     pub kind: RuleKind,
+    /// An assertion that names no attribute tries the rule on IA5 values only (`true`) or
+    /// on other values only (`false`); unset, on any.
+    #[serde(default)]
+    pub ia5: Option<bool>,
 }
 
 /// The schema section of a directory descriptor.
@@ -221,6 +396,22 @@ pub struct SchemaDescriptor {
     /// DNs holding a value in the `#hex` form of RFC 4514 §2.4 are invalid.
     #[serde(default)]
     pub reject_hex_dn_values: bool,
+    /// Attribute options in a DN's attribute types (`cn;lang-fr=x`) are accepted and
+    /// dropped, rather than making the DN invalid (OpenLDAP).
+    #[serde(default)]
+    pub dn_attribute_options: bool,
+    /// DN values must be UTF-8 without NUL and of their attribute's `value_form`, or the DN
+    /// is invalid.
+    #[serde(default)]
+    pub checked_dn_values: bool,
+    /// DN values are read as RFC 4514 writes them and no further (see
+    /// [`dn::Dn::parse_reading`]).
+    #[serde(default)]
+    pub strict_dn_values: bool,
+    /// DNs are read only in their plain form: a named attribute type with no space before
+    /// `=`, one value per RDN, `,` between RDNs (Samba ldb).
+    #[serde(default)]
+    pub basic_dn_syntax: bool,
 }
 
 impl SchemaDescriptor {
@@ -234,6 +425,10 @@ impl SchemaDescriptor {
             open_classes: Vec::new(),
             strict_dn_attribute_types: false,
             reject_hex_dn_values: false,
+            dn_attribute_options: false,
+            checked_dn_values: false,
+            strict_dn_values: false,
+            basic_dn_syntax: false,
         }
     }
 }
@@ -250,14 +445,21 @@ pub struct Schema {
     attrs: Vec<AttributeTypeDef>,
     /// Lower-cased name, alias or OID → index into `attrs`.
     by_name: HashMap<String, usize>,
+    /// The length of the longest key of `by_name`.
+    longest_name: usize,
     /// Lower-cased rule OID or name → kind.
     rules: HashMap<String, RuleKind>,
+    rules_by_ia5: HashMap<String, bool>,
     classes: Vec<ObjectClassDef>,
     /// Lower-cased class name, alias or OID → index into `classes`.
     class_by_name: HashMap<String, usize>,
     open_classes: Vec<String>,
     strict_dn: bool,
     reject_hex_dn: bool,
+    checked_dn_values: bool,
+    strict_dn_values: bool,
+    basic_dn_syntax: bool,
+    dn_options: bool,
     /// Canonical key → keys of its subtypes, direct and indirect.
     subtypes: HashMap<String, Vec<String>>,
     /// Canonical key → keys of its supertypes, direct and indirect.
@@ -341,7 +543,13 @@ impl Schema {
             }
         }
         let mut rules = HashMap::new();
+        let mut rules_by_ia5 = HashMap::new();
         for r in &d.matching_rules {
+            if let Some(ia5) = r.ia5 {
+                for n in r.names.iter().chain(std::iter::once(&r.oid)) {
+                    rules_by_ia5.insert(n.to_ascii_lowercase(), ia5);
+                }
+            }
             if !crate::persona::is_oid(&r.oid) {
                 return Err(SchemaError(format!("bad matching rule OID {:?}", r.oid)));
             }
@@ -389,11 +597,14 @@ impl Schema {
                 next = s.sup.as_deref();
             }
         }
+        let longest_name = by_name.keys().map(String::len).max().unwrap_or_default();
         Ok(Schema {
+            longest_name,
             default_syntax: d.default_syntax,
             attrs: d.attributes.clone(),
             by_name,
             rules,
+            rules_by_ia5,
             classes: d.object_classes.clone(),
             class_by_name,
             open_classes: d
@@ -403,6 +614,10 @@ impl Schema {
                 .collect(),
             strict_dn: d.strict_dn_attribute_types,
             reject_hex_dn: d.reject_hex_dn_values,
+            checked_dn_values: d.checked_dn_values,
+            strict_dn_values: d.strict_dn_values,
+            basic_dn_syntax: d.basic_dn_syntax,
+            dn_options: d.dn_attribute_options,
             subtypes,
             supertypes,
         })
@@ -422,6 +637,25 @@ impl Schema {
     /// Whether the schema defines object classes (schema checks are possible).
     pub fn has_object_classes(&self) -> bool {
         !self.classes.is_empty()
+    }
+
+    /// Whether an unattributed assertion with the rule `oid_or_name` may try IA5 values
+    /// only (`Some(true)`) or other values only (`Some(false)`).
+    pub fn rule_ia5(&self, oid_or_name: &str) -> Option<bool> {
+        self.rules_by_ia5
+            .get(&oid_or_name.to_ascii_lowercase())
+            .copied()
+    }
+
+    /// Whether the class `class` names is the one `of` names or lies below it.
+    pub fn is_class_or_below(&self, class: &[u8], of: &[u8]) -> bool {
+        let Some(of) = self.class_key(of) else {
+            return false;
+        };
+        self.closure(std::iter::once(class))
+            .into_iter()
+            .filter_map(|i| self.classes.get(i))
+            .any(|c| c.name.as_bytes().eq_ignore_ascii_case(&of))
     }
 
     /// Object class by name, alias or OID.
@@ -619,6 +853,15 @@ impl Schema {
 
     /// Definition of attribute `desc` (options ignored, case-insensitive).
     pub fn attr(&self, desc: &str) -> Option<&AttributeTypeDef> {
+        // A type longer than every listed one is not listed. Saying so must not cost its
+        // length: a write asks once per value, and the sender chooses both.
+        let head = desc
+            .as_bytes()
+            .get(..=self.longest_name)
+            .unwrap_or(desc.as_bytes());
+        if head.len() > self.longest_name && !head.contains(&b';') {
+            return None;
+        }
         self.by_name
             .get(&base_name(desc))
             .and_then(|&i| self.attrs.get(i))
@@ -709,7 +952,7 @@ impl Schema {
     /// Normalises a DN, mapping attribute types to canonical keys.
     pub fn normalize_dn(&self, s: &[u8]) -> Result<String, dn::DnError> {
         if self.strict_dn {
-            let parsed = dn::Dn::parse(s)?;
+            let parsed = self.parse_dn(s)?;
             for rdn in &parsed.rdns {
                 for ava in rdn {
                     if !self.is_known(&ava.attr) {
@@ -724,7 +967,36 @@ impl Schema {
         if self.reject_hex_dn && has_hex_value(s) {
             return Err(dn::DnError("value in hexadecimal form".into()));
         }
-        dn::normalize_with(s, &|t| self.canonical(t))
+        if self.checked_dn_values && s.contains(&0) {
+            return Err(dn::DnError("NUL byte".into()));
+        }
+        let parsed = self.parse_dn(s)?;
+        if self.checked_dn_values {
+            let bad = parsed.rdns.iter().flatten().any(|ava| {
+                std::str::from_utf8(&ava.value).is_err() || !self.well_formed(&ava.attr, &ava.value)
+            });
+            if bad {
+                return Err(dn::DnError("value not of its attribute's syntax".into()));
+            }
+        }
+        Ok(parsed.norm_with(&|t| self.canonical(t)))
+    }
+
+    /// Whether `v` has the `value_form` of the attribute `desc` names.
+    pub fn well_formed(&self, desc: &str, v: &[u8]) -> bool {
+        match self.attr(desc).and_then(|a| a.value_form) {
+            Some(ValueForm::ObjectClass) => self.class_key(v).is_some(),
+            Some(form) => form.holds(v),
+            None => true,
+        }
+    }
+
+    /// Parses a DN as this directory reads them.
+    pub fn parse_dn(&self, s: &[u8]) -> Result<dn::Dn, dn::DnError> {
+        if self.basic_dn_syntax && !dn::is_basic_syntax(s) {
+            return Err(dn::DnError("not a plain DN".into()));
+        }
+        dn::Dn::parse_reading(s, self.dn_options, self.strict_dn_values)
     }
 
     /// Classifies the options of `desc` for a server whose tagging options are those
@@ -753,16 +1025,35 @@ impl Schema {
     /// value of that syntax. Used for equality and index keys. An objectClass value naming
     /// a class of the schema (by name, alias or OID) takes that class's one form.
     pub fn normalize(&self, desc: &str, v: &[u8]) -> Option<Vec<u8>> {
-        let key = self.canonical(desc);
-        self.normalize_value_of(&key, self.syntax(desc), v)
+        if self.attr(desc).is_some() {
+            let key = self.canonical(desc);
+            return self.normalize_value_of(&key, self.syntax(desc), v);
+        }
+        // An unlisted type: of its name only whether it is objectClass matters, so the
+        // name is not copied for every value of it.
+        let object_class = desc
+            .as_bytes()
+            .split_at_checked(OBJECT_CLASS_KEY.len())
+            .is_some_and(|(type_name, rest)| {
+                type_name.eq_ignore_ascii_case(OBJECT_CLASS_KEY.as_bytes())
+                    && rest.first().is_none_or(|b| *b == b';')
+            });
+        if object_class && let Some(class) = self.class_key(v) {
+            return Some(class);
+        }
+        self.normalize_syntax(self.default_syntax, v)
     }
 
     /// As [`Schema::normalize`] for the canonical key `key`, comparing under `syntax`.
     pub fn normalize_value_of(&self, key: &str, syntax: Syntax, v: &[u8]) -> Option<Vec<u8>> {
-        if key == OBJECT_CLASS_KEY
+        let form = self.attr(key).and_then(|a| a.value_form);
+        if (key == OBJECT_CLASS_KEY || form == Some(ValueForm::ObjectClass))
             && let Some(class) = self.class_key(v)
         {
             return Some(class);
+        }
+        if !self.well_formed(key, v) {
+            return None;
         }
         self.normalize_syntax(syntax, v)
     }
@@ -775,8 +1066,33 @@ impl Schema {
             .map(|c| c.name.to_ascii_lowercase().into_bytes())
     }
 
+    /// Whether the server has an equality index on the type `desc` names.
+    pub fn is_indexed(&self, desc: &str) -> bool {
+        self.attr(desc).is_some_and(|a| a.indexed)
+    }
+
+    /// The value an assertion on `desc` written `v` stands for, where its text form or an
+    /// alias gives it another; `None` otherwise.
+    pub fn assertion_value(&self, desc: &str, v: &[u8]) -> Option<Vec<u8>> {
+        let a = self.attr(desc)?;
+        if !a.value_aliases.is_empty()
+            && let Ok(text) = std::str::from_utf8(v)
+            && let Some((_, to)) = a
+                .value_aliases
+                .iter()
+                .find(|(from, _)| from.eq_ignore_ascii_case(text))
+        {
+            return Some(to.clone().into_bytes());
+        }
+        a.text_form.and_then(|f| f.decode(v))
+    }
+
     /// Normalised form of `v` under `syntax`.
     pub fn normalize_syntax(&self, syntax: Syntax, v: &[u8]) -> Option<Vec<u8>> {
+        if syntax == Syntax::Dn && (self.dn_options || self.strict_dn_values) {
+            let dn = self.parse_dn(v).ok()?;
+            return Some(dn.norm_with(&|t| self.canonical(t)).into_bytes());
+        }
         normalize_value(syntax, v, &|t| self.canonical(t))
     }
 }
@@ -822,7 +1138,13 @@ pub fn normalize_value(
         }
         Syntax::GeneralizedTime => {
             let s = std::str::from_utf8(v).ok()?.trim().to_ascii_uppercase();
-            (!s.is_empty()).then(|| s.into_bytes())
+            // At least a date and an hour, then what a time goes on with.
+            let (date, rest) = s.as_bytes().split_at_checked(10)?;
+            (date.iter().all(u8::is_ascii_digit)
+                && rest
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || b".,+-Z".contains(b)))
+            .then(|| s.into_bytes())
         }
         Syntax::Numeric => {
             let s: String = std::str::from_utf8(v)

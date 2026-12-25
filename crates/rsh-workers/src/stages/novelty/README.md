@@ -82,6 +82,7 @@ stages:
       enabled: true
       namespace: novelty_verdicts
       poll_interval_ms: 10000
+      revert_namespace: novelty_reverts
       max_keys_per_poll: 100000
       max_reads_per_poll: 256
       max_applies_per_poll: 64
@@ -126,6 +127,20 @@ in `verdicts_duplicate`. A verdict on a candidate the lane does not hold is kept
 `unknown_retry_secs`, then counted in `verdicts_not_held`. That is the usual outcome on every
 lane but the candidate's own.
 
+Candidate ids come from the payload (`c1-<template>-<sketch>`), so a verdict reaches the
+lanes holding that payload cluster and no other; near-duplicate payloads may carry different
+ids in different lanes and count as separate candidates.
+
+**Reverting.** A second namespace, `novelty_reverts` (`verdicts.revert_namespace`, must differ
+from the first), takes a verdict back: key the verdict id, value `{"verdict": "<the same id>",
+"analyst": "…", "at": <Unix ms>}` (unknown fields refused), written once. A lane whose engine
+logged the verdict calls `Engine::revert_verdict`: the prior steps and the suppression it added
+are taken away and the candidate returns to its earlier state if nothing changed it since
+(counted `verdicts_reverted`). A revert of a verdict read but not yet applied drops both; one
+for a verdict the engine never logs is counted `verdicts_not_held` after
+`unknown_retry_secs`. A verdict older than the engine's log (`engine.priors.max_log`) can no
+longer be taken back. rsh-api has no endpoint that writes these documents yet.
+
 The settled keys are saved in the lane snapshot with the engine. A restart therefore applies
 again only the verdicts the restored state does not contain. `verdicts_store_errors` counts
 failed or late store calls. `verdicts_listings_truncated` counts polls whose listing reached
@@ -141,7 +156,7 @@ first and last seen the earliest and latest, length baselines merge their moment
 to the lane only. Counters (`rsh_workers_stage_counter_total{stage="novelty",name=…}`):
 `scored`, `not_scored`, `duplicates`, `raw_truncated`, `findings`, `templates_evicted`,
 `sources_evicted`, `routes_evicted`, `candidates_evicted`, `candidates_expired`,
-`baseline_changed`, and for verdicts `verdicts_applied`, `verdicts_skipped`,
+`baseline_changed`, and for verdicts `verdicts_applied`, `verdicts_reverted`, `verdicts_skipped`,
 `verdicts_malformed`, `verdicts_duplicate`, `verdicts_not_held`, `verdicts_store_errors`,
 `verdicts_listings_truncated`.
 

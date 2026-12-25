@@ -1,0 +1,2926 @@
+scenarios:
+# batch ad
+  - id: rootdse-all
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: rootdse-star-plus
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "+"]}
+      - recv: {}
+  - id: rootdse-plus
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["+"]}
+      - recv: {}
+  - id: rootdse-none
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: rootdse-named
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["supportedLDAPVersion", "NAMINGCONTEXTS", "nosuch", "dnsHostName"]}
+      - recv: {}
+  - id: rootdse-types
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": [], "types_only": true}
+      - recv: {}
+  - id: rootdse-ldaps
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: rootdse-present-filter
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectclass=*)", "attrs": ["defaultNamingContext"]}
+      - recv: {}
+  - id: rootdse-other-filter
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=user)", "attrs": ["defaultNamingContext"]}
+      - recv: {}
+  - id: rootdse-eq-filter
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(dnsHostName=nwt-dc01.northwind-trading.example)", "attrs": ["serverName"]}
+      - recv: {}
+  - id: rootdse-one
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: rootdse-sub
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: rootdse-bound
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["supportedSASLMechanisms"]}
+      - recv: {}
+  - id: rootdse-paged
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 10, "cookie": ""}}]}
+      - recv: {}
+  - id: rootdse-sizelimit
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"], "size": 1}
+      - recv: {}
+  - id: anon-bind
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+  - id: anon-subtree
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=user)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: anon-base
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: anon-one
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: anon-config
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Configuration,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: anon-subschema
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Aggregate,CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["attributeTypes"]}
+      - recv: {}
+  - id: anon-nobind
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: anon-missing
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "CN=nobody,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: anon-outside
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "DC=example,DC=org", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: anon-baddn
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "search", "base": "not a dn", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: anon-compare
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "sn", "value": "Smith"}
+      - recv: {}
+  - id: anon-modify
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "modify", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "title", "values": ["x"]}]}
+      - recv: {}
+  - id: anon-add
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "add", "dn": "CN=x,OU=Staff,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["user"]}}
+      - recv: {}
+  - id: anon-delete
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "delete", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example"}
+      - recv: {}
+  - id: anon-moddn
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "mod_dn", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "new_rdn": "CN=x"}
+      - recv: {}
+  - id: anon-whoami
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: anon-whoami-bound
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: anon-passmod
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "passmod", "user": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "new": "x"}
+      - recv: {}
+  - id: anon-unknown-ext
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "extended", "oid": "1.2.3.4.5"}
+      - recv: {}
+  - id: bind-cleartext-upn
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-cleartext-dn
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-cleartext-bad
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "wrong", "version": 3}
+      - recv: {}
+  - id: bind-cleartext-nouser
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "nobody@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-upn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-upn-upper
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "JSMITH@NORTHWIND-TRADING.EXAMPLE", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-dn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-dn-lower
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=john smith,ou=staff,dc=northwind-trading,dc=example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-nt4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "NORTHWIND\\jsmith", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-nt4-lower
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "northwind\\jsmith", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-nt4-dns
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "northwind-trading.example\\jsmith", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-nt4-other
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "OTHER\\jsmith", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-sam
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-cn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "John Smith", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-upn-netbios
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@NORTHWIND", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-wrong
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "wrong-pass", "version": 3}
+      - recv: {}
+  - id: bind-wrong-dn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "password": "wrong-pass", "version": 3}
+      - recv: {}
+  - id: bind-wrong-nt4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "NORTHWIND\\jsmith", "password": "bad", "version": 3}
+      - recv: {}
+  - id: bind-nouser
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "nobody@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-nouser-dn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "CN=nobody,DC=northwind-trading,DC=example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-nouser-nt4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "NORTHWIND\\nobody", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-baddn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "CN=John Smith,,", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-disabled
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "tbaker@northwind-trading.example", "password": "Spring2025!", "version": 3}
+      - recv: {}
+  - id: bind-disabled-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "tbaker@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-expired
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "ewilson@northwind-trading.example", "password": "Autumn2024!", "version": 3}
+      - recv: {}
+  - id: bind-expired-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "ewilson@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-mustchange
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "newstarter@northwind-trading.example", "password": "Changeme123!", "version": 3}
+      - recv: {}
+  - id: bind-mustchange-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "newstarter@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-hours
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "night-ops@northwind-trading.example", "password": "NightShift-2026", "version": 3}
+      - recv: {}
+  - id: bind-hours-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "night-ops@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-workstation
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "kiosk@northwind-trading.example", "password": "Kiosk-2026!", "version": 3}
+      - recv: {}
+  - id: bind-admin
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@northwind-trading.example", "password": "LabAdmin-2026!", "version": 3}
+      - recv: {}
+  - id: bind-guest
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Guest@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-krbtgt
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "krbtgt@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-computer
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "NWT-WS01$@northwind-trading.example", "password": "x", "version": 3}
+      - recv: {}
+  - id: bind-anon-ldaps
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: bind-unauth
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: bind-unauth-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "", "version": 3}
+      - recv: {}
+  - id: bind-anon-pw
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "secret", "version": 3}
+      - recv: {}
+  - id: bind-v2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 2}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bind-v2-anon
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 2}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: bind-v1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 1}
+      - recv: {}
+  - id: bind-v4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 4}
+      - recv: {}
+  - id: bind-v0
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 0}
+      - recv: {}
+  - id: bind-twice
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "bad", "version": 3}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bind-rebind-anon
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "bind", "name": "", "password": "", "version": 3}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: whoami-upn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: whoami-dn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: whoami-nt4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "NORTHWIND\\jsmith", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: sasl-plain-token
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "PLAIN", "creds_hex": "006a736d697468004e6f72746877696e643230323621"}
+      - recv: {}
+  - id: sasl-plain-token-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "PLAIN", "creds_hex": "006a736d697468004e6f72746877696e643230323621"}
+      - recv: {}
+  - id: sasl-external-token
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "EXTERNAL", "creds_hex": ""}
+      - recv: {}
+  - id: sasl-external-token-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "EXTERNAL", "creds_hex": ""}
+      - recv: {}
+  - id: sasl-digest-md5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "DIGEST-MD5"}
+      - recv: {}
+  - id: sasl-digest-md5-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "DIGEST-MD5"}
+      - recv: {}
+  - id: sasl-cram-md5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "CRAM-MD5"}
+      - recv: {}
+  - id: sasl-cram-md5-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "CRAM-MD5"}
+      - recv: {}
+  - id: sasl-login
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "LOGIN"}
+      - recv: {}
+  - id: sasl-login-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "LOGIN"}
+      - recv: {}
+  - id: sasl-nosuchmech
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "NOSUCHMECH"}
+      - recv: {}
+  - id: sasl-nosuchmech-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "NOSUCHMECH"}
+      - recv: {}
+  - id: sasl-empty
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": ""}
+      - recv: {}
+  - id: sasl-empty-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": ""}
+      - recv: {}
+  - id: sasl-gss-spnego-token
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "GSS-SPNEGO", "creds_hex": "6003020101"}
+      - recv: {}
+  - id: sasl-gss-spnego-token-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "GSS-SPNEGO", "creds_hex": "6003020101"}
+      - recv: {}
+  - id: sasl-gss-spnego
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "GSS-SPNEGO"}
+      - recv: {}
+  - id: sasl-gss-spnego-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "GSS-SPNEGO"}
+      - recv: {}
+  - id: sasl-ntlm-token
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "NTLM", "creds_hex": "4e544c4d53535000"}
+      - recv: {}
+  - id: sasl-ntlm-token-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "NTLM", "creds_hex": "4e544c4d53535000"}
+      - recv: {}
+  - id: sasl-gssapi-token
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "GSSAPI", "creds_hex": "600f06092a864886f712010202"}
+      - recv: {}
+  - id: sasl-gssapi-token-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "GSSAPI", "creds_hex": "600f06092a864886f712010202"}
+      - recv: {}
+  - id: sasl-ntlm-lowercase
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "ntlm"}
+      - recv: {}
+  - id: sasl-ntlm-lowercase-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "ntlm"}
+      - recv: {}
+  - id: sasl-gss-spnego-lowercase
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "gss-spnego"}
+      - recv: {}
+  - id: sasl-gss-spnego-lowercase-clear
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "gss-spnego"}
+      - recv: {}
+  - id: sasl-ntlm-negotiate
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "sasl", "mech": "NTLM", "creds_hex": "4e544c4d5353500001000000078208a2000000000000000000000000000000000a00000000000f"}
+      - recv: {}
+  - id: bind-sicily-discovery
+    service: ldap
+    steps:
+      - send_hex: "300c020101600702010304008900"
+      - recv: {"until": "idle", "idle_ms": 700}
+  - id: bind-sicily-negotiate
+    service: ldap
+    steps:
+      - send_hex: "3033020101602e02010304008a274e544c4d5353500001000000078208a2000000000000000000000000000000000a00000000000f"
+      - recv: {"until": "idle", "idle_ms": 700}
+  - id: bind-sicily-response
+    service: ldap
+    steps:
+      - send_hex: "300c020101600702010304008b00"
+      - recv: {"until": "idle", "idle_ms": 700}
+  - id: bind-sicily-kerberos41
+    service: ldap
+    steps:
+      - send_hex: "300c020101600702010304008100"
+      - recv: {"until": "idle", "idle_ms": 700}
+  - id: bind-sicily-choice4
+    service: ldap
+    steps:
+      - send_hex: "300c020101600702010304008400"
+      - recv: {"until": "idle", "idle_ms": 700}
+  - id: starttls
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "extended", "oid": "1.3.6.1.4.1.1466.20037"}
+      - recv: {}
+      - starttls: {}
+      - send: {"id": 2, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: starttls-twice
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "extended", "oid": "1.3.6.1.4.1.1466.20037"}
+      - recv: {}
+      - starttls: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.1466.20037"}
+      - recv: {}
+  - id: starttls-on-ldaps
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "extended", "oid": "1.3.6.1.4.1.1466.20037"}
+      - recv: {}
+  - id: starttls-value
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "extended", "oid": "1.3.6.1.4.1.1466.20037", "value_hex": "00"}
+      - recv: {}
+  - id: search-jsmith
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": []}
+      - recv: {}
+  - id: search-jsmith-base
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-jsmith-star-plus
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "+"]}
+      - recv: {}
+  - id: search-jsmith-plus
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["+"]}
+      - recv: {}
+  - id: search-jsmith-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: search-jsmith-types
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": [], "types_only": true}
+      - recv: {}
+  - id: search-jsmith-named
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["memberof", "SAMACCOUNTNAME", "cn", "nosuchattribute", "canonicalName", "tokenGroups", "msDS-User-Account-Control-Computed", "userAccountControl", "nTSecurityDescriptor", "primaryGroupToken", "createTimeStamp", "modifyTimeStamp", "msDS-UserPasswordExpiryTimeComputed", "allowedAttributesEffective", "msDS-PrincipalName", "distinguishedName", "objectSid", "unicodePwd", "userPassword", "supplementalCredentials", "dBCSPwd", "sIDHistory", "msDS-KeyVersionNumber"]}
+      - recv: {}
+  - id: search-jsmith-operational
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["createTimeStamp", "modifyTimeStamp", "subschemaSubentry", "canonicalName", "structuralObjectClass", "entryUUID", "nTSecurityDescriptor"]}
+      - recv: {}
+  - id: search-duplicate-attrs
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn", "CN", "cn", "*"]}
+      - recv: {}
+  - id: search-users
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectCategory=person)(objectClass=user))", "attrs": ["sAMAccountName", "userPrincipalName", "userAccountControl", "memberOf", "pwdLastSet", "lastLogon", "description"]}
+      - recv: {}
+  - id: search-user-class
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=user)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-person
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=person)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-person-dn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=CN=Person,CN=Schema,CN=Configuration,DC=northwind-trading,DC=example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-computers
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=computer)", "attrs": ["sAMAccountName", "dNSHostName", "operatingSystem", "operatingSystemVersion", "servicePrincipalName"]}
+      - recv: {}
+  - id: search-computer-category
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=computer)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-groups
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=group)", "attrs": ["cn", "sAMAccountName", "objectSid", "member", "adminCount"]}
+      - recv: {}
+  - id: search-domain-admins
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=group)(cn=Domain Admins))", "attrs": ["member"]}
+      - recv: {}
+  - id: search-spn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(samAccountType=805306368)(servicePrincipalName=*))", "attrs": ["sAMAccountName", "servicePrincipalName"]}
+      - recv: {}
+  - id: search-asrep
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.803:=4194304)", "attrs": ["sAMAccountName", "userAccountControl"]}
+      - recv: {}
+  - id: search-unconstrained
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.803:=524288)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-dcs
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.803:=8192)", "attrs": ["dnshostname", "samaccounttype", "samaccountname", "serviceprincipalname", "objectSid"]}
+      - recv: {}
+  - id: search-bit-or
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.804:=2)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-not-disabled
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(samAccountType=805306368)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-inchain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(member:1.2.840.113556.1.4.1941:=CN=Dev Patel,OU=Staff,DC=northwind-trading,DC=example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-inchain-memberof
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(memberOf:1.2.840.113556.1.4.1941:=CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-anr
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=john)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-anr-space
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=maria lop)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-anr-exact
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr==jsmith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-ge
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(uSNCreated>=4270))", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-le
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(badPwdCount<=0))", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-substr
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=svc*)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-substr-mid
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=*ar*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-or
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(sAMAccountName=jsmith)(sAMAccountName=mlopez)(sAMAccountName=dpatel))", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-presence
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(servicePrincipalName=*)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-presence-cn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-all-staff
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: search-one-staff
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-one-domain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: search-sid
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectSid=S-1-5-21-927155116-552602247-914761261-512)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-guid
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectGUID=\\00\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0a\\0b\\0c\\0d\\0e\\0f)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-dn-filter
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(distinguishedName=CN=John Smith,OU=Staff,DC=northwind-trading,DC=example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-memberof
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(memberOf=CN=Finance,CN=Users,DC=northwind-trading,DC=example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-laps
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(ms-Mcs-AdmPwd=*)", "attrs": ["ms-Mcs-AdmPwd"]}
+      - recv: {}
+  - id: search-password-filter
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(unicodePwd=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-unknown-attr
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(nosuchattr=x)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-unknown-class
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=nosuchclass)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-false
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(!(objectClass=user)))", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-ext-dnattr
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(ou:dn:=Staff)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-ext-rule
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn:caseExactMatch:=John Smith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-ext-badrule
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn:1.2.3.4:=John Smith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-approx
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sn~=Smith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-missing
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=nobody,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-missing-deep
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=a,CN=nobody,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-outside
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=example,DC=org", "scope": 2, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-other-domain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=other,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-baddn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "not a dn", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-baddn2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-empty-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-size1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=user)", "attrs": ["cn"], "size": 1}
+      - recv: {}
+  - id: search-size3
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=user)", "attrs": ["cn"], "size": 3}
+      - recv: {}
+  - id: search-size-exact
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["cn"], "size": 11}
+      - recv: {}
+  - id: search-time
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "time": 1}
+      - recv: {}
+  - id: search-deref
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"], "deref": 3}
+      - recv: {}
+  - id: search-scope3
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 3, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-config
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Configuration,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: search-partitions
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Partitions,CN=Configuration,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=crossRef)", "attrs": ["nETBIOSName", "systemFlags", "nCName", "name"]}
+      - recv: {}
+  - id: search-netbios
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Partitions,CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(ncname=DC=northwind-trading,DC=example)", "attrs": ["nETBIOSName"]}
+      - recv: {}
+  - id: search-sites
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Sites,CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=site)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-trusts
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=trustedDomain)", "attrs": ["name", "securityIdentifier", "trustAttributes", "trustDirection", "trustType"]}
+      - recv: {}
+  - id: search-domain-object
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["distinguishedName", "objectSid", "name", "msDS-Behavior-Version", "ms-DS-MachineAccountQuota", "lockoutThreshold", "minPwdLength", "maxPwdAge", "gPLink"]}
+      - recv: {}
+  - id: search-gpo
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=groupPolicyContainer)", "attrs": ["name", "displayName", "gPCFileSysPath"]}
+      - recv: {}
+  - id: search-ou
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=organizationalUnit)", "attrs": ["name", "gPLink", "gPOptions"]}
+      - recv: {}
+  - id: search-containers
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(&(objectCategory=container)(objectClass=container))", "attrs": ["name"]}
+      - recv: {}
+  - id: search-schema-guid
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "scope": 1, "filter": "(lDAPDisplayName=sAMAccountName)", "attrs": ["name", "schemaIDGUID", "lDAPDisplayName", "attributeSyntax"]}
+      - recv: {}
+  - id: search-subschema
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Aggregate,CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["objectClasses"]}
+      - recv: {}
+  - id: search-dns
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=DomainDnsZones,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=dnsNode)", "attrs": ["dc"]}
+      - recv: {}
+  - id: search-showdeleted
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(isDeleted=TRUE)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.417"}]}
+      - recv: {}
+  - id: search-range
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Domain Admins)", "attrs": ["member;range=0-0"]}
+      - recv: {}
+  - id: search-range-all
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Domain Admins)", "attrs": ["member;range=0-*"]}
+      - recv: {}
+  - id: search-range-beyond
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Domain Admins)", "attrs": ["member;range=50-60"]}
+      - recv: {}
+  - id: search-range-absent
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["member;range=0-10"]}
+      - recv: {}
+  - id: search-range-objectclass
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["objectClass;range=1-2"]}
+      - recv: {}
+  - id: search-referral-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=nobody)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-domainscope
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1339"}]}
+      - recv: {}
+  - id: search-domainscope-critical
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1339", "critical": true}]}
+      - recv: {}
+  - id: search-phantomroot
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=domainDNS)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: search-managedsait
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"], "controls": [{"oid": "2.16.840.1.113730.3.4.2"}]}
+      - recv: {}
+  - id: search-sdflags
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {}
+  - id: search-sdflags-dacl
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020104"}]}
+      - recv: {}
+  - id: search-sdflags-owner
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: search-extendeddn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["memberOf"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: search-unknown-ctl
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.3.4", "critical": false}]}
+      - recv: {}
+  - id: search-unknown-ctl-critical
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.3.4", "critical": true}]}
+      - recv: {}
+  - id: search-notification
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {"until": "idle", "idle_ms": 1500}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.528", "critical": true}]}
+      - recv: {"until": "idle", "idle_ms": 1500}
+  - id: search-sort
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "sAMAccountName"}]}]}
+      - recv: {}
+  - id: search-sort-reverse
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "cn", "reverse": true}]}]}
+      - recv: {}
+  - id: search-sort-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "nosuch"}]}]}
+      - recv: {}
+  - id: paged-1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 1, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 1, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 5, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 5, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-1000
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 1000, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 1000, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-domain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=group)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 20, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=group)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 20, "cookie": "last"}}]}
+      - recv: {}
+      - send: {"id": 4, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=group)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 20, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-zero
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 0, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-badcookie
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": "hex:deadbeef"}}]}
+      - recv: {}
+  - id: paged-critical
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": ""}, "critical": true}]}
+      - recv: {}
+  - id: paged-badvalue
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.319", "critical": true, "value_hex": "0500"}]}
+      - recv: {}
+  - id: paged-other-search
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=computer)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-size-limit
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "size": 3, "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "size": 3, "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": "last"}}]}
+      - recv: {}
+  - id: compare-true
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "sn", "value": "Smith"}
+      - recv: {}
+  - id: compare-case
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "sn", "value": "SMITH"}
+      - recv: {}
+  - id: compare-false
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "sn", "value": "Jones"}
+      - recv: {}
+  - id: compare-noattr
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "manager", "value": "x"}
+      - recv: {}
+  - id: compare-unknown
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "nosuch", "value": "x"}
+      - recv: {}
+  - id: compare-member
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "memberOf", "value": "CN=Finance,CN=Users,DC=northwind-trading,DC=example"}
+      - recv: {}
+  - id: compare-class
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "objectClass", "value": "user"}
+      - recv: {}
+  - id: compare-sam
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "sAMAccountName", "value": "jsmith"}
+      - recv: {}
+  - id: compare-badint
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "attr": "userAccountControl", "value": "x"}
+      - recv: {}
+  - id: compare-missing
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "CN=nobody,DC=northwind-trading,DC=example", "attr": "sn", "value": "x"}
+      - recv: {}
+  - id: write-own-phone
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "telephoneNumber", "values": ["+44 20 7946 0999"]}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["telephoneNumber"]}
+      - recv: {}
+      - send: {"id": 4, "op": "modify", "dn": "CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "delete", "attr": "telephoneNumber", "values": []}]}
+      - recv: {}
+  - id: write-own-description
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "description", "values": ["x"]}]}
+      - recv: {}
+  - id: write-own-title
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "title", "values": ["x"]}]}
+      - recv: {}
+  - id: write-other-title
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "title", "values": ["x"]}]}
+      - recv: {}
+  - id: write-other-phone
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "telephoneNumber", "values": ["1"]}]}
+      - recv: {}
+  - id: write-spn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "servicePrincipalName", "values": ["HTTP/x.northwind-trading.example"]}]}
+      - recv: {}
+  - id: write-group-member
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example", "changes": [{"op": "add", "attr": "member", "values": ["CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example"]}]}
+      - recv: {}
+  - id: write-missing
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=nobody,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "title", "values": ["x"]}]}
+      - recv: {}
+  - id: write-nosuchattr
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "nosuchattr", "values": ["x"]}]}
+      - recv: {}
+  - id: write-add-user
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "CN=Evil,OU=Staff,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["user"], "cn": ["Evil"]}}
+      - recv: {}
+  - id: write-add-computer
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "CN=EVIL01,CN=Computers,DC=northwind-trading,DC=example", "attrs": {"objectClass": ["computer"], "sAMAccountName": ["EVIL01$"], "userAccountControl": ["4096"]}}
+      - recv: {}
+      - send: {"id": 3, "op": "delete", "dn": "CN=EVIL01,CN=Computers,DC=northwind-trading,DC=example"}
+      - recv: {}
+  - id: write-delete-other
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "delete", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example"}
+      - recv: {}
+  - id: write-delete-missing
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "delete", "dn": "CN=nobody,DC=northwind-trading,DC=example"}
+      - recv: {}
+  - id: write-delete-nonleaf
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "delete", "dn": "OU=Staff,DC=northwind-trading,DC=example"}
+      - recv: {}
+  - id: write-moddn-other
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "mod_dn", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "new_rdn": "CN=Jon Smith", "delete_old": true}
+      - recv: {}
+  - id: write-password-clear
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=Maria Lopez,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "userPassword", "values": ["New-Pass-123!"]}]}
+      - recv: {}
+  - id: write-unicodepwd-reset
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "unicodePwd", "values": ["\"New-Pass-123!\""]}]}
+      - recv: {}
+  - id: write-clear-unsigned
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "changes": [{"op": "replace", "attr": "title", "values": ["x"]}]}
+      - recv: {}
+  - id: abandon
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+      - send: {"id": 3, "op": "abandon", "target": 2}
+      - send: {"id": 4, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: unbind
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "unbind"}
+      - recv: {"until": "idle", "idle_ms": 700}
+  - id: mal-garbage
+    service: ldap
+    steps:
+      - send_hex: "ffffffffffffffff"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-text
+    service: ldap
+    steps:
+      - send_hex: "474554202f20485454502f312e310d0a0d0a"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-indefinite
+    service: ldap
+    steps:
+      - send_hex: "308002010142000000"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-long-length
+    service: ldap
+    steps:
+      - send_hex: "30847fffffff020101"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-short-op
+    service: ldap
+    steps:
+      - send_hex: "30050201016005"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-unknown-op
+    service: ldap
+    steps:
+      - send_hex: "30050201017f00"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-unknown-op2
+    service: ldap
+    steps:
+      - send_hex: "30050201015e00"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-response-op
+    service: ldap
+    steps:
+      - send_hex: "300c02010161070a010004000400"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-negative-id
+    service: ldap
+    steps:
+      - send_hex: "30250201ff632004000a01000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-zero-id
+    service: ldap
+    steps:
+      - send_hex: "3025020100632004000a01000a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-no-id
+    service: ldap
+    steps:
+      - send_hex: "30024200"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-empty-seq
+    service: ldap
+    steps:
+      - send_hex: "3000"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-bad-filter
+    service: ldap
+    steps:
+      - send_hex: "301c020101631704000a01000a0100020100020100010100bf630205003000"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-bad-scope
+    service: ldap
+    steps:
+      - send_hex: "3025020101632004000a01070a0100020100020100010100870b6f626a656374436c6173733000"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+  - id: mal-bind-bad
+    service: ldap
+    steps:
+      - send_hex: "300702010160020500"
+      - recv: {"until": "idle", "idle_ms": 700}
+      - send: {"id": 1, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["vendorName"]}
+      - recv: {}
+# batch ad2
+  - id: starttls-sub
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "extended", "oid": "1.3.6.1.4.1.1466.20037"}
+      - recv: {}
+      - starttls: {}
+      - send: {"id": 2, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-one-domain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-base-domain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-config-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=Partitions)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-schema-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=Top)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-users-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=Guest)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-phantom-configroot
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Configuration,DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Schema)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-paged
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 10, "cookie": ""}}]}
+      - recv: {}
+  - id: refs-nonexist-filter
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=zzz)", "attrs": ["cn"]}
+      - recv: {}
+  - id: refs-size
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"], "size": 1}
+      - recv: {}
+  - id: bind-version5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 5}
+      - recv: {}
+  - id: bind-version127
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 127}
+      - recv: {}
+  - id: bind-version128
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 128}
+      - recv: {}
+  - id: bind-version255
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": 255}
+      - recv: {}
+  - id: bind-version-1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!", "version": -1}
+      - recv: {}
+  - id: bind-anon-bad-version
+    service: ldap
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "", "password": "", "version": 77}
+      - recv: {}
+  - id: whoami-own
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: whoami-value
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3", "value_hex": "00"}
+      - recv: {}
+  - id: cancel
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.1.8", "value_hex": "3003020101"}
+      - recv: {}
+  - id: ext-passmod
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "passmod", "old": "Welcome123", "new": "Welcome123!x"}
+      - recv: {}
+  - id: ext-unknown
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.2.3.4.5", "value_hex": "00"}
+      - recv: {}
+  - id: rootdse-bound-all
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: rootdse-bound-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 2, "filter": "(sAMAccountName=jsmith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: rootdse-bound-one
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: search-deleted-base
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Deleted Objects,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-deleted-ctl
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Deleted Objects,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": [], "controls": [{"oid": "1.2.840.113556.1.4.417"}]}
+      - recv: {}
+  - id: search-sdflags-star
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {}
+  - id: search-sdflags-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": [], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {}
+  - id: search-sdflags-zero
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020100"}]}
+      - recv: {}
+  - id: search-sdflags-5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020105"}]}
+      - recv: {}
+  - id: search-sdflags-novalue
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true}]}
+      - recv: {}
+  - id: search-asn-types
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn", "sn"], "types_only": true}
+      - recv: {}
+  - id: search-range-small
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Domain Admins)", "attrs": ["member;range=1-1"]}
+      - recv: {}
+  - id: search-range-and-plain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Domain Admins)", "attrs": ["member", "member;range=0-0"]}
+      - recv: {}
+  - id: search-anr-sam
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=svc)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-anr-full
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=lopez maria)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-anr-dc
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=nwt)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-anr-and
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(anr=dev))", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: search-hidden
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=MicrosoftDNS)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-hidden-base
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=MicrosoftDNS,CN=System,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": []}
+      - recv: {}
+  - id: search-upn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userPrincipalName=jsmith@northwind-trading.example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-mail
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(mail=*@northwind-trading.example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-and-indexed
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(sAMAccountName=*))", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-and-unindexed
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(userAccountControl:1.2.840.113556.1.4.803:=512)(description=*))", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-sam-or-mixed
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(sAMAccountName=jsmith)(description=*))", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-member
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(member=CN=Dev Patel,OU=Staff,DC=northwind-trading,DC=example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-pgid
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(primaryGroupID=513)", "attrs": ["cn"]}
+      - recv: {}
+  - id: search-not
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(!(objectClass=group))", "attrs": ["1.1"], "size": 0}
+      - recv: {}
+  - id: bind-implicit-admin
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "Administrator@NORTHWIND", "password": "LabAdmin-2026!", "version": 3}
+      - recv: {}
+  - id: bind-dn-upn-sam
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "svc-backup@northwind-trading.example", "password": "Backup-2019!", "version": 3}
+      - recv: {}
+  - id: bind-nt4-admin
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "NORTHWIND\\Administrator", "password": "LabAdmin-2026!", "version": 3}
+      - recv: {}
+  - id: bind-upn-wrong-realm
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "jsmith@other.example", "password": "Northwind2026!", "version": 3}
+      - recv: {}
+  - id: bind-computer-nt4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "NORTHWIND\\NWT-WS01$", "password": "x", "version": 3}
+      - recv: {}
+# batch ad3
+  - id: nt-named-noctl
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor", "cn"]}
+      - recv: {}
+  - id: sdflags-1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: sdflags-2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: sdflags-4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020104"}]}
+      - recv: {}
+  - id: sdflags-7
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "3003020107"}]}
+      - recv: {}
+  - id: sdflags-15
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.801", "critical": true, "value_hex": "300302010f"}]}
+      - recv: {}
+  - id: paged-two
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=group)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 3, "cookie": ""}}]}
+      - recv: {}
+  - id: paged-full
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 3, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 3, "cookie": "last"}}]}
+      - recv: {}
+      - send: {"id": 4, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 3, "cookie": "last"}}]}
+      - recv: {}
+      - send: {"id": 5, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 3, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-refs
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=person)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 8, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=person)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 8, "cookie": "last"}}]}
+      - recv: {}
+      - send: {"id": 4, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=person)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 8, "cookie": "last"}}]}
+      - recv: {}
+  - id: paged-nocrit-badcookie
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=user)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 2, "cookie": "hex:3939"}}]}
+      - recv: {}
+  - id: one-domain-order
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: one-domain-indexed
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=organizationalUnit)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: staff-or-indexed
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(sAMAccountName=tbaker)(sAMAccountName=jsmith)(cn=Maria Lopez)(sn=Kane))", "attrs": ["cn"]}
+      - recv: {}
+  - id: staff-anr
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=s)", "attrs": ["cn"]}
+      - recv: {}
+# batch ad4
+  - id: cat-0
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=user)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=person)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=Person)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-3
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=computer)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=group)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=organizationalUnit)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-6
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=groupPolicyContainer)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-7
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=contact)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-8
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=top)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-9
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=nosuch)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-10
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=CN=Person,CN=Schema,CN=Configuration,DC=northwind-trading,DC=example)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-11
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectCategory=user)(objectClass=user))", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: cat-12
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=CN=Person)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: sid-string
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectSid=S-1-5-21-1513571244-279055495-914368045-1103)", "attrs": ["cn"]}
+      - recv: {}
+  - id: sid-string-lower
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectSid=s-1-5-21-1513571244-279055495-914368045-1103)", "attrs": ["cn"]}
+      - recv: {}
+  - id: guid-string
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectGUID=cbb80def-03d7-45cb-a9da-0aa0ecd83c0a)", "attrs": ["cn"]}
+      - recv: {}
+  - id: guid-base
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<GUID=cbb80def-03d7-45cb-a9da-0aa0ecd83c0a>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: sid-base
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<SID=S-1-5-21-1513571244-279055495-914368045-1103>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: wellknown-base
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<WKGUID=a9d1ca15768811d1aded00c04fd8d5cd,DC=northwind-trading,DC=example>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-0
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=john)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr==john smith)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=smith john)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-3
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=j)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=john*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-6
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-7
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(!(anr=john))", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-8
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(anr=lop))", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-9
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=northwind)", "attrs": ["cn"]}
+      - recv: {}
+  - id: anr-10
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(anr=lab)", "attrs": ["cn"]}
+      - recv: {}
+  - id: uac-and
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.803:=2)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: uac-or
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.804:=4194304)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: chain
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(memberOf:1.2.840.113556.1.4.1941:=CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example)", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: gte-time
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(whenCreated>=20000101000000.0Z)", "attrs": ["1.1"], "size": 0}
+      - recv: {}
+  - id: time-z
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(whenCreated>=20260101000000Z))", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: lastlogon-ge
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(lastLogonTimestamp>=1))", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: spn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(servicePrincipalName=*)(!(objectCategory=computer)))", "attrs": ["sAMAccountName"]}
+      - recv: {}
+  - id: unknown-and-known
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(nosuch=1)(sAMAccountName=jsmith))", "attrs": ["cn"]}
+      - recv: {}
+  - id: dn-attr-eq
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(distinguishedName=cn=john smith,ou=staff,dc=northwind-trading,dc=example)", "attrs": ["cn"]}
+      - recv: {}
+# batch ad5
+  - id: extdn-flag0
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["memberOf", "distinguishedName", "manager", "objectCategory", "cn"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "3003020100"}]}
+      - recv: {}
+  - id: extdn-noval
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["memberOf", "distinguishedName", "manager", "objectCategory", "cn"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true}]}
+      - recv: {}
+  - id: extdn-flag1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["memberOf", "distinguishedName", "manager", "objectCategory", "cn"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: extdn-flag2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["memberOf", "distinguishedName", "manager", "objectCategory", "cn"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: extdn-junk
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["memberOf", "distinguishedName", "manager", "objectCategory", "cn"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "0400"}]}
+      - recv: {}
+  - id: extdn-ou
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["distinguishedName", "objectCategory"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: extdn-rootdse
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["defaultNamingContext", "namingContexts", "dsServiceName", "serverName"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: extdn-subtree
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Domain Users)", "attrs": ["member", "distinguishedName"], "controls": [{"oid": "1.2.840.113556.1.4.529", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: guid-base-hex
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<GUID=ef0db8cbd703cb45a9da0aa0ecd83c0a>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: guid-base-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<GUID=00000000-0000-0000-0000-000000000000>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: guid-base-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<GUID=zz>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: sid-base-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<SID=S-1-5-21-1-2-3-4>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: sid-base-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<SID=xx>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: sid-base-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<SID=S-1-5-21-1513571244-279055495-914368045-513>", "scope": 2, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: wkguid-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<WKGUID=00000000000000000000000000000000,DC=northwind-trading,DC=example>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: wkguid-baddn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<WKGUID=a9d1ca15768811d1aded00c04fd8d5cd,CN=Nope,DC=northwind-trading,DC=example>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: angle-unknown
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "<FOO=1>", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: keep-anon
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "bind", "name": "", "password": ""}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: keep-unauth
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "bind", "name": "mlopez@northwind-trading.example", "password": ""}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: keep-badname
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "bind", "name": "nobody@northwind-trading.example", "password": "x"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: keep-rootdse
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "wrong"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "", "scope": 0, "filter": "(objectClass=*)", "attrs": ["defaultNamingContext"]}
+      - recv: {}
+      - send: {"id": 4, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: keep-then-ok
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "wrong"}
+      - recv: {}
+      - send: {"id": 3, "op": "bind", "name": "jsmith@northwind-trading.example", "password": "Northwind2026!"}
+      - recv: {}
+      - send: {"id": 4, "op": "search", "base": "CN=John Smith,OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: phantom-cn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=Users)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: domainscope-cn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=Users)", "attrs": ["cn"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020101"}]}
+      - recv: {}
+  - id: plain-cn
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=Users)", "attrs": ["cn"]}
+      - recv: {}
+# batch ad6
+  - id: bare-0
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(cn=Keys)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=container)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(name=Keys)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-3
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(cn=zz))", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(distinguishedName=CN=Keys,DC=northwind-trading,DC=example)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-6
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(&(objectClass=*)(!(objectClass=zz)))", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-7
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectCategory=container)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-one
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(cn=Keys)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-sub
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=NTDS Quotas)", "attrs": ["cn"]}
+      - recv: {}
+  - id: bare-count
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=msDS-QuotaContainer)", "attrs": ["cn"]}
+      - recv: {}
+# batch ad7
+  - id: ph-nc
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(objectClass=domainDNS)(objectClass=configuration)(objectClass=dMD)(cn=NTDS Quotas)(cn=Deleted Objects))", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: ph-scan
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(showInAdvancedViewOnly=FALSE)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: ph-one
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: ph-conf
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(objectClass=domainDNS)(objectClass=configuration)(objectClass=dMD)(cn=NTDS Quotas))", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: ph-root-empty
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "", "scope": 2, "filter": "(objectClass=domainDNS)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: ph-one-conf
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Configuration,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}]}
+      - recv: {}
+  - id: del-ctl-all
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(cn=Deleted Objects)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.1340", "critical": true, "value_hex": "3003020102"}, {"oid": "1.2.840.113556.1.4.417"}]}
+      - recv: {}
+# batch ad8
+  - id: srt-staff-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: srt-staff-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "nosuch"}]}]}
+      - recv: {}
+  - id: srt-staff-desc
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "description"}]}]}
+      - recv: {}
+  - id: srt-users-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: srt-users-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "nosuch"}]}]}
+      - recv: {}
+  - id: srt-users-desc
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "description"}]}]}
+      - recv: {}
+  - id: srt-usersu-none
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=group)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: srt-usersu-bad
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=group)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "nosuch"}]}]}
+      - recv: {}
+  - id: srt-usersu-desc
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(objectClass=group)", "attrs": ["1.1"], "controls": [{"oid": "1.2.840.113556.1.4.473", "sort": [{"attr": "description"}]}]}
+      - recv: {}
+# batch ad9
+  - id: unk-0
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(objectClass=zz))", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-1
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(&(objectClass=*)(!(objectClass=zz)))", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(objectClass=zz)", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-3
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(objectClass=group))", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-4
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(cn=zz))", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-5
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(nosuchattr=zz))", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-6
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(|(objectClass=zz)(cn=Staff))", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-7
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "OU=Staff,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(|(objectClass=zz)(cn=nope)))", "attrs": ["ou"]}
+      - recv: {}
+  - id: unk-bare
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(objectClass=zz))", "attrs": ["cn"]}
+      - recv: {}
+  - id: unk-bare2
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(!(objectClass=group))", "attrs": ["cn"]}
+      - recv: {}
+  - id: unk-bare3
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Keys,DC=northwind-trading,DC=example", "scope": 0, "filter": "(&(objectClass=*)(!(cn=zz)))", "attrs": ["cn"]}
+      - recv: {}

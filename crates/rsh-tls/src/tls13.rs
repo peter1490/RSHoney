@@ -1,6 +1,9 @@
 //! TLS 1.3 server handshake (RFC 8446): (EC)DHE, optional HelloRetryRequest, and PSK
 //! resumption (`psk_dhe_ke`) when the persona asks for it. 0-RTT is refused.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use crate::codec::{Writer, handshake_message};
 use crate::codes::ExtensionType;
 use crate::codes::{content, ext, hs};
@@ -11,7 +14,7 @@ use crate::hello::ClientHelloInfo;
 use crate::identity::ServerIdentity;
 use crate::kx;
 use crate::negotiate as neg;
-use crate::persona::{CompatCcs, ExtensionRule, Preference, Reaction, SniAck, TlsPersona, When};
+use crate::persona::{CompatCcs, ExtensionRule, Preference, Reaction, TlsPersona, When};
 use crate::psk;
 use crate::record::{AeadKey, Cipher, DirState};
 use crate::server::{Established, Tls13Keys};
@@ -103,7 +106,7 @@ pub(crate) fn traffic_state(hash: HashAlg, bulk: Bulk, secret: &[u8]) -> Option<
     })
 }
 
-enum GroupDecision {
+pub(crate) enum GroupDecision {
     /// Use the client's share for this group.
     Share(u16),
     /// Ask for this group with a HelloRetryRequest.
@@ -111,9 +114,12 @@ enum GroupDecision {
     None,
 }
 
-fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
+pub(crate) fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
+    if !persona.group_tuples.is_empty() {
+        return decide_by_tuples(persona, ch);
+    }
     let common = neg::common_groups(persona, ch);
-    let shares: Vec<u16> = ch.key_shares.iter().map(|k| k.group.0).collect();
+    let shares: Vec<u16> = ch.offered_shares().map(|(g, _)| g).collect();
     let Some(best) = common.first().copied() else {
         return GroupDecision::None;
     };
@@ -134,6 +140,43 @@ fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
     } else {
         GroupDecision::None
     }
+}
+
+/// `group_tuples`: a usable share of the best tuple that holds a group the client lists, or a
+/// retry for one of that tuple.
+fn decide_by_tuples(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
+    let usable = |g: u16| persona.groups.iter().any(|p| p.0 == g) && kx::is_implemented(g);
+    let mut tuples: Vec<Vec<u16>> = persona
+        .group_tuples
+        .iter()
+        .map(|t| t.iter().map(|g| g.0).filter(|g| usable(*g)).collect())
+        .collect();
+    tuples.extend(
+        persona
+            .groups
+            .iter()
+            .filter(|g| usable(g.0) && !persona.group_tuples.iter().any(|t| t.contains(g)))
+            .map(|g| vec![g.0]),
+    );
+    let listed: Vec<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
+    let shares: Vec<u16> = ch.offered_shares().map(|(g, _)| g).collect();
+    let order = neg::equal_order(persona);
+    for tuple in &tuples {
+        let candidates = neg::ordered_common(tuple, &listed, order);
+        let Some(best) = candidates.first().copied() else {
+            continue;
+        };
+        let shared = match order {
+            Preference::Server => candidates.iter().copied().find(|g| shares.contains(g)),
+            Preference::Client => shares.iter().copied().find(|g| candidates.contains(g)),
+        };
+        match shared {
+            Some(g) => return GroupDecision::Share(g),
+            None if persona.hello_retry.enabled => return GroupDecision::Retry(best),
+            None => {}
+        }
+    }
+    GroupDecision::None
 }
 
 fn missing(persona: &TlsPersona, t: u16) -> Fail {
@@ -162,6 +205,40 @@ fn check_hello(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
             TlsErrorKind::NoNullCompression,
             &persona.reactions.no_null_compression,
         ));
+    }
+    Ok(())
+}
+
+/// `reactions.unlisted_key_share`.
+pub(crate) fn check_key_shares(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+    match &persona.reactions.unlisted_key_share {
+        Some(reaction) if *reaction != Reaction::Continue => {
+            // Both lists are the client's: a set, so that the work is their sum.
+            let listed: HashSet<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
+            if ch.offered_shares().all(|(g, _)| listed.contains(&g)) {
+                Ok(())
+            } else {
+                Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `reactions.second_hello_without_versions` and `reactions.second_hello_violation`.
+fn check_second_hello(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+    let reactions = &persona.reactions;
+    let offers_tls13 = ch.supported_versions.iter().any(|v| v.0 == 0x0304);
+    let changed = ch.key_shares.len() != 1 || ch.has_extension(ext::EARLY_DATA);
+    for (broken, rule) in [
+        (!offers_tls13, &reactions.second_hello_without_versions),
+        (changed, &reactions.second_hello_violation),
+    ] {
+        if let (true, Some(reaction)) = (broken, rule)
+            && *reaction != Reaction::Continue
+        {
+            return Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction));
+        }
     }
     Ok(())
 }
@@ -212,7 +289,7 @@ fn ends_its_record<S: rsh_base::Io>(conn: &Conn<'_, S>) -> Result<(), Fail> {
 pub(crate) async fn handshake<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     identity: &ServerIdentity,
-    first: ClientHelloInfo,
+    first: Arc<ClientHelloInfo>,
     cache: Option<&SessionCache>,
 ) -> Result<Established, Fail> {
     let persona = conn.persona;
@@ -227,6 +304,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             &persona.reactions.no_common_cipher,
         )
     })?;
+    check_key_shares(persona, &first)?;
     let hash = suite.prf;
     let mut ch = first;
     let mut ch_raw = conn.client_hello_raw.clone().unwrap_or_default();
@@ -243,6 +321,11 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             ));
         }
         GroupDecision::Retry(g) => {
+            // A persona that would refuse the hello's protocols refuses them now; a warning
+            // is left for the flight after the retry.
+            if persona.alpn.before_hello_retry {
+                neg::pick_alpn(persona, &ch)?;
+            }
             // Transcript restarts with message_hash(ClientHello1).
             let h1 = hash.hash(&ch_raw);
             let mut synthetic = vec![hs::MESSAGE_HASH, 0, 0];
@@ -301,25 +384,27 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                 }
             };
             let record_version = conn.client_record_version.unwrap_or(0x0301);
-            let ch2 = ClientHelloInfo::parse(raw2.get(4..).unwrap_or(&[]), record_version)
-                .map_err(|reason| {
-                    Fail::react(
-                        TlsErrorKind::MalformedHello { reason },
-                        &persona.reactions.malformed_hello,
-                    )
-                })?;
+            let ch2 =
+                crate::server::parse_hello(persona, raw2.get(4..).unwrap_or(&[]), record_version)
+                    .map_err(|(fail, _)| fail)?;
+            let ch2 = Arc::new(ch2);
             conn.early_data_budget = 0;
-            conn.client_hello = Some(Box::new(ch2.clone()));
+            conn.client_hello = Some(ch2.clone());
             conn.client_hello_raw = Some(raw2.clone());
             ends_its_record(conn)?;
+            // What is refused of a first ClientHello is refused of the second.
+            crate::server::check_framing(persona, &ch2)?;
+            crate::server::check_oddities(conn, &ch2, 0x0304)?;
             check_hello(persona, &ch2)?;
+            check_key_shares(persona, &ch2)?;
+            check_second_hello(persona, &ch2)?;
             let bad = || {
                 Fail::react(
                     TlsErrorKind::BadKeyExchange,
                     &persona.reactions.bad_key_exchange,
                 )
             };
-            if !ch2.key_shares.iter().any(|k| k.group.0 == g)
+            if !ch2.offered_shares().any(|(k, _)| k == g)
                 || !ch2.supported_versions.iter().any(|v| v.0 == 0x0304)
                 || !ch2.offers_suite(suite.code)
             {
@@ -372,10 +457,9 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         }
     };
 
-    let share = ch
-        .key_shares
-        .iter()
-        .find(|k| k.group.0 == group)
+    let (_, share) = ch
+        .offered_shares()
+        .find(|(g, _)| *g == group)
         .ok_or_else(|| {
             Fail::react(
                 TlsErrorKind::BadKeyExchange,
@@ -390,13 +474,12 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         .as_ref()
         .map(|d| usize::from(d.exponent_bits))
         .unwrap_or(0);
-    let (server_share, shared) = kx::respond13(group, &share.key_exchange, exponent_bits, env)
-        .map_err(|_| {
-            Fail::react(
-                TlsErrorKind::BadKeyExchange,
-                &persona.reactions.bad_key_exchange,
-            )
-        })?;
+    let (server_share, shared) = kx::respond13(group, share, exponent_bits, env).map_err(|_| {
+        Fail::react(
+            TlsErrorKind::BadKeyExchange,
+            &persona.reactions.bad_key_exchange,
+        )
+    })?;
 
     let mut server_random = [0u8; 32];
     env.fill_random(&mut server_random);
@@ -449,28 +532,35 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         .as_ref()
         .and(persona.encrypted_extensions_resumption.as_deref())
         .unwrap_or(&persona.encrypted_extensions);
-    let mfl = neg::max_fragment_code(&ch).filter(|_| {
-        ee_rules
-            .iter()
-            .any(|r| r.ext_type.0 == ext::MAX_FRAGMENT_LENGTH)
-    });
+    // A resumed session keeps the length it was made with: the hello's counts for nothing.
+    let carried = resumption.as_ref().map(|r| r.max_fragment);
+    let mfl = carried
+        .unwrap_or_else(|| neg::max_fragment_code(&ch))
+        .filter(|_| {
+            ee_rules
+                .iter()
+                .any(|r| r.ext_type.0 == ext::MAX_FRAGMENT_LENGTH)
+        });
+    if carried.is_some() {
+        conn.resume_fragment_length(mfl);
+    }
     let rsl = neg::client_record_size_limit(&ch).filter(|_| {
         ee_rules
             .iter()
             .any(|r| r.ext_type.0 == ext::RECORD_SIZE_LIMIT)
     });
-    let ee_exts = neg::build_extensions(ee_rules, &ch, |rule| {
+    let carried_type = carried.flatten().map(|_| ext::MAX_FRAGMENT_LENGTH);
+    let ee_exts = neg::build_extensions_carrying(ee_rules, &ch, carried_type, |rule| {
         let data = rule.data.clone();
         match rule.ext_type.0 {
-            ext::SERVER_NAME => {
-                let ack = match persona.sni.ack {
-                    SniAck::Matched => sni_matched,
-                    SniAck::Any => ch.sni.is_some(),
-                };
-                ack.then(Vec::new)
-            }
+            ext::SERVER_NAME => neg::acknowledges_name(persona, &ch, sni_matched).then(Vec::new),
             ext::ALPN => alpn.as_deref().map(neg::alpn_body),
-            ext::SUPPORTED_GROUPS => Some(data.unwrap_or_else(|| neg::groups_body(persona))),
+            ext::SUPPORTED_GROUPS => {
+                let body = data.unwrap_or_else(|| neg::groups_body(persona));
+                // The list's first entry follows its two-byte length.
+                let preferred = body.get(2..4) == Some(&group.to_be_bytes()[..]);
+                (!(preferred && persona.omit_supported_groups_if_preferred)).then_some(body)
+            }
             ext::MAX_FRAGMENT_LENGTH => mfl.map(|c| vec![c]),
             ext::RECORD_SIZE_LIMIT => {
                 if rule.when == When::IfOffered && rsl.is_none() {
@@ -667,6 +757,12 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         psk::resumption_master_secret(hash, &hs_secret, &conn.transcript_hash(hash));
     let issued_ms = psk::unix_millis(env);
     let origin_ms = resumption.as_ref().map_or(issued_ms, |r| r.origin_ms);
+    let lifetime = match resumption {
+        Some(_) if rules.tls13_resumption_lifetime_remaining => {
+            psk::remaining_lifetime(rules, origin_ms, issued_ms)
+        }
+        _ => rules.tls13_ticket_lifetime,
+    };
     for i in 0..ticket_count {
         let mut age_add = [0u8; 4];
         env.fill_random(&mut age_add);
@@ -682,8 +778,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             *d = *s;
         }
         let mut w = Writer::new();
-        w.u32(persona.sessions.tls13_ticket_lifetime)
-            .bytes(&age_add);
+        w.u32(lifetime).bytes(&age_add);
         w.vec8(|w| {
             w.bytes(&nonce);
         });
@@ -715,6 +810,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                         origin_ms,
                     }),
                     created: rsh_base::unix_seconds(env),
+                    max_fragment: mfl,
                     sni: ch.sni.clone(),
                 },
             );
@@ -743,9 +839,6 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     if let Some(l) = rsl {
         // RFC 8449: the limit counts the content type byte in TLS 1.3.
         max_fragment = max_fragment.min(l.saturating_sub(1));
-    }
-    if hello_retry {
-        conn.client_hello = Some(Box::new(ch.clone()));
     }
     Ok(Established {
         version: 0x0304,

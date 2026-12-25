@@ -33,6 +33,8 @@ fn settle(&mut self, budget: Option<usize>) -> SettleReport              // defe
 fn recluster_all(&mut self) -> SettleReport
 fn tick(&mut self) -> Vec<ChangeEvent>                                   // ends quiet campaigns
 fn maintain(&mut self) -> MaintainReport                                 // evicts old weak evidence
+fn seed_populations(&mut self, &[PopulationSeed]) -> SeedReport           // populations known elsewhere
+fn populations(&self, min_sources: u32) -> Vec<PopulationSeed>            // export, digests only
 // Analyst control
 fn apply(&mut self, AnalystOp) -> Result<OpOutcome, OpError>             // AnalystOp::new(author, reason, action)
 fn undo(&mut self, op: &OpId, author: &str, reason: &str) -> Result<OpOutcome, OpError>
@@ -180,7 +182,11 @@ of each other and have `merge_min_evidence` (2) kinds of evidence in common (art
 identifying tool) merge, after a multi-campaign join and at every `tick` (at most
 `max_merge_checks` pairs): the earlier campaign survives, the other emits `campaign_ended`,
 its actors are announced in the survivor (`campaign_actor_joined`), it is listed in
-`merged_from`, and `campaign(id)` / `resolve_campaign(id)` follow the old identifier.
+`merged_from`, and `campaign(id)` / `resolve_campaign(id)` follow the old identifier. Merging
+and taking apart judge a campaign by the same thing, what its participants contributed: a tool
+or payload that only a source turned away by `max_participants` brought is shown on the
+campaign and does not merge it with another. (Where a participant's contributions are not all
+kept, the record's sets count instead and the merged campaign is never taken apart.)
 
 **Undoing merges.** A merged campaign keeps what each original had (its *strands*). After an
 analyst operation or its undo, and at every `tick`, a campaign whose strands no longer have
@@ -192,6 +198,23 @@ survivor's own strand. A campaign with a forgotten (expired) source is left as i
 participant records what it contributed (at most `campaign.max_participant_entries` = 16 of
 each kind), from which the parts are recomputed. `campaign.max_participants` holds in every
 recomputed record; what it leaves out is counted.
+
+**Withdrawn evidence.** An activity that *joined* a campaign (no merge) leaves it when the tie
+is withdrawn: at a `tick`, the participants are grouped by what still ties them (same actor, a
+shared artifact, an identifying tool). The group with the originator (else the earliest) keeps
+the campaign; each other group moves to a campaign of its own (`campaign_split` with the new
+identifier in `split_off`), or is only taken out when it gave the campaign no theme and takes
+part in another. What left remembers where it was and goes back when a tie returns (an undo,
+for instance), its identifier then resolving. Both directions are judged by the same grouping
+of what each participant contributed, never by the sets of a campaign as a whole, and only
+those the grouping ties back return. A campaign that others left, or were taken out of, keeps
+no tool, payload, product, flaw, decoy group or technique that only they brought (its themes
+excepted), as long as what the remaining participants contributed is complete. Passes without
+input therefore come to rest; a chain of merges, each made possible by the one before, takes
+a tick each. Left alone: a campaign with a forgotten source,
+a participant whose facts were not all kept, participants beyond the cap, or anything an
+analyst operation names (a `MergeCampaigns`, or sources set apart); and nothing is withdrawn
+while re-clustering is owed (`settle` first).
 
 ### `campaign_split`: what a consumer must do
 
@@ -227,12 +250,32 @@ identifier can end, return with `campaign_split` and end again.
 
 `expire()` (or `Command::Expire`) forgets sources not seen for `limits.source_ttl_secs`
 (180 days; 0 disables), at most `max_expired_per_call` per call, least recently seen first:
-their index postings, links and state go. An actor left without sources is retired with
+their index postings, links and state go, and they leave the populations of the values they
+held (the Count-Min sketch too). The next `settle` scores anew the links of those left with a
+value that now weighs more, and forms links that the crowd had kept from forming; a value that
+had saturated (reached its posting cap, so nobody was listed) is listed again once its
+population is under the cap, from the sources that still hold it. An actor left without sources is retired with
 status `expired` (its final membership digest still allows revival); an actor that keeps
 members is re-clustered under its identifier. Each affected actor gets a lineage record and an
 `actor_split` event with no children and cause `expiry`. Sources named by an analyst
 operation in force are kept. Campaign participation is kept as history. Call it after
 `maintain()`.
+
+## Seeded populations
+
+A new deployment has seen nobody, so a popular tool's defaults link its first users until
+`settle` takes them apart. `seed_populations` (or the journaled `Command::Seed`) adds
+populations known from elsewhere to what is counted here:
+
+```json
+[{"kind": "tool_identity", "value": "curl/8.5.0", "sources": 4000},
+ {"kind": "tls_client", "digest": "255cf5d3e0c9159c2c5049792eb1cf87", "sources": 900}]
+```
+
+`value` is canonicalised as an observation's would be; `digest` is what `populations` of
+another deployment exports (never the values). Seeding a value again replaces its number; 0
+takes it away. At most `limits.max_indexed_values` seeds; behaviour sketches can be seeded by
+digest only. Seeds are part of the snapshot.
 
 ## Actor profile
 
@@ -276,7 +319,13 @@ snake_case). Those caused by clustering carry `cause: {"by": "evidence" | "settl
 the clock pinned to each entry's processing time, so the recovered state is identical
 (tested on another clock). `restore` refuses a malformed snapshot: wrong format, a sketch
 shape different from the configuration, inconsistent actor membership, link keys or
-adjacency, unsorted postings. A database-backed store implements the five trait methods.
+adjacency, unsorted postings. It then trims to the configuration it is given, whatever wrote
+the snapshot: evidence per source, sources (the longest unseen forgotten first; analyst-named
+ones are kept, also when the cap is then exceeded), links per source, indexed values, retired actors, lineage, and the campaign caps.
+What that changes in actors is reported by the next `settle` or `tick`. The snapshot format is
+unchanged (`SNAPSHOT_FORMAT` 1): the fields added since (seeds, departed campaigns, owed
+re-scoring) are optional, and a snapshot written by the previous version of this crate is
+loaded by `tests/snapshot.rs`. A database-backed store implements the five trait methods.
 
 ## Configuration
 
@@ -339,34 +388,42 @@ Nothing here is calibrated on real traffic.
 * Order-insensitivity holds only while no cap has evicted anything: evidence, link,
   candidate and index caps are history-dependent by nature, and `maintain` depends on when it
   runs.
-* Source expiry forgets a source's evidence but not the populations it added (counts are
-  historical), and campaign participants keep forgotten sources. An expired source that comes
-  back starts from scratch. Expiry emits no new event kind: consumers see `actor_split` with
-  no children.
+* Source expiry takes a source out of the populations it was counted in; a source the index
+  had no room to list stays counted (an overcount only weakens links), and behind a
+  saturated value the sketch is decremented once per source that held it, so its estimate
+  stays an upper bound only while evidence eviction did not drop the key first. Campaign
+  participants keep forgotten sources. An expired source that comes back starts from scratch.
+  Expiry emits no new event kind: consumers see `actor_split` with no children.
 * Activity tools count toward "same hands" by their `tool_identity` population; send the tool
   as evidence too.
-* Only merges are undone: an activity that *joined* a campaign on evidence later withdrawn
-  stays in it (an analyst can split it off). Merges made by a version that kept no strands
+* Withdrawal is judged per campaign from what each participant contributed: it does not see
+  that an activity would *today* join another campaign than the one it stayed in, it does not
+  re-run `max_campaigns_per_activity`, and a tie through any single artifact, identifying
+  tool or actor keeps participants together. Merges made by a version that kept no strands
   cannot be taken apart. A campaign keeps at most 65 strands; what it absorbs beyond that
   stays. Resumption records are divided by time, so both parts may list one.
 * Nothing here calls `expire` on a schedule: the worker stage must (after `maintain`).
 * Evicted weak evidence stops creating new links, but links already stored keep their
   evidence pairs as history.
-* `restore` does not trim sources to a smaller `max_evidence_per_source` than the snapshot was
-  taken with; a source is brought back under the cap when it next gains a value.
-* Cold start: before populations are known, common values link sources temporarily, and
-  `settle` corrects this as counts grow. Seeding populations from a previous deployment or
-  priors would help.
+* A restore under smaller caps decides by age (and by strength for links), not by what a
+  history under those caps would have kept. When nothing else can be forgotten, it drops the
+  oldest values to fit.
+* A restore under a lower `max_retired_actors` scans the retired index once for every actor it
+  removes, so its time grows with the square of the number removed (seconds for tens of
+  thousands).
+* Cold start: without seeds, common values link sources temporarily and `settle` corrects
+  this as counts grow. No seed list ships with the crate: populations are a measurement, to
+  be taken from a deployment (`populations`), never written from memory.
 * Count-Min sizing is the operator's job (width ≥ 10× the distinct values expected). The
   store is snapshot plus journal, not a random-access state store; one engine per process.
 * Consumers: rsh-workers applies `campaign_split` and merges to the stored campaigns and their
-  members (its README). No alias from an absorbed identifier to the campaign that took it in is
-  stored, and rsh-api and the console show only what is stored.
+  members and stores aliases from absorbed identifiers (its README); rsh-api and the console
+  show only what is stored.
 * `rsh-base` is untouched.
 
 ## Tests
 
-`cargo test` runs: unit tests (31); `links` (17: each evidence kind links correctly and not
+`cargo test` runs: unit tests (38); `links` (17: each evidence kind links correctly and not
 incorrectly, a public fingerprint across 1 000 sources links nobody, discounting, priors,
 infrastructure never alone); `clustering` (8: chain vs clique, ID stability, lineage, drift,
 order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `campaign_caps`
@@ -374,7 +431,11 @@ order permutation proptest); `analyst` (10); `campaigns` (4); `caps` (11); `camp
 (3: a merge resting on many payloads, tools or artifacts survives the next tick);
 `merge_pins` (2: what an analyst merged stays together); `undo_exact` (5: undoing operations
 in any order gives back the earlier campaigns, as properties and fixed cases); `snapshot`
-(4); `campaign_ops` (8: merges undone by evidence and by an analyst, nested merges, splits,
+(5, one of a previous-version snapshot); `withdrawal` (9: activity leaves a campaign and
+returns, a tool that only a turned-away source brought merges nothing, and a property that
+passes without input come to rest, also at small participant caps, with saved cases in
+`tests/withdrawal.proptest-regressions`); `retention` (5: expiry and populations, trimming at restore, seeds through export,
+journal and snapshot); `campaign_ops` (8: merges undone by evidence and by an analyst, nested merges, splits,
 conflicts, snapshot and journal, and random operations checking that no activity is lost or
 counted twice); `benchmark` (1: precision and recall on the synthetic population); `props`
 (7, one a replay of a case CI found, whose seed is kept in `tests/props.proptest-regressions`);

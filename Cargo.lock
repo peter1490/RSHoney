@@ -535,6 +535,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcrypt-pbkdf"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e573728da132683b9488acd528274c790e07fc06ff81ee29f9d8f8b1041e0"
+dependencies = [
+ "blowfish",
+ "pbkdf2",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1972,9 +1983,9 @@ dependencies = [
 
 [[package]]
 name = "etherparse"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
+checksum = "26244ada7c3f66bddb519091de2284702c65b0d7c847e52e56d36bdc272014ed"
 dependencies = [
  "arrayvec",
 ]
@@ -4938,6 +4949,7 @@ dependencies = [
  "bytes",
  "clap",
  "ed25519-dalek 3.0.0",
+ "flate2",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -4980,6 +4992,7 @@ dependencies = [
  "serde_urlencoded",
  "serde_yaml_ng",
  "sha2 0.11.3",
+ "subsetter",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4990,6 +5003,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "ttf-parser",
  "uuid",
  "zeroize",
 ]
@@ -5000,6 +5014,7 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
+ "md-5 0.11.0",
  "memchr",
  "proptest",
  "regex",
@@ -5049,11 +5064,18 @@ name = "rsh-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "clap",
  "hex",
  "proptest",
+ "rcgen",
  "regex",
  "reqwest",
+ "ring",
+ "rsh-api",
+ "rsh-base",
+ "rsh-cluster",
+ "rsh-store",
  "rustix",
  "rustls",
  "rustls-platform-verifier",
@@ -5372,6 +5394,8 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "bcrypt",
+ "bcrypt-pbkdf",
+ "ctr",
  "des 0.9.0",
  "ed25519-dalek 3.0.0",
  "hex",
@@ -5384,6 +5408,7 @@ dependencies = [
  "num-traits",
  "p256",
  "p384",
+ "p521",
  "pbkdf2",
  "proptest",
  "rsh-base",
@@ -5393,6 +5418,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha1 0.11.0",
  "sha2 0.11.3",
+ "stringprep",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -5426,14 +5452,19 @@ dependencies = [
  "bytes",
  "futures",
  "h2",
+ "hex",
  "http",
  "proptest",
+ "rcgen",
  "rsh-base",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -5498,6 +5529,7 @@ dependencies = [
  "ppmd-rust",
  "proptest",
  "regex",
+ "regex-syntax",
  "rsh-base",
  "ruzstd",
  "serde",
@@ -5629,6 +5661,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.11.3",
+ "socket2",
  "suppaftp",
  "tempfile",
  "thiserror 2.0.21",
@@ -5723,6 +5756,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
@@ -5737,6 +5771,7 @@ dependencies = [
  "async-imap",
  "base64 0.23.1",
  "bytes",
+ "encoding_rs",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -5872,6 +5907,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "hex",
+ "libm",
  "miniz_oxide",
  "proptest",
  "redis",
@@ -5886,6 +5922,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "twox-hash",
 ]
 
 [[package]]
@@ -6066,8 +6103,10 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
+ "flate2",
  "hex",
  "hmac 0.13.0",
+ "idna",
  "ipnet",
  "parking_lot 0.13.0",
  "proptest",
@@ -6264,6 +6303,7 @@ dependencies = [
  "hex",
  "ipnet",
  "jsonschema",
+ "miniz_oxide",
  "parking_lot 0.13.0",
  "proptest",
  "rcgen",
@@ -7379,6 +7419,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "subsetter"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38803281d1c23166c5ebcb455439a5d2afe711cc909cf88af72448c297756ad6"
+dependencies = [
+ "rustc-hash",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8002,6 +8051,12 @@ dependencies = [
  "pin-project-lite",
  "tokio",
 ]
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tun-rs"

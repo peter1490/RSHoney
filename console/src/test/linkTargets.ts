@@ -76,7 +76,8 @@ export function readsOf(href: string): LinkRead[] {
     case 'exploits':
       if (a === 'novelty') {
         if (b) add({ op: 'getNoveltyCandidate', path: { id: b } });
-      } else if (a) add({ op: 'getExploit', path: { vuln: a } });
+        // `assets` is a page of its own (the asset inventory), not a vulnerability.
+      } else if (a && a !== 'assets') add({ op: 'getExploit', path: { vuln: a } });
       break;
     case 'credentials':
       if (a === 'attempts' && b) add({ op: 'getCredentialAttempt', path: { id: b } });

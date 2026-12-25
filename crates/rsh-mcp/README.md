@@ -3,8 +3,8 @@
 A Model Context Protocol (MCP) server that gives a SOC's AI assistants **read-only** access to
 decoy intelligence during alert analysis (docs/05 §5). It is a client of the RSHoney REST API
 and nothing else. Each tool maps to one `GET` operation: the four `assist` tools are offered by
-default, and five more read tools (custody, lab evidence, hunt queries, sharing partners,
-clustering requests) only when the operator names them in `tools.enabled`. No tool writes,
+default, and six more read tools (custody, lab evidence, hunt queries, sharing partners,
+clustering requests, the miss queue) only when the operator names them in `tools.enabled`. No tool writes,
 blocks, reveals a secret or downloads a file; captured bytes are returned only on explicit
 request, bounded and flagged. There is no generic "call any operation" tool.
 
@@ -33,6 +33,7 @@ Opt-in tools (not offered unless `tools.enabled` or `RSH_MCP_TOOLS` names them; 
 | `hunt_query` | `GET /api/v1/hunt-queries` (`buildHuntQuery`) | exactly one of `session_id`, `artifact_sha256` (64 lowercase hex), `directory_match` (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`); optional `from`, `to` (RFC 3339, `from` < `to`, otherwise the API's defaults) |
 | `share_destinations` | `GET /api/v1/share-destinations` (`listShareDestinations`) | none |
 | `cluster_operation` | `GET /api/v1/cluster-operations/{id}` (`getClusterOperation`) | `operation_id` (`ActorOperationId`, `aop_…`) |
+| `misses` | `GET /api/v1/misses` (`listMisses`) | `query` (filter language), `from`, `to`, `limit` (1–`limits.max_results`), `sort` (≤ 3 fields), `cursor` (from `next_cursor`) |
 
 * `session_custody` returns the manifest checks (held, digest verified), the seal status, the
   chain position (does the previous manifest link back), the artifacts and the audit trail;
@@ -53,6 +54,11 @@ Opt-in tools (not offered unless `tools.enabled` or `RSH_MCP_TOOLS` names them; 
   are usually `altered`: not verbatim. `rsh hunt --print kql` gives the verbatim query.
 * `cluster_operation` shows `engine_operation` and, once applied, `undo_names` (the request's
   own `aop_…` id, which is what an undo names). This server cannot undo.
+* `misses` lists the request shapes no route answered exactly: status, basis (what answered
+  instead: a digital twin, a degraded answer or nothing), count, the request (method, target,
+  excerpt as the API shows them, all untrusted), sessions, proposed route, closure and lab
+  replays with their comparisons. The summary counts statuses and bases of the page returned.
+  Request bytes are never fetched.
 
 * Every input schema sets `additionalProperties: false`, and every string has a `maxLength`.
   Unknown arguments are refused.
@@ -191,7 +197,10 @@ plain text.
   origin is listed in `http.allowed_origins`.
 * **`outputSchema`** on every tool: the JSON Schema of the result envelope or of the error
   envelope (`anyOf`), with `additionalProperties: false`, the patterns of validated identifiers
-  and the `Untrusted` object for captured text (`src/schema.rs`).
+  and the `Untrusted` object for captured text (`src/schema.rs`, written by hand). A test
+  (`tests/it/schema.rs`) calls every tool on full and on minimal answers, validates each result
+  against the declared schema with objects closed, and requires every declared property to be
+  produced, so a field added to, removed from or retyped in an output type fails the test.
 * **Logs** go to stderr: tool name, outcome code and duration. They never contain arguments,
   results or the key. Default level `info,rmcp=warn` (`RSH_MCP_LOG`). `RSH_LOG_FORMAT=json`
   gives JSON logs. At `trace`, rmcp logs message payloads, which include attacker data, so
@@ -244,7 +253,7 @@ max_query_text_chars = 8192             # 256–65536: hunt query texts
 [tools]
 enabled = ["search_sessions", "lookup_address", "exploit_activity", "get_actor"]
 # opt-in: "session_custody", "session_lab_evidence", "hunt_query", "share_destinations",
-#         "cluster_operation"
+#         "cluster_operation", "misses"
 
 [privacy]
 decoy_ids = "show"                      # "omit": decoy identifiers never leave (docs/07 §5.4)
@@ -294,7 +303,7 @@ ApiClient::new(&Settings, ApiKey, Arc<dyn rsh_base::Env>) -> Result<ApiClient, B
   .exploit_activity(String, Window) / .get_actor(String, Window)   -> Result<wire::*, ToolError>
   .exploit_activity_for_product(String, Window, String) / .session_custody(String)
   .session_lab_evidence(String) / .hunt_query(HuntParams) / .share_destinations()
-  .cluster_operation(String)
+  .cluster_operation(String) / .misses(MissParams)
 ToolName::ALL (default tools), ToolName::OPT_IN, ToolName::every(), ToolName::parse(&str)
 Tools::new(ApiClient, Settings, Arc<dyn Env>);  Tools::call(ToolName, Option<&JsonObject>)
 McpServer::new(Tools)  // rmcp ServerHandler;  McpServer::run(ToolName, args) -> CallToolResult
@@ -312,12 +321,29 @@ Time and the rate limiter's clock come from `rsh_base::Env`.
 
 ## Verified, and how
 
-* `cargo test`: 22 unit tests, 26 integration tests (one binary, `tests/it`) and 1 doctest
+* `cargo test`: 24 unit tests, 46 integration tests (one binary, `tests/it`) and 1 doctest
   pass. The integration tests use an in-process axum server on `127.0.0.1:0`. It validates
   every request against `schemas/openapi.json`: method, path template, path and query
   parameters against their schemas, no `format`, no body, bearer key present. It records a
-  violation for anything else. MCP runs over an in-memory duplex stream with raw
-  newline-delimited JSON-RPC (initialize, ping, tools/list, tools/call, errors).
+  violation for anything that is not an `assist` operation or one of the opt-in operations. MCP
+  runs over an in-memory duplex stream with raw newline-delimited JSON-RPC (initialize, ping,
+  tools/list, tools/call, errors).
+* **Streamable HTTP** (`tests/it/transport.rs`, over loopback sockets): a missing, wrong,
+  truncated or misplaced bearer token gets `401` and nothing reaches the server; a client with
+  the token initialises, lists and calls tools without a session id, and the API sees only the
+  server's key; a foreign `Host` or `Origin` gets `403`, another path `404`, an oversized body
+  `413`, a `GET` `405`; a request beyond `max_in_flight` gets `503` with `Retry-After`. The
+  built binary is also started with `--transport http` and called.
+* **Proxy** (built binary against a recording proxy): the environment's `HTTPS_PROXY` and
+  friends are ignored; with `RSH_MCP_PROXY` the proxy receives `CONNECT` with its credentials
+  and no API key, and what follows in the tunnel is a TLS client hello for the API's name; a
+  host in `api.no_proxy` does not go through the proxy.
+* **Secret files:** the mode and owner rule is unit-tested; an integration test also gives a
+  file to another user, which needs root (it prints `SKIPPED` otherwise).
+* **Opt-in tools** (`tests/it/optin.rs`): not offered until named; each asks for exactly its
+  operation; bad arguments send nothing; captured bytes appear only with `include_bytes` and
+  never for a withheld answer; `decoy_ids = "omit"` leaves no decoy identifier; `product`
+  reaches the API.
 * Proptests (48–64 cases by default; also run once with `PROPTEST_CASES=1000`, all passing):
   * hostile strings everywhere in API data stay inside `untrusted_text` or hex, with no raw
     control, escape, bidi or zero-width character, no link outside `console_url`, and the
@@ -328,8 +354,9 @@ Time and the rate limiter's clock come from `rsh_base::Env`.
 * Canary test: the API echoes the `Authorization` header into data, cursors, problem details,
   field errors and request ids. The key appears in no result, no error and no log line, with
   every target logging at TRACE.
-* Fixtures (`tests/fixtures/illustrative-assist-responses.json`, **UNVERIFIED**, written from
-  the contract) validate against the contract's response schemas with a closed-object check.
+* Fixtures (`tests/fixtures/illustrative-assist-responses.json` and
+  `illustrative-evidence-responses.json`, **UNVERIFIED**, written from the contract) validate
+  against the contract's response schemas with a closed-object check.
 * **Real API (partial).** On 2026-12-16 I ran the already-built `rsh-api --dev-memory-stores`
   on loopback. Then I ran `rsh-mcp --check` and a stdio session piped through the real
   `rsh-mcp` binary: initialize (protocol `2025-06-18`), tools/list, and three tools/call. The
@@ -347,21 +374,17 @@ Time and the rate limiter's clock come from `rsh_base::Env`.
 * The streamable-HTTP transport is stateless only: no server-initiated messages, no
   resumable SSE streams. It speaks plain HTTP; TLS is the job of a reverse proxy. Its bearer
   token is a static shared secret (no OAuth authorisation server).
-* The `outputSchema` is written by hand from the Rust types in `src/output.rs` and
-  `src/error.rs`; nothing generates it, so a change there must be mirrored in `src/schema.rs`.
 * Proxy credentials are sent with Basic authentication only (no NTLM or Kerberos proxies).
 * Zeroisation covers the buffers this crate owns; copies made inside reqwest or the HTTP
   stack (header maps, TLS buffers) are outside its reach.
-* The integration tests do not cover the HTTP transport, the proxy path or the owner check yet.
-* The opt-in tools, the `product` argument and the captured-bytes rendering have no tests yet
-  (no fixtures for their responses); their output schemas are written by hand in
-  `src/schema.rs` from `src/evidence.rs`.
+* The answers of the opt-in operations have only been seen in invented fixtures; none of
+  these tools has been run against a real API with data.
 * The directory-match identifier has no pattern in the contract; this server accepts
   1–128 letters, digits, `-`, `_`, `.`, `:` (an assumption from "SHA-256 prefix of the
   normalised name").
-* No write tool: undoing a clustering request, notification routes, maintenance windows,
-  reports, roll-up rebuilds and quarantines (`admin.manage`) are not offered over MCP; use
-  the console or `rsh`.
+* No write tool: nothing is changed, shared, replayed or closed over MCP. Notification routes,
+  maintenance windows, reports, roll-up rebuilds and quarantines (`admin.manage`) are not
+  offered either; use the console or `rsh`.
 * Hunt query texts are not verbatim once escaped (backslashes doubled, links defanged).
 * The sort fields and filter fields named in the tool description come from rsh-api's code
   (`session_fields`). They are not fetched from `/api/v1/fields/…`, because that is not an

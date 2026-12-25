@@ -34,13 +34,17 @@
 )]
 
 pub mod codec;
+mod drdynvc;
 mod engine;
 pub mod events;
+mod io;
 mod nla;
 pub mod persona;
+mod reading;
 pub mod reconnect;
 pub mod sealing;
 pub mod stdsec;
+mod typed;
 
 pub use engine::{RdpError, serve_connection};
 pub use events::{

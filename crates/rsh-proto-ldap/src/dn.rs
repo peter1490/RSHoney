@@ -5,6 +5,7 @@
 //! sorted, then re-escaped and joined with `,`. Two DNs name the same entry when their
 //! normalised forms are equal. Value comparison inside DNs is therefore case-insensitive.
 
+use crate::persona::DnEscapes;
 use std::fmt::Write as _;
 
 /// Maximum number of RDNs accepted in one DN.
@@ -39,6 +40,19 @@ fn is_type_char(b: u8) -> bool {
 impl Dn {
     /// Parses a DN string. The empty string is the root (zero RDNs).
     pub fn parse(s: &[u8]) -> Result<Dn, DnError> {
+        Self::parse_with(s, false)
+    }
+
+    /// As [`Dn::parse`]; with `options`, a named attribute type (not a numeric OID) may carry
+    /// attribute options (`cn;lang-fr=x`), which are dropped.
+    pub fn parse_with(s: &[u8], options: bool) -> Result<Dn, DnError> {
+        Self::parse_reading(s, options, false)
+    }
+
+    /// As [`Dn::parse_with`]; with `strict_values`, attribute values are read as RFC 4514
+    /// §3 writes them and no further: `=` needs no escape, a backslash escapes only a
+    /// character the grammar names, and no value is empty (OpenLDAP).
+    pub fn parse_reading(s: &[u8], options: bool, strict_values: bool) -> Result<Dn, DnError> {
         if s.len() > MAX_DN_BYTES {
             return Err(DnError("too long".into()));
         }
@@ -66,6 +80,17 @@ impl Dn {
                 }
                 let attr =
                     String::from_utf8_lossy(s.get(start..pos).unwrap_or_default()).into_owned();
+                if options
+                    && s.get(start).is_some_and(u8::is_ascii_alphabetic)
+                    && s.get(pos) == Some(&b';')
+                {
+                    while s
+                        .get(pos)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b';'))
+                    {
+                        pos += 1;
+                    }
+                }
                 skip_ws(&mut pos);
                 if s.get(pos) != Some(&b'=') {
                     return Err(DnError(format!("expected '=' at {pos}")));
@@ -134,11 +159,18 @@ impl Dn {
                                         .map_err(|_| DnError("bad hex escape".into()))?;
                                     v.push(b);
                                     pos += 3;
+                                } else if strict_values && !b" \"#+,;<=>\\".contains(&a) {
+                                    return Err(DnError(format!("unknown escape at {pos}")));
                                 } else {
                                     v.push(a);
                                     pos += 2;
                                 }
                                 trailing_unescaped_spaces = 0;
+                            }
+                            Some(b'=') if strict_values => {
+                                v.push(b'=');
+                                trailing_unescaped_spaces = 0;
+                                pos += 1;
                             }
                             Some(b'"') | Some(b'<') | Some(b'>') | Some(b'=') => {
                                 return Err(DnError(format!("unescaped special at {pos}")));
@@ -156,6 +188,9 @@ impl Dn {
                     }
                     if !quoted {
                         v.truncate(v.len().saturating_sub(trailing_unescaped_spaces));
+                    }
+                    if strict_values && v.is_empty() {
+                        return Err(DnError("empty value".into()));
                     }
                     v
                 };
@@ -264,7 +299,73 @@ fn escape_norm_value(out: &mut String, v: &[u8]) {
 /// around separators, the AVAs of one RDN ordered by type, special characters as `\XX`.
 /// Values keep their case.
 pub fn pretty_with(s: &[u8], name: &dyn Fn(&str) -> String) -> Result<String, DnError> {
-    let dn = Dn::parse(s)?;
+    Ok(write_back(&Dn::parse(s)?, name, None))
+}
+
+/// Whether `s` is a DN of the plain form: each RDN one `name=value`, the name a letter
+/// followed by letters, digits and hyphens with no space before `=`, RDNs separated by
+/// `,` only. Spaces may pad the rest, and a value may be quoted.
+pub(crate) fn is_basic_syntax(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    let at = |i: usize| s.get(i).copied();
+    let spaces = |i: &mut usize| {
+        while at(*i) == Some(b' ') {
+            *i += 1;
+        }
+    };
+    spaces(&mut i);
+    if i >= s.len() {
+        return true;
+    }
+    loop {
+        spaces(&mut i);
+        if !at(i).is_some_and(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+        while at(i).is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            i += 1;
+        }
+        if at(i) != Some(b'=') {
+            return false;
+        }
+        i += 1;
+        spaces(&mut i);
+        if at(i) == Some(b'"') {
+            i += 1;
+            loop {
+                match at(i) {
+                    None => return false,
+                    Some(b'\\') => i = i.saturating_add(2),
+                    Some(b'"') => break,
+                    Some(_) => i += 1,
+                }
+            }
+            i += 1;
+            spaces(&mut i);
+        } else {
+            loop {
+                match at(i) {
+                    None | Some(b',') => break,
+                    Some(b'\\') => i = i.saturating_add(2),
+                    Some(b'+' | b';') => return false,
+                    Some(_) => i += 1,
+                }
+            }
+        }
+        match at(i) {
+            None => return true,
+            Some(b',') => i += 1,
+            Some(_) => return false,
+        }
+    }
+}
+
+/// [`pretty_with`] of a parsed DN, special characters written as `escapes` says.
+pub(crate) fn write_back(
+    dn: &Dn,
+    name: &dyn Fn(&str) -> String,
+    escapes: Option<&DnEscapes>,
+) -> String {
     let mut out = String::new();
     for (i, rdn) in dn.rdns.iter().enumerate() {
         if i > 0 {
@@ -274,7 +375,12 @@ pub fn pretty_with(s: &[u8], name: &dyn Fn(&str) -> String) -> Result<String, Dn
             .iter()
             .map(|a| {
                 let mut value = String::new();
-                escape_hex_value(&mut value, &a.value);
+                match escapes {
+                    Some(e) if std::str::from_utf8(&a.value).is_ok() => {
+                        escape_listed_value(&mut value, &a.value, e);
+                    }
+                    _ => escape_hex_value(&mut value, &a.value),
+                }
                 (name(&a.attr), value)
             })
             .collect();
@@ -288,7 +394,23 @@ pub fn pretty_with(s: &[u8], name: &dyn Fn(&str) -> String) -> Result<String, Dn
             out.push_str(v);
         }
     }
-    Ok(out)
+    out
+}
+
+fn escape_listed_value(out: &mut String, v: &[u8], escapes: &DnEscapes) {
+    let s = String::from_utf8_lossy(v);
+    let n = s.chars().count();
+    for (i, ch) in s.chars().enumerate() {
+        let outer = i == 0 || i + 1 == n;
+        if escapes.plain.contains(ch) && (ch != ' ' || outer) {
+            out.push('\\');
+            out.push(ch);
+        } else if ch == '\0' || escapes.hex.contains(ch) {
+            let _ = write!(out, "\\{:02X}", u32::from(ch));
+        } else {
+            out.push(ch);
+        }
+    }
 }
 
 fn escape_hex_value(out: &mut String, v: &[u8]) {

@@ -4,7 +4,10 @@ mod file;
 mod fsctl;
 mod ioctl;
 mod lock;
+mod meta;
 mod oplock;
+pub(crate) use file::map_generic;
+pub(crate) use oplock::Durable;
 pub(crate) mod path;
 mod session;
 mod smb1;
@@ -46,6 +49,7 @@ pub(crate) mod nt {
     pub(crate) const CANCELLED: u32 = 0xC000_0120;
     pub(crate) const BUFFER_TOO_SMALL: u32 = 0xC000_0023;
     pub(crate) const INVALID_VIEW_SIZE: u32 = 0xC000_001F;
+    pub(crate) const IO_REPARSE_TAG_MISMATCH: u32 = 0xC000_0277;
 }
 
 /// Failure that ends [`serve_connection`] without a summary.
@@ -195,8 +199,16 @@ pub async fn serve_connection(
     // The `CREATE`s that still wait are over; nobody is left to answer.
     c.abandon_creates(|_| true, nt::CANCELLED);
     c.abandon_locks(nt::CANCELLED);
-    // A connection that ends closes its opens: what was to be deleted on close is deleted.
+    // A connection that ends closes its opens: what was to be deleted on close is deleted,
+    // and durable opens are kept for the client to take up again.
     c.close_delete_on_close().await;
+    c.keep_durables();
+    // The others are closed with it, and reported closed.
+    let mut left: Vec<u64> = c.opens.keys().copied().collect();
+    left.sort_unstable();
+    for volatile in left {
+        c.drop_open(volatile);
+    }
     if c.persona.transport.drain_before_close && matches!(end, EndReason::ServerClosed { .. }) {
         drain_pending(&mut io).await;
     }
@@ -459,6 +471,8 @@ pub(crate) struct Session {
     pub(crate) kind: SessionKind,
     pub(crate) principal: SessionPrincipal,
     pub(crate) signing_key: Option<SigningKey>,
+    /// `signing_key` comes from the all-zero session key of an anonymous or guest session.
+    pub(crate) zero_key: bool,
     /// The key the RPC services on pipes are given (passwords in `svcctl` calls).
     pub(crate) app_key: Option<[u8; 16]>,
     pub(crate) signing_required: bool,
@@ -542,7 +556,18 @@ pub(crate) struct Open {
     pub(crate) target: Target,
     pub(crate) bytes_read: u64,
     pub(crate) bytes_written: u64,
-    pub(crate) delete_on_close: bool,
+    /// Written since the write time was last told to watchers.
+    pub(crate) unreported_write: bool,
+    /// The `CREATE` asked for deletion on close: closing this open marks the name, whatever
+    /// marks were set or cleared before.
+    pub(crate) delete_option: bool,
+    /// The name is marked for deletion through this open (`FileDispositionInformation`),
+    /// which other opens see at once. Clearing the mark through any open clears it here.
+    pub(crate) disposed: bool,
+    /// A `WRITE` has been made through this open.
+    pub(crate) has_written: bool,
+    /// The `AllocationSize` the `CREATE` asked for, reported while the file needs no more.
+    pub(crate) reserved: u64,
     /// Oplock level held (0 when none or when the open holds a lease).
     pub(crate) oplock: u8,
     /// Level an oplock break notification asked for, until acknowledged.
@@ -552,20 +577,44 @@ pub(crate) struct Open {
     pub(crate) read_break_due: bool,
     /// Key of the lease this open belongs to.
     pub(crate) lease_key: Option<[u8; 16]>,
+    /// The `ParentLeaseKey` the open's lease request named: what this open changes does not
+    /// break that lease on its directory.
+    pub(crate) parent_lease_key: Option<[u8; 16]>,
+    /// The `CreateGuid` of the `DH2Q` the open was asked with.
+    pub(crate) create_guid: Option<[u8; 16]>,
+    /// The file position queries report.
+    pub(crate) position: u64,
+    /// The open was made durable.
+    pub(crate) durable: Option<oplock::DurableInfo>,
 }
 
 impl Open {
-    /// Identity of the file for oplock and lease conflicts: share and path, case-insensitive.
+    /// Identity of the file for share modes, oplocks, leases and byte-range locks (see
+    /// [`file_key`]).
     pub(crate) fn file_key(&self) -> Option<String> {
         match &self.target {
-            Target::File { path, .. } => Some(file_key(&self.share_name, path)),
+            Target::File { path, meta, fs, .. } => Some(file_key(
+                &self.share_name,
+                path,
+                Some(meta),
+                fs.has_hard_links(),
+            )),
+            Target::Pipe { .. } => None,
+        }
+    }
+
+    /// The name the open has its file under (see [`name_key`]): what a deletion is asked of.
+    pub(crate) fn name_key(&self) -> Option<String> {
+        match &self.target {
+            Target::File { path, .. } => Some(name_key(&self.share_name, path)),
             Target::Pipe { .. } => None,
         }
     }
 }
 
-/// Identity of a file for conflicts between opens: share and path, case-insensitive.
-pub(crate) fn file_key(share: &str, path: &SmbPath) -> String {
+/// A name in a share, case-insensitive: what a mark for deletion is set on, and the identity
+/// of a directory or of a file on a filesystem without hard links.
+pub(crate) fn name_key(share: &str, path: &SmbPath) -> String {
     format!(
         "{}{}",
         share.to_uppercase(),
@@ -573,10 +622,34 @@ pub(crate) fn file_key(share: &str, path: &SmbPath) -> String {
     )
 }
 
+/// Identity of a file for conflicts between opens. Where the filesystem gives files further
+/// names, a file is what its `file_id` says, whichever name opened it; a named stream is told
+/// apart from the unnamed one. Directories, and files that do not exist yet, go by name.
+pub(crate) fn file_key(
+    share: &str,
+    path: &SmbPath,
+    meta: Option<&FileMeta>,
+    hard_links: bool,
+) -> String {
+    match meta {
+        Some(m) if hard_links && !m.is_directory && m.file_id != 0 => {
+            let stream = path
+                .name()
+                .split_once(':')
+                .map_or(String::new(), |(_, s)| format!(":{}", s.to_uppercase()));
+            format!("{}\u{1}{}{stream}", share.to_uppercase(), m.file_id)
+        }
+        _ => name_key(share, path),
+    }
+}
+
 /// A lease (MS-SMB2 3.3.1.4), shared by the opens that carry its key.
+#[derive(Clone)]
 pub(crate) struct Lease {
     /// [`Open::file_key`] of the file it caches.
     pub(crate) file: String,
+    /// [`Open::name_key`] of the name it was asked with: a lease is tied to it.
+    pub(crate) name: String,
     /// Granted state (bits read 0x1, handle 0x2, write 0x4).
     pub(crate) state: u32,
     /// State a break notification asked for, until acknowledged.
@@ -673,6 +746,8 @@ pub(crate) struct Reply {
     pub(crate) tree_id: Option<u32>,
     pub(crate) file_id: Option<FileId>,
     pub(crate) sign: Option<SigningKey>,
+    /// Set the signed flag over these bytes instead of computing a signature.
+    pub(crate) signature: Option<[u8; 16]>,
     /// Do not apply the default response signing.
     pub(crate) no_sign: bool,
     /// Hash this response into the session's pre-authentication hash.
@@ -697,6 +772,13 @@ impl Reply {
         Self::with_status(nt::SUCCESS, body)
     }
 
+    /// Nothing now: the request has been kept and is answered when it has run.
+    pub(crate) fn later() -> Self {
+        let mut r = Self::ok(Vec::new());
+        r.suppress = true;
+        r
+    }
+
     pub(crate) fn with_status(status: u32, body: Vec<u8>) -> Self {
         Self {
             status,
@@ -705,6 +787,7 @@ impl Reply {
             tree_id: None,
             file_id: None,
             sign: None,
+            signature: None,
             no_sign: false,
             preauth_session: None,
             preauth_connection: false,
@@ -750,6 +833,8 @@ pub(crate) struct Conn {
     pub(crate) handler: Arc<dyn SmbHandler>,
     pub(crate) env: Arc<dyn Env>,
     pub(crate) conn: ConnInfo,
+    /// `{pid}` and `{unique}` of this connection's temporary names, drawn when first needed.
+    pub(crate) temporary_ids: Option<(u32, u64)>,
     pub(crate) summary: SmbSummary,
     pub(crate) first_frame: bool,
     /// SMB1 negotiate answered with the 0x02FF upgrade.
@@ -768,11 +853,15 @@ pub(crate) struct Conn {
     /// Place among the connections whose caching conflicts with this one's. Declared before
     /// `waiters`, so that it is left before they are answered.
     pub(crate) scope: Option<Membership>,
+    /// Extended attributes and descriptors clients set, those of the scope when there is one.
+    pub(crate) kept: Arc<crate::kept::KeptFiles>,
     /// Other connections waiting to hear that their conflict is dealt with, each with the
     /// file whose breaks it waits for (`None`: only for the breaks to be written).
     pub(crate) waiters: Vec<(Option<String>, Done)>,
     /// `CREATE`s waiting for a break to be acknowledged.
     pub(crate) parked: Vec<oplock::ParkedCreate>,
+    /// Handles whose write time is told again, with when. At most one per open.
+    pub(crate) write_times: Vec<(u64, Instant)>,
     /// Breaks awaiting an acknowledgement, with when they take effect without it.
     pub(crate) break_deadlines: Vec<(oplock::Broken, Instant)>,
     /// The request being handled may be answered later.
@@ -797,6 +886,9 @@ pub(crate) struct Conn {
     /// Session whose keys encrypt the responses of the frame being handled (the request came
     /// in a transform message). Responses are then not signed.
     pub(crate) encrypt_for: Option<u64>,
+    /// Names marked for deletion whose marking open closed while others stayed (only
+    /// without a caching scope, which otherwise holds them).
+    pub(crate) orphans: std::collections::HashSet<String>,
     /// Keys of a session logged off by the frame being handled, so that its `LOGOFF` response
     /// can still be encrypted.
     pub(crate) retired_cipher: Option<(u64, SessionCipher)>,
@@ -894,11 +986,21 @@ fn closing_wakes(persona: &SmbPersona) -> bool {
 }
 
 impl Conn {
+    /// A number for a new open: never reused, and nobody's in the caching scope.
+    pub(crate) fn next_open_id(&mut self) -> OpenId {
+        self.counters.open = match &self.scope {
+            Some(scope) => scope.next_open(),
+            None => self.counters.open.wrapping_add(1),
+        };
+        OpenId(self.counters.open)
+    }
+
     /// Joins the caching scope the handler names for this connection, if any.
     fn join_scope(&mut self) -> Option<mpsc::Receiver<Notice>> {
         let scope = self.handler.caching_scope(&self.conn)?;
         let locks = scope.locks();
         let changes = scope.changes();
+        self.kept = scope.kept();
         let (membership, rx) = scope.join();
         self.locks = locks.join(Some(membership.wake()), closing_wakes(&self.persona));
         let backlog = self.persona.limits.max_notify_backlog_bytes as usize;
@@ -921,6 +1023,7 @@ impl Conn {
             handler,
             env,
             conn,
+            temporary_ids: None,
             summary: SmbSummary::default(),
             first_frame: true,
             smb1_upgraded: false,
@@ -933,9 +1036,12 @@ impl Conn {
             watches: Watches::default(),
             changes: Arc::new(ChangeHub::default()).join(None, backlog),
             scope: None,
+            kept: Arc::default(),
             waiters: Vec::new(),
             parked: Vec::new(),
+            orphans: std::collections::HashSet::new(),
             break_deadlines: Vec::new(),
+            write_times: Vec::new(),
             may_wait: false,
             resuming: None,
             scope_dirty: false,
@@ -1162,7 +1268,7 @@ impl Conn {
             return None;
         }
         let s = self.sessions.get(&session_id)?;
-        if !s.valid || s.kind != SessionKind::Authenticated {
+        if !s.valid || (s.kind != SessionKind::Authenticated && !s.zero_key) {
             return None;
         }
         let key = s.signing_key.as_ref()?;
@@ -1568,6 +1674,15 @@ impl Conn {
             let reply = self.fit(&req, reply, &mut total, &mut full);
             chain_session = reply.session_id.unwrap_or(req.session_id);
             chain_tree = reply.tree_id.unwrap_or(req.tree_id);
+            // Whether a command that needs no tree leaves one to relate to.
+            if self.persona.compound.only_tree_commands_carry_the_tree
+                && matches!(
+                    req.hdr.command,
+                    cmd::NEGOTIATE | cmd::SESSION_SETUP | cmd::LOGOFF | cmd::ECHO | cmd::CANCEL
+                )
+            {
+                chain_tree = 0;
+            }
             if reply.file_id.is_some() {
                 chain_file = reply.file_id;
             } else if !related {
@@ -1626,12 +1741,14 @@ impl Conn {
         let reads = self.pending_reads.iter().map(|r| r.deadline);
         let creates = self.parked.iter().map(|p| p.deadline);
         let breaks = self.break_deadlines.iter().map(|(_, at)| *at);
-        reads.chain(creates).chain(breaks).min()
+        let writes = self.write_times.iter().map(|(_, at)| *at);
+        reads.chain(creates).chain(breaks).chain(writes).min()
     }
 
     /// Completes the pending operations whose time is up.
     pub(crate) fn expire(&mut self, now: Instant) -> FrameOutcome {
         self.expire_breaks(now);
+        self.expire_write_times(now);
         let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_reads)
             .into_iter()
             .partition(|r| r.deadline <= now);
@@ -1687,11 +1804,18 @@ impl Conn {
             None => self.grant(&req.hdr, reply.status),
         };
         let mut f = flags::SERVER_TO_REDIR | (req.hdr.flags & self.persona.echo_request_flags);
-        if related {
+        // A first request that claims to be related is answered as it came, where the persona
+        // says so.
+        let claimed =
+            self.persona.compound.related_flag_echoed && req.hdr.flags & flags::RELATED != 0;
+        if related || claimed {
             f |= flags::RELATED;
         }
         if reply.async_id.is_some() {
             f |= flags::ASYNC;
+        }
+        if reply.signature.is_some() {
+            f |= flags::SIGNED;
         }
         let h = Header {
             credit_charge: if reply.interim {
@@ -1707,9 +1831,15 @@ impl Conn {
             message_id: req.hdr.message_id,
             async_id: reply.async_id.unwrap_or(0),
             process_id: req.hdr.process_id,
-            tree_id: reply.tree_id.unwrap_or(req.tree_id),
+            tree_id: reply.tree_id.unwrap_or_else(|| {
+                // A related request that found no tree to relate to keeps its own.
+                let lost = related
+                    && req.tree_id == 0
+                    && self.persona.compound.only_tree_commands_carry_the_tree;
+                if lost { req.hdr.tree_id } else { req.tree_id }
+            }),
             session_id: reply.session_id.unwrap_or(req.session_id),
-            signature: [0; 16],
+            signature: reply.signature.unwrap_or_default(),
         };
         let mut bytes = Vec::with_capacity(HEADER_LEN + reply.body.len());
         h.encode(&mut bytes);
@@ -1734,11 +1864,14 @@ impl Conn {
         }
         let seal = built.first().and_then(|b| b.seal);
         let n = built.len();
+        let pads_last = n > 1 && self.persona.compound.pads_last_response;
         for (i, b) in built.iter_mut().enumerate() {
-            if i + 1 < n {
+            if i + 1 < n || pads_last {
                 while b.bytes.len() % 8 != 0 {
                     b.bytes.push(0);
                 }
+            }
+            if i + 1 < n {
                 let next = u32::try_from(b.bytes.len()).unwrap_or(0);
                 crate::wire::patch(&mut b.bytes, 20, &next.to_le_bytes());
             }
@@ -1767,6 +1900,43 @@ impl Conn {
             return Some(sealed);
         }
         Some(frame)
+    }
+
+    /// The refusal of a request whose signature is wrong, or missing where the session
+    /// requires one (MS-SMB2 3.3.5.2.4 and 3.3.5.2.7). Encrypted requests carry none.
+    fn signature_refusal(&mut self, req: &Request<'_>) -> Option<Reply> {
+        if self.encrypt_for.is_some() {
+            return None;
+        }
+        let session = self.sessions.get(&req.session_id).filter(|s| s.valid)?;
+        let key = session.signing_key.clone()?;
+        let signing_required = session.signing_required;
+        let command = req.hdr.command;
+        if req.signed() {
+            if crypto::verify(&key, req.msg) {
+                return None;
+            }
+            self.anomaly(
+                AnomalyKind::BadSignature,
+                Some(command),
+                "signature mismatch",
+                req.msg,
+            );
+        } else if signing_required {
+            self.anomaly(
+                AnomalyKind::UnsignedRequest,
+                Some(command),
+                "unsigned request on a signing session",
+                &[],
+            );
+        } else {
+            return None;
+        }
+        let mut r = Reply::err(self.persona.status.access_denied);
+        if self.persona.session.sign_signature_errors {
+            r.sign = self.response_key(req.session_id, true);
+        }
+        Some(r)
     }
 
     async fn dispatch(&mut self, req: &Request<'_>) -> Reply {
@@ -1812,6 +1982,11 @@ impl Conn {
                 if req.msg.get(64..66) != Some(&4u16.to_le_bytes()[..]) {
                     return Reply::err(self.persona.status.invalid_parameter);
                 }
+                if self.persona.session.echo_checks_signing
+                    && let Some(refusal) = self.signature_refusal(req)
+                {
+                    return refusal;
+                }
                 let mut r = Reply::ok(smb2::empty4_body());
                 r.sign = self.response_key(req.session_id, req.signed());
                 return r;
@@ -1825,7 +2000,11 @@ impl Conn {
                 format!("unknown session {:#x}", req.session_id),
                 &[],
             );
-            return Reply::err(st.user_session_deleted);
+            let mut r = Reply::err(st.user_session_deleted);
+            if self.persona.session.unknown_session_echoes_signature && req.signed() {
+                r.signature = req.msg.get(48..64).and_then(|s| s.try_into().ok());
+            }
+            return r;
         };
         if !session.valid {
             if command == cmd::LOGOFF
@@ -1855,29 +2034,31 @@ impl Conn {
                 return r;
             }
         }
-        if self.encrypt_for.is_some() {
-            // Encrypted requests carry no signature (MS-SMB2 3.3.5.2.4).
-        } else if let Some(key) = &session.signing_key {
-            if req.signed() {
-                if !crypto::verify(key, req.msg) {
-                    self.anomaly(
-                        AnomalyKind::BadSignature,
-                        Some(command),
-                        "signature mismatch",
-                        req.msg,
-                    );
-                    return Reply::err(st.access_denied);
-                }
-            } else if session.signing_required {
+        if let Some(refusal) = self.signature_refusal(req) {
+            return refusal;
+        }
+        let Some(session) = self.sessions.get(&req.session_id) else {
+            return Reply::err(st.user_session_deleted);
+        };
+        if self.encrypt_for.is_none() && !req.signed() {
+            let sp = &self.persona.session;
+            if command == cmd::TREE_CONNECT
+                && session.kind == SessionKind::Authenticated
+                && session.signing_key.is_some()
+                && sp
+                    .tree_connect_signed_min_dialect
+                    .is_some_and(|min| self.neg.as_ref().is_some_and(|n| n.dialect >= min))
+            {
                 self.anomaly(
                     AnomalyKind::UnsignedRequest,
                     Some(command),
-                    "unsigned request on a signing session",
+                    "unsigned TREE_CONNECT",
                     &[],
                 );
                 return Reply::err(st.access_denied);
             }
-        } else if req.signed()
+        } else if self.encrypt_for.is_none()
+            && session.signing_key.is_none()
             && let Some(status) = self.persona.session.signed_request_without_key_status
         {
             self.anomaly(

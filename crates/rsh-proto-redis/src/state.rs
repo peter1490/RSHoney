@@ -4,12 +4,13 @@
 //! [`crate::RedisHandler::state_scope`]).
 //!
 //! The state covers `CONFIG SET` values, the `REPLICAOF` role, users created with
-//! `ACL SETUSER`, `ACL LOG` entries, the persistence counters `SAVE` and `BGSAVE` move, and the
-//! replication ID and offset. The caller supplies the store through [`SharedState`];
+//! `ACL SETUSER`, `ACL LOG` entries, function libraries, the script cache, the slow log, the
+//! persistence counters `SAVE` and `BGSAVE` move, and the replication ID and offset. The caller supplies the store through [`SharedState`];
 //! [`MemoryState`] (kept by every [`crate::keyspace::Store`]) is the default.
 //!
-//! Every collection is bounded by the persona (`acl.max_users`, `acl.max_log`, the number of
-//! configuration parameters) or by the store's bounds (scopes, feed capacity).
+//! Every collection is bounded by the persona (`acl.max_users`, `acl.max_log`,
+//! `limits.max_scripts`, `limits.max_script_cache_bytes`, `limits.max_slowlog_bytes`, the
+//! number of configuration parameters) or by the store's bounds (scopes, feed capacity).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,9 +125,17 @@ pub struct ServerState {
     pub replica_of: Option<(String, String)>,
     /// Users created or changed by `ACL SETUSER`.
     pub acl_users: Vec<AclUser>,
+    /// The generator of `math.random` in scripts; `None`: as the server started.
+    #[serde(default)]
+    pub lua_random: Option<u64>,
     /// `FUNCTION LOAD`ed libraries, oldest first.
     #[serde(default)]
     pub functions: Vec<FunctionLibrary>,
+    /// The scripts `SCRIPT LOAD` and `EVAL` cached, oldest first: every connection of the
+    /// scope may run them until `SCRIPT FLUSH`. At most `limits.max_scripts` of them and
+    /// `limits.max_script_cache_bytes` bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) scripts: Vec<CachedScript>,
     /// Persona users removed by `ACL DELUSER`.
     pub acl_deleted: Vec<String>,
     /// `ACL LOG`, newest first.
@@ -158,6 +167,79 @@ pub struct ServerState {
     /// Replicas attached now; connections, so never saved.
     #[serde(default, skip)]
     pub(crate) replicas: Vec<Replica>,
+    /// The slow log, newest first; kept while the process runs, as a server's is. At most
+    /// `limits.max_slowlog_bytes`.
+    #[serde(default, skip)]
+    pub(crate) slowlog: VecDeque<SlowEntry>,
+    /// Bytes of the slow log's entries (see [`SlowEntry::weight`]).
+    #[serde(default, skip)]
+    pub(crate) slowlog_bytes: usize,
+    /// Number of the next slow log entry.
+    #[serde(default, skip)]
+    pub(crate) slowlog_next: u64,
+}
+
+/// One script of the cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CachedScript {
+    /// SHA-1 of the body, lower-case hexadecimal.
+    pub(crate) sha: String,
+    /// The code as sent.
+    #[serde(with = "base64_bytes")]
+    pub(crate) body: Bytes,
+    /// Loaded by `SCRIPT LOAD`: the last to make room.
+    pub(crate) loaded: bool,
+}
+
+/// Bytes as a base64 string, for the state a caller saves.
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(body: &Bytes, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(body))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
+        let text = String::deserialize(d)?;
+        STANDARD
+            .decode(text)
+            .map(Bytes::from)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One entry of the slow log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlowEntry {
+    pub(crate) id: u64,
+    /// Unix seconds.
+    pub(crate) secs: u64,
+    /// How long the command took.
+    pub(crate) micros: u64,
+    /// The arguments, secrets hidden and long ones cut.
+    pub(crate) args: Vec<Bytes>,
+    pub(crate) addr: String,
+    pub(crate) name: Bytes,
+    /// Arguments the command had.
+    pub(crate) argc: u64,
+}
+
+impl SlowEntry {
+    /// The memory the entry holds: its text and what points at it.
+    pub(crate) fn weight(&self) -> usize {
+        self.args
+            .iter()
+            .map(|a| a.len().saturating_add(size_of::<Bytes>()))
+            .fold(
+                size_of::<Self>()
+                    .saturating_add(self.addr.len())
+                    .saturating_add(self.name.len()),
+                usize::saturating_add,
+            )
+    }
 }
 
 /// An attached replica, as `INFO` and `ROLE` list it.

@@ -247,9 +247,11 @@ services:
       - ../dev/init/clickhouse:/docker-entrypoint-initdb.d:ro
     ulimits:
       core: 1
+      # A daemon that cannot give this many refuses to start the container;
+      # setup.sh then writes what it can give into .env.
       nofile:
-        soft: 262144
-        hard: 262144
+        soft: ${CLICKHOUSE_NOFILE:-262144}
+        hard: ${CLICKHOUSE_NOFILE:-262144}
     restart: unless-stopped
     healthcheck:
       # By the service's name: at a first start the image runs a temporary server on

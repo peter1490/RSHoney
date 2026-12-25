@@ -220,40 +220,83 @@ pub fn parse_client_data(data: &[u8]) -> Result<ClientData, DecodeError> {
             .checked_sub(4)
             .ok_or_else(|| r.invalid("gcc block length", format!("{len} < 4")))?;
         let body = r.take(body_len, "gcc block body")?;
-        out.block_order.push(block_type);
-        let duplicate = out.block_order.iter().filter(|&&t| t == block_type).count() > 1;
-        if duplicate {
-            out.oddities
-                .push(format!("duplicate block 0x{block_type:04x} ignored"));
-            continue;
-        }
-        let mut b = Reader::new(body);
-        match block_type {
-            CS_CORE => out.core = Some(parse_core(&mut b)?),
-            CS_SECURITY => {
-                out.security = Some(ClientSecurityData {
-                    encryption_methods: b.u32_le("cs_sec encryptionMethods")?,
-                    ext_encryption_methods: b.u32_le("cs_sec extEncryptionMethods")?,
-                });
-            }
-            CS_NET => out.network = Some(parse_network(&mut b)?),
-            CS_CLUSTER => {
-                out.cluster = Some(ClientClusterData {
-                    flags: b.u32_le("cs_cluster flags")?,
-                    redirected_session_id: b.u32_le("cs_cluster session")?,
-                });
-            }
-            CS_MCS_MSGCHANNEL => out.message_channel_flags = Some(b.u32_le("cs_msgchannel")?),
-            CS_MULTITRANSPORT => out.multitransport_flags = Some(b.u32_le("cs_multitransport")?),
-            CS_MONITOR => out.monitor = Some(body.to_vec()),
-            CS_MONITOR_EX => out.monitor_ex = Some(body.to_vec()),
-            _ => out.unknown_blocks.push(RawBlock {
-                block_type,
-                data: body.to_vec(),
-            }),
+        if !note_block(&mut out, block_type) {
+            apply_block(&mut out, block_type, body)?;
         }
     }
     Ok(out)
+}
+
+/// Parses client data blocks the way a tolerant server does: reading stops at the first
+/// block that does not fit (length below 4 or past the end), and a known block that does not
+/// parse is passed over. Both are noted in [`ClientData::oddities`].
+pub fn parse_client_data_lenient(data: &[u8]) -> ClientData {
+    let mut r = Reader::new(data);
+    let mut out = ClientData::default();
+    while r.remaining() >= 4 && out.block_order.len() < MAX_BLOCKS {
+        let header = r
+            .u16_le("gcc block type")
+            .and_then(|t| Ok((t, r.u16_le("gcc block length")?)));
+        let Ok((block_type, len)) = header else {
+            break;
+        };
+        let body = usize::from(len)
+            .checked_sub(4)
+            .and_then(|n| r.take(n, "gcc block body").ok());
+        let Some(body) = body else {
+            out.oddities.push(format!(
+                "block 0x{block_type:04x} of length {len} does not fit: reading stopped"
+            ));
+            break;
+        };
+        if !note_block(&mut out, block_type)
+            && let Err(e) = apply_block(&mut out, block_type, body)
+        {
+            out.oddities
+                .push(format!("block 0x{block_type:04x} passed over: {e}"));
+        }
+    }
+    out
+}
+
+/// Records the block in the order; `true` when it is a repeat to be ignored.
+fn note_block(out: &mut ClientData, block_type: u16) -> bool {
+    out.block_order.push(block_type);
+    let duplicate = out.block_order.iter().filter(|&&t| t == block_type).count() > 1;
+    if duplicate {
+        out.oddities
+            .push(format!("duplicate block 0x{block_type:04x} ignored"));
+    }
+    duplicate
+}
+
+fn apply_block(out: &mut ClientData, block_type: u16, body: &[u8]) -> Result<(), DecodeError> {
+    let mut b = Reader::new(body);
+    match block_type {
+        CS_CORE => out.core = Some(parse_core(&mut b)?),
+        CS_SECURITY => {
+            out.security = Some(ClientSecurityData {
+                encryption_methods: b.u32_le("cs_sec encryptionMethods")?,
+                ext_encryption_methods: b.u32_le("cs_sec extEncryptionMethods")?,
+            });
+        }
+        CS_NET => out.network = Some(parse_network(&mut b)?),
+        CS_CLUSTER => {
+            out.cluster = Some(ClientClusterData {
+                flags: b.u32_le("cs_cluster flags")?,
+                redirected_session_id: b.u32_le("cs_cluster session")?,
+            });
+        }
+        CS_MCS_MSGCHANNEL => out.message_channel_flags = Some(b.u32_le("cs_msgchannel")?),
+        CS_MULTITRANSPORT => out.multitransport_flags = Some(b.u32_le("cs_multitransport")?),
+        CS_MONITOR => out.monitor = Some(body.to_vec()),
+        CS_MONITOR_EX => out.monitor_ex = Some(body.to_vec()),
+        _ => out.unknown_blocks.push(RawBlock {
+            block_type,
+            data: body.to_vec(),
+        }),
+    }
+    Ok(())
 }
 
 fn parse_core(r: &mut Reader<'_>) -> Result<ClientCoreData, DecodeError> {
@@ -448,6 +491,15 @@ pub struct ConferenceCreateResponse<'a> {
 pub fn encode_conference_create_response(
     p: &ConferenceCreateResponse<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
+    encode_conference_create_response_with(p, false)
+}
+
+/// [`encode_conference_create_response`], writing the `userData` length in two octets when
+/// `two_octet_length` is set (some servers always do).
+pub fn encode_conference_create_response_with(
+    p: &ConferenceCreateResponse<'_>,
+    two_octet_length: bool,
+) -> Result<Vec<u8>, EncodeError> {
     let mut pdu = Vec::new();
     // ConnectGCCPDU: conferenceCreateResponse (1), userData present.
     pdu.push(0x14);
@@ -458,7 +510,11 @@ pub fn encode_conference_create_response(
     pdu.push(1); // one UserData set
     pdu.push(0xC0); // value present, h221NonStandard
     per::write_octet_string(&mut pdu, &p.h221_key, 4)?;
-    per::write_length(&mut pdu, p.user_data.len())?;
+    if two_octet_length {
+        per::write_length_two_octets(&mut pdu, p.user_data.len())?;
+    } else {
+        per::write_length(&mut pdu, p.user_data.len())?;
+    }
     pdu.extend_from_slice(p.user_data);
 
     let mut out = Vec::with_capacity(pdu.len().saturating_add(9));

@@ -582,13 +582,21 @@ pub fn inferred_mtu(mss: Option<u16>, ip_version: u8) -> Option<u16> {
 }
 
 /// One entry of a link-type table: an exact MTU and its label (p0f's `[mtu]` section). The
-/// crate ships no table; load one compiled from a reference database.
+/// crate ships a small table of measured Linux links ([`measured_mtu_labels`]); for other
+/// link types load one compiled from a reference database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MtuLabel {
     /// The MTU.
     pub mtu: u16,
     /// What it indicates (for example a link or tunnel type).
     pub label: String,
+}
+
+/// The links whose MTU was measured here (`data/mtu-linux.json`, provenance beside it):
+/// Ethernet, VXLAN over Ethernet and the Linux loopback. Tunnel types that could not be
+/// measured are absent, so their MTU has no label.
+pub fn measured_mtu_labels() -> Vec<MtuLabel> {
+    serde_json::from_str(include_str!("../data/mtu-linux.json")).unwrap_or_default()
 }
 
 /// The label of `mtu` in `table` (exact match, first entry wins), as p0f does.

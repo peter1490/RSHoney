@@ -1,0 +1,311 @@
+{
+  "schema": "rsh-lab/measure@1",
+  "content_sha256": "fef0a6932a1059e155881e147c30ab7f46191a42b76c417cbb7fa7b6fa350af1",
+  "tools": {
+    "at": "2026-12-24T13:15:33Z",
+    "reference": "phpmyadmin-5.2.3/a",
+    "report": {
+      "tools": [
+        {
+          "tool": "nmap",
+          "state": "same"
+        },
+        {
+          "tool": "whatweb",
+          "state": "same"
+        },
+        {
+          "tool": "nuclei",
+          "state": "same"
+        }
+      ]
+    }
+  },
+  "detectors": {
+    "at": "2026-12-24T13:15:33Z",
+    "reference": "phpmyadmin-5.2.3/a",
+    "report": {
+      "checks": [
+        {
+          "check": "public-detectors",
+          "item": "public honeypot-detection tools",
+          "compared": "nuclei's honeypot templates and UnaPibaGeek/honeypots-detection, against the reference and the decoy",
+          "on_reference": [
+            "dionaea-mongodb-honeypot-detection over tcp"
+          ]
+        },
+        {
+          "check": "ports",
+          "item": "no answer on a port the product does not offer",
+          "compared": "the ports of the bundle's surfaces against the reference's ports",
+          "hits": [
+            "the bundle's surfaces declare port(s) 18310, 18311, which the product does not offer (it offers 80, 443)"
+          ]
+        },
+        {
+          "check": "protocols",
+          "item": "no answer on a protocol the product does not offer",
+          "compared": "the reply class of greetings of other protocols on every port, and HTTP/2 after ALPN",
+          "hits": [
+            "http, SSH banner: reference HTTP 400, closed; decoy no bytes, left open",
+            "http, SMTP EHLO: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "http, FTP USER: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "http, Redis PING: reference HTTP 400, closed; decoy no bytes, left open",
+            "http, RTSP OPTIONS: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "http, HTTP/2 preface: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "http, binary noise: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "https, SSH banner: reference HTTP 400, closed; decoy no bytes, left open",
+            "https, SMTP EHLO: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "https, FTP USER: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "https, Redis PING: reference HTTP 400, closed; decoy no bytes, left open",
+            "https, RTSP OPTIONS: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "https, HTTP/2 preface: reference HTTP 400, closed; decoy HTTP 404, left open",
+            "https, binary noise: reference HTTP 400, closed; decoy HTTP 404, left open"
+          ]
+        },
+        {
+          "check": "versions",
+          "item": "version strings, asset dates and certificate dates agree",
+          "compared": "for each decoy: Server headers and error pages against the bundle's version; Date, Last-Modified and ETag of the front page, the pages it links to and errors; validity and names of the certificate",
+          "on_reference": [
+            "first decoy: Server header says apache/2.4.72, the bundle says version 5.2.3",
+            "first decoy: body says apache/2.4.72, the bundle says version 5.2.3",
+            "second decoy: Server header says apache/2.4.72, the bundle says version 5.2.3",
+            "second decoy: body says apache/2.4.72, the bundle says version 5.2.3"
+          ]
+        },
+        {
+          "check": "per-install",
+          "item": "nothing the product generates per installation is copied from the reference",
+          "compared": "for each decoy: certificate and serial, private keys and certificates in the bundle's files, cookies"
+        },
+        {
+          "check": "shared",
+          "item": "no value shared between decoys that two real installations differ in",
+          "compared": "certificates, statuses, headers and bodies of two decoys against two references, whole and value by value"
+        },
+        {
+          "check": "authentication",
+          "item": "authentication fails like the product's, with its delays and lockouts",
+          "compared": "12 wrong HTTP Basic passwords on each protected path",
+          "not_applicable": "the bundle extracts no credential and no protected path was named"
+        },
+        {
+          "check": "limits",
+          "item": "resource limits behave like the product's: sizes, counts, connections, timeouts",
+          "compared": "long targets and headers, many headers, a huge body, 1100 pipelined requests, 200 idle connections, stalled requests and idle keep-alive connections",
+          "hits": [
+            "request target of 4096 bytes: reference HTTP 403, closed; decoy HTTP 404, closed",
+            "request target of 8100 bytes: reference HTTP 403, closed; decoy HTTP 404, closed",
+            "header value of 8100 bytes: reference HTTP 200, closed; decoy HTTP 400, closed",
+            "a declared body of 10^12 bytes: reference HTTP 200, closed; decoy no bytes, left open",
+            "a body never finished: reference HTTP 200, closed after 10 s; decoy no answer, closed after 60 s"
+          ]
+        }
+      ]
+    }
+  },
+  "timing": {
+    "at": "2026-12-24T13:15:33Z",
+    "reference": "phpmyadmin-5.2.3/a",
+    "report": {
+      "verdict": "refused",
+      "reason": "too noisy to judge: a shift of 1000 µs in login alone would go unseen: the test finds a decoy that much faster in 9 % of splits of the reference's own samples (90 % needed)",
+      "procedure": "interleaved rounds of reference, reference again (control) and decoy in random order, with a wait of 5 s for the first byte; a round in which the decoy does not do what both sessions against the reference do (answer, end without an answer, send nothing) is a failure when the reference never differs from itself or differs in clearly fewer rounds (Fisher's exact test, one-sided, level 0.05), and is refused otherwise; a round in which the reference differs from itself, or sends nothing where the decoy does something, refuses; two-sample Kolmogorov-Smirnov per route class (exact), Holm-Bonferroni over the classes and the van Elteren omnibus, family-wise level 0.05; at least 20 samples per class and arm. Refused when the control differs from the reference; when a shift of 1000 µs in one class alone, either way, is found in fewer than 90 % of 200 random splits of the reference's samples at the strictest level of the family; when the two sets of the reference have medians more than 1000 µs apart (for a pass: in any class; for a failure: in every class it rests on); and no pass when a decoy median is more than 1000 µs from the reference's; and refused when the floor of the decoy's path, by which its answers are padded, differs before and after the rounds by more than half that shift",
+      "shift_us": 1000,
+      "alpha": 0.05,
+      "classes": [
+        {
+          "class": "asset",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1593,
+          "control_median_us": 2027,
+          "decoy_median_us": 3164,
+          "profile_median_us": 2538,
+          "reference_iqr_us": 1145,
+          "p_adjusted": 0.0003288445662308348,
+          "passed": false
+        },
+        {
+          "class": "asset-gzip",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 3328,
+          "control_median_us": 3650,
+          "decoy_median_us": 5948,
+          "profile_median_us": 4447,
+          "reference_iqr_us": 1968,
+          "p_adjusted": 0.0003288445662308348,
+          "passed": false
+        },
+        {
+          "class": "doc",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1383,
+          "control_median_us": 1157,
+          "decoy_median_us": 3208,
+          "profile_median_us": 2139,
+          "reference_iqr_us": 869,
+          "p_adjusted": 0.000015104441818181158,
+          "passed": false
+        },
+        {
+          "class": "doc-gzip",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1809,
+          "control_median_us": 1895,
+          "decoy_median_us": 4113,
+          "profile_median_us": 2633,
+          "reference_iqr_us": 903,
+          "p_adjusted": 0.002541628697057652,
+          "passed": false
+        },
+        {
+          "class": "file",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1390,
+          "control_median_us": 1562,
+          "decoy_median_us": 3420,
+          "profile_median_us": 2371,
+          "reference_iqr_us": 794,
+          "p_adjusted": 0.0003288445662308348,
+          "passed": false
+        },
+        {
+          "class": "forbidden",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1236,
+          "control_median_us": 1229,
+          "decoy_median_us": 4319,
+          "profile_median_us": 3519,
+          "reference_iqr_us": 832,
+          "p_adjusted": 0.00012938146868402,
+          "passed": false
+        },
+        {
+          "class": "hostile",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1656,
+          "control_median_us": 2012,
+          "decoy_median_us": 5768,
+          "profile_median_us": 3780,
+          "reference_iqr_us": 6481,
+          "p_adjusted": 0.014301548047707446,
+          "passed": false
+        },
+        {
+          "class": "login",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 8882,
+          "control_median_us": 9169,
+          "decoy_median_us": 13854,
+          "profile_median_us": 15454,
+          "reference_iqr_us": 3301,
+          "p_adjusted": 0.000015104441818181158,
+          "passed": false
+        },
+        {
+          "class": "notfound",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1199,
+          "control_median_us": 1159,
+          "decoy_median_us": 3957,
+          "profile_median_us": 3404,
+          "reference_iqr_us": 697,
+          "p_adjusted": 5.015146704590023e-6,
+          "passed": false
+        },
+        {
+          "class": "redirect",
+          "samples": 40,
+          "rounds": 40,
+          "unanswered": {
+            "reference": 0,
+            "control": 0,
+            "decoy": 0
+          },
+          "decoy_differs": 0,
+          "reference_unsteady": 0,
+          "reference_median_us": 1091,
+          "control_median_us": 1229,
+          "decoy_median_us": 4758,
+          "profile_median_us": 3618,
+          "reference_iqr_us": 580,
+          "p_adjusted": 5.015146704590023e-6,
+          "passed": false
+        }
+      ]
+    }
+  }
+}

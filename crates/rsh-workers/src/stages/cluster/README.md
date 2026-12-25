@@ -16,6 +16,7 @@ address) showed, and turns its changes into link and finding records. Without
 | rsh-cluster change | Record | Key |
 |---|---|---|
 | `link_established` | `Link { link_type, from, to, strength, evidence }` | `cluster:<seq>:link_established` |
+| a merge, revival, split or end that changes what an identifier means (listed or not) | `Custom { kind: cluster_alias }`, not published, ahead of the change's records (crate README, "Absorbed identifiers") | `cluster:<seq>:alias:<identifier>` |
 | any other type listed in the descriptor's `findings` | `Finding { stage: cluster, kind: <type>, severity, subject, summary, detail }` | `cluster:<seq>:<type>` |
 
 `<seq>` is rsh-cluster's change sequence number, part of the engine state, so keys are
@@ -180,8 +181,10 @@ rsh-cluster behaviour, worth calibrating on traffic.
 * `cluster/mod.rs` re-exports only `SPEC` and `registration`; re-exporting `ClusterStageConfig`
   and `ClusterHandle` would let other crates name them (requested; the handle's concrete type
   works meanwhile).
-* rsh-cluster never forgets a source: after `max_sources` new sources are refused. Source expiry
-  is rsh-cluster's follow-up.
+* rsh-cluster forgets sources only by expiry (`maintain` then `expire`, its retention
+  settings): until then `max_sources` refuses new ones.
+* rsh-cluster can be seeded with population counts observed elsewhere
+  (`Clusterer::seed_populations`, how rare a value is); the stage does not call it.
 * `behaviour` evidence (command sequences and timing) is not mapped yet: the session summary has
   no ordered command list; a sessionise-side sequence digest would enable it.
 * The actor identifiers rsh-cluster assigns (`act_000001`) are not written back to events or

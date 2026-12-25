@@ -100,6 +100,7 @@ fn all_options() -> TelnetPersona {
         mode_mask: Some(0x1b),
         slc: SlcAnswer::Ack,
         max_answers: 64,
+        ..LinemodeRules::default()
     });
     p.negotiation.charset = Some(CharsetRules {
         accept: vec!["UTF-8".into()],
@@ -236,6 +237,148 @@ fn noise() -> impl Strategy<Value = Vec<u8>> {
         Just(vec![0x08, 0x7f, 0x15]),
     ];
     prop::collection::vec(piece, 0..30).prop_map(|v| v.concat())
+}
+
+/// What a terminal driver reacts to, among Telnet commands and subnegotiations.
+fn terminal_noise() -> impl Strategy<Value = Vec<u8>> {
+    let key = prop_oneof![
+        Just(0u8),
+        Just(3),
+        Just(4),
+        Just(9),
+        Just(10),
+        Just(13),
+        Just(0x11),
+        Just(0x12),
+        Just(0x13),
+        Just(0x15),
+        Just(0x16),
+        Just(0x17),
+        Just(0x1a),
+        Just(0x1c),
+        Just(0x7f),
+        Just(b'a'),
+        Just(b' '),
+        any::<u8>(),
+    ];
+    let piece = prop_oneof![
+        prop::collection::vec(key, 1..40),
+        noise(),
+        (251u8..=254, any::<u8>()).prop_map(|(v, o)| vec![IAC, v, o]),
+        (
+            prop_oneof![Just(31u8), Just(24), Just(34), Just(5)],
+            prop::collection::vec(any::<u8>(), 0..12)
+        )
+            .prop_map(|(o, d)| [vec![IAC, SB, o], d, vec![IAC, SE]].concat()),
+        Just(b"jsmith\r".to_vec()),
+        Just(b"-x\r".to_vec()),
+        // `LINEMODE` lists of special characters and modes.
+        prop::collection::vec((0u8..=40, any::<u8>(), any::<u8>()), 0..80).prop_map(|list| {
+            let mut v = vec![IAC, 251, 34, IAC, SB, 34, 3];
+            for (func, flags, value) in list {
+                for x in [func, flags, value] {
+                    v.push(x);
+                    if x == IAC {
+                        v.push(IAC);
+                    }
+                }
+            }
+            v.extend_from_slice(&[IAC, SE]);
+            v
+        }),
+        any::<u8>().prop_map(|mode| vec![IAC, SB, 34, 1, mode, IAC, SE]),
+    ];
+    prop::collection::vec(piece, 0..24).prop_map(|v| v.concat())
+}
+
+/// Where the noise meets the dialogue.
+#[derive(Clone, Copy, Debug)]
+enum State {
+    /// At the first prompt.
+    FirstPrompt,
+    /// Logged in.
+    Session,
+    /// In the wait after a wrong password.
+    FailureDelay,
+}
+
+/// Brings a captured persona to `state`, answering its opening and waiting for each prompt,
+/// then sends `chunks` and closes.
+fn run_from(
+    persona: TelnetPersona,
+    state: State,
+    chunks: Vec<Vec<u8>>,
+) -> (TelnetSummary, Vec<TelnetEvent>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("runtime");
+    rt.block_on(async move {
+        let mut h = start(persona);
+        refuse_until(&mut h.client, b"login: ").await;
+        match state {
+            State::FirstPrompt => {}
+            State::Session | State::FailureDelay => {
+                h.client.send(b"admin\r").await;
+                h.client.read_until(b"Password: ").await;
+                if matches!(state, State::Session) {
+                    h.client.send(b"hunter2\r").await;
+                    h.client.read_until(b"$ ").await;
+                } else {
+                    h.client.send(b"wrong\r").await;
+                    let said = h.client.read_for(100).await;
+                    assert!(
+                        !said.windows(9).any(|w| w == b"incorrect"),
+                        "the wait is over"
+                    );
+                    assert_eq!(h.auth.seen.lock().expect("lock").len(), 1);
+                }
+            }
+        }
+        let (mut rd, mut wr) = tokio::io::split(h.client.io);
+        let reader = tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let _ = rd.read_to_end(&mut sink).await;
+        });
+        for c in chunks {
+            if wr.write_all(&c).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        let _ = wr.shutdown().await;
+        drop(wr);
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(7200), h.task)
+            .await
+            .expect("engine ends")
+            .expect("joins")
+            .expect("ok");
+        let _ = reader.await;
+        (summary, h.log.events())
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
+
+    #[test]
+    fn captured_personas_survive_terminal_noise(
+        chunks in prop::collection::vec(terminal_noise(), 0..6),
+        busybox in any::<bool>(),
+        state in prop_oneof![
+            Just(State::FirstPrompt),
+            Just(State::Session),
+            Just(State::FailureDelay),
+        ],
+    ) {
+        let p = captured(if busybox { "captured-busybox-telnetd-1.37.0" } else { "captured-inetutils-telnetd-2.6" });
+        let (s, events) = run_from(p.clone(), state, chunks);
+        if matches!(state, State::Session) {
+            prop_assert_eq!(s.principal.as_deref(), Some("admin"));
+        }
+        check_bounds(&p, &s, &events);
+    }
 }
 
 proptest! {

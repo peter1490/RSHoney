@@ -46,6 +46,8 @@ struct Queue {
     first: Option<FirstFrag>,
     deadline: Duration,
     time_exceeded: bool,
+    /// The ECN codepoints of the fragments stored, one bit each.
+    ecn_seen: u8,
 }
 
 impl Queue {
@@ -69,6 +71,8 @@ pub(crate) struct FragResult {
     pub dropped: Option<AnomalyKind>,
     /// A limit forced a datagram out (or refused this fragment).
     pub limited: bool,
+    /// The datagram completed carries the "congestion experienced" mark of a fragment.
+    pub congestion: bool,
 }
 
 /// A datagram given up on (timeout).
@@ -89,6 +93,8 @@ pub(crate) struct Fragment<'a> {
     pub first: Option<FirstFrag>,
     /// Largest fragmentable part the address family allows.
     pub max_payload: u64,
+    /// The ECN codepoint of the fragment's IP header.
+    pub ecn: u8,
 }
 
 /// Every datagram being reassembled by a stack.
@@ -135,6 +141,24 @@ impl Fragments {
         frag: Fragment<'_>,
     ) -> FragResult {
         let mut r = FragResult::default();
+        // Linux keeps the whole 8-byte units of a fragment that others follow.
+        let data = match frag.data.len() % 8 {
+            odd if odd != 0 && frag.more && spec.trim_unaligned => {
+                frag.data.get(..frag.data.len() - odd).unwrap_or(&[])
+            }
+            _ => frag.data,
+        };
+        if data.is_empty() {
+            if spec.empty_discards {
+                self.remove(&key);
+                r.dropped = Some(AnomalyKind::FragmentInvalid);
+                return r;
+            }
+            if !frag.data.is_empty() {
+                return r;
+            }
+        }
+        let frag = Fragment { data, ..frag };
         let len = u64::try_from(frag.data.len()).unwrap_or(u64::MAX);
         let end = frag.offset.saturating_add(len);
         let invalid = (frag.more && len % 8 != 0)
@@ -159,6 +183,7 @@ impl Fragments {
                     first: None,
                     deadline,
                     time_exceeded: spec.time_exceeded,
+                    ecn_seen: 0,
                 },
             );
             self.timers.insert((deadline, key));
@@ -209,6 +234,11 @@ impl Fragments {
             r.limited = true;
             return r;
         }
+        // A fragment that adds no byte (a repeat of one held) is ignored by Linux before its
+        // ECN field is read.
+        if q.bytes() > before {
+            q.ecn_seen |= 1 << (frag.ecn & 3);
+        }
         if !frag.more {
             q.total = Some(end);
         }
@@ -224,6 +254,14 @@ impl Fragments {
             _ => false,
         };
         if done && let Some(mut q) = self.remove(&key) {
+            if spec.combine_ecn {
+                // Bit 0 stands for "not ECN-capable", bit 3 for "congestion experienced".
+                if q.ecn_seen & 1 != 0 && q.ecn_seen & !1 != 0 {
+                    r.dropped = Some(AnomalyKind::FragmentInvalid);
+                    return r;
+                }
+                r.congestion = q.ecn_seen & 0b1000 != 0;
+            }
             let total = q.total.unwrap_or(0);
             let mut data = q.store.take_from(0).unwrap_or_default();
             data.truncate(usize::try_from(total).unwrap_or(usize::MAX));

@@ -14,11 +14,13 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEPLOY=$(cd "$HERE/../.." && pwd)
 
 skip() { echo "$*"; exit 77; }
+# shellcheck source=../build-proxy.sh
+. "$HERE/../build-proxy.sh"
 [ -n "$(find "$UNITS" -maxdepth 1 -name '*.service' 2>/dev/null)" ] || skip "no rendered units (config-render did not run)"
 docker info >/dev/null 2>&1 || skip "Docker not available"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   [ "${RSH_DEPLOY_NO_PULL:-0}" = 1 ] && skip "image $IMAGE absent"
-  docker build -q -t "$IMAGE" -f "$DEPLOY/ansible/tests/target.Dockerfile" "$DEPLOY/ansible/tests" >/dev/null ||
+  docker build -q ${BUILD_PROXY[@]+"${BUILD_PROXY[@]}"} -t "$IMAGE" -f "$DEPLOY/ansible/tests/target.Dockerfile" "$DEPLOY/ansible/tests" >/dev/null ||
     skip "cannot build $IMAGE (offline?)"
 fi
 

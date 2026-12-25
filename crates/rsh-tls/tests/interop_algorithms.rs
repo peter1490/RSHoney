@@ -75,6 +75,7 @@ fn only(versions: &[ProtocolVersion], suites: &[u16], groups: &[u16]) -> TlsPers
         on_no_common_ffdhe: NoCommonFfdhe::SkipDhe,
         pad_public_value: true,
         exponent_bits: 0,
+        anonymous: Vec::new(),
     });
     p
 }

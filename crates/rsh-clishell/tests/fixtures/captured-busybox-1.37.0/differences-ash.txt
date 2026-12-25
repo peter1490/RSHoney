@@ -1,0 +1,120 @@
+# Lines of the corpus this shell answers differently from the reference, each
+# with the reason. Written by CORPUS_WRITE_DIFFERENCES=1 (see tests/corpus.rs),
+# which keeps the reasons already given.
+"uptime" # load and uptime are live values of the capture machine
+"env | grep -c =" # the shell of the capture has a few more variables than the dialect declares
+"set | grep -c ." # the shell of the capture has a few more variables than the dialect declares
+"free" # memory and disk use are live values of the capture machine
+"free -m" # memory and disk use are live values of the capture machine
+"free -h" # memory and disk use are live values of the capture machine
+"free -b | head -n 2" # memory and disk use are live values of the capture machine
+"free -m | grep Mem | awk '{print $2 ,$3, $4, $5, $6, $7}'" # memory and disk use are live values of the capture machine
+"df -m /tmp | tail -1 | awk '{print $4}'" # memory and disk use are live values of the capture machine
+"lspci" # lspci; the capture's devices are the capture machine's own is not emulated: the line is a miss
+"ls -la /root" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"ls -la ~" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"netstat -an | head -n 5" # the capture lists the sockets of its own container and its missing IPv6 tables; the BusyBox persona records no socket, so the emulator prints the headings only
+"netstat -tulpn" # the capture lists the sockets of its own container and its missing IPv6 tables; the BusyBox persona records no socket, so the emulator prints the headings only
+"netstat -lntp" # the capture lists the sockets of its own container and its missing IPv6 tables; the BusyBox persona records no socket, so the emulator prints the headings only
+"netstat -antp | grep ESTABLISHED" # the capture container has no IPv6 tables, and BusyBox netstat says so
+"ping -c 1 8.8.8.8" # ping is not emulated: the line is a miss
+"ps" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps aux" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps -ef" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps x" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps -e -o pid,comm" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ps -ef | grep '[s]shd' | awk '{print $2}'" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"top -bn1 | head -n 5" # process and load figures are live values; BusyBox top is not emulated on ash
+"top -b -n 1 | head -12" # process and load figures are live values; BusyBox top is not emulated on ash
+"top" # process and load figures are live values; BusyBox top is not emulated on ash
+"pidof sshd" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"pgrep -f xmrig; echo $?" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"pgrep sshd" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"lsof -i :22" # lsof: the capture lists the files of the capture's own processes
+"cat /proc/1/cmdline | tr '\\0' ' '" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"ls /proc/$$/exe" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"cd ~ && rm -rf .ssh && mkdir .ssh && echo \"ssh-rsa AAAAB3NzaC1yc2EAAAABJQAAAQEAexample mdrfckr\">>.ssh/authorized_keys && chmod -R go= ~/.ssh && cd ~; ls -la .ssh" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"cd ~; chattr -ia .ssh; lockr -ia .ssh" # the capture's overlay file system refuses chattr and prints its own lsattr flags; the emulator behaves as on ext4
+"chattr +i ~/.ssh/authorized_keys; lsattr ~/.ssh/authorized_keys" # the capture's overlay file system refuses chattr and prints its own lsattr flags; the emulator behaves as on ext4
+"chattr -i /etc/passwd; echo $?" # the capture's overlay file system refuses chattr and prints its own lsattr flags; the emulator behaves as on ext4
+"echo \"root:P@ss\" | chpasswd | bash" # the two sides of the pipe write their errors in the order the scheduler ran them
+"echo -e \"newpass\\nnewpass\" | passwd root" # BusyBox passwd's complaints about weak passwords are not emulated
+"echo -e \"a1\\nb2\" | passwd root; echo $?" # BusyBox passwd's complaints about weak passwords are not emulated
+"echo \"aWQK\" | base64 --decode | bash" # the two sides of the pipe write their errors in the order the scheduler ran them
+"/bin/busybox ps" # the capture's process list is the container's own (the sandbox shell and timeout); the emulator shows the persona's
+"export HISTFILE=/dev/null HISTSIZE=0; env | grep HIST" # the order of the environment follows bash's and ash's hash tables
+"kill -9 $PPID" # killing the parent ends the capture's sandbox; the emulator has no such process
+"netstat -antp | grep ':3333' | awk '{print $7}' | cut -d/ -f1 | xargs -r kill -9; echo $?" # in that capture run a port of the container's own resolver held ':3333', so xargs ran kill on the '-' of the program column
+"echo '1+2' | bc" # bc is not emulated: the line is a miss
+"find / -maxdepth 2 -name passwd 2>/dev/null" # directory order is the capture file system's
+"times" # CPU times of the capture run
+"watch -n1 id 2>&1 | head -n 1" # the full-screen watch program is not emulated: the line is a miss
+"for do done" # the syntax error does not say what was expected
+"tar -xzf /tmp/nonexist.tar.gz" # tar/gzip is not emulated: the line is a miss
+"gzip -d /nonexist.gz" # tar/gzip is not emulated: the line is a miss
+"ls -la /etc/ssh" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"ls -1 /" # link counts, directory sizes and the capture's own directories are the overlay's and the harness's
+"stat /etc/passwd" # inode numbers and device ids are those of the capture's file system
+"stat -c '%i %h %F %A' /etc/hostname" # inode numbers and device ids are those of the capture's file system
+"stat -t /etc/hostname" # inode numbers and device ids are those of the capture's file system
+"tar -czf /tmp/e.tgz -C /etc hostname && tar -tzf /tmp/e.tgz" # tar/gzip is not emulated: the line is a miss
+"sh -c 'echo ${RANDOM:-none}; echo -e x'" # echo -e of the child shell was not captured into the dialect
+"cat /dev/urandom | tr -dc 'a-z0-9' | fold -w 8 | head -n 1 | wc -c" # fold is not emulated on BusyBox: the line is a miss
+"cmp -n 4 /dev/zero /dev/zero; echo $?" # cmp -n is not emulated: the line is a miss
+"help echo | head -3" # help is not emulated: the line is a miss
+"help cd | head -2" # help is not emulated: the line is a miss
+"help nosuchthing; echo $?" # help is not emulated: the line is a miss
+"sleep 0 & disown; jobs; echo $?" # a job has finished when it is started, so disown and jobs see it done
+"echo $LINENO; echo $SECONDS; echo $BASH; echo $MACHTYPE" # LINENO of a -c line is 0 in this ash; the emulator leaves it empty
+"hash ls cat; hash" # the order of the hash table is the reference shell's
+"ls -la --color /etc/ssh | wc -l" # BusyBox ls colours and -o are not emulated
+"ls --color=always /etc/debian_version" # BusyBox ls colours and -o are not emulated
+"ls -o /etc/debian_version | awk '{print $3}'" # BusyBox ls colours and -o are not emulated
+"grep --version | head -1" # BusyBox applets refuse --version with their usage, which is not reproduced for this one
+"uname --version | head -1" # BusyBox applets refuse --version with their usage, which is not reproduced for this one
+"sed --version | head -1" # BusyBox applets refuse --version with their usage, which is not reproduced for this one
+"awk --version | head -1" # BusyBox applets refuse --version with their usage, which is not reproduced for this one
+"tar --version | head -1" # tar is not emulated: the line is a miss
+"id --version | head -1" # BusyBox applets refuse --version with their usage, which is not reproduced for this one
+"echo a > /tmp/1; echo b > /tmp/2; diff /tmp/1 /tmp/2 && echo same; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"echo a > /tmp/1; diff /tmp/1 /tmp/1 && echo same" # this BusyBox applet is not emulated: the line is a miss
+"printf 'a\\nb\\nc\\n' > /tmp/1; printf 'a\\nc\\nd\\n' > /tmp/2; diff /tmp/1 /tmp/2; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"printf 'a\\nb\\nc\\n' > /tmp/1; printf 'a\\nc\\nd\\n' > /tmp/2; diff -u /tmp/1 /tmp/2 | tail -n +3" # this BusyBox applet is not emulated: the line is a miss
+"diff /tmp/nope /etc/hostname; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"diff -q /etc/hostname /etc/issue; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"echo a > /tmp/1; echo b > /tmp/2; cmp /tmp/1 /tmp/2; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"cmp /etc/hostname /etc/hostname && echo same" # this BusyBox applet is not emulated: the line is a miss
+"cmp -s /etc/hostname /etc/issue; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"tty; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"tty && echo is-a-tty" # this BusyBox applet is not emulated: the line is a miss
+"stty; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"stty -a; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"stty size; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"sysctl vm.nr_hugepages; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"sysctl -n kernel.hostname kernel.ostype" # this BusyBox applet is not emulated: the line is a miss
+"sysctl kernel.nosuchkey; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"echo abcdefgh | fold -w 3" # this BusyBox applet is not emulated: the line is a miss
+"printf 'aaaaaaaaaa bbbbbbbbbb\\n' | fold -s -w 12" # this BusyBox applet is not emulated: the line is a miss
+"printf '1\\n2\\n3\\n' | shuf | sort | tr '\\n' ' '" # this BusyBox applet is not emulated: the line is a miss
+"shuf -i 1-5 -n 2 | wc -l" # this BusyBox applet is not emulated: the line is a miss
+"shuf -e a b c | sort | tr '\\n' ' '" # this BusyBox applet is not emulated: the line is a miss
+"factor 12 1001 97" # this BusyBox applet is not emulated: the line is a miss
+"seq 3 > /tmp/1; seq 2 4 > /tmp/2; comm -12 /tmp/1 /tmp/2" # this BusyBox applet is not emulated: the line is a miss
+"seq 5 > /tmp/1; split -l 2 /tmp/1 /tmp/part; ls /tmp" # split is not emulated: the line is a miss
+"install -m 755 /etc/hostname /tmp/inst; ls -l /tmp/inst | cut -c1-10" # this BusyBox applet is not emulated: the line is a miss
+"echo x > /tmp/m; more /tmp/m" # this BusyBox applet is not emulated: the line is a miss
+"expand <(printf 'a\\tb\\n') 2>/dev/null || printf 'a\\tb\\n' | expand" # expand is not emulated: the line is a miss
+"hostid | wc -c" # hostid is not emulated: the line is a miss
+"date -u -d @0 '+%U %V %G %g %W %j %u %w %C %y %h %D %R %T %r %c %x %X %e %k %l %P %p %s %N %%'" # BusyBox date formats fewer conversions than the emulator
+"date -d '2024-12-30 12:00 UTC' -u '+%U %V %G %W'" # BusyBox date formats fewer conversions than the emulator
+"set -x; x='a b'; echo \"$x\" 'c d' e\\ f; [ -n \"$x\" ] && (( 1+1 ))" # BusyBox traces reserved words in quotes and (( )) is not its syntax
+"for do done" # the syntax error does not say what was expected
+"egrep </dev/null >/dev/null; echo $?" # the usage of BusyBox egrep was not captured into the dialect
+"egrep </dev/null 2>&1 | head -3" # the usage of BusyBox egrep was not captured into the dialect
+"mktemp </dev/null 2>&1 | head -3" # mktemp without an argument makes a file whose name is random
+"shuf </dev/null >/dev/null; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"factor </dev/null >/dev/null; echo $?" # this BusyBox applet is not emulated: the line is a miss
+"dd </dev/null >/dev/null; echo $?" # the time a copy takes is the machine's
+"dd </dev/null 2>&1 | head -3" # the time a copy takes is the machine's
+"route </dev/null >/dev/null; echo $?" # route without -n resolves names and is not emulated: the line is a miss
+"route </dev/null 2>&1 | head -3" # route without -n resolves names and is not emulated: the line is a miss

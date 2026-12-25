@@ -186,9 +186,39 @@ pub struct MinRate {
     /// Longest the phase may last however fast the client sends; `None`: no cap.
     #[serde(default)]
     pub max_ms: Option<u64>,
+    /// The shortest one read may wait, even when the deadline is closer or has passed (0: the
+    /// deadline ends the wait). Bytes that arrive after the deadline that way are too late:
+    /// a head is cut even if they complete it, while a body they complete is taken.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_read_wait_ms: u64,
+    /// The longest one read may wait, however far the deadline is (`None`: no bound of its
+    /// own): the phase ends when nothing arrives for this long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_read_wait_ms: Option<u64>,
+    /// Head only: the bytes of the latest read that belong to a line it did not end count
+    /// only once more bytes arrive (a server that reads whole lines).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_back_unterminated_line: bool,
+}
+
+// `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl MinRate {
+    /// Only a rate and an optional cap: no bound on single reads, every byte counts at once.
+    pub const fn new(bytes_per_sec: u64, max_ms: Option<u64>) -> Self {
+        Self {
+            bytes_per_sec,
+            max_ms,
+            min_read_wait_ms: 0,
+            max_read_wait_ms: None,
+            hold_back_unterminated_line: false,
+        }
+    }
+
     /// The phase timeout in milliseconds once `bytes` were received during the phase.
     pub fn extended_ms(&self, after_ms: u64, bytes: u64) -> u64 {
         let ext = bytes
@@ -290,8 +320,31 @@ pub struct VersionSyntax {
     /// Most digits in the major and in the minor number (1: `HTTP/` DIGIT `.` DIGIT only).
     /// Numbers above 255 never parse.
     pub max_digits: u8,
-    /// With `max_digits` above 1, accept leading zeros (`HTTP/01.1`, `HTTP/1.01`).
+    /// With `max_digits` above 1, accept leading zeros (`HTTP/01.1`, `HTTP/1.01`); in the
+    /// minor number `minor_leading_zeros` may say otherwise.
     pub leading_zeros: bool,
+    /// Leading zeros of the minor number alone. `None`: as `leading_zeros`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minor_leading_zeros: Option<bool>,
+    /// The largest minor number: with it the minor may be written with any number of digits
+    /// (leading zeros permitting), and a value above 255 reads as 255. `None`: at most
+    /// `max_digits` digits and 255.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minor_max: Option<u32>,
+    /// A major number above this makes the token a version whatever follows it (`HTTP/2`,
+    /// `HTTP/3x`, `HTTP/3 junk`), with minor 0: some products judge such a request on the
+    /// major number alone. The digits may not start with `0`; numbers above 255 read as 255.
+    /// `request_line_rules` judge nothing after the deciding digit.
+    /// `None`: every token needs a minor number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub major_decides_above: Option<u8>,
+    /// With `major_decides_above`: the request is delivered to the handler as soon as the
+    /// digit that decides arrives, before the line or the head ends, and nothing after it is
+    /// judged (no later byte of the line, no header rule, no body is read; the connection's
+    /// framing is lost). A head already complete is delivered whole. Has no effect with
+    /// `request_line_rules.reject_at_line_end`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub answer_on_deciding_byte: bool,
 }
 
 impl Default for VersionSyntax {
@@ -300,6 +353,10 @@ impl Default for VersionSyntax {
             case_insensitive_name: false,
             max_digits: 1,
             leading_zeros: true,
+            minor_leading_zeros: None,
+            minor_max: None,
+            major_decides_above: None,
+            answer_on_deciding_byte: false,
         }
     }
 }
@@ -455,6 +512,31 @@ pub struct InterimPolicy {
     pub min_version: Option<HttpVersion>,
 }
 
+/// Whether `100 Continue` is still written when the request's body has already arrived with
+/// its head. Applies to every `100 Continue` the engine would write for a request with
+/// `Expect: 100-continue` and a body, whether it comes from [`InterimPolicy`] or from the
+/// handler's `before_body`; other interim responses are not touched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinueWhenBodyArrived {
+    /// Written all the same.
+    #[default]
+    Send,
+    /// Left out when any byte that follows the head has arrived.
+    SkipIfAny,
+    /// Left out when the whole body has arrived.
+    SkipIfComplete,
+}
+
+impl ContinueWhenBodyArrived {
+    /// Whether this is the default, [`ContinueWhenBodyArrived::Send`].
+    // `skip_serializing_if` passes a reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_send(&self) -> bool {
+        *self == Self::Send
+    }
+}
+
 /// One change to the head of a response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -551,6 +633,9 @@ pub struct ConnPolicy {
     /// Apply `last_request.edits` to the interim (1xx) responses of the last exchange too,
     /// not only to its final response.
     pub edit_interim_responses: bool,
+    /// What happens to `100 Continue` when the body arrived with the head.
+    #[serde(skip_serializing_if = "ContinueWhenBodyArrived::is_send")]
+    pub continue_when_body_arrived: ContinueWhenBodyArrived,
 }
 
 /// A policy the engine cannot run.
@@ -574,6 +659,8 @@ pub enum PolicyError {
     ZeroMaxRequests,
     #[error("timeouts.{0}.bytes_per_sec must be greater than zero")]
     ZeroRate(&'static str),
+    #[error("timeouts.{0}.max_read_wait_ms must be greater than zero")]
+    ZeroReadWait(&'static str),
     #[error("parse.version.max_digits must be between 1 and 9")]
     VersionDigits,
 }
@@ -622,6 +709,9 @@ impl ConnPolicy {
         ] {
             if rate.is_some_and(|r| r.bytes_per_sec == 0) {
                 return Err(PolicyError::ZeroRate(name));
+            }
+            if rate.is_some_and(|r| r.max_read_wait_ms == Some(0)) {
+                return Err(PolicyError::ZeroReadWait(name));
             }
         }
         if !(1..=9).contains(&self.parse.version.max_digits) {

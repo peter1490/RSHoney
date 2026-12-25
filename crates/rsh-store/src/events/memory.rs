@@ -19,19 +19,19 @@ use tokio::sync::oneshot;
 use crate::config::QueryLimits;
 use crate::error::{StoreError, StoreResult};
 use crate::events::columns::{ColumnRef, INSERTED_AT_COLUMN, KEY_COLUMN};
-use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, References, Spare};
+use crate::events::expiry::{REFERENCE_KINDS, RefKind, RefMark, RefScope, References, Spare};
 use crate::events::query::{
     self, AggregateQuery, AggregateResult, ExportQuery, HistogramBucket, Order, RAggregation,
     RFilter, SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
     TypedValue, ip_of,
 };
 use crate::events::rollup::{
-    Acc, DimFilter, DimType, MetricValue, Rollup, RollupQuery, RollupRow, contributions, dim_cmp,
-    validate_rollup,
+    Acc, DimFilter, DimType, MetricValue, RRollupQuery, Rollup, RollupQuery, RollupRow,
+    SessionSummary, contributions, dim_cmp, validate_rollup,
 };
 use crate::events::{
-    DeleteRequest, EventBatch, EventStore, EventStream, Filter, InsertReport, NOT_WHOLE,
-    require_whole_days,
+    DeleteRequest, EventBatch, EventStore, EventStream, Filter, InsertReport, NOT_WHOLE, RefSet,
+    SessionListQuery, SessionPage, require_whole_days,
 };
 use crate::health::{HealthReport, SchemaVersion};
 use crate::observer::Backend;
@@ -64,6 +64,8 @@ struct Inner {
 struct Refs {
     /// The set of each scope.
     sets: HashMap<String, References>,
+    /// Sets being written in parts, by number: the scope, the parts so far and their length.
+    open: HashMap<u64, (String, References, u64)>,
     /// What was protected, each with its place in the order of protections.
     protected: Vec<(u64, References)>,
     /// The last place given.
@@ -631,17 +633,12 @@ impl MemoryEventStore {
         Ok(TailPage { rows, cursor })
     }
 
-    fn rollup_sync(&self, q: &RollupQuery) -> StoreResult<Vec<RollupRow>> {
-        let rq = validate_rollup(
-            q,
-            self.limits.max_result_rows,
-            self.limits.max_list_values,
-            self.limits.max_range_days,
-        )?;
+    /// Every group of a checked roll-up query, unordered and uncut.
+    fn rollup_groups(&self, rq: &RRollupQuery) -> Vec<RollupRow> {
         let spec = rq.spec;
         let inner = self.inner.read();
         let Some(table) = inner.rollups.get(&spec.rollup) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         let dim_index = |name: &str| spec.dims.iter().position(|d| d.name == name);
         let mut groups: BTreeMap<Vec<String>, Vec<Acc>> = BTreeMap::new();
@@ -673,7 +670,7 @@ impl MemoryEventStore {
                 a.merge(b);
             }
         }
-        let mut rows: Vec<RollupRow> = groups
+        groups
             .into_iter()
             .map(|(key, accs)| RollupRow {
                 dims: rq.group_by.iter().map(|d| d.name).zip(key).collect(),
@@ -684,7 +681,17 @@ impl MemoryEventStore {
                     .zip(accs.iter().map(Acc::value))
                     .collect(),
             })
-            .collect();
+            .collect()
+    }
+
+    fn rollup_sync(&self, q: &RollupQuery) -> StoreResult<Vec<RollupRow>> {
+        let rq = validate_rollup(
+            q,
+            self.limits.max_result_rows,
+            self.limits.max_list_values,
+            self.limits.max_range_days,
+        )?;
+        let mut rows = self.rollup_groups(&rq);
         let group_types: Vec<DimType> = rq.group_by.iter().map(|d| d.ty).collect();
         rows.sort_by(|a, b| {
             let ma = a.metrics.get(rq.order_by).map(|m| m.1);
@@ -764,6 +771,56 @@ impl EventStore for MemoryEventStore {
         })
     }
 
+    fn open_references<'a>(&'a self, scope: &'a RefScope) -> BoxFuture<'a, StoreResult<RefSet>> {
+        Box::pin(async move {
+            let mut refs = self.references.write();
+            refs.order = refs.order.saturating_add(1);
+            let number = refs.order;
+            refs.open
+                .insert(number, (scope.name(), References::default(), 0));
+            Ok(RefSet(number))
+        })
+    }
+
+    fn append_references<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        set: RefSet,
+        references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let mut refs = self.references.write();
+            let open = refs
+                .open
+                .get_mut(&set.0)
+                .filter(|(name, _, _)| *name == scope.name())
+                .ok_or_else(|| StoreError::Unavailable(NOT_WHOLE.to_owned()))?;
+            open.2 = open.2.saturating_add(references.len() as u64);
+            open.1.extend(references.clone());
+            Ok(())
+        })
+    }
+
+    fn seal_references<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        set: RefSet,
+        count: u64,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let mut refs = self.references.write();
+            match refs.open.remove(&set.0) {
+                Some((name, references, length)) if name == scope.name() && length == count => {
+                    refs.open
+                        .retain(|number, (other, _, _)| *number > set.0 || *other != name);
+                    refs.sets.insert(name, references);
+                    Ok(())
+                }
+                _ => Err(StoreError::Unavailable(NOT_WHOLE.to_owned())),
+            }
+        })
+    }
+
     fn add_protected<'a>(&'a self, references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
             let mut refs = self.references.write();
@@ -777,9 +834,57 @@ impl EventStore for MemoryEventStore {
         })
     }
 
+    fn referenced<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        values: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<BTreeSet<String>>> {
+        Box::pin(async move {
+            let refs = self.references.read();
+            let set = refs
+                .sets
+                .get(&scope.name())
+                .ok_or_else(|| StoreError::Unavailable(NOT_WHOLE.to_owned()))?;
+            let named = set.of(kind.name());
+            Ok(values
+                .iter()
+                .filter(|v| named.is_some_and(|n| n.contains(v.as_str())))
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn referenced_page<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async move {
+            let refs = self.references.read();
+            let set = refs
+                .sets
+                .get(&scope.name())
+                .ok_or_else(|| StoreError::Unavailable(NOT_WHOLE.to_owned()))?;
+            Ok(set
+                .of(kind.name())
+                .into_iter()
+                .flatten()
+                .filter(|v| after.is_none_or(|a| v.as_str() > a))
+                .take(limit)
+                .cloned()
+                .collect())
+        })
+    }
+
     fn drop_references<'a>(&'a self, scope: &'a RefScope) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
-            self.references.write().sets.remove(&scope.name());
+            let name = scope.name();
+            let mut refs = self.references.write();
+            refs.sets.remove(&name);
+            refs.open.retain(|_, (other, _, _)| *other != name);
             Ok(())
         })
     }
@@ -1011,6 +1116,21 @@ impl EventStore for MemoryEventStore {
 
     fn rollup<'a>(&'a self, q: &'a RollupQuery) -> BoxFuture<'a, StoreResult<Vec<RollupRow>>> {
         Box::pin(async move { self.rollup_sync(q) })
+    }
+
+    fn session_list<'a>(
+        &'a self,
+        q: &'a SessionListQuery,
+    ) -> BoxFuture<'a, StoreResult<SessionPage>> {
+        Box::pin(async move {
+            let q = q.validate(&self.limits)?;
+            let sessions = self
+                .rollup_groups(&q.rollup)
+                .iter()
+                .filter_map(SessionSummary::from_row)
+                .collect();
+            Ok(q.page_of(sessions))
+        })
     }
 
     fn delete<'a>(&'a self, req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {

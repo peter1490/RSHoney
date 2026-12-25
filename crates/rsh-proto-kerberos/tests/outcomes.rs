@@ -475,22 +475,35 @@ async fn persona_a_renewal_is_honoured_for_renewable_tickets() {
     let part = decrypt_part(&rep, &key, 3).unwrap_or_else(|| panic!("enc-part"));
     assert!(part.flags.has(flags::RENEWABLE) && part.renew_till.is_some());
     let creds = Creds::from_rep(&rep, &part);
-    d.env.advance(Duration::from_secs(40_000)); // past endtime, before renew-till
-    let req = tgs_req(
-        &creds,
-        name(2, &["krbtgt", REALM]),
-        &[18],
-        d.now() + 1,
-        d.env.as_ref(),
-        TgsOpts {
-            options: flag(flags::RENEW),
-            ..TgsOpts::default()
-        },
-    );
+    let renewal = || {
+        tgs_req(
+            &creds,
+            name(2, &["krbtgt", REALM]),
+            &[18],
+            d.now() + 1,
+            d.env.as_ref(),
+            TgsOpts {
+                options: flag(flags::RENEW),
+                ..TgsOpts::default()
+            },
+        )
+    };
+    let life = u64::try_from(part.endtime.unix - d.now()).unwrap_or(0);
+    d.env.advance(Duration::from_secs(life - 60)); // shortly before the end time
+    let req = renewal();
     let rep = parse(&d.udp(&req.encode()).await.unwrap_or_default()).rep();
     let renewed = decrypt_part(&rep, &creds.session, 8).unwrap_or_else(|| panic!("enc-part"));
-    assert!(renewed.endtime.unix > d.now());
+    assert!(renewed.endtime.unix > part.endtime.unix);
     assert!(d.kinds().iter().any(|k| matches!(k, KdcEventKind::TicketIssued(t) if t.kind == rsh_proto_kerberos::events::IssuedKind::Renewed)));
+
+    // Past the end time and the clock skew the same ticket is refused, though its renew-till
+    // is still ahead.
+    d.env.advance(Duration::from_secs(4_000));
+    assert!(d.now() > part.endtime.unix + 300);
+    assert!(part.renew_till.as_ref().is_some_and(|r| r.unix > d.now()));
+    let req = renewal();
+    let reply = parse(&d.udp(&req.encode()).await.unwrap_or_default());
+    assert_eq!(reply.error_code(), Some(32));
 }
 
 async fn transport_outcomes() {

@@ -10,16 +10,16 @@ use std::time::Duration;
 use common::*;
 use rsh_base::{Env, TestEnv};
 use rsh_proto_kerberos::crypto::{self, Etype, Key};
-use rsh_proto_kerberos::der::{DecodeLimits, Decoder, Tolerances};
-use rsh_proto_kerberos::events::{AnomalyKind, KdcEventKind};
+use rsh_proto_kerberos::der::{self, DecodeLimits, Decoder, Tag, Tolerances};
+use rsh_proto_kerberos::events::{AnomalyKind, CredentialVerdict, KdcEventKind};
 use rsh_proto_kerberos::msg::error::decode_method_data;
 use rsh_proto_kerberos::msg::fast::{
-    FastArmor, FastArmoredReq, FastReq, FastResponse, decode_fast_reply,
+    FastArmor, FastArmoredReq, FastReq, FastResponse, MAX_CERTIFICATES, decode_fast_reply,
 };
 use rsh_proto_kerberos::msg::kpasswd;
 use rsh_proto_kerberos::msg::{
     ApReq, Authenticator, Checksum, EncKrbPrivPart, EncryptedData, EncryptionKey, KString,
-    KerberosFlags, KrbPriv, PaData, app, flags, padata,
+    KerberosFlags, KrbPriv, PaData, PrincipalName, app, flags, padata,
 };
 use rsh_proto_kerberos::pac::{
     PacError, PacSubject, buffer_type, build_pac, find_pac, parse_pac, verify_pac,
@@ -300,12 +300,29 @@ async fn unusable_armor_is_refused() {
         );
     };
 
+    // Once the armor key is made, the refusal goes inside the armor (captured from MIT).
+    let expect_armored = |armor: &Armor, reply: Reply, want: i32, what: &str| {
+        let e = reply.err();
+        assert_eq!(e.error_code, want, "{what}");
+        let outer =
+            with_decoder(|dec| decode_method_data(dec, e.e_data.as_deref().unwrap_or_default()))
+                .unwrap_or_else(|x| panic!("{what}: {x}"));
+        assert_eq!(
+            outer.iter().map(|p| p.padata_type).collect::<Vec<_>>(),
+            [136],
+            "{what}"
+        );
+        let response = armor.open(&outer[0].value);
+        assert_eq!(response.padata[0].padata_type, 137, "{what}");
+        assert_eq!(parse(&response.padata[0].value).err().error_code, want);
+    };
+
     let good = Armor::new(&d, tgt.clone());
     let r = send(&d, &good.request(&d, &inner, 0, true)).await;
-    expect(r, invalid, "request checksum altered");
+    expect_armored(&good, r, invalid, "request checksum altered");
 
     let r = send(&d, &good.request(&d, &inner, 0x4000_0000, false)).await;
-    expect(r, option, "critical option");
+    expect_armored(&good, r, option, "critical option");
 
     let mut no_subkey = Armor::new(&d, tgt.clone());
     no_subkey.subkey = None;
@@ -364,6 +381,151 @@ async fn an_invalid_flagged_ticket_is_neither_armor_nor_a_tgt() {
         TgsOpts::default(),
     );
     assert_eq!(send(&d, &req.encode()).await.err().error_code, invalid);
+}
+
+/// A PA-ENCRYPTED-CHALLENGE as the client of `user` builds it inside `armor`, saying `unix`.
+fn challenge(d: &Decoy, armor: &Key, user: &Key, unix: i64) -> PaData {
+    let key = crypto::fx_cf2(armor, user, b"clientchallengearmor", b"challengelongterm")
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The plaintext of PA-ENC-TIMESTAMP, under key usage 54.
+    let sealed = enc_ts(&key, unix, d.env.as_ref());
+    let inside = with_decoder(|dec| padata::decode_encrypted(dec, &sealed.value))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let plain = crypto::decrypt(&key, 1, &inside.cipher).unwrap_or_else(|e| panic!("{e}"));
+    let cipher = crypto::encrypt_with_env(&key, 54, &plain, d.env.as_ref())
+        .unwrap_or_else(|e| panic!("{e}"));
+    PaData::new(
+        padata::PA_ENCRYPTED_CHALLENGE,
+        EncryptedData {
+            etype: key.etype().id(),
+            kvno: None,
+            cipher,
+            extra: Vec::new(),
+        }
+        .encode(),
+    )
+}
+
+/// The sender chooses both the list of encryption types and the number of challenges: the work
+/// of a request must not grow with their product. One challenge key for each of the account's
+/// keys serves every challenge. A key made for every pair, as here 4,000 x 500, takes far
+/// longer than the bound.
+#[tokio::test]
+async fn many_types_times_many_challenges_are_answered_in_linear_time() {
+    let mut persona = fast_persona();
+    persona.as_exchange.preauth_attempts = Some(u16::MAX);
+    persona.transport.datagram.max_request_bytes = 65_507;
+    persona.decoding.limits.max_elements = 65_536;
+    let d = Decoy::new(persona);
+    let armor = Armor::new(&d, honey_tgt(&d, &[18]).await);
+    let user = user_key(Etype::Aes256Sha1, HONEY_PW, &salt_of(HONEY_USER));
+    let other = user_key(Etype::Aes256Sha1, "not the password", &salt_of(HONEY_USER));
+    // The type whose key opens the right challenge comes last.
+    let mut etypes = vec![23; 2000];
+    etypes.extend(vec![17; 2000]);
+    etypes.push(18);
+    let mut inner = Req::as_req(HONEY_USER, &etypes, d.now());
+    let wrong = challenge(&d, &armor.key, &other, d.now());
+    inner.padata = vec![wrong; 500];
+    // As a real server does, the right one after all the wrong ones is still found.
+    inner.padata.push(challenge(&d, &armor.key, &user, d.now()));
+    let request = armor.request(&d, &inner, 0, false);
+    assert!(request.len() < 65_507, "{} octets", request.len());
+
+    let start = std::time::Instant::now();
+    let reply = send(&d, &request).await;
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(15), "one request took {took:?}");
+    let rep = reply.rep();
+    let response = armor.open(&rep.padata.as_deref().unwrap_or_default()[0].value);
+    assert!(response.finished.is_some(), "the right challenge verified");
+}
+
+/// A PA-PK-AS-REQ whose SignedData repeats its `[0]` certificates element `elements` times,
+/// with `per` minimal certificates in each.
+fn pkinit_with_certificates(elements: usize, per: usize) -> PaData {
+    let seq = |parts: &[Vec<u8>]| der::sequence_of(parts.iter().cloned());
+    let explicit = |inner: &[u8]| der::tlv(Tag::context(0), inner);
+    let oid = |v: &[u8]| der::tlv(Tag::universal(6, false), v);
+    let set = |v: &[u8]| der::tlv(Tag::universal(17, true), v);
+    // Serial number, signature, issuer, validity, subject, public key: as small as they get.
+    let tbs = seq(&[
+        der::integer(1),
+        seq(&[]),
+        seq(&[]),
+        seq(&[]),
+        seq(&[]),
+        seq(&[]),
+    ]);
+    let certificates = explicit(&seq(&[tbs]).repeat(per));
+    let mut signed_data = vec![der::integer(3), set(&[]), seq(&[oid(&[0x2a])])];
+    signed_data.extend(std::iter::repeat_n(certificates, elements));
+    signed_data.push(set(&[]));
+    let content_info = seq(&[oid(&[0x2a]), explicit(&seq(&signed_data))]);
+    let implicit = Tag {
+        class: 2,
+        constructed: false,
+        number: 0,
+    };
+    PaData::new(
+        padata::PA_PK_AS_REQ,
+        seq(&[der::tlv(implicit, &content_info)]),
+    )
+}
+
+/// The sender chooses the number of certificate elements and the length of the client name:
+/// what one request puts into events must not grow with their product. The limit on
+/// certificates is one for the request, and a name repeated in events is cut.
+#[tokio::test]
+async fn many_certificates_times_a_long_name_make_events_of_the_size_of_the_request() {
+    let mut persona = persona_a();
+    persona.transport.datagram.max_request_bytes = 65_507;
+    persona.decoding.limits.max_elements = 65_536;
+    let d = Decoy::new(persona);
+    let mut req = Req::as_req("x", &[18], d.now());
+    let part = KString::general("n".repeat(100));
+    req.cname = Some(PrincipalName {
+        name_type: 1,
+        components: vec![part; 200],
+        extra: Vec::new(),
+    });
+    req.padata.push(pkinit_with_certificates(40, 8));
+    let request = req.encode();
+    assert!(request.len() < 65_507, "{} octets", request.len());
+    d.udp(&request).await;
+
+    let events = d.events();
+    let size: usize = events
+        .iter()
+        .map(|e| serde_json::to_vec(e).map_or(usize::MAX, |v| v.len()))
+        .sum();
+    assert!(
+        size < 16 * request.len(),
+        "{size} octets of events for a request of {}",
+        request.len()
+    );
+    let mut certificates = 0;
+    let mut named = 0;
+    for e in &events {
+        match &e.kind {
+            KdcEventKind::Credential(c) => {
+                let user = c.credential.username.as_deref().unwrap_or_default();
+                assert!(user.starts_with("nnn"), "{user}");
+                assert!(user.len() <= 2_100, "{} octets of name", user.len());
+                if c.verdict == CredentialVerdict::CertificateOffered {
+                    certificates += 1;
+                }
+            }
+            KdcEventKind::Extension(x) if x.kind == "pkinit" => named += 1,
+            // The request itself keeps every component.
+            KdcEventKind::Request(r) => {
+                assert_eq!(r.client.as_ref().map(|c| c.components.len()), Some(200));
+                assert_eq!(r.raw, request);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((certificates, named), (MAX_CERTIFICATES, MAX_CERTIFICATES));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -819,6 +981,12 @@ async fn only_a_current_changepw_ticket_changes_a_password() {
     change(&tgt, &tgt.session).await;
     // A KRB-PRIV under some other key.
     change(&changepw, &random_key(&d, Etype::Aes256Sha1)).await;
+    // An authenticator older than the clock skew: the password is read for the record and
+    // nothing is changed.
+    let late = change_request(&d, &changepw, &changepw.session, b"Illustrative-New-Pw");
+    d.env.advance(Duration::from_secs(1_000));
+    kp.handle_datagram(d.env.monotonic(), peer(), local(), &late)
+        .await;
     d.env.advance(Duration::from_secs(90_000));
     change(&changepw, &changepw.session).await;
 
@@ -830,6 +998,7 @@ async fn only_a_current_changepw_ticket_changes_a_password() {
             // It verifies, and changes nothing.
             (true, false, auth_error),
             (true, false, 7),
+            (true, true, auth_error),
             (true, false, auth_error),
         ]
     );

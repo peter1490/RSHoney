@@ -15,8 +15,10 @@
 //! default. Free-form facts go under `facts`.
 
 mod check;
+mod rules;
 
 pub use check::{Finding, FindingCode, FindingSeverity, check};
+pub use rules::{Condition, ConsistencyRule, ConsistencyRules, RulesError, check_rules};
 
 use std::net::IpAddr;
 use std::time::Duration;

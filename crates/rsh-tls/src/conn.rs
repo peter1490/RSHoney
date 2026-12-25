@@ -1,16 +1,18 @@
 //! Handshake-time connection driver: bounded record reading, handshake reassembly, flight
 //! packing as the persona dictates, and execution of reactions.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_base::Env;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
-use crate::codes::{AlertDescription, alert, content, level};
+use crate::codes::{AlertDescription, alert, content, ext, level};
 use crate::error::TlsErrorKind;
 use crate::hello::ClientHelloInfo;
-use crate::persona::{Reaction, RecordVersionRule, TlsPersona};
+use crate::negotiate as neg;
+use crate::persona::{ExtensionRule, Reaction, RecordVersionRule, TlsPersona};
 use crate::record::{DirState, RecordError};
 
 /// `now + ms`, saturating far in the future instead of overflowing.
@@ -89,6 +91,10 @@ pub(crate) struct Conn<'a, S> {
     pub hs_buf: Vec<u8>,
     /// Handshake transcript (messages with headers).
     pub transcript: Vec<u8>,
+    /// The client's `max_fragment_length`, in bytes, once the server acknowledges it.
+    max_fragment_length: Option<usize>,
+    /// The client's `record_size_limit`, once the server acknowledges it.
+    record_size_limit: Option<usize>,
     records_read: u32,
     empty_records: u32,
     warnings: u32,
@@ -99,9 +105,12 @@ pub(crate) struct Conn<'a, S> {
     /// The first flight is still being written (persona record-version rule applies).
     pub first_flight: bool,
     pub alert_sent: Option<(u8, AlertDescription)>,
-    pub client_hello: Option<Box<ClientHelloInfo>>,
+    /// The hello being served, shared with the handshake: it is never copied.
+    pub client_hello: Option<Arc<ClientHelloInfo>>,
     pub client_hello_raw: Option<Vec<u8>>,
     eof: bool,
+    /// The client has sent at least one byte.
+    heard: bool,
 }
 
 impl<'a, S: rsh_base::Io> Conn<'a, S> {
@@ -120,6 +129,8 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             hello_version: None,
             hs_buf: Vec::new(),
             transcript: Vec::new(),
+            max_fragment_length: None,
+            record_size_limit: None,
             records_read: 0,
             empty_records: 0,
             warnings: 0,
@@ -131,6 +142,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             client_hello: None,
             client_hello_raw: None,
             eof: false,
+            heard: false,
         }
     }
 
@@ -169,13 +181,27 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
         )
     }
 
+    /// Until when the next bytes of the client may be waited for: the handshake's deadline,
+    /// or sooner when the persona bounds the silence before the first byte or between reads.
+    fn read_deadline(&self) -> Instant {
+        let limits = &self.persona.limits;
+        let silence = if self.heard {
+            limits.handshake_idle_timeout_ms
+        } else {
+            limits
+                .first_byte_timeout_ms
+                .or(limits.handshake_idle_timeout_ms)
+        };
+        silence.map_or(self.deadline, |ms| deadline_after(ms).min(self.deadline))
+    }
+
     /// Reads more bytes from the socket into `rbuf`. Returns false on EOF.
     async fn fill(&mut self) -> Result<bool, Fail> {
         if self.eof {
             return Ok(false);
         }
         let mut tmp = [0u8; 8192];
-        let n = match tokio::time::timeout_at(self.deadline, self.io.read(&mut tmp)).await {
+        let n = match tokio::time::timeout_at(self.read_deadline(), self.io.read(&mut tmp)).await {
             Err(_) => {
                 return Err(Fail::react(
                     TlsErrorKind::Timeout,
@@ -193,6 +219,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             self.eof = true;
             return Ok(false);
         }
+        self.heard = true;
         let got = tmp.get(..n).unwrap_or(&[]);
         self.rbuf.extend_from_slice(got);
         let cap = usize::try_from(self.persona.limits.max_captured_bytes).unwrap_or(usize::MAX);
@@ -241,6 +268,13 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             let version = u16::from_be_bytes([vmaj, vmin]);
             let len = usize::from(u16::from_be_bytes([l0, l1]));
             let known = (content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype);
+            // Judged by the header, before the type and before the record is opened.
+            if self.version.is_some_and(|v| v <= 0x0303 && version != v) {
+                self.rule(
+                    &self.reactions().record_version_change,
+                    "record version changed",
+                )?;
+            }
             if !known || vmaj != 3 {
                 if vmaj == 3 {
                     self.rule(&self.reactions().unknown_record_type, "unknown record type")?;
@@ -314,7 +348,10 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             let judged_ccs = tls13
                 && inner == content::CHANGE_CIPHER_SPEC
                 && self.reactions().tls13_bad_ccs.is_some();
-            if data.is_empty() && inner != content::APPLICATION_DATA && !judged_ccs {
+            let judged_alert =
+                inner == content::ALERT && self.reactions().malformed_alert.is_some();
+            if data.is_empty() && inner != content::APPLICATION_DATA && !judged_ccs && !judged_alert
+            {
                 if tls13 && inner == content::HANDSHAKE {
                     self.rule(
                         &self.reactions().tls13_empty_handshake_record,
@@ -358,6 +395,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                     _ => usize::MAX,
                 };
                 if len > max {
+                    self.rule(&self.reactions().oversized_message, "message too long")?;
                     return Err(self.bad_record("handshake message too long"));
                 }
                 let total = len.saturating_add(4);
@@ -419,10 +457,13 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
     }
 
     fn on_alert(&mut self, data: &[u8]) -> Result<(), Fail> {
-        let (lvl, desc) = match data {
-            [l, d] => (*l, *d),
-            _ => return Err(self.bad_record("malformed alert")),
+        let &[lvl, desc] = data else {
+            self.rule(&self.reactions().malformed_alert, "malformed alert")?;
+            return Err(self.bad_record("malformed alert"));
         };
+        if lvl != level::WARNING && lvl != level::FATAL {
+            self.rule(&self.reactions().unknown_alert_level, "unknown alert level")?;
+        }
         let tls13 = self.version == Some(0x0304);
         let mut ignored = lvl == level::WARNING && desc != 0 && !tls13;
         if tls13
@@ -439,10 +480,20 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             }
             return Ok(());
         }
-        Err(Fail::silent(TlsErrorKind::PeerAlert {
-            level: lvl,
-            description: AlertDescription(desc),
-        }))
+        let answer = self
+            .reactions()
+            .peer_alert
+            .iter()
+            .find(|r| r.descriptions.contains(&AlertDescription(desc)))
+            .map(|r| r.reaction.clone())
+            .filter(|r| *r != Reaction::Continue);
+        Err(Fail {
+            kind: TlsErrorKind::PeerAlert {
+                level: lvl,
+                description: AlertDescription(desc),
+            },
+            reaction: answer,
+        })
     }
 
     pub(crate) fn unexpected(&self, content_type: u8, handshake_type: Option<u8>) -> Fail {
@@ -470,7 +521,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             RecordVersionRule::ClientRecord => client,
             RecordVersionRule::Fixed(v) => v.0,
             RecordVersionRule::ClientHello => negotiated
-                .or(self.hello_version.filter(|v| (0x0300..=0x0303).contains(v)))
+                .or(self.hello_version.filter(|v| *v <= 0x0303))
                 .unwrap_or(client),
         }
     }
@@ -490,12 +541,43 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             .map_err(|_| Fail::internal("record sealing", self.persona))
     }
 
+    /// Keeps to the record sizes of the hello's extensions that `rules` acknowledges.
+    pub(crate) fn acknowledge_limits(&mut self, rules: &[ExtensionRule], ch: &ClientHelloInfo) {
+        let listed = |t: u16| rules.iter().any(|r| r.ext_type.0 == t);
+        self.max_fragment_length = neg::max_fragment_code(ch)
+            .filter(|_| listed(ext::MAX_FRAGMENT_LENGTH))
+            .map(neg::max_fragment_size);
+        self.record_size_limit =
+            neg::client_record_size_limit(ch).filter(|_| listed(ext::RECORD_SIZE_LIMIT));
+    }
+
+    /// Keeps to the fragment length of a resumed session in place of the hello's.
+    pub(crate) fn resume_fragment_length(&mut self, code: Option<u8>) {
+        self.max_fragment_length = code.map(neg::max_fragment_size);
+    }
+
+    /// Largest handshake plaintext of one record, protected or not.
+    pub(crate) fn handshake_fragment(&self, protected: bool) -> usize {
+        let mut max = usize::from(self.persona.records.handshake_fragment);
+        if let Some(limit) = self.max_fragment_length {
+            max = max.min(limit);
+        }
+        if let Some(limit) = self.record_size_limit
+            && protected
+        {
+            // In TLS 1.3 the limit counts the inner content type (RFC 8449 §4).
+            let inner = usize::from(self.version == Some(0x0304));
+            max = max.min(limit.saturating_sub(inner));
+        }
+        max.max(1)
+    }
+
     /// Turns queued handshake messages into records under the current write state.
     pub(crate) fn pack_pending(&mut self) -> Result<(), Fail> {
         if self.pending_hs.is_empty() {
             return Ok(());
         }
-        let frag = usize::from(self.persona.records.handshake_fragment).max(1);
+        let frag = self.handshake_fragment(self.write.is_protected());
         let msgs = std::mem::take(&mut self.pending_hs);
         let groups: Vec<Vec<u8>> = if self.persona.records.coalesce_handshake {
             vec![msgs.concat()]
@@ -580,16 +662,26 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                 level: lvl,
                 description,
                 linger_ms,
+                then_text,
             } => {
                 self.pending_hs.clear();
                 self.out.clear();
-                if let Ok(rec) = self.seal(content::ALERT, &[*lvl, description.0]) {
+                if let Ok(mut rec) = self.seal(content::ALERT, &[*lvl, description.0]) {
+                    if let Some(text) = then_text {
+                        rec.extend(render_response(
+                            text.as_bytes(),
+                            rsh_base::unix_seconds(self.env),
+                        ));
+                    }
                     let fut = async {
                         let _ = self.io.write_all(&rec).await;
                         let _ = self.io.flush().await;
                     };
                     let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
                     self.alert_sent = Some((*lvl, *description));
+                }
+                if then_text.is_some() {
+                    self.discard_arrived().await;
                 }
                 self.drain_for((*linger_ms).min(max_hang)).await;
             }

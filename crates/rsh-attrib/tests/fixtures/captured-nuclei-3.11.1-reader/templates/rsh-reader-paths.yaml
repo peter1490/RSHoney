@@ -1,0 +1,31 @@
+id: rsh-reader-paths
+info:
+  name: rsh-reader-paths
+  author: rsh-attrib
+  severity: info
+http:
+    - method: GET
+      path:
+        - "{{BaseURL}}/rsh/p01?q={{url_encode('a b(c)*!')}}"
+        - "{{BaseURL}}/rsh/p02?a=&b=1&c="
+        - "{{BaseURL}}/rsh/p03?x=<script>alert(1)</script>"
+        - "{{BaseURL}}/rsh/p04/../../etc/passwd"
+        - "{{BaseURL}}/rsh/p05/%2e%2e/%2e%2e/etc/passwd"
+        - "{{BaseURL}}/rsh/p06/a b/c"
+        - "{{BaseURL}}//rsh//p07//x"
+        - "{{BaseURL}}/rsh/p08?u=http://a.example/c?d=e&f=g#frag"
+        - "{{BaseURL}}/rsh/p09;x=1/y?z=a+b"
+        - "{{BaseURL}}/rsh/p10?b=2&a=1&b=3"
+        - "{{BaseURL}}/rsh/p11?q=one two three"
+        - "{{BaseURL}}/rsh/p12?q=one+two%20three"
+        - "{{BaseURL}}/rsh/p13?q=%27%20or%201=1--"
+        - "{{BaseURL}}/rsh/p14#/admin/index"
+        - "{{BaseURL}}/rsh/p15/\u00e9?q=\u00e9"
+        - "{{BaseURL}}/rsh/p16?q=1%23x#y"
+        - "{{BaseURL}}/rsh/p17?flag&x=1"
+        - "{{BaseURL}}/rsh/p18?q=a'b\"c"
+        - "{{BaseURL}}/rsh/p19?q={{base64('a b')}}=="
+        - "{{BaseURL}}/rsh/p20?redirect=https://a.example/%0d%0aX:1"
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

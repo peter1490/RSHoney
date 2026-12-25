@@ -232,7 +232,8 @@ pub(crate) fn mark_left_in(
         let written = read(text.as_bytes());
         more |= written.holds_more();
         // The text may also be a connection string (a target).
-        let strings = secrets::connection_passwords(text.as_bytes());
+        let (strings, unread) = all_connection_passwords(text.as_bytes());
+        more |= unread;
         for s in written.secrets().iter().chain(&strings.secrets) {
             if s.is_written()
                 && !s.value.is_empty()
@@ -245,6 +246,22 @@ pub(crate) fn mark_left_in(
                 left.insert(s.value.clone());
             }
         }
+    }
+    // A text read as a connection string keeps the quote that closes the literal it is in:
+    // that is not another password.
+    let quoted: Vec<Vec<u8>> = left
+        .iter()
+        .filter(|v| {
+            let end = v
+                .iter()
+                .rposition(|b| !matches!(b, b'\'' | b'"' | b')'))
+                .map_or(0, |i| i.saturating_add(1));
+            end < v.len() && v.get(..end).is_some_and(|bare| left.contains(bare))
+        })
+        .cloned()
+        .collect();
+    for v in quoted {
+        left.remove(&v);
     }
     if !left.is_empty() {
         extra.insert("passwords_not_reported".into(), left.len().into());
@@ -520,7 +537,7 @@ impl Written {
     }
 
     fn read(dialect: Dialect, transact_sql: bool, statement: &[u8], max_tokens: usize) -> Self {
-        let found = find_written(statement, &dialect, transact_sql, max_tokens);
+        let (found, more) = find_written(statement, &dialect, transact_sql, max_tokens);
         let mut other = HashSet::new();
         // Only a text with a password, or a request that may bring one, has any use for them.
         if transact_sql || !found.is_empty() {
@@ -532,14 +549,16 @@ impl Written {
             dialect,
             transact_sql,
             max_tokens,
-            more: false,
+            more,
         }
     }
 
     /// Reads another text of the same request (a statement passed to a procedure, the longer
     /// copy of a cut statement), and returns the variables it writes as a password.
     pub fn also_in(&mut self, statement: &[u8]) -> Vec<String> {
-        let found = find_written(statement, &self.dialect, self.transact_sql, self.max_tokens);
+        let (found, more) =
+            find_written(statement, &self.dialect, self.transact_sql, self.max_tokens);
+        self.more |= more;
         other_literals(
             statement,
             &found,
@@ -662,7 +681,7 @@ impl Written {
             return Cow::Borrowed(text);
         }
         // Spans are positions in the statement as read: find them again in this copy.
-        let own = find_written(
+        let (own, _) = find_written(
             text.as_bytes(),
             &self.dialect,
             self.transact_sql,
@@ -688,8 +707,9 @@ impl Written {
         }
         let shown = self.statement(value, reported);
         // The text may also be a connection string, a URL or a command line.
-        let cut =
-            secrets::connection_passwords(shown.as_bytes()).redact(shown.as_bytes(), reported);
+        let cut = all_connection_passwords(shown.as_bytes())
+            .0
+            .redact(shown.as_bytes(), reported);
         if cut == shown.as_bytes() {
             shown
         } else {
@@ -719,8 +739,10 @@ fn other_literals(
     }
 }
 
-fn find_written(text: &[u8], dialect: &Dialect, tsql: bool, max_tokens: usize) -> Found {
+fn find_written(text: &[u8], dialect: &Dialect, tsql: bool, max_tokens: usize) -> (Found, bool) {
     let mut found = secrets::find(text, dialect, max_tokens);
+    let (past, more) = past_reader_limit_in(text, dialect, max_tokens, &found);
+    found.secrets.extend(past);
     if tsql {
         transact_sql(text, max_tokens, &mut found);
         if found.secrets.iter().any(|s| s.variable.is_some()) {
@@ -729,7 +751,170 @@ fn find_written(text: &[u8], dialect: &Dialect, tsql: bool, max_tokens: usize) -
             forget_names(&mut found.secrets, |name| names.contains(name));
         }
     }
-    found
+    found.secrets.sort_by_key(|s| s.span.start);
+    (found, more)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connection strings past the reader's limit
+// ---------------------------------------------------------------------------------------------
+
+/// Most passwords the connection-string reader (`rsh-proto-*`) finds per key in one string.
+const READER_LIMIT: usize = 64;
+/// Keys in one piece of a longer string: under the reader's limit.
+const PIECE: usize = 32;
+
+/// Where the connection-string reader looks for a password in `text`: each `://`, and each
+/// `password` or `pwd` key followed by `=`.
+fn password_places(text: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (i, three) in text.windows(3).enumerate() {
+        if three == b"://" {
+            out.push(i);
+            continue;
+        }
+        let key = if text
+            .get(i..i.saturating_add(8))
+            .is_some_and(|k| k.eq_ignore_ascii_case(b"password"))
+        {
+            8
+        } else if three.eq_ignore_ascii_case(b"pwd") {
+            3
+        } else {
+            continue;
+        };
+        let before = i.checked_sub(1).and_then(|k| text.get(k));
+        if before.is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b';' | b'&' | b'?')) {
+            continue;
+        }
+        let mut k = i.saturating_add(key);
+        while text.get(k).is_some_and(u8::is_ascii_whitespace) {
+            k = k.saturating_add(1);
+        }
+        if text.get(k) == Some(&b'=') {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Every password of `text` read as a connection string or a URL, past the reader's limit per
+/// string (a longer one is read in pieces), at most [`MAX_WRITTEN`]; and whether some were
+/// left unread.
+pub(crate) fn all_connection_passwords(text: &[u8]) -> (Found, bool) {
+    let places = password_places(text);
+    if places.len() <= READER_LIMIT {
+        return (secrets::connection_passwords(text), false);
+    }
+    let mut found: Vec<Secret> = Vec::new();
+    let mut from = 0;
+    let ends = places.iter().copied().skip(PIECE).step_by(PIECE);
+    for to in ends.chain([text.len()]) {
+        for mut secret in
+            secrets::connection_passwords(text.get(from..to).unwrap_or_default()).secrets
+        {
+            if found.len() >= MAX_WRITTEN {
+                return (Found { secrets: found }, true);
+            }
+            let shift = |r: &mut Range<usize>| {
+                *r = r.start.saturating_add(from)..r.end.saturating_add(from);
+            };
+            shift(&mut secret.span);
+            secret.at.iter_mut().for_each(shift);
+            found.push(secret);
+        }
+        from = to;
+    }
+    (Found { secrets: found }, false)
+}
+
+/// The passwords the strings of `statement` hold past the reader's limit, placed in the
+/// statement (a string with escapes is cut whole), and whether some were left unread.
+/// `found` is what the reader found.
+fn past_reader_limit_in(
+    statement: &[u8],
+    dialect: &Dialect,
+    max_tokens: usize,
+    found: &Found,
+) -> (Vec<Secret>, bool) {
+    let mut out = Vec::new();
+    let mut more = false;
+    if password_places(statement).len() <= READER_LIMIT {
+        return (out, more);
+    }
+    let known: HashSet<(usize, usize)> = found
+        .secrets
+        .iter()
+        .flat_map(|s| &s.at)
+        .map(|r| (r.start, r.end))
+        .collect();
+    let mut values: HashSet<Vec<u8>> = found.secrets.iter().map(|s| s.value.clone()).collect();
+    for t in tokenize(statement, dialect, max_tokens).tokens {
+        if t.kind != TokenKind::String || password_places(t.value.as_bytes()).len() <= READER_LIMIT
+        {
+            continue;
+        }
+        let (all, unread) = all_connection_passwords(t.value.as_bytes());
+        more |= unread;
+        let content = literal_secret(statement, &t, None)
+            .at
+            .first()
+            .cloned()
+            .unwrap_or_else(|| t.span.clone());
+        let verbatim = statement.get(content.clone()) == Some(t.value.as_bytes());
+        for mut secret in all.secrets {
+            if verbatim {
+                secret.at = secret
+                    .at
+                    .iter()
+                    .map(|r| {
+                        content.start.saturating_add(r.start)..content.start.saturating_add(r.end)
+                    })
+                    .collect();
+                if secret.at.iter().all(|r| known.contains(&(r.start, r.end))) {
+                    continue;
+                }
+            } else {
+                if !values.insert(secret.value.clone()) {
+                    continue;
+                }
+                secret.at = vec![content.clone()];
+            }
+            if out.len() >= MAX_WRITTEN {
+                return (out, true);
+            }
+            secret.span = t.span.clone();
+            out.push(secret);
+        }
+    }
+    (out, more)
+}
+
+/// The passwords of a statement the reader of the engine does not find (past its limit per
+/// string): the engine reports none of them.
+#[cfg_attr(not(feature = "svc-postgres"), allow(dead_code))]
+pub(crate) fn past_reader_limit(dialect: &Dialect, statement: &[u8]) -> Vec<Secret> {
+    let found = secrets::find(statement, dialect, SQL_TOKENS);
+    past_reader_limit_in(statement, dialect, SQL_TOKENS, &found).0
+}
+
+/// The same for a value read as a connection string (a bound parameter).
+#[cfg_attr(not(feature = "svc-postgres"), allow(dead_code))]
+pub(crate) fn past_reader_limit_of_value(value: &[u8]) -> Vec<Secret> {
+    if password_places(value).len() <= READER_LIMIT {
+        return Vec::new();
+    }
+    let read: HashSet<usize> = secrets::connection_passwords(value)
+        .secrets
+        .iter()
+        .map(|s| s.span.start)
+        .collect();
+    all_connection_passwords(value)
+        .0
+        .secrets
+        .into_iter()
+        .filter(|s| !read.contains(&s.span.start))
+        .collect()
 }
 
 /// The variables `text` declares, assigns or passes by name, in lower case, in the statements
@@ -1872,6 +2057,89 @@ mod tests {
         assert_eq!(Reported::default().cut_anywhere(&raw), raw);
     }
 
+    fn keys(n: usize, prefix: &str, separator: &str) -> String {
+        (0..n)
+            .map(|i| format!("password={prefix}{i:03}"))
+            .collect::<Vec<_>>()
+            .join(separator)
+    }
+
+    fn values(text: &[u8], found: &Found) -> Vec<String> {
+        found
+            .secrets
+            .iter()
+            .map(|s| {
+                // Each is read where it is written.
+                let at: Vec<u8> =
+                    s.at.iter()
+                        .filter_map(|r| text.get(r.clone()))
+                        .flatten()
+                        .copied()
+                        .collect();
+                assert_eq!(at, s.value);
+                String::from_utf8_lossy(&s.value).into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_connection_string_is_read_past_the_engines_limit() {
+        for separator in [" ", ";"] {
+            let text = keys(150, "p", separator);
+            // The engines' reader stops at 64: what the farm adds is the rest.
+            assert_eq!(
+                secrets::connection_passwords(text.as_bytes()).secrets.len(),
+                READER_LIMIT
+            );
+            let (all, more) = all_connection_passwords(text.as_bytes());
+            assert!(!more);
+            let expected: Vec<String> = (0..150).map(|i| format!("p{i:03}")).collect();
+            assert_eq!(values(text.as_bytes(), &all), expected, "{separator:?}");
+            let past = past_reader_limit_of_value(text.as_bytes());
+            assert_eq!(past.len(), 150 - READER_LIMIT);
+            assert_eq!(
+                past.first().map(|s| s.value.clone()),
+                Some(b"p064".to_vec())
+            );
+        }
+        // No more than are counted anywhere else.
+        let text = keys(MAX_WRITTEN + 3, "p", " ");
+        let (all, more) = all_connection_passwords(text.as_bytes());
+        assert!(more);
+        assert_eq!(all.secrets.len(), MAX_WRITTEN);
+        // A short string is the reader's alone.
+        assert!(past_reader_limit_of_value(keys(64, "p", " ").as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn the_passwords_past_the_limit_are_placed_in_the_statement() {
+        let dialect = Dialect::POSTGRES;
+        let sql = format!("SELECT dblink_connect('{}')", keys(90, "s", " "));
+        let past = past_reader_limit(&dialect, sql.as_bytes());
+        assert_eq!(past.len(), 90 - READER_LIMIT);
+        for (i, secret) in past.iter().enumerate() {
+            let at = secret.at.first().cloned().unwrap_or_default();
+            assert_eq!(
+                sql.as_bytes().get(at),
+                Some(format!("s{:03}", i + READER_LIMIT).as_bytes())
+            );
+        }
+        // Written with escapes, the whole literal is what is cut.
+        let escaped = format!("SELECT dblink_connect(E'{}\\n')", keys(70, "e", " "));
+        let past = past_reader_limit(&dialect, escaped.as_bytes());
+        assert_eq!(past.len(), 70 - READER_LIMIT);
+        // And every one of them is cut once its credential is reported.
+        let reported = Reported::default();
+        for i in 0..90 {
+            reported.note(&CapturedSecret::Plaintext {
+                password: format!("s{i:03}"),
+            });
+        }
+        let written = Written::in_statement(&dialect, sql.as_bytes(), SQL_TOKENS);
+        let shown = written.statement(&sql, &reported).into_owned();
+        assert!(!shown.contains("=s0"), "{shown}");
+    }
+
     proptest::proptest! {
         #[test]
         fn any_bytes(data in proptest::collection::vec(proptest::num::u8::ANY, 0..300), n in 0usize..80) {
@@ -1889,6 +2157,39 @@ mod tests {
             let _ = p.header("authorization", &text);
             let w = Written::in_transact_sql(&data, n);
             let _ = (w.statement(&text, &reported), w.value(&text, &reported));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+        #[test]
+        fn long_connection_strings_of_any_bytes(
+            pieces in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just(b" password=".to_vec()),
+                    proptest::strategy::Just(b";pwd=".to_vec()),
+                    proptest::strategy::Just(b"://u:p@h".to_vec()),
+                    proptest::collection::vec(proptest::num::u8::ANY, 0..6),
+                ],
+                0..400,
+            ),
+        ) {
+            let text = pieces.concat();
+            let (all, _) = all_connection_passwords(&text);
+            for s in &all.secrets {
+                for r in &s.at {
+                    proptest::prop_assert!(r.start <= r.end && r.end <= text.len());
+                }
+            }
+            let _ = past_reader_limit_of_value(&text);
+            let mut sql = b"SELECT '".to_vec();
+            sql.extend_from_slice(&text);
+            for s in past_reader_limit(&Dialect::MYSQL, &sql) {
+                for r in &s.at {
+                    proptest::prop_assert!(r.start <= r.end && r.end <= sql.len());
+                }
+            }
         }
     }
 }

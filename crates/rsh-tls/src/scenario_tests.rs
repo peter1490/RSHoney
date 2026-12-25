@@ -24,7 +24,7 @@ use crate::persona::{
 };
 use crate::server::{AcceptOptions, HandshakeInfo, accept_with};
 use crate::session::SessionCache;
-use crate::stream::{RenegotiationEvent, RenegotiationOutcome};
+use crate::stream::{MAX_EVENT_BYTES, RenegotiationEvent, RenegotiationOutcome};
 use crate::testclient::*;
 
 pub(crate) const T0: u64 = 1_767_225_600;
@@ -342,6 +342,7 @@ async fn resumption_negotiates_alpn_afresh() {
         level: 2,
         description: AlertDescription(120),
         linger_ms: 0,
+        then_text: None,
     };
     let server = Server::new(persona);
     let hello = |protocols: &[&str]| Hello::tls12(&[SUITE]).set(alpn(protocols));
@@ -1355,6 +1356,33 @@ async fn resumption_after_a_hello_retry() {
     assert!(run.served.info().hello_retry);
 }
 
+/// The share the server answers is found however many come before it.
+#[tokio::test]
+async fn a_key_share_after_a_hundred_others_is_used() {
+    let env = TestEnv::new(T0, 99);
+    let key = Ephemeral::generate(29, &env).expect("x25519");
+    let unknown: Vec<u16> = (0x1000..0x1064).collect();
+    let mut shares: Vec<(u16, &[u8])> = unknown.iter().map(|g| (*g, &[9u8][..])).collect();
+    shares.push((29, &key.public));
+    let listed: Vec<u16> = shares.iter().map(|s| s.0).collect();
+    let offer = Offer13 {
+        hello: Hello::tls13(&[SUITE13], &shares).set(supported_groups(&listed)),
+        retry: None,
+        key: &key,
+        psk: None,
+        early_records: Vec::new(),
+    };
+    let server = Server::new(interop());
+    let (mut peer, task) = server.connect();
+    let done = within("handshake", peer.handshake13(&offer))
+        .await
+        .expect("handshake");
+    assert!(!done.hello_retry);
+    within("echo", peer.echo(b"one")).await.expect("echo");
+    let served = finish(peer, task).await;
+    assert_eq!(served.info().group.map(|g| g.0), Some(29));
+}
+
 #[tokio::test]
 async fn early_data_on_a_resumption_is_skipped() {
     let server = Server::new(psk_persona());
@@ -1730,7 +1758,7 @@ async fn malformed_tls13_key_shares_are_refused() {
 }
 
 /// Sends `hello`, reads the server's flight, answers with `body` as ClientKeyExchange.
-async fn bad_key_exchange(server: &Server, hello: &Hello, body: &[u8]) -> End {
+pub(crate) async fn bad_key_exchange(server: &Server, hello: &Hello, body: &[u8]) -> End {
     let (mut peer, task) = server.connect();
     peer.raw(&hello.record()).await.expect("send");
     within("flight", async {
@@ -1759,6 +1787,7 @@ fn dhe(params: DhParamsRule, negotiate_ffdhe: bool, on_none: NoCommonFfdhe) -> T
         on_no_common_ffdhe: on_none,
         pad_public_value: true,
         exponent_bits: 0,
+        anonymous: Vec::new(),
     });
     p
 }
@@ -2350,6 +2379,81 @@ async fn an_unfinished_renegotiation_is_still_reported() {
         assert_eq!(events[0].client_hello_raw, half, "{leave:?}");
         assert!(events[0].client_hello.is_none(), "{leave:?}");
     }
+}
+
+/// Sends `count` hellos that are refused with a warning on one connection. Returns the hello,
+/// what the observer was told, and what the stream held: events, ClientHello bytes, all heap
+/// bytes, and whether each event still has its parsed hello.
+async fn refused_many(
+    count: usize,
+    extension: Option<(u16, Vec<u8>)>,
+) -> (Vec<u8>, Vec<RenegotiationEvent>, usize, usize, Vec<bool>) {
+    // The refusal is a warning (the default): the connection stays open for the next one.
+    let persona = Arc::new(renegotiating(RenegotiationPolicy::Refuse));
+    let recorded = Arc::new(Recorded::default());
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let options =
+        AcceptOptions::new().with_observer(recorded.clone(), rsh_base::ConnInfo::for_test());
+    let server = tokio::spawn(async move {
+        let env = TestEnv::new(T0, 7);
+        let (mut stream, _) = accept_with(theirs, &persona, &identity(), &env, &options)
+            .await
+            .expect("handshake");
+        let mut buf = [0u8; 64];
+        while let Ok(1..) = stream.read(&mut buf).await {}
+        let events = stream.renegotiations();
+        let raw: usize = events.iter().map(|e| e.client_hello_raw.len()).sum();
+        let heap: usize = events
+            .iter()
+            .map(|e| {
+                let parsed = e.client_hello.as_deref();
+                e.client_hello_raw.capacity() + parsed.map_or(0, crate::cost_tests::held)
+            })
+            .sum();
+        let parsed = events.iter().map(|e| e.client_hello.is_some()).collect();
+        (raw, heap, parsed)
+    });
+    let mut peer = Peer::new(ours);
+    let first = within("handshake", peer.handshake12(&Hello::tls12(&[SUITE]), None))
+        .await
+        .expect("handshake");
+    let mut hello = second_hello(&first);
+    if let Some(extension) = extension {
+        hello = hello.set(extension);
+    }
+    let hello = hello.encode();
+    for _ in 0..count {
+        for part in hello.chunks(16_000) {
+            peer.send(content::HANDSHAKE, part).await.expect("send");
+        }
+        let answer = within("refusal", peer.next()).await;
+        assert_eq!(answer.err(), Some(End::Alert(1, 100)));
+    }
+    drop(peer);
+    let (raw, heap, parsed) = within("server", server).await.expect("server task");
+    let events = recorded.0.lock().expect("lock").clone();
+    (hello, events, raw, heap, parsed)
+}
+
+#[tokio::test]
+async fn refused_renegotiations_keep_a_bounded_number_of_bytes() {
+    // 31,000 one-byte ALPN names: about as large as a hello gets.
+    let names = vec16(&[1, b'a'].repeat(31_000));
+    let (hello, told, raw, heap, parsed) = refused_many(32, Some((ext::ALPN, names))).await;
+    assert!(hello.len() > 62_000);
+    assert_eq!(parsed.len(), 32);
+    assert!(raw <= MAX_EVENT_BYTES, "{raw}");
+    // Stated in bytes, not by the constant: two megabytes came, and next to none is kept.
+    assert!(heap <= 64 * 1024, "{heap}");
+    // The observer is told all of every one.
+    assert_eq!(told.len(), 32);
+    assert!(told.iter().all(|e| e.client_hello_raw == hello));
+    assert!(told.iter().all(|e| e.client_hello.is_some()));
+
+    // Hellos of the usual size are kept whole.
+    let (hello, _, raw, _, parsed) = refused_many(40, None).await;
+    assert_eq!(raw, 32 * hello.len());
+    assert_eq!(parsed, [true; 32]);
 }
 
 /// A persona without TLS 1.3 takes its version from the legacy field, in the first handshake

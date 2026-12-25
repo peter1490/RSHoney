@@ -26,7 +26,7 @@ pub mod choice {
 }
 
 /// T.125 `DomainParameters`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DomainParameters {
     pub max_channel_ids: u32,
@@ -42,7 +42,12 @@ pub struct DomainParameters {
 impl DomainParameters {
     fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let len = ber::read_tag(r, ber::TAG_SEQUENCE, "mcs domain parameters")?;
-        let mut s = Reader::new(r.take(len, "mcs domain parameters")?);
+        Self::read_body(r.take(len, "mcs domain parameters")?)
+    }
+
+    /// Reads the eight integers of a `DomainParameters` body, without its header.
+    fn read_body(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut s = Reader::new(body);
         Ok(Self {
             max_channel_ids: ber::read_integer(&mut s)?,
             max_user_ids: ber::read_integer(&mut s)?,
@@ -103,6 +108,93 @@ pub fn parse_connect_initial(data: &[u8]) -> Result<ConnectInitial, DecodeError>
     })
 }
 
+/// Parses a Connect Initial the way a server that does not look at the outer BER length
+/// does: the fields follow one another and `userData` must end the packet.
+pub fn parse_connect_initial_unbounded(data: &[u8]) -> Result<ConnectInitial, DecodeError> {
+    let mut r = Reader::new(data);
+    let _ = ber::read_application_tag(&mut r, CONNECT_INITIAL)?;
+    let initial = ConnectInitial {
+        calling_domain_selector: ber::read_octet_string(&mut r)?.to_vec(),
+        called_domain_selector: ber::read_octet_string(&mut r)?.to_vec(),
+        upward_flag: ber::read_boolean(&mut r)?,
+        target_parameters: DomainParameters::read(&mut r)?,
+        minimum_parameters: DomainParameters::read(&mut r)?,
+        maximum_parameters: DomainParameters::read(&mut r)?,
+        user_data: ber::read_octet_string(&mut r)?.to_vec(),
+    };
+    if !r.is_empty() {
+        return Err(r.invalid("mcs connect-initial", "bytes after userData"));
+    }
+    Ok(initial)
+}
+
+/// Reads a tag and a length of any number of octets (the value wraps at 32 bits).
+fn loose_header(r: &mut Reader<'_>, tag: &[u8], what: &'static str) -> Result<usize, DecodeError> {
+    let found = r.take(tag.len(), what)?;
+    if found != tag {
+        return Err(r.invalid(what, "unexpected BER tag"));
+    }
+    let first = r.u8(what)?;
+    let length = if first & 0x80 != 0 {
+        let mut length = 0u32;
+        for _ in 0..first & 0x7F {
+            length = (length << 8) | u32::from(r.u8(what)?);
+        }
+        length
+    } else {
+        u32::from(first)
+    };
+    usize::try_from(length).map_err(|_| r.invalid(what, "BER length too large"))
+}
+
+fn loose_field<'a>(
+    r: &mut Reader<'a>,
+    tag: u8,
+    what: &'static str,
+) -> Result<&'a [u8], DecodeError> {
+    let length = loose_header(r, &[tag], what)?;
+    r.take(length, what)
+}
+
+/// Parses a Connect Initial the way a server does that steps over the domain selectors,
+/// `upwardFlag` and the three `DomainParameters` by their declared lengths and looks at
+/// nothing inside them. `userData` must end the packet. Parameters that cannot be decoded
+/// are returned as zeros, with a flag saying so.
+pub fn parse_connect_initial_skipping(data: &[u8]) -> Result<(ConnectInitial, bool), DecodeError> {
+    let mut r = Reader::new(data);
+    let _ = loose_header(&mut r, &[0x7F, CONNECT_INITIAL], "mcs connect-initial")?;
+    let calling = loose_field(&mut r, ber::TAG_OCTET_STRING, "mcs callingDomainSelector")?;
+    let called = loose_field(&mut r, ber::TAG_OCTET_STRING, "mcs calledDomainSelector")?;
+    let upward = loose_field(&mut r, ber::TAG_BOOLEAN, "mcs upwardFlag")?;
+    let mut undecoded = upward.len() != 1;
+    let mut parameters = || -> Result<DomainParameters, DecodeError> {
+        let body = loose_field(&mut r, ber::TAG_SEQUENCE, "mcs domain parameters")?;
+        Ok(DomainParameters::read_body(body).unwrap_or_else(|_| {
+            undecoded = true;
+            DomainParameters::default()
+        }))
+    };
+    let target_parameters = parameters()?;
+    let minimum_parameters = parameters()?;
+    let maximum_parameters = parameters()?;
+    let user_data = loose_field(&mut r, ber::TAG_OCTET_STRING, "mcs userData")?;
+    if !r.is_empty() {
+        return Err(r.invalid("mcs connect-initial", "bytes after userData"));
+    }
+    Ok((
+        ConnectInitial {
+            calling_domain_selector: calling.to_vec(),
+            called_domain_selector: called.to_vec(),
+            upward_flag: upward.first().is_some_and(|&b| b != 0),
+            target_parameters,
+            minimum_parameters,
+            maximum_parameters,
+            user_data: user_data.to_vec(),
+        },
+        undecoded,
+    ))
+}
+
 /// Encodes an MCS Connect-Response around GCC `user_data`.
 pub fn encode_connect_response(
     result: u8,
@@ -151,11 +243,41 @@ pub enum DomainPdu<'a> {
     },
 }
 
+/// How much of a DomainMCSPDU is decoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DomainReading {
+    /// The integers of Erect Domain are not decoded: four octets follow the choice, two
+    /// more when its bit 0x02 is set, and they are reported as zeros unless they decode.
+    pub opaque_erect_domain: bool,
+    /// The `userData` length of Send Data Request is not used: the data is the rest of the
+    /// packet, and a fragmented length is refused.
+    pub ignore_send_data_length: bool,
+}
+
 /// Parses a DomainMCSPDU.
 pub fn parse_domain_pdu(data: &[u8]) -> Result<DomainPdu<'_>, DecodeError> {
+    parse_domain_pdu_with(data, DomainReading::default())
+}
+
+/// [`parse_domain_pdu`], reading as `reading` says.
+pub fn parse_domain_pdu_with(
+    data: &[u8],
+    reading: DomainReading,
+) -> Result<DomainPdu<'_>, DecodeError> {
     let mut r = Reader::new(data);
     let first = r.u8("mcs domain pdu")?;
     let pdu = match first >> 2 {
+        choice::ERECT_DOMAIN_REQUEST if reading.opaque_erect_domain => {
+            let octets = if first & 0x02 != 0 { 6 } else { 4 };
+            let mut body = Reader::new(r.take(octets, "mcs erect domain")?);
+            let decoded =
+                per::read_integer(&mut body).and_then(|h| Ok((h, per::read_integer(&mut body)?)));
+            let (sub_height, sub_interval) = decoded.unwrap_or_default();
+            DomainPdu::ErectDomainRequest {
+                sub_height,
+                sub_interval,
+            }
+        }
         choice::ERECT_DOMAIN_REQUEST => DomainPdu::ErectDomainRequest {
             sub_height: per::read_integer(&mut r)?,
             sub_interval: per::read_integer(&mut r)?,
@@ -169,8 +291,20 @@ pub fn parse_domain_pdu(data: &[u8]) -> Result<DomainPdu<'_>, DecodeError> {
             let initiator = per::read_integer16(&mut r, BASE_CHANNEL_ID)?;
             let channel_id = r.u16_be("mcs channel id")?;
             let flags = r.u8("mcs send data flags")?;
-            let len = per::read_length(&mut r)?;
-            let data = r.take(len, "mcs send data")?;
+            let data = if reading.ignore_send_data_length {
+                let length = r.u8("mcs send data length")?;
+                match length & 0xC0 {
+                    0x80 => {
+                        r.u8("mcs send data length")?;
+                    }
+                    0xC0 => return Err(r.invalid("mcs send data length", "fragmented")),
+                    _ => {}
+                }
+                r.take_rest()
+            } else {
+                let len = per::read_length(&mut r)?;
+                r.take(len, "mcs send data")?
+            };
             DomainPdu::SendDataRequest {
                 initiator,
                 channel_id,

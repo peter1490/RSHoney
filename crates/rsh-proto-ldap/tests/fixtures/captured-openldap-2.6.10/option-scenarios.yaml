@@ -1,0 +1,161 @@
+# Reads of an entry holding attributes with options (`description;lang-fr`), recorded from the
+# lab reference openldap-2.6.10, where the entry `uid=opt` was added by the administrator for
+# the recording and deleted afterwards. Replayed by tests/openldap_replays.rs against the
+# captured directory with that entry in its descriptor (see the test).
+scenarios:
+  - id: od-r00
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*"], "types_only": false}
+      - recv: {}
+  - id: od-r01
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["description"], "types_only": false}
+      - recv: {}
+  - id: od-r02
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["description;lang-fr"], "types_only": false}
+      - recv: {}
+  - id: od-r03
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["DESCRIPTION;Lang-FR"], "types_only": false}
+      - recv: {}
+  - id: od-r04
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["description;lang-it"], "types_only": false}
+      - recv: {}
+  - id: od-r05
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["description;x-none"], "types_only": false}
+      - recv: {}
+  - id: od-r06
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["description;lang-fr", "title", "cn"], "types_only": false}
+      - recv: {}
+  - id: od-r07
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["givenName;lang-ca"], "types_only": false}
+      - recv: {}
+  - id: od-r08
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["givenName;lang-ca;lang-fr"], "types_only": false}
+      - recv: {}
+  - id: od-r09
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["title"], "types_only": false}
+      - recv: {}
+  - id: od-r10
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["description"], "types_only": true}
+      - recv: {}
+  - id: od-r11
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=opt,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["name"], "types_only": false}
+      - recv: {}
+  - id: od-r12
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description=bonjour)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r13
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description=SALUT)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r14
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;lang-fr=bonjour)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r15
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;lang-de=bonjour)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r16
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;lang-de=hallo)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r17
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;lang-fr=plain words)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r18
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description=plain words)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r19
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description=b*)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r20
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;lang-fr=b*)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r21
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;lang-fr=*)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r22
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;lang-it=*)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r23
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(title=chef)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r24
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(title;lang-fr=chef)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r25
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(title;lang-de=chef)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r26
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(name=chef)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r27
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(givenName=Luc)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r28
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(givenName;lang-ca=luc)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r29
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(&(uid=opt)(description;lang-fr=salut))", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r30
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(description;lang-it=x))", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r31
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description;x-none=bonjour)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r32
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description>=a)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r33
+    steps:
+      - send: {"id": 1, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description~=bonjur)", "attrs": ["1.1"], "types_only": false}
+      - recv: {}
+  - id: od-r34
+    steps:
+      - send: {"id": 1, "op": "search", "base": "ou=people,dc=northwind-trading,dc=example", "scope": 1, "filter": "(description=bonjour)", "attrs": ["description"], "types_only": false}
+      - recv: {}
+  - id: od-r35
+    steps:
+      - send: {"id": 1, "op": "compare", "dn": "uid=opt,ou=people,dc=northwind-trading,dc=example", "attr": "description", "value": "bonjour"}
+      - recv: {}
+  - id: od-r36
+    steps:
+      - send: {"id": 1, "op": "compare", "dn": "uid=opt,ou=people,dc=northwind-trading,dc=example", "attr": "description;lang-fr", "value": "salut"}
+      - recv: {}
+  - id: od-r37
+    steps:
+      - send: {"id": 1, "op": "compare", "dn": "uid=opt,ou=people,dc=northwind-trading,dc=example", "attr": "description;lang-fr", "value": "hallo"}
+      - recv: {}
+  - id: od-r38
+    steps:
+      - send: {"id": 1, "op": "compare", "dn": "uid=opt,ou=people,dc=northwind-trading,dc=example", "attr": "description;lang-it", "value": "x"}
+      - recv: {}

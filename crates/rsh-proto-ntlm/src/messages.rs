@@ -299,6 +299,9 @@ fn check_header(token: &[u8], expected: u32, min_len: usize) -> Result<(), NtlmE
     Ok(())
 }
 
+/// The name of the encrypted session key field in anomalies.
+pub(crate) const SESSION_KEY_FIELD: &str = "encrypted session key";
+
 /// Start of the payload: the smallest offset of a non-empty field that does not overlap the
 /// smallest possible header, or the message length when there is none.
 fn payload_start(token: &[u8], fields: &[FieldRef], min_header: usize) -> usize {
@@ -741,13 +744,7 @@ pub fn parse_authenticate_with(
     let user = take_string(token, &user_f, "user", &ctx, &mut anomalies);
     let workstation = take_string(token, &ws_f, "workstation", &ctx, &mut anomalies);
     let encrypted_random_session_key = match &key_f {
-        Some(f) => take_field(
-            token,
-            f,
-            "encrypted session key",
-            header_len,
-            &mut anomalies,
-        ),
+        Some(f) => take_field(token, f, SESSION_KEY_FIELD, header_len, &mut anomalies),
         None => Vec::new(),
     };
     let version = if header_len >= 72 {

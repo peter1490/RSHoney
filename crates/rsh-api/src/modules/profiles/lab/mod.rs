@@ -54,12 +54,15 @@ use crate::auth::{Principal, PrincipalKind};
 use crate::authz::{Access, Permission};
 use crate::contract::Op;
 use crate::error::{ApiError, ErrorCode, current_request_id};
-use crate::ids::{AuditRecordId, LabReplayId, LabWorkerId};
+use crate::ids::{ApprovalId, AuditRecordId, LabReplayId, LabWorkerId};
 use crate::inventory::FIDELITY_LAB;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
+use crate::modules::admin::settings::{CURRENT, RetentionApplier, RetentionGuard, RetentionRecord};
 use crate::modules::credentials::rows::select_rows;
 use crate::modules::fleet::model::ProfileVersion;
-use crate::modules::profiles::model::{CorpusDeleteQuery, CorpusSet, DiffReport, Miss, Scorecard};
+use crate::modules::profiles::model::{
+    CorpusDeleteQuery, CorpusSet, DiffReport, Miss, MissStatus, Scorecard,
+};
 use crate::modules::profiles::ports::ProfileRegistry;
 use crate::modules::shared::{Stored, repo_source};
 use crate::store::{Repository, StoreError, Versioned};
@@ -149,6 +152,29 @@ async fn record_revoked_use(
     if let Err(e) = state.audit_log().append(entry).await {
         tracing::error!(error = %e, "audit write of a revoked key's use failed");
     }
+}
+
+/// The record of a module's own record closed because its platform approval was decided
+/// elsewhere (`system:approvals`), for `credentials` and `profiles`.
+pub(crate) fn settlement_entry(
+    state: &AppState,
+    now: Timestamp,
+    action: &str,
+    kind: &str,
+    id: String,
+    approval: ApprovalId,
+) -> AuditEntry {
+    let mut entry = system_entry(state, now, action, "approvals", kind, id);
+    entry.actor = AuditActor {
+        id: "system:approvals".to_owned(),
+        kind: PrincipalKind::System,
+        name: Some("approvals".to_owned()),
+        roles: BTreeSet::new(),
+        api_key: None,
+        owner: None,
+    };
+    entry.approval = Some(approval);
+    entry
 }
 
 /// A record of something the control plane did on its own.
@@ -403,16 +429,98 @@ pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// [`sweep`] every `every`, until `stop` resolves.
+/// How often [`run_sweep`] removes old miss records.
+pub const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+/// Most miss records read by one purge (the collection holds at most this many).
+const PURGE_SCAN: usize = 100_000;
+
+/// Removes the miss records not seen for as long as events are kept (`events_total_days` of
+/// the retention settings in force), on a server that applies retention. A miss with a replay
+/// under way stays. The removal is recorded before it is made. Returns how many went.
+pub async fn purge_misses(state: &AppState) -> Result<u64, ApiError> {
+    // Without retention nothing here deletes what was collected.
+    let Some(applier) = state.port::<dyn RetentionApplier>() else {
+        return Ok(0);
+    };
+    let (Some(records), Some(misses)) = (
+        state.port::<dyn Repository<RetentionRecord>>(),
+        state.port::<dyn Repository<Miss>>(),
+    ) else {
+        return Ok(0);
+    };
+    let settings = match records.get(CURRENT).await? {
+        Some(v) => v.value.settings,
+        None => applier
+            .baseline()
+            .or_else(|| state.port::<dyn RetentionGuard>().map(|g| g.baseline()))
+            .unwrap_or_default(),
+    };
+    let now = state.now();
+    let age = Duration::from_secs(u64::from(settings.events_total_days).saturating_mul(86_400));
+    let Some(cutoff) = now.checked_sub(age) else {
+        return Ok(0);
+    };
+    let old: Vec<(String, u64)> = misses
+        .scan_readable(PURGE_SCAN)
+        .await?
+        .into_iter()
+        .filter(|(_, m)| m.value.status != MissStatus::Replaying && m.value.last_seen < cutoff)
+        .map(|(key, m)| (key, m.revision))
+        .collect();
+    if old.is_empty() {
+        return Ok(0);
+    }
+    let mut entry = system_entry(
+        state,
+        now,
+        "profiles.miss.purge",
+        "retention",
+        "miss",
+        "expired".to_owned(),
+    );
+    entry.detail = Some(json!({
+        "records": old.len(),
+        "not_seen_since": cutoff,
+        "events_total_days": settings.events_total_days,
+    }));
+    if let Err(e) = state.audit_log().append(entry).await {
+        tracing::error!(error = %e, "audit write failed: no miss record removed");
+        return Err(ApiError::new(ErrorCode::AuditUnavailable));
+    }
+    let mut removed = 0u64;
+    for (key, revision) in old {
+        match misses.delete(&key, revision).await {
+            Ok(()) => removed = removed.saturating_add(1),
+            // Changed or gone since the scan: looked at again next time.
+            Err(StoreError::Conflict { .. } | StoreError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(removed)
+}
+
+/// [`sweep`] every `every`, and [`purge_misses`] every [`PURGE_INTERVAL`], until `stop`
+/// resolves.
 pub async fn run_sweep(
     state: AppState,
     every: Duration,
     stop: impl std::future::Future<Output = ()> + Send,
 ) {
     let work = async {
+        let mut purged: Option<Timestamp> = None;
         loop {
             if let Err(e) = sweep(&state).await {
                 tracing::warn!(error = %e.code.as_str(), "lab queue sweep failed");
+            }
+            let now = state.now();
+            if purged
+                .and_then(|at| at.checked_add(PURGE_INTERVAL))
+                .is_none_or(|due| now >= due)
+            {
+                match purge_misses(&state).await {
+                    Ok(_) => purged = Some(now),
+                    Err(e) => tracing::warn!(error = %e.code.as_str(), "miss purge failed"),
+                }
             }
             tokio::time::sleep(every).await;
         }

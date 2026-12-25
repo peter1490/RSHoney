@@ -1,5 +1,5 @@
 //! The API client. It can issue exactly the requests of [`AssistRequest`], all `GET`: the four
-//! `assist` operations under `api/v1/assist/` and five other read operations, each checked
+//! `assist` operations under `api/v1/assist/` and six other read operations, each checked
 //! against its exact path. There is no generic request method. Redirects are not followed, bodies
 //! are capped, timeouts are bounded, and problem documents become [`ToolError`]s that carry
 //! the API's code and nothing from this host.
@@ -21,7 +21,7 @@ use crate::secret::{ApiKey, ProxyCredentials};
 use crate::time_range::Window;
 use crate::wire::{
     ActorReport, AddressReport, ExploitReport, Problem, SessionPage, WireClusterOp, WireCustody,
-    WireHunt, WireLab, WireShareDestinations,
+    WireHunt, WireLab, WireMissPage, WireShareDestinations,
 };
 
 /// Parameters of `assistSearchSessions` (all validated by the tool layer).
@@ -48,6 +48,23 @@ pub enum HuntSubject {
     Artifact(String),
     /// A directory-match row identifier.
     DirectoryMatch(String),
+}
+
+/// Parameters of `listMisses` (all validated by the tool layer).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissParams {
+    /// Filter expression.
+    pub q: Option<String>,
+    /// Sort expression.
+    pub sort: Option<String>,
+    /// Cursor of a previous page.
+    pub cursor: Option<String>,
+    /// Page size.
+    pub limit: u32,
+    /// Window start (canonical timestamp).
+    pub from: Option<String>,
+    /// Window end (canonical timestamp).
+    pub to: Option<String>,
 }
 
 /// Parameters of `buildHuntQuery` (validated by the tool layer, checked again here).
@@ -86,6 +103,8 @@ pub enum AssistRequest {
     /// `GET /api/v1/cluster-operations/{id}` (`id` checked by
     /// [`crate::ids::is_actor_operation_id`]).
     ClusterOperation(String),
+    /// `GET /api/v1/misses`.
+    Misses(MissParams),
 }
 
 impl AssistRequest {
@@ -103,6 +122,7 @@ impl AssistRequest {
             AssistRequest::HuntQuery(_) => "buildHuntQuery",
             AssistRequest::ShareDestinations => "listShareDestinations",
             AssistRequest::ClusterOperation(_) => "getClusterOperation",
+            AssistRequest::Misses(_) => "listMisses",
         }
     }
 
@@ -119,6 +139,7 @@ impl AssistRequest {
             }
             AssistRequest::HuntQuery(_) => "api/v1/hunt-queries".to_owned(),
             AssistRequest::ShareDestinations => "api/v1/share-destinations".to_owned(),
+            AssistRequest::Misses(_) => "api/v1/misses".to_owned(),
             AssistRequest::ClusterOperation(id) if crate::ids::is_actor_operation_id(id) => {
                 format!("api/v1/cluster-operations/{id}")
             }
@@ -220,6 +241,27 @@ impl AssistRequest {
                 }
                 AssistRequest::ClusterOperation(id) => {
                     segs.extend(["cluster-operations", id.as_str()]);
+                }
+                AssistRequest::Misses(p) => {
+                    segs.push("misses");
+                    if let Some(q) = &p.q {
+                        query.push(("q", q.clone()));
+                    }
+                    if let Some(s) = &p.sort {
+                        query.push(("sort", s.clone()));
+                    }
+                    if let Some(c) = &p.cursor {
+                        query.push(("cursor", c.clone()));
+                    }
+                    query.push(("limit", p.limit.to_string()));
+                    for (k, t) in [("from", &p.from), ("to", &p.to)] {
+                        if let Some(t) = t {
+                            if crate::ids::canonical_timestamp(t).is_none() {
+                                return Err(invalid());
+                            }
+                            query.push((k, t.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -400,6 +442,11 @@ impl ApiClient {
     /// `listShareDestinations`.
     pub async fn share_destinations(&self) -> Result<WireShareDestinations, ToolError> {
         self.get(&AssistRequest::ShareDestinations).await
+    }
+
+    /// `listMisses`.
+    pub async fn misses(&self, p: MissParams) -> Result<WireMissPage, ToolError> {
+        self.get(&AssistRequest::Misses(p)).await
     }
 
     /// `getClusterOperation`.

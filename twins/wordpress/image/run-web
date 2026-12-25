@@ -1,0 +1,90 @@
+#!/bin/bash
+# PID 1: lays the site out in the tmpfs mounts, seeds it, then runs MariaDB and Apache and
+# ends the container when either of them ends. Every writable path is a tmpfs mount, so
+# nothing of a session survives the container.
+set -euo pipefail
+umask 022
+
+dist=/usr/share/wordpress-dist
+root=/var/www/html
+state=/run/site
+
+fail() { echo "start: $*" >&2; exit 1; }
+
+php /usr/local/lib/site/prepare.php "$state"
+host=$(cat "$state/host")
+if [[ ! -f $state/tls.crt ]]; then
+    # A site without a certificate of its own gets one for its name, made at start.
+    openssl req -x509 -newkey rsa:2048 -nodes -days 397 -subj "/CN=$host" \
+        -addext "subjectAltName=DNS:$host" -keyout "$state/tls.key" -out "$state/tls.crt" \
+        2> /dev/null || fail "cannot make a certificate"
+fi
+
+# --- the document root -------------------------------------------------------------------
+cp -a "$dist/core/." "$root/"
+mkdir -p "$root/wp-content/plugins" "$root/wp-content/themes"
+cp -a "$dist/themes/astra" "$root/wp-content/themes/"
+while IFS= read -r plugin; do
+    cp -a "$dist/plugins/$plugin" "$root/wp-content/plugins/" || fail "plugin $plugin"
+done < "$state/plugins"
+install -m 0640 "$state/wp-config.php" "$root/wp-config.php"
+chown -R www-data:www-data "$root"
+chmod 0755 "$root"
+
+# --- MariaDB, on loopback only ------------------------------------------------------------
+cp -a "$dist/db/." /var/lib/mysql/
+chown -R mysql:mysql /var/lib/mysql
+chmod 0755 /var/lib/mysql /run
+install -d -o mysql -g mysql -m 0755 /run/mysqld
+install -d -o mysql -g adm -m 2750 /var/log/mysql
+/usr/sbin/mariadbd --user=mysql > /var/log/mysql/error.log 2>&1 &
+database=$!
+for _ in $(seq 1 600); do
+    mariadb-admin --silent ping > /dev/null 2>&1 && break
+    kill -0 "$database" 2> /dev/null || fail "mariadbd ended: $(tail -n 20 /var/log/mysql/error.log)"
+    sleep 0.1
+done
+mariadb-admin --silent ping > /dev/null 2>&1 || fail "mariadbd does not answer"
+mariadb < "$state/db.sql"
+
+# --- the site -------------------------------------------------------------------------------
+php /usr/local/lib/site/seed.php "$state" install
+php /usr/local/lib/site/seed.php "$state" plugins
+php /usr/local/lib/site/seed.php "$state" content
+# The times of what was installed, as this site did it (prepare.php): neither the release's
+# own, which is all the image knows, nor that of this start. After the seeding, which adds files.
+while read -r at path; do
+    find "$root/wp-content/$path" -exec touch -h -d "@$at" {} +
+done < "$state/times"
+chown -R www-data:www-data "$root"
+
+# --- Apache -----------------------------------------------------------------------------------
+chmod 0755 /etc/apache2/sites-enabled
+install -m 0644 "$state/vhost.conf" /etc/apache2/sites-enabled/wordpress.conf
+install -m 0644 "$state/tls.crt" /etc/ssl/private/site.crt
+install -m 0600 "$state/tls.key" /etc/ssl/private/site.key
+chmod 0710 /etc/ssl/private
+install -d -o root -g adm -m 0750 /var/log/apache2
+chown root:root /var/lib/php/sessions
+chmod 1733 /var/lib/php/sessions
+chmod 1777 /tmp /var/tmp
+# The description holds the honey passwords in clear: it goes before anything is served.
+rm -rf "$state"
+set +u
+# shellcheck source=/dev/null
+source /etc/apache2/envvars
+set -u
+install -d -m 1777 /run/lock
+install -d "$APACHE_RUN_DIR" "$APACHE_LOCK_DIR"
+apache2 -DFOREGROUND &
+web=$!
+
+stop() {
+    kill -TERM "$web" "$database" 2> /dev/null || true
+    wait || true
+    exit 0
+}
+trap stop TERM INT
+# Either server ending ends the twin (the pool notices and replaces it).
+wait -n "$web" "$database" || true
+exit 1

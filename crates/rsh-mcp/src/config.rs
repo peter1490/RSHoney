@@ -21,7 +21,7 @@
 //! [tools]
 //! enabled = ["search_sessions", "lookup_address", "exploit_activity", "get_actor"]
 //! # opt-in: "session_custody", "session_lab_evidence", "hunt_query", "share_destinations",
-//! # "cluster_operation"
+//! # "cluster_operation", "misses"
 //!
 //! [privacy]
 //! decoy_ids = "show"                         # or "omit"
@@ -113,6 +113,8 @@ pub enum ToolName {
     ShareDestinations,
     /// `getClusterOperation` (opt-in).
     ClusterOperation,
+    /// `listMisses` (opt-in).
+    Misses,
 }
 
 impl ToolName {
@@ -125,12 +127,13 @@ impl ToolName {
     ];
 
     /// The opt-in tools, in listing order.
-    pub const OPT_IN: [ToolName; 5] = [
+    pub const OPT_IN: [ToolName; 6] = [
         ToolName::SessionCustody,
         ToolName::SessionLabEvidence,
         ToolName::HuntQuery,
         ToolName::ShareDestinations,
         ToolName::ClusterOperation,
+        ToolName::Misses,
     ];
 
     /// Every tool, default ones first.
@@ -150,6 +153,7 @@ impl ToolName {
             ToolName::HuntQuery => "hunt_query",
             ToolName::ShareDestinations => "share_destinations",
             ToolName::ClusterOperation => "cluster_operation",
+            ToolName::Misses => "misses",
         }
     }
 
@@ -165,6 +169,7 @@ impl ToolName {
             ToolName::HuntQuery => "buildHuntQuery",
             ToolName::ShareDestinations => "listShareDestinations",
             ToolName::ClusterOperation => "getClusterOperation",
+            ToolName::Misses => "listMisses",
         }
     }
 

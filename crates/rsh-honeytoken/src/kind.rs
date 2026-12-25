@@ -171,6 +171,54 @@ pub(crate) fn kind_secret(keys: &DerivedKeys, kind_id: &str, label: &str, len: u
     )
 }
 
+/// What the extractors of one window of input may still spend on key derivations, the one
+/// costly step among them: the input chooses how many are asked for.
+pub struct Allowance<'a> {
+    left: u32,
+    /// Takes the rounds of one derivation from the budget that all scans share.
+    shared: &'a dyn Fn(u64) -> bool,
+    made: u64,
+    refused: u64,
+}
+
+impl<'a> Allowance<'a> {
+    pub(crate) fn new(left: u32, shared: &'a dyn Fn(u64) -> bool) -> Self {
+        Self {
+            left,
+            shared,
+            made: 0,
+            refused: 0,
+        }
+    }
+
+    /// Takes one key derivation of `rounds` rounds; `false` when the window or the shared
+    /// budget is spent, and the key then counts as left unopened.
+    pub fn derivation(&mut self, rounds: u64) -> bool {
+        if self.left == 0 || !(self.shared)(rounds) {
+            self.refused += 1;
+            return false;
+        }
+        self.left -= 1;
+        self.made += 1;
+        true
+    }
+
+    /// Derivations left, derivations made and keys left unopened.
+    pub(crate) fn spent(&self) -> (u32, u64, u64) {
+        (self.left, self.made, self.refused)
+    }
+}
+
+impl fmt::Debug for Allowance<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Allowance")
+            .field("left", &self.left)
+            .field("made", &self.made)
+            .field("refused", &self.refused)
+            .finish()
+    }
+}
+
 /// A family of tokens with a fixed format. Implement it to add a kind; register instances
 /// with the `Minter`.
 ///
@@ -197,6 +245,17 @@ pub trait TokenKind: Send + Sync + fmt::Debug {
     /// Finds integer-carrier candidates in a byte layer. Must be bounded in time and memory
     /// and never panic on hostile input.
     fn extract(&self, _layer: &[u8], _out: &mut Vec<Extracted>) {}
+    /// [`TokenKind::extract`] as the scanner calls it, with what is left for costly steps.
+    /// A kind that derives keys from what it reads overrides this one and takes each
+    /// derivation from `allowance`.
+    fn extract_within(
+        &self,
+        layer: &[u8],
+        out: &mut Vec<Extracted>,
+        _allowance: &mut Allowance<'_>,
+    ) {
+        self.extract(layer, out);
+    }
     /// The asymmetric key pair the decoy application needs to accept this kind's tokens (an
     /// RS*/ES* JWT signing key), derived from `secret(label, len)` — the per-kind secret of one
     /// platform key. `None` for kinds without one.

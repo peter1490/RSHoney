@@ -28,6 +28,7 @@ pub trait SmtpHandler: Send + Sync + 'static {
     fn recipient_policy(&self) -> &dyn RecipientPolicy;
     fn mail_sink(&self) -> &dyn MailSink;
     fn shutdown_signal(&self) -> BoxFuture<'_, ()>;                  // level-triggered
+    fn connection_counter(&self) -> Option<&Arc<ConnectionCounter>> { None }  // per-client limit
 }
 
 pub trait RecipientPolicy {   // Accept | RejectUnknown | RejectRelay, for RCPT, VRFY, EXPN
@@ -50,7 +51,10 @@ Ready-made parts: `SmtpServices` (builder implementing `SmtpHandler`; defaults: 
 `PersonaRecipientPolicy`, no TLS, no token exchange), `PersonaRecipientPolicy` (accepts the
 persona's domains — listed users only when a user list is given — and `postmaster`; relay
 only for authenticated clients when allowed, or for `recipients.relay_networks`),
-`MemorySink`, `EventLog`, `NullObserver`.
+`MemorySink`, `EventLog`, `NullObserver`, `ConnectionCounter` (open connections and rate
+windows per port and client address; `SmtpServices` has one, another handler returns its own to
+have `limits.client_connections` and `limits.client_rates` applied. All its sessions must share
+one `Env` clock).
 `SERVICE = "smtp"` is the service name given to `AuthPolicy` and `TokenExchangeFactory`.
 
 ### Events (`SmtpEventKind`)
@@ -125,17 +129,17 @@ optional and defaults to the earlier behaviour.
 | `greeting` | 220 banner, delay before it, early-talker action (`tolerate`, `discard_input`, `reject`), `early_talker_window_ms` (detection without a delay), `early_talker_pending_check` (one look for input already there, no waiting) |
 | `helo`, `ehlo` | replies; EHLO first line and keyword lines in order, separately for plain, TLS, and authenticated variants. Supported extensions are derived from these lines. `helo.validation`: length, single word, charset (`any`, `hostname`, `strict_hostname`), dot required, address literals, replies |
 | `syntax` | verb case, leading/trailing whitespace, `MAIL FROM: <x>`, missing brackets, CRLF-only vs LF line endings, HELO required, params only after EHLO, SMTPUTF8 for non-ASCII, NUL truncation, trailing CR stripping, tab after the verb, bare local parts, nested brackets. `envelope`: `literal` (the path as sent) or `tokens` (RFC 822 tokens: comments, quoting, routes and phrases read through, parameters as words); `refuse_leading_hyphen` |
-| `limits` | command and SASL line lengths and the over-long action (`reply`, `truncate`, `disconnect`), optionally `command_line_split` (a longer line is taken as several lines of that many bytes, with a close after the last piece if asked), message size and whether `SIZE=` is checked at MAIL, recipients, messages per connection, session input bytes and seconds, write timeout, AUTH legs, path length, echo length, `close_grace_ms` (default 2000, at most 60000) and `close_grace_bytes` (default 1 MiB, at most 16 MiB) for a client that no longer takes replies, `auth_wait_ms` (default 30000) for the password policy, `max_secret_bytes` (default 64 KiB) for a line in pieces |
+| `limits` | command and SASL line lengths and the over-long action (`reply`, `truncate`, `disconnect`), optionally `command_line_split` (a longer line is taken as several lines of that many bytes, with a close after the last piece if asked), message size and whether `SIZE=` is checked at MAIL, recipients, messages per connection, session input bytes and seconds, write timeout, AUTH legs, path length, echo length, `close_grace_ms` (default 2000, at most 60000) and `close_grace_bytes` (default 1 MiB, at most 16 MiB) for a client that no longer takes replies, `auth_wait_ms` (default 30000) for the password policy, `max_secret_bytes` (default 64 KiB) for a line in pieces, `client_connections` (open at once per address) and `client_rates` (per address and `window_secs`: `connections`, `auth`, `mail`, `recipients`, each `max` and `reply`; `new_tls_sessions` with `max`, `refused` for `STARTTLS` and `closed` for the session that exceeds it; all off when absent) |
 | `timeouts` | command, data, auth, TLS handshake (reply text in `replies.timeout`; absent = silent close) |
 | `errors` | limit, which replies count (`negative`, `permanent`, `flagged`), `immediately` or `next_command`, soft limit and delay (errors only or every reply, per line), reset by an accepted message, junk-command limit, limit reply |
 | `pipelining` | violation action; flush per reply or when pipelined input is drained; commands that end a group, exempt commands, whether unknown commands are checked, flush before a delayed reply |
 | `check_order` | order of the refusal checks inside MAIL, RCPT, DATA, BDAT, AUTH, STARTTLS, ETRN, XCLIENT/XFORWARD |
 | `etrn`, `xclient`, `xforward` | replies, queued domains, whether the client is authorised, accepted attributes; per attribute the words and form a value may have (`values`: `ipv4`, `ip`, `number`, `hostname`), a value length limit, `NAME=` as not a pair. How a refused value is shown: cut at the first NUL (`values_end_at_nul`), some bytes replaced (`value_mask`, per attribute `echo_masked`). `xclient.effects`: claims act on decisions (`login_authenticates`, `authorized_networks`) |
 | `disabled_commands` | built-in verbs answered as unknown |
-| `starttls` | ready/unavailable/already-active/syntax replies; pipelined bytes `discard`, `process` (CVE-2011-0411 class), `reject` |
-| `auth` | mechanism name → `plain`, `login`, `cram_md5`, `xoauth2`, `oauthbearer`, `token_exchange {mechanism}`; exact prompts; CRAM-MD5 challenge template; OAuth error challenge; final-token handling; all result replies |
+| `starttls` | ready/unavailable/already-active/syntax replies; pipelined bytes `discard`, `process` (CVE-2011-0411 class), `reject`; `required` (commands refused before TLS, with the exempt verbs); `silent_on_non_tls` and `hello_alerts` (what follows the 220 and is no TLS hello, judged from the first record's header so that nothing is held beyond one record; `echo_record_version`; `empty_records` read past before the hello, `excess_empty_record`, `version_after_empty_record`) |
+| `auth` | mechanism name → `plain`, `login`, `cram_md5`, `xoauth2`, `oauthbearer`, `token_exchange {mechanism}`; exact prompts; CRAM-MD5 challenge template; OAuth error challenge; final-token handling; all result replies; optional dialogue quirks (separate replies for a bad initial response, extra words or an over-long response, `foreign_authzid_fails`, `cram_md5_ignores_initial_response`, the two LOGIN empty-value rules, `echo_mechanism_as_sent`, `continuation_equals_is_invalid`); `failure_penalty` (waits that grow with the failures of an address, forgetting, and what the client is told when the mail server stops waiting) |
 | `mail`, `rcpt`, `data` | every outcome reply; address-syntax and parameter replies (per keyword, missing value, SIZE overflow), parameters accepted without their extension, duplicates, DSN value checks and their `dsn_syntax` (`rfc3461` or `relaxed`); `rcpt.reject_unknown` (enumeration); queue-id template; end-of-data sequences; bare LF in data; oversize action; BDAT replies, chunk limit (alone or with the message so far), `BDAT 0` without LAST (`bdat_null`), failed-transfer state, size counting. `{usec_HEX:N}` in the queue-id template gives the time part of a Postfix short id, `{rand_HEX_nz:N}` a hex number without leading zero |
-| `recipients` | domains, users, authenticated relay, `relay_networks`, address extension delimiter, bare local parts, `%`/`!`/`@` routing as relay, quoted local parts, `own_address_literals` (`[local IP]` and `[127.0.0.1]` are local domains) (used by the default policy) |
+| `recipients` | domains, users, authenticated relay, `relay_networks`, address extension delimiter, bare local parts, `%`/`!`/`@` routing as relay (`routing_is_relay`) or followed to where it leads (`resolve_routing`), quoted local parts, `own_address_literals` (`[local IP]` and `[127.0.0.1]` are local domains, octal parts as the C library reads them), `unextended_users` (names that exist without an address extension) (used by the default policy) |
 | `vrfy`, `expn` | `static` reply or `lookup` through the recipient policy, reply for a missing argument |
 | `replies` | unknown command, empty line, invalid UTF-8, forbidden commands (verbs, header-like lines, non-letter start), syntax, bad sequence, need HELO, NOOP, RSET, HELP, QUIT, timeout, shutdown |
 | `custom_commands` | extra verbs with fixed replies; they override built-ins (`GET` → close, disable `VRFY`) |
@@ -170,35 +174,41 @@ never changes a decision. Templates (`{client_ip}`) keep showing the real peer.
   (repeated), and one whose writes all fail; `tests/secrets.rs` checks that no event but a
   credential holds a password. These tests use invented replies: they check the mechanism, not
   a product.
-- **Captured from a real system:** `tests/fixtures/captured-postfix-3.10.13/` holds 214
-  scenarios, the transcripts Postfix 3.10.13 gave for them in the Golden Lab, and the persona
-  written from those transcripts (`PROVENANCE.md` lists the evidence for each value and the
-  values the reference could not reach). `examples/lab_candidate.rs` serves the engine with it
-  (`--check` loads and validates it).
-- **Compared with the reference:** `tests/postfix_parity.rs` runs the 208 quick scenarios
-  against the engine serving that persona and compares reply bytes, grouping and how every
-  step ends (not arrival times). The engine is served behind a relay like the lab's gateway
-  (a server reset reaches the client as a close) and is given the reference's own address.
-  The test always runs against the recorded transcripts, and against the live reference when
-  `lab/up.sh postfix-3.10.13` is up (skips otherwise); each takes about four and a half
-  minutes. Both passed on 2026-12-22 (macOS arm64, Docker). Also compared by hand that day:
-  `swaks`-like dialogues, 526 address and parameter forms in MAIL and RCPT, 500 random
-  command sequences, and the nmap smtp scripts (`smtp-commands`, `smtp-enum-users`,
-  `smtp-open-relay`, `smtp-ntlm-info`, `smtp-strangeport`, three `smtp-vuln-*`, `-sV`). Two
-  things
-  are not compared: the TLS alert rustls sends after a garbage hello (the OpenSSL reference
-  closes silently), and two things that vary on the reference itself: the last line of a reply
-  Postfix sends one line a second when the reading step's deadline falls between two lines,
-  and, for lines of more than 8192 bytes, whether the last piece is still answered before the
-  close. The six slow timeout scenarios are left to `lab_scenarios --slow` and were not run
-  again.
+- **Captured from a real system:** two personas, each with its transcripts and
+  `PROVENANCE.md`.
+  - `tests/fixtures/captured-postfix-3.10.13/`: Postfix 3.10.13 on port 25 without SASL, from
+    the Golden Lab reference; 256 scenarios (250 quick, 6 slow).
+  - `tests/fixtures/captured-postfix-3.10.13-submission/`: the same packages with Dovecot SASL
+    and the submission service; 51 scenarios, 4 against a variant with queued ETRN domains
+    and an authorised XCLIENT client, and 13 against a variant with the `anvil` rate limits set
+    (`rates.yaml` holds the values read from it). AUTH PLAIN, LOGIN and CRAM-MD5 dialogues,
+    failures and their delay, error limits, rate limits, TLS requirement, relaying.
+  `examples/lab_candidate.rs` serves either persona (`--persona`, `--local-port 587`,
+  `--account NAME:PASSWORD`; `--check` loads and validates).
+- **Compared with the reference:** `tests/postfix_parity.rs` runs the quick port-25 scenarios
+  against the engine and compares reply bytes, grouping and how every step ends (not arrival
+  times), always against the recorded transcripts and also against the live reference when
+  `lab/up.sh postfix-3.10.13` is up (skips otherwise); each takes about a minute to five.
+  `tests/submission_parity.rs` does the same against the recorded submission transcripts,
+  including the rate limits, and checks the delay of a failed AUTH and the connection limit
+  (`tests/penalty.rs` times the growing penalty on a paused clock); its
+  reference is built from
+  `reference/` and nothing replays against it live. Real clients against both the reference and
+  the engine gave the same results on submission: `smtplib`, `curl --ssl-reqd` with three
+  mechanisms, nmap's smtp scripts (2026-12-24). The port-25 persona was also compared by hand
+  on 2026-12-22 (526 address and parameter forms, 500 random command sequences, nmap). Not
+  compared: the last line of a reply Postfix sends one line a second when the reading step's
+  deadline falls between two lines, and, for lines of more than 8192 bytes, whether the last
+  piece is still answered before the close. The slow port-25 scenarios are left to
+  `lab_scenarios --slow`.
 - **XCLIENT and XFORWARD:** the captured persona's replies, value rules, value echo and
   effects were observed by hand on the lab Postfix with authorised hosts set in the running
   container (`PROVENANCE.md`, "Authorised proxy"). `tests/options.rs` asserts those replies;
-  no test compares them with a live reference.
+  XCLIENT LOGIN is also replayed from the submission set's variant transcripts.
 - **Not verified against a real system:** the illustrative fixtures
   (`illustrative-exchange-like.yaml`, `illustrative-postfix-like.yaml`) are written from
-  memory and marked `UNVERIFIED`. Nothing is captured for Exchange or for a Postfix with SASL.
+  memory and marked `UNVERIFIED`. Nothing is captured for Exchange, for `smtps` (465), or for
+  Cyrus SASL.
 
 ## Known gaps
 
@@ -213,15 +223,23 @@ never changes a decision. Templates (`{client_ip}`) keep showing the real peer.
 - Early talkers: the reference refuses input that is already there when it looks, right after
   `accept`. The captured persona waits 1 ms (the timer's step), so a client whose bytes arrive
   within that step is refused here and might be served by the reference.
-- Control bytes echoed by the reference (in `{param}` and in an unknown XCLIENT attribute
-  name) are removed here.
 - No TURN/ATRN semantics (use `custom_commands` for fixed replies); ETRN never starts a queue
   run.
-- XCLIENT: whether a claimed LOGIN changes what AUTH or EHLO answer is not known (the
-  reference has no SASL); the engine leaves both alone.
-- Address forms: only the captured ones and RFC 822 tokenising as measured are covered; other
-  address literals than the server's own are relayed (`[127.0.0.2]` was not observed).
-- Reference behaviours not modelled: the inode part of a Postfix queue id is random; a
-  rejected TLS hello is answered with an alert (rustls).
+- `RCPT TO:<@a:@b:@c:>` (three routes and nothing else) is accepted; Postfix calls it a bad
+  address.
+- A first handshake record that holds only part of the handshake header goes to the TLS
+  library; the reference waits, and what the library does with it was not compared.
+- After two failed logins the reference answers the third with `535` or with `454`, as its
+  two 10 s timers fall; the engine always `535`.
+- Control bytes in an unknown XCLIENT attribute name are removed; the reference keeps them.
+- Dovecot's penalty is modelled from timed probes (`auth.failure_penalty`); how many attempts
+  it remembers per address, how long it keeps a record and what concurrent attempts from one
+  address do to each other are assumed. A handler without a `connection_counter` applies none.
+- Rate limits: no exemption list (`smtpd_client_event_limit_exceptions`) beyond clients that may
+  send XCLIENT, and resumed TLS sessions are counted as new ones (the reference does not).
+  The captured personas leave the limits off, as Debian does.
+- The inode part of a queue id keeps the high digits and draws the rest at random, so inodes
+  are not reused as a file system reuses them.
+- Address forms: only the captured ones and RFC 822 tokenising as measured are covered.
 - Reply flushing is per reply or batched while input is buffered; TCP segmentation finer than
   that is not modelled.

@@ -12,8 +12,8 @@ use rsh_core::Timestamp;
 use rsh_core::ports::{ActorStateStore, PortError, Revisioned, SwapOutcome};
 
 use super::{
-    ActorStateLimits, CasActorStateStore, CasOutcome, StateEntry, as_u64, expected_i64, expiry,
-    revisioned, swap_outcome, validate,
+    ActorStateLimits, CasActorStateStore, CasOutcome, ScannedEntry, StateEntry, as_u64,
+    expected_i64, expiry, revisioned, swap_outcome, validate,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::state::value::micros;
@@ -326,6 +326,34 @@ impl CasActorStateStore for MemoryCasActorStateStore {
         limit: usize,
     ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
         Box::pin(async move { self.page(namespace, after, limit) })
+    }
+
+    fn scan_after<'a>(
+        &'a self,
+        after: Option<(&'a str, &'a str)>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<ScannedEntry>>> {
+        Box::pin(async move {
+            let now = self.now();
+            let from = after.map_or(Bound::Unbounded, |(ns, _)| Bound::Included(ns));
+            let inner = self.inner.lock();
+            Ok(inner
+                .namespaces
+                .range::<str, _>((from, Bound::Unbounded))
+                .flat_map(|(ns, keys)| {
+                    let past = after.filter(|(a, _)| *a == ns).map(|(_, k)| k);
+                    let from = past.map_or(Bound::Unbounded, Bound::Excluded);
+                    keys.range::<str, _>((from, Bound::Unbounded))
+                        .filter(|(_, e)| live(e, now))
+                        .map(move |(key, entry)| ScannedEntry {
+                            namespace: ns.clone(),
+                            key: key.clone(),
+                            entry: entry.clone(),
+                        })
+                })
+                .take(limit)
+                .collect())
+        })
     }
 
     fn purge_expired(&self, limit: usize) -> BoxFuture<'_, StoreResult<u64>> {

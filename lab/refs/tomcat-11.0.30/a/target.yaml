@@ -1,0 +1,56 @@
+# Lab target (tomcat-11.0.30, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh tomcat-11.0.30; see lab/refs/tomcat-11.0.30/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: tomcat-11.0.30
+variant: A
+description: "Apache Tomcat 11.0.30 (official image), default web applications and a portal, persona northwind"
+product:
+  name: tomcat
+  version: "11.0.30"
+  version_env: TOMCAT_VERSION
+  stack: "Apache Tomcat 11.0.30, Eclipse Temurin 21.0.13.1+2-LTS, Ubuntu 24.04; HTTPS through the JSSE connector"
+  image: "tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6"
+  deployment:
+    compose: lab/refs/tomcat-11.0.30/compose.yaml
+    service: tc-a
+    # fresh_server probes (corpus format 2): restart this service's container before each run.
+    # The socat gateway accepts at once, so the settle pause is what lets the server start.
+    restart: [docker, restart, rshlab-tomcat-11-0-30-tc-a-1]
+    restart_settle_ms: 30000
+    network: rshlab-tomcat-11-0-30_lab
+    internal_http: tc-a:8080
+    internal_https: tc-a:8443
+    certificate_file: lab/out/certs/northwind/www/cert.pem
+    persona_file: lab/refs/tomcat-11.0.30/personas/northwind.env
+    published_via: "socat gateway; the server sees every client as the gateway address"
+host: www.northwind-trading.example
+services:
+  http: { host: "127.0.0.1", port: 18300 }
+  https: { host: "127.0.0.1", port: 18301, sni: www.northwind-trading.example }
+facts:
+  hostname: nwt-app01
+  fqdn: nwt-app01.northwind-trading.example
+  domain: northwind-trading.example
+  server_name: www.northwind-trading.example
+  site_title: "Northwind Trading"
+  tagline: "Wholesale coffee, tea and dry goods since 1998"
+  organisation: "Northwind Trading Ltd"
+  admin_email: webmaster@northwind-trading.example
+  admin_login: nwt_admin
+  city: London
+  phone: "+44 20 7946 0321"
+  addresses: { server: "10.231.30.10", client_seen_by_server: "10.231.30.2" }
+  tls:
+    cn: www.northwind-trading.example
+    san: [www.northwind-trading.example, northwind-trading.example]
+    o: "Northwind Trading Ltd"
+    l: London
+    c: GB
+  users:
+    logins: [jsmith, mlopez, dpatel, ewright]
+  content_mtime:
+    iso: "2026-03-14T09:26:53Z"
+    http_date: "Sat, 14 Mar 2026 09:26:53 GMT"
+    epoch: "1773480413"
+    epoch_ms: "1773480413000"

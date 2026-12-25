@@ -354,6 +354,7 @@ fn tdes_state(chained_iv: Option<Vec<u8>>) -> DirState {
             mac: HashAlg::Sha1,
             mac_key: (0x40..0x40 + 20).collect(),
             chained_iv,
+            etm: false,
         },
         seq: 0,
     }

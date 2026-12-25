@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use regex::bytes::{Regex, RegexBuilder};
 use rsh_base::ConnInfo;
 
+use crate::range::byte_range;
 use crate::request::{RequestParts, normalise};
 use crate::spec::{
     AuthFailureSpec, AuthStateSpec, BytesMatchSpec, ConditionSpec, CountScopeSpec, FieldFromSpec,
-    NormaliseSpec, OccurrenceSpec, OrderModeSpec, RangeSpec,
+    NormaliseSpec, OccurrenceSpec, OrderModeSpec, RangeAsk, RangeSpec, ValuePieceSpec,
 };
 use crate::state::{FlowInstance, FlowValue};
 use crate::template::{FactPath, FlowNames, scalar_bytes};
@@ -395,12 +396,26 @@ pub(crate) enum Cond {
         occurrence: OccurrenceSpec,
         count: Option<Range>,
     },
+    HeaderFacts {
+        /// Lower case.
+        name: Vec<u8>,
+        /// Literal bytes, or the fact that gives them.
+        pieces: Vec<Result<Vec<u8>, FactPath>>,
+        list: bool,
+    },
     HeaderOrder {
         names: Vec<Vec<u8>>,
         mode: OrderModeSpec,
         case_sensitive: bool,
     },
     HeaderCount(Range),
+    ByteRange {
+        /// Lower case.
+        name: Vec<u8>,
+        unit: String,
+        length: u64,
+        asks: Vec<RangeAsk>,
+    },
     Body {
         length: Option<Range>,
         content: Option<BytesMatcher>,
@@ -501,6 +516,24 @@ pub(crate) fn compile_cond(
                 count: h.count.as_ref().map(Range::from),
             }
         }
+        ConditionSpec::HeaderFacts(h) => {
+            if h.equals.is_empty() || h.equals.len() > 16 {
+                return Err(here("a value takes 1 to 16 pieces".into()));
+            }
+            Cond::HeaderFacts {
+                list: h.list,
+                name: h.name.as_bytes().to_ascii_lowercase(),
+                pieces: h
+                    .equals
+                    .iter()
+                    .map(|p| match p {
+                        ValuePieceSpec::Literal(l) => Ok(Ok(l.as_bytes().to_vec())),
+                        ValuePieceSpec::Fact(f) => FactPath::parse(f).map(Err),
+                    })
+                    .collect::<Result<_, String>>()
+                    .map_err(here)?,
+            }
+        }
         ConditionSpec::HeaderOrder(o) => Cond::HeaderOrder {
             names: o
                 .names
@@ -517,6 +550,20 @@ pub(crate) fn compile_cond(
             case_sensitive: o.case_sensitive,
         },
         ConditionSpec::HeaderCount(r) => Cond::HeaderCount(Range::from(r)),
+        ConditionSpec::ByteRange(r) => {
+            if r.header.0.is_empty() || r.unit.is_empty() || r.asks.is_empty() {
+                return Err((
+                    ".byte_range".into(),
+                    "needs a header, a unit and at least one kind".into(),
+                ));
+            }
+            Cond::ByteRange {
+                name: r.header.0.to_ascii_lowercase(),
+                unit: r.unit.clone(),
+                length: r.length,
+                asks: r.asks.clone(),
+            }
+        }
         ConditionSpec::Body(b) => Cond::Body {
             length: b.length.as_ref().map(Range::from),
             content: b
@@ -685,6 +732,30 @@ pub(crate) struct EvalInput<'a> {
     pub facts: &'a serde_json::Value,
 }
 
+/// Whether `value` is `pieces`, compared piece by piece: nothing is built from what the
+/// client sent.
+fn made_of(value: &[u8], pieces: &[Result<Vec<u8>, FactPath>], facts: &serde_json::Value) -> bool {
+    let mut rest = value;
+    for piece in pieces {
+        let fact;
+        let expected: &[u8] = match piece {
+            Ok(literal) => literal,
+            Err(path) => {
+                let Some(v) = path.scalar(facts) else {
+                    return false;
+                };
+                fact = v;
+                &fact
+            }
+        };
+        let Some(left) = rest.strip_prefix(expected) else {
+            return false;
+        };
+        rest = left;
+    }
+    rest.is_empty()
+}
+
 fn order_matches(actual: &[&[u8]], wanted: &[Vec<u8>], mode: OrderModeSpec) -> bool {
     match mode {
         OrderModeSpec::Exact => {
@@ -714,7 +785,10 @@ impl Cond {
             Cond::Path(m) => m.matches(i.req.path),
             Cond::Query(m) => m.matches(i.req.query.unwrap_or(b"")),
             Cond::QueryPresent(b) => i.req.query.is_some() == *b,
-            Cond::Version(m) => m.matches(&i.req.view.version),
+            // An HTTP/2 request also meets what is asked of HTTP/1.1 (FORMAT.md §4.4).
+            Cond::Version(m) => {
+                m.matches(&i.req.view.version) || (i.req.view.is_http2() && m.matches(b"HTTP/1.1"))
+            }
             Cond::Header {
                 name,
                 case_sensitive,
@@ -757,6 +831,19 @@ impl Cond {
                     },
                 }
             }
+            Cond::HeaderFacts { name, pieces, list } => {
+                let Some((_, value, _)) = i.req.headers().find(|(_, _, lc)| *lc == name.as_slice())
+                else {
+                    return false;
+                };
+                if *list {
+                    value
+                        .split(|&b| b == b',')
+                        .any(|item| made_of(item.trim_ascii(), pieces, i.facts))
+                } else {
+                    made_of(value, pieces, i.facts)
+                }
+            }
             Cond::HeaderOrder {
                 names,
                 mode,
@@ -770,6 +857,19 @@ impl Cond {
                 order_matches(&actual, names, *mode)
             }
             Cond::HeaderCount(r) => r.contains_len(i.req.view.headers.len()),
+            Cond::ByteRange {
+                name,
+                unit,
+                length,
+                asks,
+            } => i
+                .req
+                .view
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .and_then(|(_, v)| byte_range(v.trim_ascii(), unit, *length))
+                .is_some_and(|(ask, _)| asks.contains(&ask)),
             Cond::Body { length, content } => {
                 length.is_none_or(|r| r.contains_u64(i.req.view.body_length))
                     && content.as_ref().is_none_or(|m| m.matches(i.req.body))

@@ -1,0 +1,131 @@
+{
+ "description": "PerSourcePenalties on the Golden Lab reference openssh-10.0p1, one `publickey` query per connection, sshd restarted before each experiment: the connection refused with \"Not allowed at this time\". 5 means the query was held against the source as a failed login (authfail), about 20 that the connection only counted as one that attempted nothing (noauth). A `blob` is the public key blob sent, in base64; none was authorized.",
+ "experiments": [
+  {
+   "name": "ed25519",
+   "algorithm": "ssh-ed25519",
+   "blob": "AAAAC3NzaC1lZDI1NTE5AAAAIMhTrQ8M0rYZrqks7sT9VqJNZJnVhM55JX5Fz9gTm2Cn",
+   "refused_at_connection": 5
+  },
+  {
+   "name": "rsa-sha2-256",
+   "algorithm": "rsa-sha2-256",
+   "blob": "AAAAB3NzaC1yc2EAAAADAQABAAABAQCNn0I8DlrXXbL6yrIqAuiyB6hApTEZ/fo7wcD9/rrWWO9KbIVuzzyBGaihmqKEPkn3cvQ2wJD0FnwYka6mVslSTK9IZ0GTYzS7LDf8Mksi0MvsgTs7mLMs0zMJYOXdREsNoz1bELinNethDSnv3Tp14RuRcrUCVfIm4xVHT0zFFAvtaTUTkj7g7mnmrIgvVVMqwLU9SLBI29vB2f21ewUvgEYCHOuBvB2FLS2XIDvM0DBQnD0GXVOq/1H0XXpmv4P8RciNSNpEtr8ZzDoodUnYkSLjjEuc2wna57+XEb1l3l/WLur3kjk74b9lsuUs5MKkzB0wFfRWwpsOgblpdWzv",
+   "refused_at_connection": 5
+  },
+  {
+   "name": "rsa-sha2-512",
+   "algorithm": "rsa-sha2-512",
+   "blob": "AAAAB3NzaC1yc2EAAAADAQABAAABAQCNn0I8DlrXXbL6yrIqAuiyB6hApTEZ/fo7wcD9/rrWWO9KbIVuzzyBGaihmqKEPkn3cvQ2wJD0FnwYka6mVslSTK9IZ0GTYzS7LDf8Mksi0MvsgTs7mLMs0zMJYOXdREsNoz1bELinNethDSnv3Tp14RuRcrUCVfIm4xVHT0zFFAvtaTUTkj7g7mnmrIgvVVMqwLU9SLBI29vB2f21ewUvgEYCHOuBvB2FLS2XIDvM0DBQnD0GXVOq/1H0XXpmv4P8RciNSNpEtr8ZzDoodUnYkSLjjEuc2wna57+XEb1l3l/WLur3kjk74b9lsuUs5MKkzB0wFfRWwpsOgblpdWzv",
+   "refused_at_connection": 5
+  },
+  {
+   "name": "ecdsa-p256",
+   "algorithm": "ecdsa-sha2-nistp256",
+   "blob": "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJ+thK6uCLvvfwEAFNgs72oJ3isM+HG1zgxPHROlmlk0B8tFdp8QcOLCRw/lsb/mMTPAsM3GTqS/N5Go7CoH/U8=",
+   "refused_at_connection": 5
+  },
+  {
+   "name": "ssh-rsa",
+   "algorithm": "ssh-rsa",
+   "blob": "AAAAB3NzaC1yc2EAAAADAQABAAABAQCNn0I8DlrXXbL6yrIqAuiyB6hApTEZ/fo7wcD9/rrWWO9KbIVuzzyBGaihmqKEPkn3cvQ2wJD0FnwYka6mVslSTK9IZ0GTYzS7LDf8Mksi0MvsgTs7mLMs0zMJYOXdREsNoz1bELinNethDSnv3Tp14RuRcrUCVfIm4xVHT0zFFAvtaTUTkj7g7mnmrIgvVVMqwLU9SLBI29vB2f21ewUvgEYCHOuBvB2FLS2XIDvM0DBQnD0GXVOq/1H0XXpmv4P8RciNSNpEtr8ZzDoodUnYkSLjjEuc2wna57+XEb1l3l/WLur3kjk74b9lsuUs5MKkzB0wFfRWwpsOgblpdWzv",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "dss",
+   "algorithm": "ssh-dss",
+   "blob": "AAAAB3NzaC1kc3MAAAABAQAAAAEBAAAAAQEAAAABAQ==",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "unknown-algorithm",
+   "algorithm": "bogus-alg",
+   "blob": "AAAAC3NzaC1lZDI1NTE5AAAAIMhTrQ8M0rYZrqks7sT9VqJNZJnVhM55JX5Fz9gTm2Cn",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "empty-algorithm",
+   "algorithm": "",
+   "blob": "AAAAC3NzaC1lZDI1NTE5AAAAIMhTrQ8M0rYZrqks7sT9VqJNZJnVhM55JX5Fz9gTm2Cn",
+   "refused_at_connection": 20
+  },
+  {
+   "name": "rsa-algorithm-for-ed25519-key",
+   "algorithm": "rsa-sha2-256",
+   "blob": "AAAAC3NzaC1lZDI1NTE5AAAAIMhTrQ8M0rYZrqks7sT9VqJNZJnVhM55JX5Fz9gTm2Cn",
+   "refused_at_connection": 20
+  },
+  {
+   "name": "ed25519-algorithm-for-rsa-key",
+   "algorithm": "ssh-ed25519",
+   "blob": "AAAAB3NzaC1yc2EAAAADAQABAAABAQCNn0I8DlrXXbL6yrIqAuiyB6hApTEZ/fo7wcD9/rrWWO9KbIVuzzyBGaihmqKEPkn3cvQ2wJD0FnwYka6mVslSTK9IZ0GTYzS7LDf8Mksi0MvsgTs7mLMs0zMJYOXdREsNoz1bELinNethDSnv3Tp14RuRcrUCVfIm4xVHT0zFFAvtaTUTkj7g7mnmrIgvVVMqwLU9SLBI29vB2f21ewUvgEYCHOuBvB2FLS2XIDvM0DBQnD0GXVOq/1H0XXpmv4P8RciNSNpEtr8ZzDoodUnYkSLjjEuc2wna57+XEb1l3l/WLur3kjk74b9lsuUs5MKkzB0wFfRWwpsOgblpdWzv",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "unreadable-blob",
+   "algorithm": "ssh-ed25519",
+   "blob": "Z2FyYmFnZQ==",
+   "refused_at_connection": 20
+  },
+  {
+   "name": "ed25519-trailing-bytes",
+   "algorithm": "ssh-ed25519",
+   "blob": "AAAAC3NzaC1lZDI1NTE5AAAAIMhTrQ8M0rYZrqks7sT9VqJNZJnVhM55JX5Fz9gTm2Cneno=",
+   "refused_at_connection": 20
+  },
+  {
+   "name": "rsa-trailing-bytes",
+   "algorithm": "rsa-sha2-256",
+   "blob": "AAAAB3NzaC1yc2EAAAADAQABAAABAQCNn0I8DlrXXbL6yrIqAuiyB6hApTEZ/fo7wcD9/rrWWO9KbIVuzzyBGaihmqKEPkn3cvQ2wJD0FnwYka6mVslSTK9IZ0GTYzS7LDf8Mksi0MvsgTs7mLMs0zMJYOXdREsNoz1bELinNethDSnv3Tp14RuRcrUCVfIm4xVHT0zFFAvtaTUTkj7g7mnmrIgvVVMqwLU9SLBI29vB2f21ewUvgEYCHOuBvB2FLS2XIDvM0DBQnD0GXVOq/1H0XXpmv4P8RciNSNpEtr8ZzDoodUnYkSLjjEuc2wna57+XEb1l3l/WLur3kjk74b9lsuUs5MKkzB0wFfRWwpsOgblpdWzveno=",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "ed25519-31-bytes",
+   "algorithm": "ssh-ed25519",
+   "blob": "AAAAC3NzaC1lZDI1NTE5AAAAHwEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "rsa-768-bits",
+   "algorithm": "rsa-sha2-512",
+   "blob": "AAAAB3NzaC1yc2EAAAADAQABAAAAYQCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDk=",
+   "refused_at_connection": 22
+  },
+  {
+   "name": "ecdsa-point-off-curve",
+   "algorithm": "ecdsa-sha2-nistp256",
+   "blob": "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "ecdsa-wrong-curve-name",
+   "algorithm": "ecdsa-sha2-nistp256",
+   "blob": "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAzODQAAABBBJ+thK6uCLvvfwEAFNgs72oJ3isM+HG1zgxPHROlmlk0B8tFdp8QcOLCRw/lsb/mMTPAsM3GTqS/N5Go7CoH/U8=",
+   "refused_at_connection": 21
+  },
+  {
+   "name": "certificate-untrusted-ca",
+   "algorithm": "ssh-ed25519-cert-v01@openssh.com",
+   "blob": "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIOixYAX2jJP54frtqs5egsULZVpemF76icQuKrXkKVjfAAAAIMWRJzQcCOfuSpSTq8TzuHvCXm5OMKFXjoYj5eKkgP49AAAAAAAAAAAAAAABAAAABXByb2JlAAAACgAAAAZqc21pdGgAAAAAay1FBAAAAABrLpbeAAAAAAAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAge0r7wEWXa/UdyG4JdTYDoNJ5CU+ZwjN56jXhxSGJqHkAAABTAAAAC3NzaC1lZDI1NTE5AAAAQNdR2mE0knGD5Y/KtJSyIJ8001C4nIxTgmKiBWv152iGZd0cfmxlo0FHe1/THDu+ANLrqbC2KC9HWCAFz31HKQQ=",
+   "refused_at_connection": 5
+  },
+  {
+   "name": "certificate-expired",
+   "algorithm": "ssh-ed25519-cert-v01@openssh.com",
+   "blob": "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAILKgw1fzOim6mcxoGpxTy4LBaF53sK3hIbZgM1+MCxefAAAAIMWRJzQcCOfuSpSTq8TzuHvCXm5OMKFXjoYj5eKkgP49AAAAAAAAAAAAAAABAAAABXByb2JlAAAACgAAAAZqc21pdGgAAAAAXgvhAAAAAABeDTKAAAAAAAAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAge0r7wEWXa/UdyG4JdTYDoNJ5CU+ZwjN56jXhxSGJqHkAAABTAAAAC3NzaC1lZDI1NTE5AAAAQGYyOW/GQYVjs/56o4RG2Ez57ZGTs+pjZGnvE07WMbxMK0mcG16R9kyAAlmsNvCk9Z8WSxSPMyZAoaAArrg1EgY=",
+   "refused_at_connection": 5
+  },
+  {
+   "name": "certificate-trailing-bytes",
+   "algorithm": "ssh-ed25519-cert-v01@openssh.com",
+   "blob": "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIOixYAX2jJP54frtqs5egsULZVpemF76icQuKrXkKVjfAAAAIMWRJzQcCOfuSpSTq8TzuHvCXm5OMKFXjoYj5eKkgP49AAAAAAAAAAAAAAABAAAABXByb2JlAAAACgAAAAZqc21pdGgAAAAAay1FBAAAAABrLpbeAAAAAAAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAge0r7wEWXa/UdyG4JdTYDoNJ5CU+ZwjN56jXhxSGJqHkAAABTAAAAC3NzaC1lZDI1NTE5AAAAQNdR2mE0knGD5Y/KtJSyIJ8001C4nIxTgmKiBWv152iGZd0cfmxlo0FHe1/THDu+ANLrqbC2KC9HWCAFz31HKQR6eg==",
+   "refused_at_connection": 24
+  },
+  {
+   "name": "certificate-algorithm-for-plain-key",
+   "algorithm": "ssh-ed25519-cert-v01@openssh.com",
+   "blob": "AAAAC3NzaC1lZDI1NTE5AAAAIMhTrQ8M0rYZrqks7sT9VqJNZJnVhM55JX5Fz9gTm2Cn",
+   "refused_at_connection": 22
+  }
+ ]
+}

@@ -22,7 +22,7 @@
 //! - [`persona`]: the serde persona and its `validate()`.
 //! - [`responder`]: the state machine, its limits and counters.
 //! - [`event`]: typed telemetry events and the observer trait.
-//! - [`fingerprint`]: the stable client fingerprint.
+//! - [`mod@fingerprint`]: the stable client fingerprint.
 //! - [`vendor`]: the informational vendor-identifier label table.
 #![forbid(unsafe_code)]
 

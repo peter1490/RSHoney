@@ -7,6 +7,9 @@
 //!     --target-out ../../lab/out/rsh-proto-mysql/candidate/a/target.yaml
 //! ```
 //!
+//! `--log-misses` prints every statement the recorded answers do not cover to stderr, so that
+//! a tool run against the candidate lists what is left to capture.
+//!
 //! The services are a server's: one connection counter and one authentication cache for all
 //! connections. Every client is seen as `10.231.10.2`, the address the reference sees (its
 //! lab gateway). The accounts are the lab's fictional ones. The TLS certificate is the test
@@ -20,13 +23,25 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use rsh_base::{ConnInfo, Env, SystemEnv};
-use rsh_proto_mysql::{MyPersona, MyServices, RecordedResponder, serve_connection};
+use rsh_proto_mysql::{
+    MyEvent, MyEventKind, MyObserver, MyPersona, MyServices, RecordedResponder, serve_connection,
+};
 
 const DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/captured-mysql-8.4.13"
 );
 const PEER: Ipv4Addr = Ipv4Addr::new(10, 231, 10, 2);
+
+struct Misses;
+
+impl MyObserver for Misses {
+    fn on_event(&self, _conn: &ConnInfo, event: &MyEvent) {
+        if let MyEventKind::Miss { raw, .. } = &event.kind {
+            eprintln!("miss: {}", String::from_utf8_lossy(raw).escape_debug());
+        }
+    }
+}
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -57,7 +72,11 @@ async fn main() {
     let persona: MyPersona = serde_yaml_ng::from_str(&read("persona.yaml")).expect("persona");
     persona.validate().expect("persona valid");
     let responder = RecordedResponder::from_yaml(&read("exchanges.yaml")).expect("exchanges");
-    let services = MyServices::new(Arc::new(responder))
+    let mut services = MyServices::new(Arc::new(responder));
+    if args.iter().any(|a| a == "--log-misses") {
+        services = services.with_observer(Arc::new(Misses));
+    }
+    let services = services
         .with_auth_policy(Arc::new(common::Honey::with(&[
             ("root", "LabRoot-2026"),
             ("erp_app", "erp-app-2026"),

@@ -257,6 +257,11 @@ async fn what_is_over_the_limit_is_counted_and_stops_nothing() {
     assert!(over["request"].get("request_sha256").is_none());
     let stats = sinks.derived.stats();
     assert_eq!(stats.misses_left_out_profile.load(Relaxed), tally.count);
+    // And by product, in the order of `LEFT_OUT_LIMITS`.
+    assert_eq!(
+        stats.left_out_by_product(),
+        vec![("illustrative-gateway".to_owned(), [tally.count, 0, 0])]
+    );
     assert_eq!(
         records.iter().map(|(_, t)| t.count).sum::<u64>(),
         MISSED.len() as u64
@@ -291,6 +296,11 @@ fn the_settings_are_read_and_checked() {
     let mut bad = StoreSinkSettings::default();
     bad.mapping.misses.limits.max_records = 0;
     assert!(bad.validate().is_err());
+    // Records are kept as long as events unless said otherwise.
+    assert_eq!(s.mapping.misses.record_retention_days, 365);
+    let mut bad = StoreSinkSettings::default();
+    bad.mapping.misses.record_retention_days = 3_651;
+    assert!(bad.validate().is_err());
 }
 
 /// The workers take the old marks away themselves, at a checkpoint.
@@ -321,4 +331,63 @@ async fn a_checkpoint_removes_the_old_marks() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the mark is still there");
+}
+
+/// A record not seen within the retention goes with its counters; one seen since stays, and
+/// with no retention all stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_not_seen_within_the_retention_are_removed() {
+    for retention_days in [30_u32, 0] {
+        let env = support::test_env(36);
+        let backends = StoreBackends::memory(env.clone());
+        let mut settings = settings();
+        settings.mapping.misses.record_retention_days = retention_days;
+        let sinks = StoreSinks::build(&backends, env.clone(), &settings).unwrap();
+        let day = 86_400_000_i64;
+        let start = Timestamp::now(env.as_ref()).unix_millis();
+        let write = async |line: usize, event: u8, at: i64| {
+            let mut miss = made(&events(), line);
+            miss.event = [event; 32];
+            miss.at = Timestamp::from_unix_millis(at).unwrap();
+            let record =
+                Derived::published(format!("m/{event}"), DerivedRecord::Miss(Box::new(miss)));
+            sinks.derived.write(&[record]).await.unwrap();
+        };
+        let (old, kept) = (MISSED[0], MISSED[1]);
+        write(old, 1, start).await;
+        write(kept, 2, start).await;
+        env.advance(Duration::from_secs(40 * 86_400));
+        write(kept, 3, start + 40 * day).await;
+        assert_eq!(recorded(&backends).await.len(), 2);
+        // The mark of the first two events goes in the same pass: once it is gone, the
+        // records have been looked at too.
+        let marks = format!("miss_seen.d{}", start.div_euclid(day));
+        sinks.derived.flush().await.unwrap();
+        let stats = sinks.derived.stats();
+        let want = if retention_days == 0 { 2 } else { 1 };
+        for _ in 0..500 {
+            let marked = api_records(backends.state.as_ref(), &marks, 10)
+                .await
+                .unwrap()
+                .len();
+            if marked == 0 && recorded(&backends).await.len() == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let records = recorded(&backends).await;
+        assert_eq!(records.len(), want, "{retention_days}: {records:?}");
+        assert_eq!(
+            api_records(backends.state.as_ref(), MISS_TALLY_COLLECTION, 10)
+                .await
+                .unwrap()
+                .len(),
+            want,
+            "{retention_days}"
+        );
+        assert_eq!(stats.misses_purged.load(Relaxed), 2 - want as u64);
+        // What is left is the one seen again.
+        assert!(records.iter().any(|(_, t)| t.count == 2), "{records:?}");
+    }
 }

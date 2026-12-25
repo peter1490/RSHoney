@@ -12,16 +12,16 @@ use bytes::BytesMut;
 use futures::future::{AbortHandle, Abortable};
 use rsh_base::{BoxFuture, BoxedIo};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Duration;
 
 use super::{Flow, Session, msg, pause};
 use crate::backend::{
-    ChannelReader, ChannelTag, ChannelWriter, Closing, Consumed, ExitStatus, Output, PtyRequest,
-    SessionIo, SessionKind, SessionRequest, SessionSignal,
+    ChannelReader, ChannelTag, ChannelWriter, Closing, Consumed, ExitStatus, FarEnd, Output,
+    PtyRequest, SessionIo, SessionKind, SessionRequest, SessionSignal,
 };
 use crate::events::{AnomalyKind, DataStream, SshEvent};
-use crate::files::FileProtocol;
+use crate::files::{FileProtocol, FsError, SshFileSystem};
 use crate::forward::{
     DirectTcpipRequest, ForwardDecision, ForwardedConnection, RemoteForwardDecision,
     RemoteForwardRequest,
@@ -46,6 +46,28 @@ const MAX_CLOSING_POLLS: u32 = 100_000;
 /// Longest entry small writes are joined into while output waits for the client's window.
 const PENDING_CHUNK: usize = 32 * 1024;
 
+/// The socket a path names for a server whose working directory is `/`, as far as that can
+/// be told from the path: relative ones start there, and `//` and `.` change nothing.
+fn socket_name(path: &[u8]) -> Vec<u8> {
+    let mut name = Vec::with_capacity(path.len().saturating_add(1));
+    for part in path.split(|&b| b == b'/') {
+        if !part.is_empty() && part != b"." {
+            name.push(b'/');
+            name.extend_from_slice(part);
+        }
+    }
+    // A trailing `/` asks for a directory, which a socket is not.
+    if path.ends_with(b"/") {
+        name.push(b'/');
+    }
+    name
+}
+
+/// The excess a grace of `percent` of the window allows.
+fn grace_share(window: u64, percent: u32) -> u64 {
+    window.saturating_mul(u64::from(percent)) / 100
+}
+
 /// Queues output, joining it to the last entry of the same stream: a session writing a byte
 /// at a time to a client that opens no window costs the bytes, not an entry for each.
 fn append_pending(pending: &mut VecDeque<(bool, BytesMut)>, stderr: bool, data: &[u8]) {
@@ -67,6 +89,9 @@ pub(crate) struct Program {
     abort: AbortHandle,
     future: Slot,
     closing: Closing,
+    /// Whether a write nobody takes ends it, as `SIGPIPE` ends a process. The engine's
+    /// SFTP service is not one: it ends on the end of its input.
+    breaks: bool,
 }
 
 /// The side of a [`Program`] that the connection polls.
@@ -93,6 +118,7 @@ impl Program {
     fn new(
         future: BoxFuture<'static, ExitStatus>,
         closing: Closing,
+        breaks: bool,
     ) -> (Self, impl Future<Output = Option<ExitStatus>> + Send) {
         let (abort, registration) = AbortHandle::new_pair();
         let future: Slot = Arc::new(Mutex::new(Some(future)));
@@ -101,8 +127,20 @@ impl Program {
             abort,
             future,
             closing,
+            breaks,
         };
         (program, async move { running.await.ok() })
+    }
+
+    /// From here on the client takes nothing: what the program writes is thrown away, and
+    /// `watcher` is told of the first such write.
+    fn discard_output(&self, watcher: Arc<Notify>) {
+        self.closing.set_watched(watcher);
+    }
+
+    /// Whether a write after [`Program::discard_output`] has ended the program.
+    fn broken(&self) -> bool {
+        self.breaks && self.closing.written()
     }
 
     /// Lets the program take what was queued for it, and drops it. Its input must have been
@@ -212,30 +250,40 @@ enum Internal {
     ),
 }
 
-/// Relays a channel to a caller-supplied stream until the stream ends.
-async fn relay(stream: BoxedIo, mut from_client: ChannelReader, mut to_client: ChannelWriter) {
+/// Relays a channel to a caller-supplied stream until both directions have ended: as with
+/// any stream, one may be closed and the other go on for as long as it likes. `refused`
+/// is another writer of the same channel, for the direction towards the stream.
+async fn relay(
+    stream: BoxedIo,
+    mut from_client: ChannelReader,
+    mut to_client: ChannelWriter,
+    mut refused: ChannelWriter,
+) {
     let closing = to_client.closing();
     let (mut rd, mut wr) = tokio::io::split(stream);
     let upstream = async move {
-        let _ = tokio::io::copy(&mut from_client, &mut wr).await;
+        if tokio::io::copy(&mut from_client, &mut wr).await.is_err() {
+            refused.mark(FarEnd::Refuses).await;
+        }
         let _ = wr.shutdown().await;
     };
     let downstream = async move {
         let _ = tokio::io::copy(&mut rd, &mut to_client).await;
+        to_client.mark(FarEnd::Ended).await;
         let _ = to_client.shutdown().await;
     };
     tokio::pin!(upstream);
     tokio::pin!(downstream);
-    let mut up_done = false;
+    let (mut up_done, mut down_done) = (false, false);
     std::future::poll_fn(|cx| {
         if !up_done && upstream.as_mut().poll(cx).is_ready() {
             up_done = true;
         }
-        if downstream.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(());
+        if !down_done && downstream.as_mut().poll(cx).is_ready() {
+            down_done = true;
         }
         // Once the client is gone, the far end gets what it sent and is not waited for.
-        if up_done && closing.is_set() {
+        if up_done && (down_done || closing.is_set()) {
             return Poll::Ready(());
         }
         Poll::Pending
@@ -309,6 +357,20 @@ pub(crate) struct Channel {
     pub local_window: u64,
     pub consumed: Arc<Consumed>,
     pub consumed_acked: u64,
+    /// The most window the channel has been given.
+    pub window_max: u64,
+    /// Bytes sent beyond the window since the last packet that fitted
+    /// (`connection.window_overrun`).
+    pub excess: u64,
+    /// Bytes handed to the program's input or to the relay.
+    pub delivered: u64,
+    /// The client sent data on a relay whose far end was gone.
+    pub unwanted: bool,
+    /// The far end of a relay has nothing more to send.
+    pub far_ended: bool,
+    /// Bytes of input not kept because more waited, unread, than the channel may hold.
+    /// Once there are any, nothing more is kept: what is read is a prefix of what was sent.
+    pub dropped: u64,
     pub stdin: Option<pipe::Sender>,
     pub signals: Option<mpsc::Sender<SessionSignal>>,
     pub pty: Option<PtyRequest>,
@@ -317,12 +379,24 @@ pub(crate) struct Channel {
     /// Whether `subsystem` started it.
     pub subsystem: bool,
     pub program: Option<Program>,
+    /// The client sent `eow@openssh.com` (`session.eow_stops_output`): standard output goes
+    /// nowhere and no EOF follows.
+    pub stdout_refused: bool,
+    /// Whether the next write to it ends the program: a pipe, not a terminal.
+    pub stdout_breaks: bool,
+    /// Such a write has happened.
+    pub stdout_broken: bool,
     /// Output waiting for the client's window: `(standard error, bytes)`, small writes
     /// joined (see [`append_pending`]).
     pub pending: VecDeque<(bool, BytesMut)>,
     pub pending_bytes: usize,
     pub exit: Option<ExitStatus>,
     pub finished: bool,
+    /// The program's end went to the client ahead of output still held
+    /// (`session.exit_status_before_held_output`).
+    pub reported: bool,
+    /// The close sequence drawn when it did.
+    pub sequence: Option<Vec<CloseStep>>,
     pub eof_sent: bool,
     pub close_sent: bool,
     pub close_received: bool,
@@ -332,6 +406,10 @@ pub(crate) struct Channel {
     pub client_eof_after: Option<Duration>,
     /// When the backend (or the engine's own service) was started.
     pub started_at: Option<tokio::time::Instant>,
+    /// When output was last taken from the program, and whether that was so shortly before
+    /// its end that the two raced (`CloseOrder::output_at_end`).
+    pub last_output: Option<tokio::time::Instant>,
+    pub output_at_end: bool,
     /// A `forwarded-tcpip` channel we opened, waiting for the client's confirmation.
     pub awaiting_confirmation: Option<PendingOpen>,
 }
@@ -340,6 +418,8 @@ pub(crate) struct Channel {
 pub(crate) struct PendingOpen {
     /// The stream to relay once confirmed.
     pub stream: BoxedIo,
+    /// The channel type, as the answer is recorded.
+    pub request: &'static str,
     /// Forward address and port it arrived at.
     pub address: String,
     pub port: u32,
@@ -347,7 +427,80 @@ pub(crate) struct PendingOpen {
 
 const ORIGINAL_COMMAND: &str = "SSH_ORIGINAL_COMMAND";
 
+/// Longest the file system may take over a socket path, without `sftp.limits`.
+const SOCKET_CHECK_MS: u64 = 10_000;
+
+/// Bytes held between the two channels of a looped socket connection.
+const LOOP_BUFFER: usize = 64 * 1024;
+
+/// Whether the user could bind a socket at the absolute `path`, from `stat` alone.
+async fn could_bind(fs: &dyn SshFileSystem, ctx: &crate::files::FileContext, path: &str) -> bool {
+    if !matches!(fs.stat(ctx, path, false).await, Err(FsError::NotFound)) {
+        return false;
+    }
+    let parent = match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => path.get(..i).unwrap_or("/"),
+    };
+    let Ok(dir) = fs.stat(ctx, parent, true).await else {
+        return false;
+    };
+    let home = fs.home(ctx).await;
+    let user = fs.stat(ctx, &home, true).await.ok().and_then(|a| a.uid);
+    let mode = dir.permissions.unwrap_or(0);
+    // Group permissions are not judged.
+    dir.is_dir()
+        && (user == Some(0)
+            || (user.is_some() && dir.uid == user && mode & 0o200 != 0)
+            || mode & 0o002 != 0)
+}
+
 impl Channel {
+    /// A forwarding channel the engine asked the client to open.
+    fn opened_by_us(serial: u32, window: u32, pending: PendingOpen) -> Self {
+        Channel {
+            serial,
+            peer: 0,
+            kind: ChannelKind::Relay { captured: 0 },
+            remote_window: 0,
+            remote_max_packet: 0,
+            local_window: u64::from(window),
+            consumed: Arc::new(Consumed::default()),
+            consumed_acked: 0,
+            window_max: u64::from(window),
+            excess: 0,
+            delivered: 0,
+            dropped: 0,
+            unwanted: false,
+            far_ended: false,
+            stdin: None,
+            signals: None,
+            pty: None,
+            env: Vec::new(),
+            started: false,
+            subsystem: false,
+            program: None,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            exit: None,
+            finished: false,
+            reported: false,
+            sequence: None,
+            eof_sent: false,
+            close_sent: false,
+            close_received: false,
+            client_eof: false,
+            client_eof_after: None,
+            started_at: None,
+            last_output: None,
+            output_at_end: false,
+            stdout_refused: false,
+            stdout_breaks: false,
+            stdout_broken: false,
+            awaiting_confirmation: Some(pending),
+        }
+    }
+
     /// Ends the input of the channel's program and hands it over, to be wound down.
     pub(crate) fn end_input(&mut self) -> Option<Program> {
         self.stdin = None;
@@ -358,7 +511,7 @@ impl Channel {
     /// The status of a session whose program returned while its output still waits for the
     /// client, so that its end has not been reported.
     pub(crate) fn unreported_end(&self) -> Option<ExitStatus> {
-        let ended = !self.finished && self.kind == ChannelKind::Session;
+        let ended = !self.finished && !self.reported && self.kind == ChannelKind::Session;
         self.exit.clone().filter(|_| ended)
     }
 }
@@ -432,10 +585,17 @@ impl Session {
                         self.unknown_channel(id, m).await
                     }
                     _ => {
-                        self.violation(
+                        let v = &self.persona.violations;
+                        let reaction = v
+                            .unexpected_by_message
+                            .get(&m)
+                            .unwrap_or(&v.unexpected_message)
+                            .clone();
+                        self.current_channel = id;
+                        self.react(
                             AnomalyKind::UnexpectedMessage,
-                            |v| &v.unexpected_message,
-                            "open confirmation for a channel we never opened",
+                            reaction,
+                            "open confirmation for a channel we never opened".into(),
                         )
                         .await
                     }
@@ -451,16 +611,36 @@ impl Session {
                     }
                     return self.unknown_channel(id, m).await;
                 }
+                // With both CLOSEs gone by nothing more is read on a channel. After the
+                // client's alone, what it sends is read as ever while the server holds
+                // the channel for its program (data goes nowhere).
+                if m != msg::CHANNEL_CLOSE
+                    && self
+                        .channels
+                        .get(&id)
+                        .is_some_and(|c| c.close_received && c.close_sent)
+                {
+                    if matches!(m, msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA) {
+                        self.record_stray_data(id, m, r);
+                    }
+                    return Ok(());
+                }
                 match m {
                     msg::CHANNEL_WINDOW_ADJUST => self.on_window_adjust(id, r).await,
                     msg::CHANNEL_DATA => self.on_data(id, r, false).await,
                     msg::CHANNEL_EXTENDED_DATA => self.on_data(id, r, true).await,
                     msg::CHANNEL_EOF => {
                         self.no_trailing_bytes_after(m, r.remaining()).await?;
+                        let mut relay = false;
                         if let Some(ch) = self.channels.get_mut(&id) {
                             ch.stdin = None;
                             ch.client_eof = true;
                             ch.client_eof_after = ch.started_at.map(|t| t.elapsed());
+                            relay = matches!(ch.kind, ChannelKind::Relay { .. });
+                        }
+                        // A relay whose far end has gone was waiting for this.
+                        if relay {
+                            self.try_finish(id)?;
                         }
                         Ok(())
                     }
@@ -488,6 +668,18 @@ impl Session {
         }
         self.recorded_sockets = self.recorded_sockets.saturating_add(1);
         Some(recorded(path, self.persona.limits.max_recorded_name))
+    }
+
+    /// A message of this number that cannot be read.
+    async fn malformed_of(&mut self, m: u8, what: &str) -> Flow {
+        let v = &self.persona.violations;
+        let reaction = v
+            .malformed_by_message
+            .get(&m)
+            .unwrap_or(&v.malformed_message)
+            .clone();
+        self.react(AnomalyKind::MalformedMessage, reaction, what.to_owned())
+            .await
     }
 
     /// A message about a channel that does not exist.
@@ -757,8 +949,9 @@ impl Session {
             for n in numbers.into_iter().flatten() {
                 self.held_numbers.remove(&n);
             }
+            // No socket file stays behind for the empty path.
             if granted
-                && policy.rebind_after_cancel
+                && (policy.rebind_after_cancel || path.is_empty())
                 && let Some(i) = known
             {
                 self.sockets.remove(i);
@@ -766,11 +959,15 @@ impl Session {
             granted
         } else {
             let permitted = self.auth.permits.is_none_or(|p| p.port_forwarding);
-            let accepted = permitted
+            let mut accepted = permitted
                 && known.is_none()
-                && !path.is_empty()
+                && (!path.is_empty() || policy.grant_empty_path)
                 && path.len() <= policy.max_path
                 && self.sockets.len() < MAX_FORWARDS;
+            // The empty path names no file.
+            if accepted && policy.check_path && !path.is_empty() {
+                accepted = self.socket_path_free(path).await;
+            }
             if accepted {
                 let numbers = self.hold_numbers(policy.listener_channels);
                 self.sockets.push(GrantedSocket {
@@ -788,6 +985,82 @@ impl Session {
             accepted,
         });
         Ok(accepted)
+    }
+
+    /// Whether a socket can be bound at `path` (`streamlocal_forward.check_path`).
+    async fn socket_path_free(&mut self, path: &[u8]) -> bool {
+        let Some(fs) = self.handler.file_system() else {
+            return true;
+        };
+        let Some((username, principal)) = self.auth.authenticated.clone() else {
+            return false;
+        };
+        let ctx = crate::files::FileContext {
+            conn: self.conn.clone(),
+            username,
+            principal,
+            channel: 0,
+            protocol: FileProtocol::Sftp,
+        };
+        let path = String::from_utf8_lossy(path);
+        // The server's working directory is `/`.
+        let path = if path.starts_with('/') {
+            path.into_owned()
+        } else {
+            format!("/{path}")
+        };
+        let sftp = self.persona.sftp.as_ref();
+        let wait = sftp.map_or(SOCKET_CHECK_MS, |p| p.limits.fs_timeout_ms);
+        let check = async {
+            match fs.bind_socket(&ctx, &path).await {
+                Ok(()) => true,
+                Err(FsError::Unsupported) => could_bind(fs.as_ref(), &ctx, &path).await,
+                Err(_) => false,
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(wait), check)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The path of a granted forward that a `direct-streamlocal` open of `path` reaches
+    /// (`streamlocal_forward.loop_back`).
+    fn looped_socket(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let policy = self.persona.connection.streamlocal_forward?;
+        let named = socket_name(path);
+        let granted = self
+            .sockets
+            .iter()
+            .find(|s| s.numbers.is_some() && socket_name(&s.path) == named);
+        granted.filter(|_| policy.loop_back).map(|s| s.path.clone())
+    }
+
+    /// The channel to the client for a connection this connection made to its own forward.
+    fn open_looped(&mut self, path: &[u8], stream: BoxedIo) -> Flow {
+        if self.channels_total >= self.persona.limits.max_channels_total {
+            return Ok(());
+        }
+        let c = &self.persona.connection;
+        let (window, max_packet) = (c.forwarding_window(), c.max_packet_size);
+        let id = self.take_number();
+        self.channels_total = self.channels_total.saturating_add(1);
+        self.summary.channels_opened = self.channels_total;
+        let mut w = Writer::message(msg::CHANNEL_OPEN);
+        w.str("forwarded-streamlocal@openssh.com")
+            .u32(id)
+            .u32(window)
+            .u32(max_packet)
+            .string(path)
+            .str("");
+        let pending = PendingOpen {
+            stream,
+            request: "forwarded-streamlocal@openssh.com",
+            address: self.recorded_socket(path).unwrap_or_default(),
+            port: 0,
+        };
+        let channel = Channel::opened_by_us(self.channels_total, window, pending);
+        self.channels.insert(id, channel);
+        self.send(w.into_vec())
     }
 
     async fn on_channel_open(&mut self, mut r: Reader<'_>) -> Flow {
@@ -862,6 +1135,8 @@ impl Session {
         }
         let mut close_at_once = false;
         let mut relay_stream: Option<BoxedIo> = None;
+        // A forward of this connection that the open reaches, and its end of the pipe.
+        let mut loop_to: Option<(Vec<u8>, BoxedIo)> = None;
         let channel_kind = match kind.as_str() {
             "session" => {
                 if self.fault_ends(false, r.remaining()) {
@@ -979,6 +1254,38 @@ impl Session {
                     }
                 }
             }
+            "direct-streamlocal@openssh.com"
+                if c.direct_streamlocal.is_some() || c.streamlocal_forward.is_some() =>
+            {
+                // A server that knows the type reads all of it before it decides.
+                let path = r.string().ok();
+                let originator = path.and_then(|_| r.string().ok());
+                let port = originator.and_then(|_| r.u32().ok());
+                let left = r.remaining();
+                let path = path.unwrap_or_default();
+                let path = self
+                    .c_string("the socket path", path, &mut bad_nul)
+                    .to_vec();
+                let originator = originator.unwrap_or_default();
+                self.c_string("the originator", originator, &mut bad_nul);
+                if port.is_none() || self.fault_ends(bad_nul, left) {
+                    self.emit(event.clone());
+                }
+                if port.is_none() {
+                    return self.malformed("direct-streamlocal").await;
+                }
+                self.no_trailing_bytes("CHANNEL_OPEN", left).await?;
+                self.no_embedded_nul(bad_nul, "CHANNEL_OPEN").await?;
+                let allowed = self.auth.permits.is_none_or(|p| p.port_forwarding);
+                let Some(path) = self.looped_socket(&path).filter(|_| allowed) else {
+                    let refusal = c.direct_streamlocal.as_ref();
+                    return refuse(self, refusal.unwrap_or(&c.unknown_channel_type), event);
+                };
+                let (near, far) = tokio::io::duplex(LOOP_BUFFER);
+                relay_stream = Some(Box::new(near));
+                loop_to = Some((path, Box::new(far)));
+                ChannelKind::Relay { captured: 0 }
+            }
             _ => return refuse(self, &c.unknown_channel_type, event),
         };
         let our_window = match channel_kind {
@@ -999,6 +1306,12 @@ impl Session {
                 local_window: u64::from(our_window),
                 consumed: Arc::new(Consumed::default()),
                 consumed_acked: 0,
+                window_max: u64::from(our_window),
+                excess: 0,
+                delivered: 0,
+                dropped: 0,
+                unwanted: false,
+                far_ended: false,
                 stdin: None,
                 signals: None,
                 pty: None,
@@ -1010,12 +1323,19 @@ impl Session {
                 pending_bytes: 0,
                 exit: None,
                 finished: false,
+                reported: false,
+                sequence: None,
                 eof_sent: false,
                 close_sent: false,
                 close_received: false,
                 client_eof: false,
                 client_eof_after: None,
                 started_at: None,
+                last_output: None,
+                output_at_end: false,
+                stdout_refused: false,
+                stdout_breaks: false,
+                stdout_broken: false,
                 awaiting_confirmation: None,
             },
         );
@@ -1023,6 +1343,10 @@ impl Session {
             *server_channel = Some(id);
         }
         self.emit(event);
+        // The listening end hears of the connection before the connecting one does.
+        if let Some((path, stream)) = loop_to {
+            self.open_looped(&path, stream)?;
+        }
         let mut w = Writer::message(msg::CHANNEL_OPEN_CONFIRMATION);
         w.u32(peer).u32(id).u32(our_window).u32(c.max_packet_size);
         self.send(w.into_vec())?;
@@ -1043,7 +1367,9 @@ impl Session {
 
     async fn on_window_adjust(&mut self, id: u32, mut r: Reader<'_>) -> Flow {
         let Ok(n) = r.u32() else {
-            return self.malformed("WINDOW_ADJUST").await;
+            return self
+                .malformed_of(msg::CHANNEL_WINDOW_ADJUST, "WINDOW_ADJUST")
+                .await;
         };
         self.no_trailing_bytes_after(msg::CHANNEL_WINDOW_ADJUST, r.remaining())
             .await?;
@@ -1065,17 +1391,55 @@ impl Session {
         self.try_finish(id)
     }
 
+    /// Whether a server with a grace takes this channel's data without reading it: a
+    /// session that has not started its program has nowhere to put it.
+    fn data_goes_unread(&self, id: u32) -> bool {
+        self.persona.connection.window_overrun.is_some()
+            && self
+                .channels
+                .get(&id)
+                .is_some_and(|c| c.kind == ChannelKind::Session && !c.started)
+    }
+
     async fn on_data(&mut self, id: u32, mut r: Reader<'_>, extended: bool) -> Flow {
-        if extended && r.u32().is_err() {
-            return self.malformed("EXTENDED_DATA").await;
-        }
-        let Ok(data) = r.string() else {
-            return self.malformed("CHANNEL_DATA").await;
-        };
         let message = if extended {
             msg::CHANNEL_EXTENDED_DATA
         } else {
             msg::CHANNEL_DATA
+        };
+        if self.data_goes_unread(id) {
+            self.record_stray_data(id, message, r);
+            return Ok(());
+        }
+        if extended
+            && self.channels.get(&id).is_some_and(|c| c.client_eof)
+            && let Some(reaction) = self.persona.violations.extended_data_after_eof.clone()
+        {
+            self.record_stray_data(id, message, r);
+            self.current_channel = Some(id);
+            return self
+                .react(
+                    AnomalyKind::UnexpectedMessage,
+                    reaction,
+                    format!("extended data after EOF on channel {id}"),
+                )
+                .await;
+        }
+        if extended && r.u32().is_err() {
+            return self.malformed_of(message, "EXTENDED_DATA").await;
+        }
+        if extended && self.persona.connection.ignore_client_extended_data {
+            // Read no further than the type: nothing takes it, and it costs no window.
+            if let Ok(data) = r.string() {
+                let kept = self.refused_data(data);
+                if let Some(event) = self.data_event(id, kept, true) {
+                    self.emit(event);
+                }
+            }
+            return Ok(());
+        }
+        let Ok(data) = r.string() else {
+            return self.malformed_of(message, "CHANNEL_DATA").await;
         };
         let left = r.remaining();
         // What was typed is recorded before bytes after it end the connection.
@@ -1093,11 +1457,36 @@ impl Session {
         let len64 = u64::try_from(len).unwrap_or(u64::MAX);
         let max_packet =
             usize::try_from(self.persona.connection.max_packet_size).unwrap_or(usize::MAX);
-        let over = self
-            .channels
-            .get(&id)
-            .is_some_and(|ch| len64 > ch.local_window || len > max_packet);
+        let overrun = self.persona.connection.window_overrun;
+        // With a grace the server drops what it cannot take without a word. After the
+        // client's own CLOSE there is nobody to give it to.
+        let dropped = (overrun.is_some() && len > max_packet)
+            || self.channels.get(&id).is_some_and(|c| c.close_received);
+        if dropped {
+            let kept = self.refused_data(data);
+            if let Some(event) = self.data_event(id, kept, true) {
+                self.emit(event);
+            }
+            return Ok(());
+        }
+        let over = match (overrun, self.channels.get_mut(&id)) {
+            // Beyond the window: taken while the excess stays within the grace.
+            (Some(grace), Some(ch)) if len64 > ch.local_window => {
+                ch.excess = ch
+                    .excess
+                    .saturating_add(len64.saturating_sub(ch.local_window));
+                ch.local_window = 0;
+                ch.excess > grace_share(ch.window_max, grace.grace_percent)
+            }
+            (Some(_), Some(ch)) => {
+                ch.excess = 0;
+                false
+            }
+            (None, Some(ch)) => len64 > ch.local_window || len > max_packet,
+            (_, None) => false,
+        };
         if over {
+            self.current_channel = Some(id);
             // The server does not take it: what was in it is recorded before the reaction.
             let kept = self.refused_data(data);
             if let Some(event) = self.data_event(id, kept, true) {
@@ -1111,24 +1500,60 @@ impl Session {
             .await?;
             return Ok(());
         }
+        let pipe = u64::from(self.persona.connection.program_input_buffer);
         let Some(ch) = self.channels.get_mut(&id) else {
             return Ok(());
         };
         ch.local_window = ch.local_window.saturating_sub(len64);
+        // Whatever the window says, a channel whose program or relay does not read holds no
+        // more than a client may send it: its window, a pipe and the grace. A client that
+        // goes past its window again and again would otherwise take any amount of memory.
+        let share = overrun.map_or(0, |g| grace_share(ch.window_max, g.grace_percent));
+        let room = ch.window_max.saturating_add(pipe).saturating_add(share);
+        let queued = ch.stdin.as_ref().map_or(0, pipe::Sender::queued);
+        let queued = u64::try_from(queued).unwrap_or(u64::MAX);
+        let queues = match ch.kind {
+            ChannelKind::Session => !extended && ch.started && ch.stdin.is_some(),
+            ChannelKind::Relay { .. } => ch.stdin.is_some(),
+            ChannelKind::ForwardSink { .. } => false,
+        };
+        if queues && len > 0 && (ch.dropped > 0 || queued.saturating_add(len64) > room) {
+            ch.dropped = ch.dropped.saturating_add(len64);
+            let unread = queued.saturating_add(ch.dropped).saturating_sub(pipe);
+            let full = overrun.and_then(|g| g.buffer_bytes);
+            let kept = self.refused_data(data);
+            if let Some(event) = self.data_event(id, kept, true) {
+                self.emit(event);
+            }
+            if full.is_some_and(|limit| unread > limit) {
+                self.current_channel = Some(id);
+                self.react(
+                    AnomalyKind::WindowExceeded,
+                    Reaction::Close,
+                    format!("{unread} bytes wait on channel {id}"),
+                )
+                .await?;
+            }
+            return self.send_window_adjusts();
+        }
         let mut unread = false;
         match ch.kind {
             // Costs the client no window: it must not take up room in a queue either.
             _ if len == 0 => {}
             ChannelKind::Session if !extended && ch.started && ch.stdin.is_some() => {
                 let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(data));
-                if !delivered {
+                if delivered {
+                    ch.delivered = ch.delivered.saturating_add(len64);
+                } else {
                     ch.consumed.bytes.fetch_add(len64, Ordering::Relaxed);
                 }
                 unread = !delivered;
             }
             ChannelKind::Relay { .. } => {
                 let delivered = ch.stdin.as_ref().is_some_and(|tx| tx.send(data));
-                if !delivered {
+                if delivered {
+                    ch.delivered = ch.delivered.saturating_add(len64);
+                } else {
                     ch.consumed.bytes.fetch_add(len64, Ordering::Relaxed);
                 }
             }
@@ -1140,6 +1565,16 @@ impl Session {
         }
         if let Some(event) = self.data_event(id, data, unread) {
             self.emit(event);
+        }
+        // Data for a relay whose far end is gone: the write fails, and the channel is
+        // done with in both directions.
+        if len > 0
+            && let Some(ch) = self.channels.get_mut(&id)
+            && matches!(ch.kind, ChannelKind::Relay { .. })
+            && ch.exit.is_some()
+        {
+            ch.unwanted = true;
+            self.try_finish(id)?;
         }
         self.send_window_adjusts()
     }
@@ -1169,11 +1604,44 @@ impl Session {
     }
 
     async fn on_close(&mut self, id: u32) -> Flow {
+        let waits = self.persona.connection.session.close_while_running.clone();
         let Some(ch) = self.channels.get_mut(&id) else {
             return Ok(());
         };
+        if ch.close_received {
+            return Ok(());
+        }
         ch.close_received = true;
         let peer = ch.peer;
+        let running = ch.kind == ChannelKind::Session
+            && ch.exit.is_none()
+            && !ch.finished
+            && !ch.close_sent
+            && ch.program.is_some();
+        if let Some(policy) = waits.filter(|_| running) {
+            if let Some(signal) = policy.terminal_signal.filter(|_| ch.pty.is_some()) {
+                return self.hang_up(id, signal).await;
+            }
+            // More output than a pipe holds: the program is held up writing it, and the
+            // pipe breaks under it at once.
+            let pipe = self.persona.connection.program_input_buffer;
+            let held_up = pipe > 0
+                && u64::try_from(ch.pending_bytes).unwrap_or(u64::MAX) > u64::from(pipe)
+                && ch.program.as_ref().is_some_and(|p| p.breaks);
+            if let Some(signal) = policy.broken_pipe_signal.filter(|_| held_up) {
+                return self.hang_up(id, signal).await;
+            }
+            // The program's input ends and nobody takes its output. CLOSE is answered when
+            // it has ended (`backend_finished`), or when it next writes
+            // (`end_broken_programs`); until then its channel still takes requests.
+            ch.stdin = None;
+            ch.pending.clear();
+            ch.pending_bytes = 0;
+            if let Some(program) = &ch.program {
+                program.discard_output(Arc::clone(&self.notify));
+            }
+            return Ok(());
+        }
         let reply = !ch.close_sent;
         ch.close_sent = true;
         let ended = ch.unreported_end();
@@ -1194,6 +1662,110 @@ impl Session {
                 channel: id,
                 status,
             });
+        }
+        Ok(())
+    }
+
+    /// Ends a session the client has closed while its program ran: its terminal goes, or
+    /// its pipe breaks, and the client hears that the program was ended by `signal`.
+    async fn hang_up(&mut self, id: u32, signal: String) -> Flow {
+        let Some(ch) = self.channels.get_mut(&id) else {
+            return Ok(());
+        };
+        let program = ch.end_input();
+        ch.close_sent = true;
+        ch.finished = true;
+        ch.pending.clear();
+        ch.pending_bytes = 0;
+        let peer = ch.peer;
+        let status = ExitStatus::Signal {
+            name: signal,
+            core_dumped: false,
+            message: String::new(),
+        };
+        self.send_end(peer, &status)?;
+        if let Some(program) = program {
+            self.flush().await?;
+            program.wind_down(self.close_grace()).await;
+        }
+        self.channels.remove(&id);
+        self.emit(SshEvent::SessionEnded {
+            channel: id,
+            status,
+        });
+        Ok(())
+    }
+
+    /// Ends the sessions whose client has closed them and whose program has since written:
+    /// a write nobody takes ends a process there and then, not when it would have returned.
+    pub(crate) async fn end_broken_programs(&mut self) -> Flow {
+        let waits = &self.persona.connection.session.close_while_running;
+        let Some(signal) = waits.as_ref().and_then(|w| w.broken_pipe_signal.clone()) else {
+            return Ok(());
+        };
+        let broken: Vec<u32> = self
+            .channels
+            .iter()
+            .filter(|(_, c)| {
+                c.close_received && !c.close_sent && c.program.as_ref().is_some_and(Program::broken)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in broken {
+            self.hang_up(id, signal.clone()).await?;
+        }
+        // Programs that wrote what the client no longer takes (`eow@openssh.com`).
+        let refused: Vec<u32> = self
+            .channels
+            .iter()
+            .filter(|(_, c)| {
+                c.stdout_broken && !c.close_received && c.exit.is_none() && c.program.is_some()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in refused {
+            let Some(ch) = self.channels.get_mut(&id) else {
+                continue;
+            };
+            let program = ch.end_input();
+            ch.exit = Some(ExitStatus::Signal {
+                name: signal.clone(),
+                core_dumped: false,
+                message: String::new(),
+            });
+            self.try_finish(id)?;
+            if let Some(program) = program {
+                self.flush().await?;
+                program.wind_down(self.close_grace()).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// `exit-status` or `exit-signal`, then CLOSE: the end of a session the client has
+    /// already closed.
+    fn send_end(&mut self, peer: u32, status: &ExitStatus) -> Flow {
+        if let Some(message) = exit_message(peer, status) {
+            self.send(message)?;
+        }
+        let mut w = Writer::message(msg::CHANNEL_CLOSE);
+        w.u32(peer);
+        self.send(w.into_vec())
+    }
+
+    /// Whether channel output waits for the key exchange to end (`rekey.serve_during_kex`).
+    fn output_held_by_kex(&self) -> bool {
+        self.persona.rekey.serve_during_kex
+            && self.first_kex_done
+            && (self.out_kex_active || self.kex.client_in_kex())
+    }
+
+    /// Sends what waited for the key exchange to end.
+    pub(crate) fn resume_output(&mut self) -> Flow {
+        let ids: Vec<u32> = self.channels.keys().copied().collect();
+        for id in ids {
+            self.pump(id)?;
+            self.try_finish(id)?;
         }
         Ok(())
     }
@@ -1268,11 +1840,16 @@ impl Session {
             && let Some(ch) = self.channels.get_mut(&id)
         {
             ch.local_window = ch.local_window.saturating_add(u64::from(extra));
+            ch.window_max = ch.window_max.saturating_add(u64::from(extra));
             let mut w = Writer::message(msg::CHANNEL_WINDOW_ADJUST);
             w.u32(ch.peer).u32(extra);
             self.send(w.into_vec())?;
         }
-        if want_reply && let Some(ch) = self.channels.get(&id) {
+        // Nothing follows the server's own CLOSE, not even the answer to a request.
+        if want_reply
+            && let Some(ch) = self.channels.get(&id)
+            && !ch.close_sent
+        {
             let mut w = Writer::message(if success {
                 msg::CHANNEL_SUCCESS
             } else {
@@ -1281,7 +1858,28 @@ impl Session {
             w.u32(ch.peer);
             self.send(w.into_vec())?;
         }
+        // What `eow@openssh.com` leaves to be said comes after the answer to it.
+        if request == "eow@openssh.com" {
+            self.try_finish(id)?;
+        }
         Ok(())
+    }
+
+    /// The client takes no more standard output (`session.eow_stops_output`).
+    fn refuse_stdout(&mut self, id: u32) {
+        let Some(ch) = self.channels.get_mut(&id) else {
+            return;
+        };
+        if ch.stdout_refused {
+            return;
+        }
+        ch.stdout_refused = true;
+        ch.stdout_breaks = ch.program.is_some() && ch.exit.is_none() && ch.pty.is_none();
+        ch.pending.retain(|(stderr, _)| *stderr);
+        ch.pending_bytes = ch
+            .pending
+            .iter()
+            .fold(0, |n, (_, data)| n.saturating_add(data.len()));
     }
 
     /// Does what a channel request asks: whether it succeeded, or `None` for a message
@@ -1299,6 +1897,8 @@ impl Session {
         let is_session = channel.is_some_and(|c| c.kind == ChannelKind::Session);
         let running = channel.is_some_and(|c| c.started);
         let has_pty = channel.is_some_and(|c| c.pty.is_some());
+        // The program has ended, though its channel may still hold output for the client.
+        let ended = channel.is_some_and(|c| c.exit.is_some());
         // A request that only a channel without its program takes.
         let late = running
             && session_policy
@@ -1307,6 +1907,10 @@ impl Session {
                 .any(|r| r == request);
         let success = match request {
             _ if !is_session => false,
+            _ if late => {
+                self.report_unread_request(id, request, r);
+                false
+            }
             "pty-req" => {
                 let (Ok(term), Ok(cols), Ok(rows), Ok(wpx), Ok(hpx), Ok(modes)) =
                     (r.string(), r.u32(), r.u32(), r.u32(), r.u32(), r.string())
@@ -1339,10 +1943,7 @@ impl Session {
                     self.malformed("pty-req modes").await?;
                     return Ok(None);
                 }
-                if has_pty
-                    && !late
-                    && let Some(reaction) = session_policy.second_pty.clone()
-                {
+                if has_pty && let Some(reaction) = session_policy.second_pty.clone() {
                     self.react(
                         AnomalyKind::UnexpectedMessage,
                         reaction,
@@ -1350,8 +1951,7 @@ impl Session {
                     )
                     .await?;
                 }
-                let ok = !late
-                    && session_policy.pty_req == RequestReply::Success
+                let ok = session_policy.pty_req == RequestReply::Success
                     && self.auth.permits.is_none_or(|p| p.pty);
                 if ok && let Some(ch) = self.channels.get_mut(&id) {
                     ch.pty = Some(pty);
@@ -1374,8 +1974,7 @@ impl Session {
                     let held = c.env.iter().map(|(n, v)| n.len().saturating_add(v.len()));
                     c.env.len() < limit && held.fold(size, usize::saturating_add) <= budget
                 });
-                let accepted = !late
-                    && room
+                let accepted = room
                     && session_policy
                         .env_accept
                         .iter()
@@ -1405,12 +2004,7 @@ impl Session {
                 };
                 let command = self.c_string("the command", command, &mut bad_nul);
                 let text = String::from_utf8_lossy(command).into_owned();
-                let held = self.summary.commands.iter().map(String::len);
-                if self.summary.commands.len() < MAX_SUMMARY_COMMANDS
-                    && held.sum::<usize>() < MAX_SUMMARY_BYTES
-                {
-                    self.summary.commands.push(text.clone());
-                }
+                self.record_command(command);
                 self.emit(SshEvent::Exec {
                     channel: id,
                     command: command.to_vec(),
@@ -1474,16 +2068,20 @@ impl Session {
                 self.no_embedded_nul(bad_nul, "signal").await?;
                 let whole = self.request_end(request, r.remaining()).await?;
                 let names = &session_policy.signal_names;
-                let taken = whole && (names.is_empty() || (running && names.contains(&name)));
+                let taken =
+                    whole && !ended && (names.is_empty() || (running && names.contains(&name)));
                 if taken {
                     self.signal(id, SessionSignal::Signal { name });
                 }
-                taken && !late
+                taken
             }
             "break" => {
-                let millis = r.u32().unwrap_or(0);
+                let Ok(millis) = r.u32() else {
+                    self.malformed("break").await?;
+                    return Ok(None);
+                };
                 self.request_end(request, r.remaining()).await?;
-                let taken = !late && (!session_policy.break_needs_pty || (running && has_pty));
+                let taken = !ended && (!session_policy.break_needs_pty || (running && has_pty));
                 taken && self.signal(id, SessionSignal::Break { millis })
             }
             "x11-req" => {
@@ -1495,17 +2093,14 @@ impl Session {
                 };
                 self.request_end(request, r.remaining()).await?;
                 let permitted = self.auth.permits.is_none_or(|p| p.x11_forwarding);
-                let ok = !late && permitted && session_policy.x11_req == RequestReply::Success;
+                let ok = permitted && session_policy.x11_req == RequestReply::Success;
                 let policy = &self.persona.auth.publickey.certificates.permissions;
                 let text = if permitted {
                     session_policy.x11_refusal_debug.as_ref()
                 } else {
                     policy.as_ref().and_then(|p| p.x11_refusal_debug.as_ref())
                 };
-                if !ok
-                    && !late
-                    && let Some(text) = text
-                {
+                if !ok && let Some(text) = text {
                     let mut w = Writer::message(msg::DEBUG);
                     w.bool(false).str(text).str("");
                     self.send(w.into_vec())?;
@@ -1514,8 +2109,7 @@ impl Session {
             }
             "auth-agent-req@openssh.com" => {
                 self.request_end(request, r.remaining()).await?;
-                let ok = !late
-                    && !(session_policy.agent_once && self.auth.agent_granted)
+                let ok = !(session_policy.agent_once && self.auth.agent_granted)
                     && session_policy.agent_req == RequestReply::Success
                     && self.auth.permits.is_none_or(|p| p.agent_forwarding);
                 if ok && !self.auth.agent_granted {
@@ -1525,9 +2119,92 @@ impl Session {
                 self.auth.agent_granted |= ok;
                 ok
             }
+            "eow@openssh.com" if session_policy.eow_stops_output => {
+                if self.request_end(request, r.remaining()).await? {
+                    self.refuse_stdout(id);
+                }
+                false
+            }
+            _ if session_policy.read_and_refused.iter().any(|r| r == request) => {
+                self.request_end(request, r.remaining()).await?;
+                false
+            }
             _ => false,
         };
         Ok(Some(success))
+    }
+
+    /// Reports what can be read of a request the server does not look at: nothing in it can
+    /// end the connection.
+    fn report_unread_request(&mut self, id: u32, request: &str, mut r: Reader<'_>) {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        match request {
+            "pty-req" => {
+                if let (Ok(term), Ok(cols), Ok(rows), Ok(wpx), Ok(hpx), Ok(modes)) =
+                    (r.string(), r.u32(), r.u32(), r.u32(), r.u32(), r.string())
+                {
+                    self.emit(SshEvent::PtyRequest {
+                        channel: id,
+                        term: text(term),
+                        cols,
+                        rows,
+                        width_px: wpx,
+                        height_px: hpx,
+                        modes: modes.to_vec(),
+                    });
+                }
+            }
+            "env" => {
+                if let (Ok(name), Ok(value)) = (r.string(), r.string()) {
+                    self.emit(SshEvent::Env {
+                        channel: id,
+                        name: text(name),
+                        value: text(value),
+                        accepted: false,
+                    });
+                }
+            }
+            "shell" => self.emit(SshEvent::Shell { channel: id }),
+            "exec" => {
+                if let Ok(command) = r.string() {
+                    self.record_command(command);
+                    self.emit(SshEvent::Exec {
+                        channel: id,
+                        command: command.to_vec(),
+                        text: text(command),
+                    });
+                }
+            }
+            "subsystem" => {
+                if let Ok(name) = r.string() {
+                    self.emit(SshEvent::Subsystem {
+                        channel: id,
+                        name: text(name),
+                    });
+                }
+            }
+            "signal" => {
+                if let Ok(name) = r.string() {
+                    self.emit(SshEvent::Signal {
+                        channel: id,
+                        name: text(name),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keeps a command for the summary, within its limits.
+    fn record_command(&mut self, command: &[u8]) {
+        let held = self.summary.commands.iter().map(String::len);
+        if self.summary.commands.len() < MAX_SUMMARY_COMMANDS
+            && held.sum::<usize>() < MAX_SUMMARY_BYTES
+        {
+            self.summary
+                .commands
+                .push(String::from_utf8_lossy(command).into_owned());
+        }
     }
 
     /// Forwards a signal to the backend; whether it was delivered.
@@ -1642,6 +2319,7 @@ impl Session {
             signals: sig_rx,
             uploads: self.uploads.clone(),
         };
+        let breaks = !matches!(internal, Some(Internal::Sftp(..)));
         let started: Result<BoxFuture<'static, ExitStatus>, crate::backend::BackendRefusal> =
             match internal {
                 Some(Internal::Sftp(persona, svc)) => {
@@ -1670,7 +2348,7 @@ impl Session {
             };
         match started {
             Ok(fut) => {
-                let (program, running) = Program::new(fut, closing);
+                let (program, running) = Program::new(fut, closing, breaks);
                 self.backends.push(Box::pin(async move {
                     pause(delay).await;
                     (tag, running.await)
@@ -1701,11 +2379,12 @@ impl Session {
         };
         let closing = Closing::default();
         let to_client = ChannelWriter::new(self.out_tx.clone(), tag, false, closing.clone());
+        let refused = ChannelWriter::new(self.out_tx.clone(), tag, false, closing.clone());
         let relayed = Box::pin(async move {
-            relay(stream, from_client, to_client).await;
+            relay(stream, from_client, to_client, refused).await;
             ExitStatus::None
         });
-        let (program, running) = Program::new(relayed, closing);
+        let (program, running) = Program::new(relayed, closing, false);
         self.backends
             .push(Box::pin(async move { (tag, running.await) }));
         ch.started = true;
@@ -1738,41 +2417,14 @@ impl Session {
             .u32(port)
             .str(&conn.originator)
             .u32(conn.originator_port);
-        self.channels.insert(
-            id,
-            Channel {
-                serial: self.channels_total,
-                peer: 0,
-                kind: ChannelKind::Relay { captured: 0 },
-                remote_window: 0,
-                remote_max_packet: 0,
-                local_window: u64::from(window),
-                consumed: Arc::new(Consumed::default()),
-                consumed_acked: 0,
-                stdin: None,
-                signals: None,
-                pty: None,
-                env: Vec::new(),
-                started: false,
-                subsystem: false,
-                program: None,
-                pending: VecDeque::new(),
-                pending_bytes: 0,
-                exit: None,
-                finished: false,
-                eof_sent: false,
-                close_sent: false,
-                close_received: false,
-                client_eof: false,
-                client_eof_after: None,
-                started_at: None,
-                awaiting_confirmation: Some(PendingOpen {
-                    stream: conn.stream,
-                    address,
-                    port,
-                }),
-            },
-        );
+        let pending = PendingOpen {
+            stream: conn.stream,
+            request: "forwarded-tcpip",
+            address,
+            port,
+        };
+        let channel = Channel::opened_by_us(self.channels_total, window, pending);
+        self.channels.insert(id, channel);
         self.send(w.into_vec())
     }
 
@@ -1791,12 +2443,12 @@ impl Session {
         } else {
             None
         };
-        let (address, port) = pending
-            .as_ref()
-            .map(|p| (p.address.clone(), p.port))
-            .unwrap_or_default();
+        let (request, address, port) = pending.as_ref().map_or_else(
+            || ("forwarded-tcpip", String::new(), 0),
+            |p| (p.request, p.address.clone(), p.port),
+        );
         self.emit(SshEvent::RemoteForward {
-            request: "forwarded-tcpip".into(),
+            request: request.into(),
             address,
             port,
             accepted: parsed.is_some(),
@@ -1830,9 +2482,26 @@ impl Session {
         let Some(ch) = self.channel_of(o.channel) else {
             return Ok(());
         };
-        if ch.eof_sent || ch.close_sent || o.data.is_empty() {
+        if let Some(far_end) = o.far_end {
+            match far_end {
+                FarEnd::Ended => ch.far_ended = true,
+                // What the client still sends has nobody to take it.
+                FarEnd::Refuses => ch.unwanted = true,
+            }
+            return self.try_finish(id);
+        }
+        if ch.stdout_refused && !o.stderr {
+            if ch.stdout_breaks && !o.data.is_empty() && !ch.stdout_broken {
+                ch.stdout_broken = true;
+                // Ended in `end_broken_programs`.
+                self.notify.notify_one();
+            }
             return Ok(());
         }
+        if ch.eof_sent || ch.close_sent || ch.close_received || o.data.is_empty() {
+            return Ok(());
+        }
+        ch.last_output = Some(tokio::time::Instant::now());
         ch.pending_bytes = ch.pending_bytes.saturating_add(o.data.len());
         append_pending(&mut ch.pending, o.stderr, &o.data);
         self.emit(SshEvent::ChannelData {
@@ -1850,6 +2519,9 @@ impl Session {
 
     /// Sends pending output within the client's window and packet size.
     fn pump(&mut self, id: u32) -> Flow {
+        if self.output_held_by_kex() {
+            return Ok(());
+        }
         let our_max = usize::try_from(self.persona.connection.max_packet_size).unwrap_or(32_768);
         let mut messages = Vec::new();
         if let Some(ch) = self.channels.get_mut(&id) {
@@ -1942,19 +2614,36 @@ impl Session {
         let session = half(c.initial_window_size.max(session));
         let forward = half(c.forwarding_window());
         let set = u64::from(c.window_adjust_threshold);
+        let by_use = c.adjust_window_by_use;
+        let buffer = u64::from(c.program_input_buffer);
         let mut messages = Vec::new();
         for ch in self.channels.values_mut() {
-            if ch.close_sent {
+            if ch.close_sent || ch.close_received {
                 continue;
             }
+            let input_buffer = if ch.kind == ChannelKind::Session {
+                buffer
+            } else {
+                0
+            };
             let threshold = match ch.kind {
                 _ if set > 0 => set,
                 ChannelKind::Session => session,
                 _ => forward,
             };
+            // What waits in the program's input buffer counts as consumed.
+            let read = ch.consumed.read.load(Ordering::Relaxed);
+            let buffered = ch.delivered.saturating_sub(read).min(input_buffer);
             let consumed = ch.consumed.bytes.load(Ordering::Relaxed);
+            let consumed = consumed.saturating_add(buffered);
             let delta = consumed.saturating_sub(ch.consumed_acked);
-            if delta >= threshold {
+            let due = if by_use {
+                let used = ch.window_max.saturating_sub(ch.local_window);
+                delta > 0 && (used >= threshold || ch.local_window < ch.window_max / 2)
+            } else {
+                delta >= threshold
+            };
+            if due {
                 let n = u32::try_from(delta).unwrap_or(u32::MAX);
                 ch.consumed_acked = ch.consumed_acked.saturating_add(u64::from(n));
                 ch.local_window = ch.local_window.saturating_add(u64::from(n));
@@ -1971,14 +2660,51 @@ impl Session {
 
     /// A backend future resolved (or was aborted).
     pub(crate) fn backend_finished(&mut self, tag: ChannelTag, status: Option<ExitStatus>) -> Flow {
+        let raced = Duration::from_millis(self.persona.connection.session.output_at_end_ms);
         // Output written just before returning may still be queued.
         while let Ok(o) = self.out_rx_try_recv() {
             self.queue_output(o)?;
         }
+        let broken_pipe = self
+            .persona
+            .connection
+            .session
+            .close_while_running
+            .as_ref()
+            .and_then(|w| w.broken_pipe_signal.clone());
         let Some(ch) = self.channel_of(tag) else {
             return Ok(());
         };
-        let status = status.unwrap_or(ExitStatus::None);
+        let mut status = status.unwrap_or(ExitStatus::None);
+        let broke = |name| ExitStatus::Signal {
+            name,
+            core_dumped: false,
+            message: String::new(),
+        };
+        if ch.stdout_broken
+            && !ch.close_received
+            && let Some(name) = broken_pipe.clone()
+        {
+            // It wrote what nobody takes before it returned.
+            status = broke(name);
+        }
+        if ch.close_received && !ch.close_sent {
+            // The client closed while the program ran.
+            let broken = ch.program.as_ref().is_some_and(Program::broken);
+            if broken && let Some(name) = broken_pipe {
+                status = broke(name);
+            }
+            ch.close_sent = true;
+            let peer = ch.peer;
+            self.send_end(peer, &status)?;
+            self.channels.remove(&tag.number);
+            self.emit(SshEvent::SessionEnded {
+                channel: tag.number,
+                status,
+            });
+            return Ok(());
+        }
+        ch.output_at_end = ch.last_output.is_some_and(|t| t.elapsed() <= raced);
         ch.exit = Some(status);
         self.try_finish(tag.number)
     }
@@ -1991,6 +2717,7 @@ impl Session {
         subsystem: bool,
         client_eof: bool,
         eof_after: Option<Duration>,
+        output_at_end: bool,
     ) -> Vec<CloseStep> {
         let s = &self.persona.connection.session;
         let candidates: Vec<&crate::persona::CloseOrder> = s
@@ -2001,6 +2728,7 @@ impl Session {
                     && o.pty.is_none_or(|p| p == pty)
                     && o.subsystem.is_none_or(|s| s == subsystem)
                     && o.client_eof.is_none_or(|e| e == client_eof)
+                    && o.output_at_end.is_none_or(|e| e == output_at_end)
                     && o.client_eof_within_ms.is_none_or(|ms| {
                         client_eof && eof_after.is_none_or(|d| d <= Duration::from_millis(ms))
                     })
@@ -2039,58 +2767,71 @@ impl Session {
         let client_eof = self.channels.get(&id).is_some_and(|c| c.client_eof);
         let subsystem = self.channels.get(&id).is_some_and(|c| c.subsystem);
         let eof_after = self.channels.get(&id).and_then(|c| c.client_eof_after);
+        let output_at_end = self.channels.get(&id).is_some_and(|c| c.output_at_end);
+        let ahead = session.exit_status_before_held_output && !is_relay;
+        // A window used up to the last byte holds EOF and CLOSE back as output does.
+        let closed_window = session.eof_waits_for_window;
+        // A relay is closed once the client has nothing more to say to it either.
+        let half_closed = is_relay
+            && self.persona.connection.relay_close_waits_for_client
+            && self
+                .channels
+                .get(&id)
+                .is_some_and(|c| !c.client_eof && !c.unwanted);
+        // Whether output still waits for the client, and whether there is anything to say
+        // about an end before it has gone.
         let ready = self
             .channels
             .get(&id)
-            .is_some_and(|c| !c.finished && c.pending.is_empty() && c.exit.is_some());
-        if !ready {
+            // A relay's far end says when it has nothing more to send; the relay itself
+            // returns once the client's direction has ended too.
+            .filter(|c| !c.finished && (c.exit.is_some() || (is_relay && c.far_ended)))
+            .map(|c| {
+                let held = !c.pending.is_empty()
+                    || (closed_window && c.remote_window == 0 && !c.stdout_refused);
+                (held, c.reported, c.sequence.clone())
+            });
+        let Some((held, reported, drawn)) = ready else {
+            return Ok(());
+        };
+        if held && (!ahead || reported) {
             return Ok(());
         }
-        let sequence = if is_relay {
-            vec![CloseStep::Eof, CloseStep::Close]
-        } else {
-            self.close_sequence(has_pty, subsystem, client_eof, eof_after)
+        let sequence = match drawn {
+            Some(sequence) => sequence,
+            None if is_relay => vec![CloseStep::Eof, CloseStep::Close],
+            None => self.close_sequence(has_pty, subsystem, client_eof, eof_after, output_at_end),
         };
         let Some(ch) = self.channels.get_mut(&id) else {
             return Ok(());
         };
-        if ch.finished || !ch.pending.is_empty() {
-            return Ok(());
-        }
-        let Some(status) = ch.exit.clone() else {
-            return Ok(());
+        let status = match ch.exit.clone() {
+            Some(status) => status,
+            None if is_relay => ExitStatus::None,
+            None => return Ok(()),
         };
-        ch.finished = true;
-        ch.stdin = None;
+        // A relay that has only said EOF still takes what the client sends.
+        if !half_closed {
+            ch.stdin = None;
+        }
         ch.signals = None;
+        if held {
+            ch.reported = true;
+            ch.sequence = Some(sequence.clone());
+        } else {
+            ch.finished = !half_closed;
+        }
         let peer = ch.peer;
         let mut messages = Vec::new();
         for step in sequence {
             match step {
-                CloseStep::ExitStatus => match &status {
-                    ExitStatus::Code { code } => {
-                        let mut w = Writer::message(msg::CHANNEL_REQUEST);
-                        w.u32(peer).str("exit-status").bool(false).u32(*code);
-                        messages.push(w.into_vec());
-                    }
-                    ExitStatus::Signal {
-                        name,
-                        core_dumped,
-                        message,
-                    } => {
-                        let mut w = Writer::message(msg::CHANNEL_REQUEST);
-                        w.u32(peer)
-                            .str("exit-signal")
-                            .bool(false)
-                            .str(name)
-                            .bool(*core_dumped)
-                            .str(message)
-                            .str("");
-                        messages.push(w.into_vec());
-                    }
-                    ExitStatus::None => {}
-                },
-                CloseStep::Eof if !ch.eof_sent => {
+                CloseStep::ExitStatus if !reported => {
+                    messages.extend(exit_message(peer, &status));
+                }
+                // EOF and CLOSE follow the output still held.
+                CloseStep::Eof | CloseStep::Close if held => {}
+                CloseStep::Close if half_closed => {}
+                CloseStep::Eof if !ch.eof_sent && !ch.stdout_refused => {
                     ch.eof_sent = true;
                     let mut w = Writer::message(msg::CHANNEL_EOF);
                     w.u32(peer);
@@ -2102,7 +2843,7 @@ impl Session {
                     w.u32(peer);
                     messages.push(w.into_vec());
                 }
-                CloseStep::Eow if !ch.client_eof && eow_allowed => {
+                CloseStep::Eow if !reported && !ch.client_eof && eow_allowed => {
                     let mut w = Writer::message(msg::CHANNEL_REQUEST);
                     w.u32(peer).str("eow@openssh.com").bool(false);
                     messages.push(w.into_vec());
@@ -2114,7 +2855,7 @@ impl Session {
         if remove {
             self.channels.remove(&id);
         }
-        if !is_relay {
+        if !is_relay && !reported {
             self.emit(SshEvent::SessionEnded {
                 channel: id,
                 status,
@@ -2125,6 +2866,31 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// `exit-status` or `exit-signal` for a session's end.
+fn exit_message(peer: u32, status: &ExitStatus) -> Option<Vec<u8>> {
+    let mut w = Writer::message(msg::CHANNEL_REQUEST);
+    match status {
+        ExitStatus::Code { code } => {
+            w.u32(peer).str("exit-status").bool(false).u32(*code);
+        }
+        ExitStatus::Signal {
+            name,
+            core_dumped,
+            message,
+        } => {
+            w.u32(peer)
+                .str("exit-signal")
+                .bool(false)
+                .str(name)
+                .bool(*core_dumped)
+                .str(message)
+                .str("");
+        }
+        ExitStatus::None => return None,
+    }
+    Some(w.into_vec())
 }
 
 /// RFC 4254 §8: opcodes 1 to 159 take a uint32; TTY_OP_END or a higher opcode ends the list.
@@ -2145,13 +2911,92 @@ fn modes_readable(mut modes: &[u8]) -> bool {
 mod tests {
     use std::sync::atomic::AtomicU32;
 
+    use bytes::Bytes;
+    use rsh_base::{BoxFuture, ConnInfo};
+
     use super::*;
+    use crate::files::{FileAttributes, mode};
 
     struct Dropped(Arc<AtomicU32>);
 
     impl Drop for Dropped {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A file system with no sockets of its own: `/`, `/home/u` (the account's, uid 7),
+    /// `/tmp` (anyone's), `/etc` (root's) and the file `/tmp/taken`.
+    struct Plain;
+
+    impl SshFileSystem for Plain {
+        fn home<'a>(&'a self, _: &'a crate::files::FileContext) -> BoxFuture<'a, String> {
+            Box::pin(async { "/home/u".to_owned() })
+        }
+
+        fn stat<'a>(
+            &'a self,
+            _: &'a crate::files::FileContext,
+            path: &'a str,
+            _: bool,
+        ) -> BoxFuture<'a, Result<FileAttributes, FsError>> {
+            let found = match path {
+                "/" | "/etc" => Some((mode::S_IFDIR | 0o755, 0)),
+                "/home/u" => Some((mode::S_IFDIR | 0o700, 7)),
+                "/tmp" => Some((mode::S_IFDIR | 0o1777, 0)),
+                "/tmp/taken" => Some((mode::S_IFREG | 0o644, 0)),
+                _ => None,
+            };
+            Box::pin(async move {
+                let (permissions, uid) = found.ok_or(FsError::NotFound)?;
+                Ok(FileAttributes {
+                    permissions: Some(permissions),
+                    uid: Some(uid),
+                    ..FileAttributes::default()
+                })
+            })
+        }
+
+        fn read_dir<'a>(
+            &'a self,
+            _: &'a crate::files::FileContext,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<crate::files::DirEntry>, FsError>> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _: &'a crate::files::FileContext,
+            _: &'a str,
+            _: u64,
+            _: u32,
+        ) -> BoxFuture<'a, Result<Bytes, FsError>> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+    }
+
+    /// Without `bind_socket`, what `bind` would say is told from the directory's attributes.
+    #[tokio::test]
+    async fn a_socket_path_is_judged_by_its_directory() {
+        let ctx = crate::files::FileContext {
+            conn: ConnInfo::for_test(),
+            username: "u".to_owned(),
+            principal: "u".to_owned(),
+            channel: 0,
+            protocol: FileProtocol::Sftp,
+        };
+        for (path, free) in [
+            ("/tmp/sock", true),
+            ("/home/u/sock", true),
+            ("/tmp/taken", false),
+            ("/tmp", false),
+            ("/etc/sock", false),
+            ("/sock", false),
+            ("/nowhere/sock", false),
+            ("/tmp/taken/sock", false),
+        ] {
+            assert_eq!(could_bind(&Plain, &ctx, path).await, free, "{path}");
         }
     }
 
@@ -2166,7 +3011,7 @@ mod tests {
             let _guard = guard;
             std::future::pending::<ExitStatus>().await
         });
-        let (program, running) = Program::new(waits, Closing::default());
+        let (program, running) = Program::new(waits, Closing::default(), true);
         let before = tokio::time::Instant::now();
         program.wind_down(Duration::from_millis(50)).await;
         assert_eq!(before.elapsed(), Duration::from_millis(50));
@@ -2184,7 +3029,7 @@ mod tests {
             })
             .await
         });
-        let (program, _running) = Program::new(spins, Closing::default());
+        let (program, _running) = Program::new(spins, Closing::default(), true);
         program.wind_down(Duration::from_secs(3600)).await;
         assert_eq!(polls.load(Ordering::Relaxed), MAX_CLOSING_POLLS);
         assert_eq!(dropped.load(Ordering::Relaxed), 2);

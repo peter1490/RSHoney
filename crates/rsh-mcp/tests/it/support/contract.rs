@@ -55,6 +55,42 @@ impl Contract {
         out
     }
 
+    /// Every operation the server may request: the `assist` ones and the operations of the
+    /// opt-in tools, by operation identifier.
+    pub fn allowed_ops(&self) -> Vec<(String, String, Value)> {
+        let opt_in: Vec<&str> = rsh_mcp::ToolName::OPT_IN
+            .iter()
+            .map(|t| t.operation_id())
+            .collect();
+        let mut out = self.assist_ops();
+        if let Some(paths) = self.doc["paths"].as_object() {
+            for (p, ops) in paths {
+                if let Some(ops) = ops.as_object() {
+                    for (m, op) in ops {
+                        if op["operationId"]
+                            .as_str()
+                            .is_some_and(|id| opt_in.contains(&id))
+                        {
+                            out.push((p.clone(), m.clone(), op.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The response schema of status 200 of the operation `id`.
+    pub fn response_schema(&self, id: &str) -> Value {
+        self.allowed_ops()
+            .into_iter()
+            .find(|(_, _, op)| op["operationId"] == id)
+            .map(|(_, _, op)| {
+                op["responses"]["200"]["content"]["application/json"]["schema"].clone()
+            })
+            .unwrap_or_else(|| panic!("{id} is not an allowed operation"))
+    }
+
     pub fn schema(&self, name: &str) -> &Value {
         &self.doc["components"]["schemas"][name]
     }
@@ -193,7 +229,7 @@ impl Contract {
             return Err(format!("method {method} is not allowed"));
         }
         let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-        for (template, m, op) in self.assist_ops() {
+        for (template, m, op) in self.allowed_ops() {
             if m != "get" {
                 continue;
             }
@@ -249,7 +285,9 @@ impl Contract {
             }
             return Ok(op_id);
         }
-        Err(format!("{path} is not an assist operation"))
+        Err(format!(
+            "{path} is not an operation this server may request"
+        ))
     }
 
     fn check_param(&self, op: &str, p: &Value, raw: &str) -> Result<(), String> {

@@ -6,9 +6,13 @@
 #   deploy/compose/setup.sh --force         # replaces an existing .env (new secrets:
 #                                           # only with `docker compose down -v` first)
 #
-# Requires docker (bcrypt hashes are computed with the gateway's Caddy image)
-# and openssl. Settings other than secrets keep their defaults from
-# .env.example; edit .env afterwards to change them.
+# Requires docker with Compose v2 (bcrypt hashes are computed with the
+# gateway's Caddy image) and openssl. Settings other than secrets keep their
+# defaults from .env.example; edit .env afterwards to change them.
+#
+# On Linux it also makes the files that compose.yaml bind-mounts readable by
+# the containers' users (a checkout made under a restrictive umask is not), and
+# under sudo it gives .env back to the user who ran sudo.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,13 +28,28 @@ if [ -e "$ENV_FILE" ] && [ "${1:-}" != "--force" ]; then
 fi
 command -v docker >/dev/null || die "docker is required"
 command -v openssl >/dev/null || die "openssl is required"
+docker info >/dev/null 2>&1 \
+  || die "cannot reach the Docker daemon: is it running, and may this user use it (group docker, or sudo)?"
+docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (the 'docker compose' plugin)"
 
 secret() { openssl rand -hex 24; }
 password() { openssl rand -base64 18 | tr -d '/+=' | cut -c1-20; }
+# The password goes in on standard input: on a Linux host every user can read
+# the arguments of a process, a container's included.
 bcrypt() {
-  docker run --rm --network none "$CADDY_IMAGE" caddy hash-password --plaintext "$1" \
+  printf '%s\n' "$1" | docker run --rm -i --network none "$CADDY_IMAGE" caddy hash-password \
     || die "could not compute a bcrypt hash with $CADDY_IMAGE"
 }
+
+# compose.yaml gives ClickHouse 262144 open files. A daemon that cannot raise the
+# limit that far (some virtual machines and nested environments) refuses to start
+# the container, so give what it can.
+nofile=""
+if ! docker run --rm --network none --ulimit nofile=262144:262144 --entrypoint true "$CADDY_IMAGE" >/dev/null 2>&1; then
+  nofile="$(docker run --rm --network none --entrypoint sh "$CADDY_IMAGE" -c 'ulimit -Hn')" \
+    || die "cannot run a container from $CADDY_IMAGE"
+  case "$nofile" in "" | *[!0-9]*) die "cannot read the open-file limit of a container: $nofile" ;; esac
+fi
 
 admin_pw="$(password)"
 approver_pw="$(password)"
@@ -55,6 +74,10 @@ RSH_OIDC_API_CLIENT_SECRET=$(secret)
 RSH_ADMIN_PASSWORD_HASH='$admin_hash'
 RSH_APPROVER_PASSWORD_HASH='$approver_hash'
 EOF
+  if [ -n "$nofile" ]; then
+    printf '# The most open files this Docker daemon can give a container (compose.yaml).\n'
+    printf 'CLICKHOUSE_NOFILE=%s\n' "$nofile"
+  fi
 } >"$tmp"
 mv -f "$tmp" "$ENV_FILE"
 
@@ -71,6 +94,38 @@ Console: http://127.0.0.1:${ui_port}/
   ${approver_email}  ${approver_pw}
 EOF
 
+# Run with sudo: the files belong to the person, who may run compose without it.
+if [ -n "${SUDO_UID:-}" ] && [ "$(id -u)" = 0 ]; then
+  chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$ENV_FILE" "$PW_FILE"
+fi
+
+# Bind mounts keep the host's owner and mode (Docker Desktop hides this; Linux
+# does not). The containers run as other users, or as root without
+# CAP_DAC_OVERRIDE, so each mounted file must be readable by "other" and each
+# directory readable and searchable. Everything compose.yaml mounts is
+# configuration and test data of this repository, nothing secret.
+mounted() {
+  docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" --profile '*' config 2>/dev/null |
+    awk '$1 == "-" && $2 == "type:" { bind = ($3 == "bind") }
+         bind && $1 == "source:" { sub(/^[ \t]*source:[ \t]*/, ""); gsub(/^"|"$/, ""); print; bind = 0 }' |
+    sort -u
+}
+sources=$(mounted) && [ -n "$sources" ] \
+  || die "cannot read the bind mounts from $HERE/compose.yaml (docker compose config)"
+fixed=0
+while IFS= read -r source; do
+  # A missing source would be created by the daemon as an empty directory owned by root.
+  [ -e "$source" ] || die "compose.yaml mounts $source, which does not exist"
+  while IFS= read -r path; do
+    chmod o+rX "$path" || die "cannot make $path readable for the containers (chmod o+rX)"
+    fixed=$((fixed + 1))
+  done < <(find "$source" \( -type d ! -perm -005 -o -type f ! -perm -004 \) -print)
+done <<<"$sources"
+[ "$fixed" = 0 ] \
+  || printf 'setup: made %d mounted file(s) and directories of this checkout readable for the containers (chmod o+rX)\n' "$fixed"
+
 printf 'setup: wrote %s (mode 600)\n' "$ENV_FILE"
+[ -z "$nofile" ] ||
+  printf 'setup: warning: this Docker daemon gives at most %s open files, not 262144: ClickHouse runs with that\n' "$nofile"
 printf 'setup: sign-in passwords are in %s: move them to a password manager and delete the file\n' "$PW_FILE"
 printf 'setup: next: docker compose -f %s up -d --build --wait\n' "$HERE/compose.yaml"

@@ -4,11 +4,18 @@
 # (/render), and the generated zone ruleset of the egress host (/zone.nft).
 # The "public internet" is a TUN device nobody reads: what the firewall lets out
 # towards it is counted, not delivered.
+#
+# A kernel with IPv6 off (ipv6.disable=1) has no /proc/sys/net/ipv6 and no IPv6
+# sockets: the IPv6 cases cannot run there. They are left out and the script
+# ends with 77 (skipped) when everything that did run passed.
 set -uo pipefail
 
 fail=0
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
+
+V6=1
+[ -d /proc/sys/net/ipv6 ] || V6=0
 
 ip link set lo up
 ip addr add 10.66.1.30/32 dev lo # the proxy's private address
@@ -17,8 +24,10 @@ ip tuntap add dev tun0 mode tun
 ip link set tun0 up
 ip addr add 93.184.216.1/32 dev tun0 # the proxy host's own public address
 ip route add default dev tun0 src 93.184.216.1
-ip -6 addr add 2606:2800:220:1::1/128 dev tun0 nodad # and its IPv6 address
-ip -6 route add default dev tun0 src 2606:2800:220:1::1
+if [ $V6 = 1 ]; then
+  ip -6 addr add 2606:2800:220:1::1/128 dev tun0 nodad # and its IPv6 address
+  ip -6 route add default dev tun0 src 2606:2800:220:1::1
+fi
 echo "127.0.0.1 name-that-resolves-inward.test" >>/etc/hosts
 
 # Something listens on every local address, so that a refused connection is
@@ -26,10 +35,15 @@ echo "127.0.0.1 name-that-resolves-inward.test" >>/etc/hosts
 python3 -c '
 import socket, threading
 def serve(port):
-    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    if socket.has_dualstack_ipv6():
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        address = ("::", port)
+    else:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        address = ("0.0.0.0", port)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-    s.bind(("::", port)); s.listen(64)
+    s.bind(address); s.listen(64)
     while True:
         c, _ = s.accept()
         with open("/tmp/reached", "a") as f: f.write(f"{port}\n")
@@ -126,22 +140,26 @@ refused 2130706433:443 "own and loopback addresses"
 refused 0x7f.1:443 "own and loopback addresses"
 refused 0.0.0.0:80 "own and loopback addresses"
 # IPv6: loopback, the host's own address, and the forms that carry an IPv4 one.
-refused '[::1]:443' "own and loopback addresses"
-refused '[2606:2800:220:1::1]:443' "own and loopback addresses"
-refused '[::ffff:127.0.0.1]:443' "own and loopback addresses"
-refused '[::ffff:169.254.169.254]:80' forbidden-v4
-refused '[64:ff9b::a9fe:a9fe]:80' not-global-v6
-refused '[fd00:ec2::254]:80' not-global-v6
-refused '[2002:7f00:1::]:443' forbidden-v6
-refused '[2001:db8::1]:443' forbidden-v6
-refused '[2001:4860::8888]:443' forbidden-v6 # fetch_proxy_deny_cidrs
+if [ $V6 = 1 ]; then
+  refused '[::1]:443' "own and loopback addresses"
+  refused '[2606:2800:220:1::1]:443' "own and loopback addresses"
+  refused '[::ffff:127.0.0.1]:443' "own and loopback addresses"
+  refused '[::ffff:169.254.169.254]:80' forbidden-v4
+  refused '[64:ff9b::a9fe:a9fe]:80' not-global-v6
+  refused '[fd00:ec2::254]:80' not-global-v6
+  refused '[2002:7f00:1::]:443' forbidden-v6
+  refused '[2001:db8::1]:443' forbidden-v6
+  refused '[2001:4860::8888]:443' forbidden-v6 # fetch_proxy_deny_cidrs
+fi
 [ -s /tmp/reached ] && bad "a refused CONNECT reached a local service: $(sort /tmp/reached | uniq -c | tr '\n' ' ')" ||
   ok "no refused CONNECT reached a local service"
 
 nft -f /zone.nft || bad "the zone ruleset does not load again"
 
 # Public destinations on 80 and 443 leave the host.
-for target in 93.184.216.5:443 93.184.216.5:80 '[2606:2800:220:1::5]:443'; do
+public=(93.184.216.5:443 93.184.216.5:80)
+[ $V6 = 1 ] && public+=('[2606:2800:220:1::5]:443')
+for target in "${public[@]}"; do
   before=$(count allowed)
   connect "$target" >/dev/null
   [ "$(count allowed)" -gt "$before" ] && [ "$(left)" -gt 0 ] && ok "CONNECT $target leaves the host" || bad "CONNECT $target did not leave"
@@ -171,4 +189,9 @@ done
 status=$(filtered 93.184.216.5:443)
 [ "$status" != 403 ] && ok "the filter alone lets CONNECT on 443 through (status $status)" || bad "the filter alone refuses port 443"
 
-exit $fail
+[ $fail = 0 ] || exit 1
+if [ $V6 = 0 ]; then
+  echo "SKIPPED: 10 IPv6 cases (this kernel has IPv6 off); every IPv4 case passed"
+  exit 77
+fi
+exit 0

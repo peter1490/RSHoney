@@ -15,7 +15,9 @@ use crate::request::RequestParts;
 use crate::spec::ValueScope;
 use crate::state::{FlowInstance, ScopeKey, StateKey, StateStore, bytes_to_json, json_to_bytes};
 use crate::template::Encoder;
-use crate::template::{AuthField, Expr, ReqPart, Seg, Source, Template, VarId, scalar_bytes};
+use crate::template::{
+    AuthField, Expr, RangeField, ReqPart, Seg, Source, Template, VarId, scalar_bytes,
+};
 
 /// Identity strings used for state keys and honeytoken requests.
 #[derive(Clone, Debug, Default)]
@@ -89,6 +91,8 @@ pub(crate) struct RenderEnv<'a> {
     pub honeytokens: &'a [HoneytokenDecl],
     pub honeytoken_source: Option<&'a dyn HoneytokenSource>,
     pub limits: &'a Limits,
+    /// Variables with a reference value render it.
+    pub pin_reference: bool,
 }
 
 /// Rendering state carried from one attempt of an answer to the next (and from a request's
@@ -111,6 +115,8 @@ pub(crate) struct RenderCtx<'a> {
     pub auth: Option<&'a AuthSummary>,
     pub inputs: &'a [(&'a str, &'a [u8])],
     pub body_len: Option<usize>,
+    /// First byte, last byte and whole length of the part of the body being served.
+    pub range: Option<(u64, u64, u64)>,
     /// Request counts of this request (`request_count(…)`).
     pub counts: RequestCounts,
     memo: HashMap<VarId, Vec<u8>>,
@@ -131,6 +137,7 @@ impl<'a> RenderCtx<'a> {
             auth: None,
             inputs: &[],
             body_len: None,
+            range: None,
             counts: RequestCounts::default(),
             memo: HashMap::new(),
             honeytoken_memo: HashMap::new(),
@@ -263,10 +270,12 @@ impl<'a> RenderCtx<'a> {
             ReqPart::Version => Some(&req.view.version),
             ReqPart::Body => Some(req.body),
             ReqPart::Host => req.header(b"host"),
+            ReqPart::HostName => req.header(b"host").map(crate::request::host_name),
             ReqPart::Header(n) => req.header(n),
             ReqPart::QueryParam(n) => RequestParts::field(req.query_params(), n),
             ReqPart::Form(n) => RequestParts::field(req.form(), n),
             ReqPart::Cookie(n) => RequestParts::field(req.cookies(), n),
+            ReqPart::Xml(n) => req.xml_text(n),
             _ => None,
         };
         Ok(v.map(|v| self.reflect(v)))
@@ -293,6 +302,15 @@ impl<'a> RenderCtx<'a> {
                 .and_then(|f| f.vars.get(n))
                 .map(|v| v.to_bytes())),
             Source::BodyLength => Ok(Some(self.body_len.unwrap_or(0).to_string().into_bytes())),
+            Source::Range(field) => Ok(self.range.map(|(first, last, total)| {
+                match field {
+                    RangeField::First => first,
+                    RangeField::Last => last,
+                    RangeField::Total => total,
+                }
+                .to_string()
+                .into_bytes()
+            })),
             Source::Honeytoken(i) => self.honeytoken(*i).map(Some),
             Source::Auth(f) => {
                 let a = self.auth;
@@ -380,6 +398,11 @@ impl<'a> RenderCtx<'a> {
     }
 
     fn run_gen(&mut self, var: &CompiledVar) -> Result<Vec<u8>, RenderError> {
+        if self.re.pin_reference
+            && let Some(v) = &var.reference
+        {
+            return Ok(v.clone());
+        }
         let env = self.re.env;
         match &var.generator {
             Gen::Literal(b) => Ok(b.clone()),
@@ -408,10 +431,16 @@ impl<'a> RenderCtx<'a> {
                 expr,
                 max_len,
                 default,
+                only,
+                otherwise,
             } => {
-                let mut v = match self.source(&expr.source)? {
-                    Some(v) => v,
-                    None => return Ok(default.clone()),
+                let accepted = self
+                    .source(&expr.source)?
+                    .filter(|v| only.as_ref().is_none_or(|re| re.is_match(v)));
+                let mut v = match (accepted, otherwise) {
+                    (Some(v), _) => v,
+                    (None, Some(t)) => self.render(t)?,
+                    (None, None) => return Ok(default.clone()),
                 };
                 if let Some(m) = max_len {
                     v.truncate(*m);

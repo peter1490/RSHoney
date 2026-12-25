@@ -88,6 +88,8 @@ pub(crate) enum ReqPart {
     Version,
     Body,
     Host,
+    /// The `Host` header without its port.
+    HostName,
     PeerIp,
     PeerPort,
     LocalIp,
@@ -99,6 +101,8 @@ pub(crate) enum ReqPart {
     QueryParam(Vec<u8>),
     Form(Vec<u8>),
     Cookie(Vec<u8>),
+    /// Text of the first XML element of this name in the body.
+    Xml(Vec<u8>),
 }
 
 /// Authentication outcome field.
@@ -112,6 +116,14 @@ pub(crate) enum AuthField {
     Challenge,
 }
 
+/// A number of the part of a body being served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RangeField {
+    First,
+    Last,
+    Total,
+}
+
 /// What an expression reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -122,6 +134,8 @@ pub(crate) enum Source {
     FlowState(usize),
     FlowVar(usize, String),
     BodyLength,
+    /// `range.first`, `range.last`, `range.total` of the part being served.
+    Range(RangeField),
     Honeytoken(usize),
     Auth(AuthField),
     Input(String),
@@ -382,6 +396,7 @@ fn parse_req_part(rest: &str) -> Result<ReqPart, String> {
         "version" => Some(ReqPart::Version),
         "body" => Some(ReqPart::Body),
         "host" => Some(ReqPart::Host),
+        "host_name" => Some(ReqPart::HostName),
         "peer_ip" => Some(ReqPart::PeerIp),
         "peer_port" => Some(ReqPart::PeerPort),
         "local_ip" => Some(ReqPart::LocalIp),
@@ -405,6 +420,7 @@ fn parse_req_part(rest: &str) -> Result<ReqPart, String> {
         "query" => Ok(ReqPart::QueryParam(name)),
         "form" => Ok(ReqPart::Form(name)),
         "cookie" => Ok(ReqPart::Cookie(name)),
+        "xml" => Ok(ReqPart::Xml(name)),
         _ => Err(format!("unknown request part `req.{rest}`")),
     }
 }
@@ -474,6 +490,19 @@ pub(crate) fn resolve_source(path: &str, names: &Names<'_>) -> Result<Source, St
             return Err("`body.length` is only available in status, headers and trailers".into());
         }
         return Ok(Source::BodyLength);
+    }
+    if let Some(field) = path.strip_prefix("range.") {
+        if !names.allow_body_len {
+            return Err("`range.*` is only available in status, headers and trailers".into());
+        }
+        return match field {
+            "first" => Ok(Source::Range(RangeField::First)),
+            "last" => Ok(Source::Range(RangeField::Last)),
+            "total" => Ok(Source::Range(RangeField::Total)),
+            _ => Err(format!(
+                "`{path}`: expected range.first, range.last or range.total"
+            )),
+        };
     }
     if let Some(rest) = path.strip_prefix("honeytoken.") {
         for scope in names.honeytokens {

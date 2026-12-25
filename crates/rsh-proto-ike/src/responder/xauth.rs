@@ -5,14 +5,17 @@
 //! sends its final phase-1 message; both modes send the persona's XAUTH request in a
 //! transaction exchange. The user's reply is captured in clear and judged; the persona's status
 //! message follows. After an accepted status, the initiator's mode-config request is captured
-//! and answered per the persona; whatever comes next gets the persona's `finally` reaction and
-//! the exchange closes. No phase 2 is ever negotiated.
+//! and answered per the persona (again for a later one, if the persona says so); whatever else
+//! comes next gets the persona's `finally` reaction, after which the exchange closes or, per
+//! the persona, stays. No phase 2 is ever negotiated.
 //!
 //! Every transaction message is `HDR*, HASH(1), ATTR` with
 //! `HASH(1) = prf(SKEYID_a, M-ID | ATTR)`, encrypted with the phase-1 key. The IV of an
 //! exchange's first message is `hash(last phase-1 CBC block | M-ID)`; each later message of
 //! the same exchange chains on the previous message's last ciphertext block.
 
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +29,9 @@ use crate::crypto::{cipher, ikev1};
 use crate::event::{
     CloseReason, ConfigRequestEvent, DropReason, IdentitySource, IkeEvent, ProtocolAnomaly,
 };
-use crate::persona::{CfgIdentifier, CfgValue, ResponseKind, V1CfgMessage, V1Xauth, is_v1_psk};
+use crate::persona::{
+    CfgIdentifier, CfgValue, ResponseKind, V1CfgAttribute, V1CfgMessage, V1Xauth, is_v1_psk,
+};
 
 use super::build::{self, ElemCtx};
 use super::table::{Sa, Stage, V1State, XauthPhase, XauthState};
@@ -39,7 +44,7 @@ pub(crate) const EXCH_TRANSACTION: u8 = 6;
 const V1: IkeVersion = IkeVersion::V1;
 
 // Configuration message types (mode-config draft §3.2).
-const CFG_REQUEST: u8 = 1;
+pub(crate) const CFG_REQUEST: u8 = 1;
 const CFG_REPLY: u8 = 2;
 const CFG_ACK: u8 = 4;
 
@@ -70,7 +75,7 @@ fn attr_bytes(a: &Attribute) -> Vec<u8> {
 /// An IKEv1 attribute payload in the shape of the IKEv2 configuration payload of
 /// [`ConfigRequestEvent`]: `reserved` holds the reserved byte and the two identifier bytes,
 /// `reserved_bit` the attribute's short-form flag.
-fn cp_of(a: &AttrV1) -> CpPayload {
+pub(crate) fn cp_of(a: &AttrV1) -> CpPayload {
     let id = a.identifier.to_be_bytes();
     CpPayload {
         cfg_type: a.cfg_type,
@@ -116,7 +121,19 @@ impl Responder {
 
     /// The attribute payload of a persona message; `echo` is the identifier of the message
     /// answered.
-    fn cfg_attr(&self, m: &V1CfgMessage, echo: u16) -> AttrV1 {
+    pub(crate) fn cfg_attr(&self, m: &V1CfgMessage, echo: u16) -> AttrV1 {
+        self.cfg_attr_of(m, m.attributes.iter(), echo, None)
+    }
+
+    /// [`Responder::cfg_attr`] with `attributes` in place of the template's and `address` as
+    /// the value of `pool_address` (which is left out without one).
+    fn cfg_attr_of<'a>(
+        &self,
+        m: &V1CfgMessage,
+        attributes: impl Iterator<Item = &'a V1CfgAttribute>,
+        echo: u16,
+        address: Option<Ipv4Addr>,
+    ) -> AttrV1 {
         let identifier = match m.identifier {
             CfgIdentifier::Random => {
                 u16::from_be_bytes(rsh_base::random_array::<2>(self.env.as_ref()))
@@ -128,19 +145,77 @@ impl Responder {
             cfg_type: m.cfg_type,
             reserved: m.reserved,
             identifier,
-            attributes: m
-                .attributes
-                .iter()
-                .map(|a| Attribute {
-                    attr_type: a.attr_type & 0x7fff,
-                    value: match &a.value {
-                        CfgValue::Short(v) => AttrValue::Short(*v),
-                        CfgValue::Hex(b) => AttrValue::Long(b.clone()),
-                        CfgValue::Text(t) => AttrValue::Long(t.as_bytes().to_vec()),
-                    },
+            attributes: attributes
+                .filter_map(|a| {
+                    Some(Attribute {
+                        attr_type: a.attr_type & 0x7fff,
+                        value: match &a.value {
+                            CfgValue::PoolAddress => AttrValue::Long(address?.octets().to_vec()),
+                            CfgValue::Short(v) => AttrValue::Short(*v),
+                            CfgValue::Hex(b) => AttrValue::Long(b.clone()),
+                            CfgValue::Text(t) => AttrValue::Long(t.as_bytes().to_vec()),
+                        },
+                    })
                 })
                 .collect(),
         }
+    }
+
+    /// The reply to a mode-config request: the persona's attributes, as far as the request
+    /// asked for data ([`V1Xauth::mode_config_for`]).
+    fn mode_config_attr(
+        &self,
+        x: &V1Xauth,
+        reply: &V1CfgMessage,
+        request: &AttrV1,
+        st: &mut V1State,
+    ) -> AttrV1 {
+        let asked = |t: u16| {
+            request
+                .attributes
+                .iter()
+                .filter(|a| a.attr_type == t)
+                .count()
+        };
+        let wanted =
+            x.mode_config_for.is_empty() || x.mode_config_for.iter().any(|t| asked(*t) > 0);
+        let attributes: Vec<&V1CfgAttribute> = reply
+            .attributes
+            .iter()
+            .filter(|_| wanted)
+            .flat_map(|a| {
+                let times = if x.mode_config_for.contains(&a.attr_type) {
+                    asked(a.attr_type)
+                } else {
+                    1
+                };
+                std::iter::repeat_n(a, times)
+            })
+            .collect();
+        let needs_address = attributes
+            .iter()
+            .any(|a| matches!(a.value, CfgValue::PoolAddress));
+        let address = needs_address.then(|| self.pool_address(x, st)).flatten();
+        self.cfg_attr_of(reply, attributes.into_iter(), request.identifier, address)
+    }
+
+    /// The address this exchange holds; the first time, the lowest one of the pool that no
+    /// other exchange holds.
+    fn pool_address(&self, x: &V1Xauth, st: &mut V1State) -> Option<Ipv4Addr> {
+        let pool = x.address_pool?;
+        let xs = st.xauth.as_mut()?;
+        if xs.address.is_none() {
+            let taken: HashSet<Ipv4Addr> = self
+                .sas
+                .keys()
+                .filter_map(|k| self.sas.get(k)?.v1.as_ref()?.xauth.as_ref()?.address)
+                .collect();
+            let first = u32::from(pool.first);
+            xs.address = (0..pool.count)
+                .filter_map(|i| first.checked_add(u32::from(i)).map(Ipv4Addr::from))
+                .find(|a| !taken.contains(a));
+        }
+        xs.address
     }
 
     /// An encrypted IKEv1 message with the phase-1 key, CBC from `iv`. Returns the message and
@@ -180,30 +255,27 @@ impl Responder {
     }
 
     /// `HDR*, HASH(1), ATTR` in transaction exchange `msg_id`, CBC from `iv`.
-    fn v1_cfg_message(
+    pub(crate) fn v1_cfg_message(
         &self,
         sa: &Sa,
         st: &V1State,
-        x: &V1Xauth,
+        header: TransactionHeader,
         msg_id: u32,
         iv: &[u8],
         attr: AttrV1,
     ) -> Option<(Vec<u8>, Vec<u8>)> {
         let keys = st.keys.as_ref()?;
-        let ap = Payload::new(pt::V1_ATTR, x.payload_header_byte, Body::AttrV1(attr));
+        let byte = header.payload_header_byte;
+        let ap = Payload::new(pt::V1_ATTR, byte, Body::AttrV1(attr));
         let (_, a_bytes) = build::encode_chain(vec![ap.clone()])?;
         let hash = ikev1::informational_hash(st.suite.hash, &keys.skeyid_a, msg_id, &a_bytes);
-        let hp = Payload::new(
-            pt::V1_HASH,
-            x.payload_header_byte,
-            Body::Hash { data: hash },
-        );
+        let hp = Payload::new(pt::V1_HASH, byte, Body::Hash { data: hash });
         self.v1_encrypt(
             sa,
             st,
-            x.version,
+            header.version,
             EXCH_TRANSACTION,
-            x.flags,
+            header.flags,
             msg_id,
             vec![hp, ap],
             iv,
@@ -250,7 +322,10 @@ impl Responder {
         Some(bytes)
     }
 
-    /// Sends `messages` (fragmented as the persona says) as the exchange's last response.
+    /// Sends `messages` (fragmented as the persona says) as the exchange's last response. The
+    /// first `answers` of them answer the request; the responder sends the rest of its own
+    /// accord.
+    #[allow(clippy::too_many_arguments)]
     fn v1_xauth_send(
         &mut self,
         dest: &Dest,
@@ -258,17 +333,24 @@ impl Responder {
         sa: &mut Sa,
         st: &mut V1State,
         messages: Vec<Vec<u8>>,
+        answers: usize,
         retransmit: bool,
     ) -> bool {
         let mut datagrams = Vec::new();
-        for m in messages {
-            datagrams.extend(self.v1_fragments(st, m));
+        let mut initiated = 0usize;
+        for (i, m) in messages.into_iter().enumerate() {
+            let parts = self.v1_fragments(st, m);
+            if i >= answers {
+                initiated = initiated.saturating_add(parts.len());
+            }
+            datagrams.extend(parts);
         }
         match self.send_all_to(dest, out, &mut sa.amp, datagrams, ResponseKind::V1Xauth) {
             Some((wires, delay)) => {
                 sa.set_last_responses(wires);
+                sa.initiated = initiated;
                 if retransmit {
-                    self.arm_retransmit(sa, dest.now.saturating_add(delay));
+                    self.arm_retransmit(sa, dest.now.saturating_add(delay), ResponseKind::V1Xauth);
                 } else {
                     self.disarm_retransmit(sa);
                 }
@@ -309,20 +391,23 @@ impl Responder {
             st.suite.encr.block_len(),
         );
         let attr = self.cfg_attr(&x.request, 0);
-        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x, msg_id, &iv, attr) else {
+        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x.into(), msg_id, &iv, attr) else {
             sa.v1 = Some(st);
             out.outcome = "xauth:request_unavailable".into();
             return false;
         };
+        let answers = messages.len();
         messages.push(bytes);
         st.xauth = Some(XauthState {
             phase: XauthPhase::AwaitReply,
             msg_id,
             iv: last,
             accepted: false,
+            address: None,
+            probes: Vec::new(),
         });
         let dest = dest_of(now, sa);
-        let sent = self.v1_xauth_send(&dest, out, sa, &mut st, messages, true);
+        let sent = self.v1_xauth_send(&dest, out, sa, &mut st, messages, answers, true);
         sa.v1 = Some(st);
         sa.stage = Stage::V1Xauth;
         sa.expires = now.saturating_add(self.lifetime());
@@ -360,7 +445,7 @@ impl Responder {
         );
         let m = if accepted { &x.on_accept } else { &x.on_reject };
         let attr = self.cfg_attr(m, 0);
-        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x, msg_id, &iv, attr) else {
+        let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x.into(), msg_id, &iv, attr) else {
             sa.v1 = Some(st);
             out.outcome = "xauth:status_unavailable".into();
             return false;
@@ -372,7 +457,7 @@ impl Responder {
             xs.accepted = accepted;
         }
         let dest = dest_of(now, sa);
-        let sent = self.v1_xauth_send(&dest, out, sa, &mut st, vec![bytes], true);
+        let sent = self.v1_xauth_send(&dest, out, sa, &mut st, vec![bytes], 0, true);
         sa.v1 = Some(st);
         sa.stage = Stage::V1Xauth;
         sa.expires = now.saturating_add(self.lifetime());
@@ -389,13 +474,84 @@ impl Responder {
         true
     }
 
-    /// Ends the flow with the persona's `finally` reaction.
+    /// The user is in: the SA stays for probes and deletion, like one whose phase 1 was the
+    /// whole sign-in, and no longer counts as half-open. Without
+    /// `established_lifetime_ms` it keeps the life of a half-open exchange.
+    fn v1_signed_in(&mut self, now: Duration, sa: &mut Sa) {
+        let lifetime = self
+            .persona
+            .ikev1
+            .as_ref()
+            .and_then(|p| p.established_lifetime_ms);
+        if let Some(ms) = lifetime {
+            sa.expires = now.saturating_add(Duration::from_millis(ms));
+            self.sas.established(sa);
+        }
+    }
+
+    /// Ends the flow with the persona's `finally` reaction. Returns whether the exchange
+    /// stays.
     fn v1_xauth_end(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa) -> bool {
         let persona = Arc::clone(&self.persona);
         if let Some(x) = persona.ikev1.as_ref().and_then(|p| p.xauth.as_ref()) {
-            let dest = Dest::from_req(req);
-            self.v1_keyed_reaction(&dest, sa, &x.finally, "xauth_finally", out, &req.msg.header);
+            // An exchange of its own: it is not what a repeated request gets again.
+            self.v1_apart_reaction(req, out, sa, &x.finally, "xauth_finally");
+            if x.keep_after_finally
+                && let Some(xs) = sa.v1.as_mut().and_then(|st| st.xauth.as_mut())
+                && xs.accepted
+            {
+                xs.phase = XauthPhase::Done;
+                self.disarm_retransmit(sa);
+                self.v1_signed_in(req.now, sa);
+                return true;
+            }
         }
+        self.close(sa, CloseReason::Finished);
+        false
+    }
+
+    /// A quick mode request while XAUTH is not over, when the persona has a reaction of its
+    /// own for it: the exchange is discarded.
+    pub(crate) fn v1_xauth_early_quick(
+        &mut self,
+        req: &Req<'_>,
+        out: &mut Out,
+        sa: &mut Sa,
+    ) -> bool {
+        let persona = Arc::clone(&self.persona);
+        let Some(reaction) = persona
+            .ikev1
+            .as_ref()
+            .and_then(|p| p.xauth.as_ref())
+            .and_then(|x| x.early_quick_mode.as_ref())
+        else {
+            return self.v1_xauth_other(req, out, sa);
+        };
+        self.protocol_anomaly(
+            req,
+            V1,
+            ProtocolAnomaly::UnsupportedExchange {
+                exchange_type: req.msg.header.exchange_type,
+            },
+        );
+        if sa
+            .v1
+            .as_ref()
+            .and_then(|st| self.v1_protected(req, st))
+            .is_none()
+        {
+            out.outcome = "dropped:unprotected".into();
+            return true;
+        }
+        let dest = Dest::from_req(req);
+        self.v1_keyed_reaction(
+            &dest,
+            sa,
+            reaction,
+            "early_quick_mode",
+            out,
+            &req.msg.header,
+        );
         self.close(sa, CloseReason::Finished);
         false
     }
@@ -445,7 +601,7 @@ impl Responder {
             sa.v1 = Some(st);
             return self.v1_xauth_other(req, out, sa);
         };
-        if phase == XauthPhase::Done {
+        if phase == XauthPhase::Done && !x.repeat_mode_config {
             sa.v1 = Some(st);
             return self.v1_xauth_last(req, out, sa);
         }
@@ -453,7 +609,7 @@ impl Responder {
         let block = st.suite.encr.block_len();
         let iv = if msg_id == cur_id {
             cur_iv
-        } else if phase == XauthPhase::AwaitModeConfig && msg_id != 0 {
+        } else if matches!(phase, XauthPhase::AwaitModeConfig | XauthPhase::Done) && msg_id != 0 {
             ikev1::informational_iv(st.suite.hash, &st.last_block, msg_id, block)
         } else {
             self.counters.drop(DropReason::OutOfSequence);
@@ -570,19 +726,42 @@ impl Responder {
                 self.disarm_retransmit(sa);
                 sa.set_last_responses(Vec::new());
                 let accepted = st.xauth.as_ref().is_some_and(|xs| xs.accepted);
+                let probes = st
+                    .xauth
+                    .as_mut()
+                    .map(|xs| std::mem::take(&mut xs.probes))
+                    .unwrap_or_default();
                 if accepted && x.mode_config_reply.is_some() {
                     if let Some(xs) = st.xauth.as_mut() {
                         xs.phase = XauthPhase::AwaitModeConfig;
                     }
                     sa.v1 = Some(st);
+                    self.v1_signed_in(req.now, sa);
+                    for probe in &probes {
+                        self.v1_dpd_ack(req, out, sa, probe);
+                    }
                     out.outcome = "xauth_status_acknowledged".into();
                     true
                 } else {
                     sa.v1 = Some(st);
+                    if !accepted && let Some(reaction) = &x.after_rejection {
+                        let dest = Dest::from_req(req);
+                        let header = &req.msg.header;
+                        self.v1_keyed_reaction(
+                            &dest,
+                            sa,
+                            reaction,
+                            "xauth_rejected_ack",
+                            out,
+                            header,
+                        );
+                        self.close(sa, CloseReason::Finished);
+                        return false;
+                    }
                     self.v1_xauth_end(req, out, sa)
                 }
             }
-            (XauthPhase::AwaitModeConfig, CFG_REQUEST) => {
+            (XauthPhase::AwaitModeConfig | XauthPhase::Done, CFG_REQUEST) => {
                 self.emit(IkeEvent::ConfigRequest(ConfigRequestEvent {
                     conn,
                     request: cp_of(&attr),
@@ -591,13 +770,14 @@ impl Responder {
                     sa.v1 = Some(st);
                     return self.v1_xauth_end(req, out, sa);
                 };
-                let a = self.cfg_attr(reply, attr.identifier);
+                let a = self.mode_config_attr(x, reply, &attr, &mut st);
                 let chain_iv = st
                     .xauth
                     .as_ref()
                     .map(|xs| xs.iv.clone())
                     .unwrap_or_default();
-                let Some((bytes, last)) = self.v1_cfg_message(sa, &st, x, msg_id, &chain_iv, a)
+                let Some((bytes, last)) =
+                    self.v1_cfg_message(sa, &st, x.into(), msg_id, &chain_iv, a)
                 else {
                     sa.v1 = Some(st);
                     return self.v1_xauth_end(req, out, sa);
@@ -607,7 +787,7 @@ impl Responder {
                     xs.iv = last;
                 }
                 let dest = Dest::from_req(req);
-                let sent = self.v1_xauth_send(&dest, out, sa, &mut st, vec![bytes], false);
+                let sent = self.v1_xauth_send(&dest, out, sa, &mut st, vec![bytes], 1, false);
                 sa.v1 = Some(st);
                 out.outcome = if sent {
                     "mode_config_replied".into()
@@ -616,6 +796,10 @@ impl Responder {
                 };
                 true
             }
+            (XauthPhase::Done, _) => {
+                sa.v1 = Some(st);
+                self.v1_xauth_end(req, out, sa)
+            }
             _ => {
                 self.counters.drop(DropReason::OutOfSequence);
                 self.protocol_anomaly(req, V1, ProtocolAnomaly::OutOfSequence);
@@ -623,6 +807,24 @@ impl Responder {
                 sa.v1 = Some(st);
                 true
             }
+        }
+    }
+}
+
+/// The header fields of a transaction exchange.
+#[derive(Clone, Copy)]
+pub(crate) struct TransactionHeader {
+    pub version: u8,
+    pub flags: u8,
+    pub payload_header_byte: u8,
+}
+
+impl From<&V1Xauth> for TransactionHeader {
+    fn from(x: &V1Xauth) -> Self {
+        Self {
+            version: x.version,
+            flags: x.flags,
+            payload_header_byte: x.payload_header_byte,
         }
     }
 }

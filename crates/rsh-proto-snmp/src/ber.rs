@@ -91,6 +91,94 @@ pub struct DecodeOptions {
     pub inner_trailing_bytes: Tolerance,
     /// Largest number of sub-identifiers decoded in one identifier.
     pub max_oid_arcs: usize,
+    /// Integers with more content octets than this are refused whatever
+    /// `integer_overflow` says. `None`: up to 16 significant octets.
+    #[serde(default)]
+    pub max_integer_octets: Option<u8>,
+    /// Further elements inside a variable binding. `None`: as `inner_trailing_bytes`.
+    #[serde(default)]
+    pub varbind_trailing_bytes: Option<Tolerance>,
+    /// The declared length of a variable binding only bounds it: the next one begins where
+    /// its value ends, whatever the length says (net-snmp).
+    #[serde(default)]
+    pub varbind_ends_with_value: bool,
+    /// A value of a type SNMP does not define (kept as it came when accepted).
+    #[serde(default = "accepted")]
+    pub unknown_value_type: Tolerance,
+    /// The types accepted besides those of RFC 3416, with the lengths they may have. When
+    /// given, it replaces `unknown_value_type`: any other such type is refused.
+    #[serde(default)]
+    pub other_value_types: Option<Vec<ValueRule>>,
+    /// An IpAddress that is not four octets. `None`: accepted.
+    #[serde(default)]
+    pub ip_address_length: Option<Tolerance>,
+    /// Most content octets of an unsigned value; one that long must start with `00`. `None`:
+    /// up to 16 significant octets.
+    #[serde(default)]
+    pub max_unsigned_octets: Option<u8>,
+    /// A Counter64 with no content octets. `None`: as `zero_length_integer`.
+    #[serde(default)]
+    pub zero_length_counter64: Option<Tolerance>,
+    /// Checks on SNMPv3 messages.
+    #[serde(default)]
+    pub v3: V3Decoding,
+}
+
+/// One value type a persona accepts although RFC 3416 does not define it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueRule {
+    /// Identifier octet.
+    pub tag: u8,
+    /// Fewest content octets.
+    #[serde(default)]
+    pub min_octets: usize,
+    /// Most content octets. `None`: no limit.
+    #[serde(default)]
+    pub max_octets: Option<usize>,
+    /// The content is an unsigned number: one of `max_octets` octets must start with `00`.
+    #[serde(default)]
+    pub unsigned: bool,
+}
+
+/// Checks on SNMPv3 messages (msgGlobalData, USM security parameters, ScopedPDU) that agents
+/// make differently. The default is lenient.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct V3Decoding {
+    /// msgFlags must be exactly one octet.
+    pub exact_msg_flags: bool,
+    /// Nothing may follow msgSecurityModel in msgGlobalData.
+    pub closed_header: bool,
+    /// Longest msgAuthoritativeEngineID.
+    pub max_engine_id: Option<usize>,
+    /// Longest msgUserName.
+    pub max_user_name: Option<usize>,
+    /// Longest msgAuthenticationParameters.
+    pub max_auth_params: Option<usize>,
+    /// Longest msgPrivacyParameters.
+    pub max_priv_params: Option<usize>,
+    /// Longest contextEngineID.
+    pub max_context_engine_id: Option<usize>,
+    /// Longest contextName.
+    pub max_context_name: Option<usize>,
+    /// msgAuthoritativeEngineBoots and -Time are read as the low 32 bits of the integer, which
+    /// must then be at most 2^31-1.
+    pub unsigned31_boots_and_time: bool,
+    /// Identifier octets accepted for contextEngineID and contextName besides OCTET STRING.
+    pub context_string_tags: Vec<u8>,
+    /// msgPrivacyParameters that is missing, of another type or too long is a decryption
+    /// error rather than an unparseable message.
+    pub bad_priv_params_are_decryption_errors: bool,
+    /// The security checks come before the scoped data is parsed: data that cannot be read
+    /// (anything after the security parameters, a missing, mistyped or damaged scopedPDU, an
+    /// OCTET STRING without the privacy flag or a SEQUENCE with it) still gets the USM
+    /// reports, and silence if it passes them.
+    pub scoped_after_security: bool,
+}
+
+fn accepted() -> Tolerance {
+    Tolerance::Accept
 }
 
 impl DecodeOptions {
@@ -111,6 +199,15 @@ impl DecodeOptions {
             trailing_bytes: Tolerance::Reject,
             inner_trailing_bytes: Tolerance::Reject,
             max_oid_arcs: crate::oid::SNMP_MAX_ARCS,
+            max_integer_octets: None,
+            varbind_trailing_bytes: None,
+            varbind_ends_with_value: false,
+            unknown_value_type: Tolerance::Accept,
+            other_value_types: None,
+            ip_address_length: None,
+            max_unsigned_octets: None,
+            zero_length_counter64: None,
+            v3: V3Decoding::default(),
         }
     }
 
@@ -130,6 +227,15 @@ impl DecodeOptions {
             trailing_bytes: Tolerance::Accept,
             inner_trailing_bytes: Tolerance::Accept,
             max_oid_arcs: crate::oid::SNMP_MAX_ARCS,
+            max_integer_octets: None,
+            varbind_trailing_bytes: None,
+            varbind_ends_with_value: false,
+            unknown_value_type: Tolerance::Accept,
+            other_value_types: None,
+            ip_address_length: None,
+            max_unsigned_octets: None,
+            zero_length_counter64: None,
+            v3: V3Decoding::default(),
         }
     }
 }
@@ -447,6 +553,23 @@ impl<'a> Cursor<'a> {
         Ok(tlv)
     }
 
+    /// Continues from `pos`, which lies in the element just read (`Tlv::end` or earlier).
+    pub(crate) fn resume_at(&mut self, pos: usize) {
+        self.pos = pos.min(self.end);
+    }
+
+    /// Like [`Cursor::finish`] for the inside of a variable binding.
+    pub fn finish_varbind(&self, ctx: &mut DecodeCtx<'_>) -> Result<(), BerError> {
+        if self.pos < self.end {
+            let tol = ctx
+                .opts
+                .varbind_trailing_bytes
+                .unwrap_or(ctx.opts.inner_trailing_bytes);
+            ctx.note(AnomalyKind::InnerTrailingBytes, self.pos, tol)?;
+        }
+        Ok(())
+    }
+
     /// Checks that the region is exhausted; reports and applies the trailing-bytes rule
     /// otherwise.
     pub fn finish(&self, ctx: &mut DecodeCtx<'_>, outer: bool) -> Result<(), BerError> {
@@ -492,6 +615,13 @@ pub fn decode_integer(
             offset,
             ctx.opts.non_minimal_integer,
         )?;
+    }
+    if ctx
+        .opts
+        .max_integer_octets
+        .is_some_and(|max| content.len() > usize::from(max))
+    {
+        return Err(BerError::TooLarge(offset));
     }
     // Strip redundant sign octets so that long padded encodings of small values still decode.
     let negative = first & 0x80 != 0;
@@ -543,13 +673,18 @@ pub fn decode_unsigned(
     ctx: &mut DecodeCtx<'_>,
 ) -> Result<u64, BerError> {
     let Some(&first) = content.first() else {
-        ctx.note(
-            AnomalyKind::ZeroLengthInteger,
-            offset,
-            ctx.opts.zero_length_integer,
-        )?;
+        let tolerance = match ctx.opts.zero_length_counter64 {
+            Some(t) if bits >= 64 => t,
+            _ => ctx.opts.zero_length_integer,
+        };
+        ctx.note(AnomalyKind::ZeroLengthInteger, offset, tolerance)?;
         return Ok(0);
     };
+    if ctx.opts.max_unsigned_octets.is_some_and(|max| {
+        content.len() > usize::from(max) || (content.len() == usize::from(max) && first != 0)
+    }) {
+        return Err(BerError::TooLarge(offset));
+    }
     if first & 0x80 != 0 {
         ctx.note(
             AnomalyKind::NegativeUnsigned,

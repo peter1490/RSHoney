@@ -36,6 +36,8 @@ fn held_from(held: &str) -> &'static str {
     match held {
         "http-holdout" => "http-",
         "wordpress-holdout" => "wordpress",
+        "tomcat-holdout" => "tomcat",
+        "phpmyadmin-holdout" => "phpmyadmin",
         other => panic!("held-out set {other}: name the sets it is held out from"),
     }
 }

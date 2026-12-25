@@ -220,6 +220,9 @@ async fn live_events_reach_the_owners_of_matching_live_pins() {
         w.h.post(PINS, &vic, json!({"target": "session", "target_id": sid}))
             .await;
     assert_eq!(r.status, StatusCode::CREATED);
+    // Pins are read in identifier order, which follows the time they were made: without a
+    // step between them it follows the random part.
+    w.h.env.advance(Duration::from_millis(1));
     let r =
         w.h.post(
             PINS,

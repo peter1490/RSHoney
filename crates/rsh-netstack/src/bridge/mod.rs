@@ -697,6 +697,8 @@ impl<D: PacketIo> Driver<D> {
             })
             .await;
             let now = self.env.monotonic();
+            // What a command does at once (a reset, a timer) is done at this time.
+            self.stack.set_clock(now);
             let step = match wake {
                 Wake::Packet(Ok(p)) => {
                     let a = self.stack.handle_packet(now, &p);
@@ -1105,6 +1107,10 @@ impl<D: PacketIo> Driver<D> {
         }
         let mut chunk = [0u8; 8192];
         while b.rx.len() < shared.rx_cap && !b.rx_eof {
+            // What follows an urgent mark waits until the application has read up to it.
+            if !b.rx.is_empty() && self.stack.urgent_mark(id) == Some(0) {
+                break;
+            }
             let room = (shared.rx_cap - b.rx.len()).min(chunk.len());
             match self.stack.recv(id, &mut chunk[..room]) {
                 Ok(0) => {

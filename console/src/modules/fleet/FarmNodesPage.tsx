@@ -43,6 +43,7 @@ import { KillListBanner, LeavingStanding, NodeContentDetail } from './NodeConten
 import { FleetNav, NodeHealthBadge, NodeStateBadge, styles } from './ui';
 import { LEAVING_UNTIL, NODE_STATES, NODE_STATE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
+import { generationText } from '@/domain/generation';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
 
@@ -421,11 +422,17 @@ export function FarmNodePage() {
                 ],
                 [
                   'Applied generation',
-                  h.telemetry?.applied_generation != null
-                    ? formatInt(h.telemetry.applied_generation)
+                  generationText(
+                    h.telemetry?.applied_generation,
+                    health.data?.published_generation,
+                  ) ?? '—',
+                ],
+                [
+                  'Sessions in progress',
+                  h.telemetry?.active_sessions != null
+                    ? formatInt(h.telemetry.active_sessions)
                     : '—',
                 ],
-                ['Sessions in progress', formatInt(h.telemetry?.active_sessions ?? 0)],
                 [
                   'Why',
                   h.reasons.length === 0 ? (

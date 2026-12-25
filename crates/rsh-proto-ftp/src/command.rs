@@ -6,6 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use crate::persona::{TelnetHandling, WireRules};
 
 const IAC: u8 = 255;
+const IP: u8 = 244;
+const DM: u8 = 242;
 const DONT: u8 = 254;
 const DO: u8 = 253;
 const WONT: u8 = 252;
@@ -23,6 +25,10 @@ pub(crate) struct TelnetResult {
     /// Refusals to send back (`IAC DONT x`, `IAC WONT x`).
     pub reply: Vec<u8>,
 }
+
+/// The byte that ends a line, taken as the option of a sequence cut short
+/// ([`TelnetHandling::Negotiate`]).
+const LINE_END_OPTION: u8 = b'\r';
 
 /// Applies the persona's Telnet handling to a line.
 pub(crate) fn strip_telnet(line: &[u8], mode: TelnetHandling) -> TelnetResult {
@@ -43,9 +49,13 @@ pub(crate) fn strip_telnet(line: &[u8], mode: TelnetHandling) -> TelnetResult {
             i += 1;
             continue;
         }
+        let negotiate = mode == TelnetHandling::Negotiate;
         match line.get(i + 1).copied() {
             None => {
                 seq(&[IAC], &mut out);
+                if negotiate {
+                    out.cleaned.push(IAC);
+                }
                 i += 1;
             }
             Some(IAC) => {
@@ -65,7 +75,22 @@ pub(crate) fn strip_telnet(line: &[u8], mode: TelnetHandling) -> TelnetResult {
                         _ => {}
                     }
                 }
+                if negotiate && out.reply.len() < 96 {
+                    let o = opt.unwrap_or(LINE_END_OPTION);
+                    let answer = if v == WILL || v == WONT { DONT } else { WONT };
+                    out.reply.extend_from_slice(&[IAC, answer, o]);
+                }
                 i = end;
+            }
+            // Only `IP` and `DM` are taken as commands; any other byte keeps its `IAC`.
+            Some(c @ (IP | DM)) if negotiate => {
+                seq(&[IAC, c], &mut out);
+                i += 2;
+            }
+            Some(_) if negotiate => {
+                seq(&[IAC], &mut out);
+                out.cleaned.push(IAC);
+                i += 1;
             }
             Some(SB) => {
                 // Skip to IAC SE (or the end of the line).
@@ -116,16 +141,50 @@ pub(crate) struct Parsed {
 
 /// Splits a cleaned line into verb and argument per the persona.
 pub(crate) fn split(line: &[u8], rules: &WireRules) -> Parsed {
-    let sp = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
+    let line = match line.iter().position(|&b| b == 0) {
+        Some(nul) if rules.nul_truncates => line.get(..nul).unwrap_or(&[]),
+        _ => line,
+    };
+    // Trailing white space goes from the whole line (`NOOP` and a tab is `NOOP`), except
+    // for the verbs that keep it.
+    let mut trim = rules.trim_trailing_whitespace;
+    let line = if trim {
+        let n = line
+            .iter()
+            .rev()
+            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\n'))
+            .count();
+        let cut = line.get(..line.len().saturating_sub(n)).unwrap_or(&[]);
+        let verb = cut
+            .split(|&b| is_separator(b, rules))
+            .next()
+            .unwrap_or_default();
+        if rules
+            .untrimmed_verbs
+            .iter()
+            .any(|v| v.as_bytes().eq_ignore_ascii_case(verb))
+        {
+            trim = false;
+            line
+        } else {
+            cut
+        }
+    } else {
+        line
+    };
+    let sp = line
+        .iter()
+        .position(|&b| is_separator(b, rules))
+        .unwrap_or(line.len());
     let verb_raw = line.get(..sp).unwrap_or(&[]).to_vec();
     let mut rest = line.get(sp..).unwrap_or(&[]);
     if rules.skip_extra_spaces {
         let n = rest.iter().take_while(|&&b| b == b' ').count();
         rest = rest.get(n..).unwrap_or(&[]);
-    } else if rest.first() == Some(&b' ') {
+    } else if rest.first().is_some_and(|&b| is_separator(b, rules)) {
         rest = rest.get(1..).unwrap_or(&[]);
     }
-    if rules.trim_trailing_whitespace {
+    if trim {
         let n = rest
             .iter()
             .rev()
@@ -148,6 +207,11 @@ pub(crate) fn split(line: &[u8], rules: &WireRules) -> Parsed {
         verb,
         arg: (!rest.is_empty()).then(|| rest.to_vec()),
     }
+}
+
+/// Whether `b` ends the command word under `rules`.
+pub(crate) fn is_separator(b: u8, rules: &WireRules) -> bool {
+    b == b' ' || (b == b'\t' && rules.tab_separates)
 }
 
 /// `h1,h2,h3,h4,p1,p2`.
@@ -220,13 +284,40 @@ pub(crate) fn parse_eprt_lenient(arg: &[u8]) -> Result<SocketAddr, EprtError> {
     if !before.is_empty() {
         return Err(EprtError::Syntax);
     }
-    let (proto, rest) = split_once(rest, b'|');
+    parse_eprt_fields(rest, b'|')
+}
+
+/// Like [`parse_eprt_lenient`], with whatever byte comes first as the delimiter (see
+/// [`crate::EprtParse::ProtocolFirst`]).
+pub(crate) fn parse_eprt_protocol_first(arg: &[u8]) -> Result<SocketAddr, EprtError> {
+    let (&d, rest) = arg.split_first().ok_or(EprtError::Protocol)?;
+    let (proto, rest) = split_once(rest, d);
     if atoi(proto) != 1 {
         return Err(EprtError::Protocol);
     }
-    let (addr, rest) = split_once(rest, b'|');
+    let (addr, rest) = split_once(rest, d);
     let ip = parse_dotted_quad(addr).ok_or(EprtError::Syntax)?;
-    let (port, rest) = split_once(rest, b'|');
+    // The port must be closed by the delimiter; what follows that is not looked at.
+    let end = rest.iter().position(|&b| b == d).ok_or(EprtError::Syntax)?;
+    let port = rest.get(..end).unwrap_or_default();
+    if !port.iter().all(u8::is_ascii_digit) {
+        return Err(EprtError::Syntax);
+    }
+    // C `(unsigned short) atoi(port)`: the low 16 bits. No digits is port 0.
+    let [low, high, ..] = atoi(port).to_le_bytes();
+    let port = u16::from_le_bytes([low, high]);
+    Ok(SocketAddr::new(IpAddr::V4(ip), port))
+}
+
+/// `proto<d>address<d>port<d>` of an IPv4 control connection, the protocol looked at first.
+fn parse_eprt_fields(rest: &[u8], d: u8) -> Result<SocketAddr, EprtError> {
+    let (proto, rest) = split_once(rest, d);
+    if atoi(proto) != 1 {
+        return Err(EprtError::Protocol);
+    }
+    let (addr, rest) = split_once(rest, d);
+    let ip = parse_dotted_quad(addr).ok_or(EprtError::Syntax)?;
+    let (port, rest) = split_once(rest, d);
     if !rest.is_empty() || port.is_empty() {
         return Err(EprtError::Syntax);
     }
@@ -301,7 +392,28 @@ pub(crate) enum EpsvArg {
     Bad,
 }
 
-pub(crate) fn parse_epsv(arg: Option<&[u8]>) -> EpsvArg {
+pub(crate) fn parse_epsv(arg: Option<&[u8]>, extra_words_ignored: bool) -> EpsvArg {
+    if extra_words_ignored && let Some(a) = arg {
+        let mut words = a.split(|&b| b == b' ').filter(|w| !w.is_empty());
+        let Some(first) = words.next() else {
+            return EpsvArg::None;
+        };
+        if words.next().is_some() {
+            return EpsvArg::None;
+        }
+        if first.eq_ignore_ascii_case(b"ALL") {
+            return EpsvArg::All;
+        }
+        let digits = first.strip_prefix(b"-").unwrap_or(first);
+        if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+            let n = std::str::from_utf8(first)
+                .ok()
+                .and_then(|s| s.parse::<u8>().ok());
+            // A number that is not a protocol is a wrong protocol.
+            return EpsvArg::Protocol(n.unwrap_or(0));
+        }
+        return EpsvArg::Bad;
+    }
     match arg {
         None => EpsvArg::None,
         Some(a) if a.eq_ignore_ascii_case(b"ALL") => EpsvArg::All,
@@ -328,12 +440,19 @@ mod tests {
             reply_line_ending: ReplyLineEnding::Crlf,
             telnet: TelnetHandling::Strip,
             skip_extra_spaces: skip,
+            tab_separates: false,
             trim_trailing_whitespace: trim,
             strip_trailing_crs: false,
+            nul_truncates: false,
+            untrimmed_verbs: Vec::new(),
             pipelining: PipeliningRules {
                 extra_input: ExtraInput::Process,
                 flush: FlushPolicy::EachReply,
             },
+            unread_input_resets: false,
+            echo_stops_at_newline: false,
+            echo_max_bytes: None,
+            leading_space_is_empty_line: false,
         }
     }
 
@@ -517,9 +636,9 @@ mod tests {
 
     #[test]
     fn epsv_table() {
-        assert_eq!(parse_epsv(None), EpsvArg::None);
-        assert_eq!(parse_epsv(Some(b"all")), EpsvArg::All);
-        assert_eq!(parse_epsv(Some(b"2")), EpsvArg::Protocol(2));
-        assert_eq!(parse_epsv(Some(b"x")), EpsvArg::Bad);
+        assert_eq!(parse_epsv(None, false), EpsvArg::None);
+        assert_eq!(parse_epsv(Some(b"all"), false), EpsvArg::All);
+        assert_eq!(parse_epsv(Some(b"2"), false), EpsvArg::Protocol(2));
+        assert_eq!(parse_epsv(Some(b"x"), false), EpsvArg::Bad);
     }
 }

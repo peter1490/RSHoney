@@ -14,10 +14,13 @@ use crate::SERVICE;
 use crate::TdsSummary;
 use crate::codec::bulk::{self, BulkLimits};
 use crate::codec::login7::{self, FedAuthRequest, Login7, LoginLimits, fedauth_library};
-use crate::codec::packet::{Assembler, HEADER_LEN, Message, PacketHeader, frame, ptype, status};
+use crate::codec::packet::{
+    Assembler, HEADER_LEN, Message, PacketHeader, frame, ptype, set_packet_ids, status,
+};
 use crate::codec::prelogin;
 use crate::codec::request::{
-    RpcLimits, parse_fed_auth_token, parse_rpc, parse_sql_batch, parse_transaction_manager, tm,
+    ProcRef, RpcCall, RpcLimits, RpcParam, UnknownType, parse_fed_auth_token, parse_rpc,
+    parse_sql_batch, parse_transaction_manager, proc_name_for_id, tm,
 };
 use crate::codec::smp::{self, flags as smp_flags};
 use crate::codec::token::{TokenWriter, is_wide};
@@ -29,14 +32,16 @@ use crate::events::{
 };
 use crate::handler::{RelayAnswer, RelayRequest, TdsHandler};
 use crate::persona::{
-    EncMode, Failure, HeaderSpid, MarsConfig, PacketIdMode, PreloginValue, Reaction, RelayMode,
-    StrictMode, TdsPersona,
+    EncMode, Failure, HeaderSpid, MarsConfig, OptionOrder, OptionWhen, PacketIdMode, PreloginValue,
+    Reaction, RelayMode, StrictMode, TdsPersona, Then, TransactionManagerConfig, TypeReaction,
+    Unlisted,
 };
+use crate::reframe;
 use crate::responder::{Answer, Request, RequestContext, SessionView, statement_of};
 use crate::spec::{LoginAckData, RenderCtx, TokenSpec, render};
 use crate::sql::classify::{CallArg, Fact, Input, ProcCall, classify};
-use crate::sql::lexer::{lex, normalize};
-use crate::sql::statements::{Builtin, builtin};
+use crate::sql::lexer::{Kind, Token, lex, normalize_lexed};
+use crate::sql::statements::{Builtin, TranName, builtin, set_statement_count};
 use crate::template::Vars;
 use crate::tls::{PacketTlsIo, PrefixedIo, SharedIo, TlsControl};
 use crate::wire::{Wire, WireError};
@@ -115,6 +120,25 @@ pub(crate) struct Session {
     mars: Option<Mars>,
     /// SMP session of the message being answered.
     mars_sid: Option<u16>,
+    /// A reaction left the connection open without anything more being said
+    /// ([`Then::Swallow`], [`Then::CloseOnNext`]).
+    deaf: Option<Then>,
+    /// Open transactions (`BEGIN` minus `COMMIT`; a `ROLLBACK` ends them all).
+    tran_depth: u32,
+    /// Save points of the open transaction, by the bytes of their names, oldest first.
+    savepoints: VecDeque<Vec<u8>>,
+    /// Name the outermost transaction-manager begin gave the open transaction.
+    transaction_name: Vec<u8>,
+    /// Messages read before the session began.
+    setup_messages: u64,
+    /// Login records recorded after the connection stopped being spoken to.
+    unheard_logins: u32,
+    /// Prepared statements: handle and text, oldest first.
+    prepared: VecDeque<(u32, String)>,
+    /// The handle the next prepared statement gets.
+    next_handle: u32,
+    /// The descriptor the next counted transaction gets.
+    next_transaction: Option<u64>,
     gone: Option<Gone>,
 }
 
@@ -298,6 +322,44 @@ fn cap_bytes(b: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
+/// The credential a login record with a password presents.
+fn password_credential(login: &Login7) -> CapturedCredential {
+    CapturedCredential {
+        mechanism: "sql-login".into(),
+        username: non_empty(&login.username),
+        domain: non_empty(&login.database),
+        workstation: non_empty(&login.hostname),
+        secret: secret_of(&login.password),
+    }
+}
+
+/// Length in UTF-16 units of the longest name of a login record.
+fn longest_name(login: &Login7) -> usize {
+    [
+        &login.hostname,
+        &login.username,
+        &login.app_name,
+        &login.server_name,
+        &login.client_interface,
+        &login.language,
+        &login.database,
+    ]
+    .iter()
+    .map(|s| ucs2::units(s))
+    .chain([login.password.len() / 2])
+    .max()
+    .unwrap_or(0)
+}
+
+/// A payload's first byte as C prints a signed `char` with `%02x`.
+fn c_char_hex(b: Option<u8>) -> String {
+    match b {
+        Some(b) if b >= 0x80 => format!("ffffff{b:02x}"),
+        Some(b) => format!("{b:02x}"),
+        None => "00".into(),
+    }
+}
+
 fn mechanism_of(token: &[u8]) -> Mechanism {
     if token.starts_with(b"NTLMSSP\0") {
         Mechanism::Ntlm
@@ -414,6 +476,24 @@ async fn pause(d: Duration) {
     }
 }
 
+/// Whether a text or a password of the record holds a NUL character.
+fn has_nul(login: &Login7) -> bool {
+    [
+        &login.hostname,
+        &login.username,
+        &login.app_name,
+        &login.server_name,
+        &login.client_interface,
+        &login.language,
+        &login.database,
+    ]
+    .iter()
+    .any(|s| s.contains('\0'))
+        || [&login.password, &login.change_password]
+            .iter()
+            .any(|p| p.chunks_exact(2).any(|unit| unit == [0, 0]))
+}
+
 fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
@@ -462,7 +542,8 @@ impl Session {
         Self {
             tls: conn.tls.clone(),
             conn,
-            assembler: Assembler::new(persona.limits.max_message_bytes),
+            assembler: Assembler::new(persona.limits.max_message_bytes)
+                .any_type_continues(f.any_type_continues),
             started: env.monotonic(),
             session_deadline: now + Duration::from_secs(to.session_secs),
             login_deadline: now + Duration::from_secs(to.login_secs),
@@ -493,6 +574,15 @@ impl Session {
             mars_offered: false,
             mars: None,
             mars_sid: None,
+            deaf: None,
+            savepoints: VecDeque::new(),
+            transaction_name: Vec::new(),
+            setup_messages: 0,
+            unheard_logins: 0,
+            tran_depth: 0,
+            prepared: VecDeque::new(),
+            next_handle: 1,
+            next_transaction: None,
             gone: None,
             wire,
             shared,
@@ -700,7 +790,7 @@ impl Session {
             },
         );
         let (text, _) = cap_chars(&batch.text, max);
-        let (normalized, _) = cap_chars(&normalize(&lexed.tokens), max);
+        let (normalized, _) = cap_chars(&normalize_lexed(&lexed), max);
         self.emit(TdsEventKind::Batch {
             text,
             truncated: true,
@@ -773,7 +863,12 @@ impl Session {
         self.mars_sid = None;
         loop {
             let (deadline, what) = self.deadline(phase);
-            let max = self.persona.limits.max_packet_len;
+            let lim = &self.persona.limits;
+            let max = if lim.packet_len_is_packet_size {
+                usize::try_from(self.packet_size).unwrap_or(lim.max_packet_len)
+            } else {
+                lim.max_packet_len
+            };
             let sd = self.shutdown_fn();
             let pkt = self.wire.read_packet(deadline, max, sd).await;
             let (h, payload) = match pkt {
@@ -939,11 +1034,12 @@ impl Session {
     async fn send(&mut self, payload: &[u8], stage: Stage) -> Flow<()> {
         let f = &self.persona.framing;
         let first = match f.packet_id {
-            PacketIdMode::PerMessage => f.first_packet_id,
+            PacketIdMode::PerMessage | PacketIdMode::Constant => f.first_packet_id,
             PacketIdMode::PerConnection => self.next_packet_id,
         };
+        let constant = f.packet_id == PacketIdMode::Constant;
         let size = usize::try_from(self.packet_size).unwrap_or(4096);
-        let (bytes, next) = frame(
+        let (mut bytes, next) = frame(
             ptype::TABULAR_RESULT,
             0,
             payload,
@@ -951,6 +1047,9 @@ impl Session {
             self.header_spid(stage),
             first,
         );
+        if constant {
+            set_packet_ids(&mut bytes, first);
+        }
         self.next_packet_id = next;
         if self.gone.is_some() {
             return Ok(());
@@ -1003,8 +1102,71 @@ impl Session {
         if r.close && self.gone.is_none() {
             Err(EndReason::PolicyClose)
         } else {
+            if !r.then.is_continue() {
+                self.deaf = Some(r.then);
+            }
             Ok(())
         }
+    }
+
+    /// The reaction to a packet type that has no business before the login.
+    fn unexpected_reaction(&self, list: &[TypeReaction], ptype: u8) -> Reaction {
+        list.iter()
+            .find(|t| t.types.is_empty() || t.types.contains(&ptype))
+            .map_or_else(
+                || self.persona.prelogin.unexpected.clone(),
+                |t| t.reaction.clone(),
+            )
+    }
+
+    /// A message on a connection that nothing more is said to. A login record is still
+    /// recorded, as a credential nobody decided on.
+    async fn unheard(&mut self, msg: &Message) -> Flow<()> {
+        if msg.ptype == ptype::LOGIN7 && self.unheard_login() {
+            let limits = LoginLimits {
+                max_features: self.persona.limits.max_features,
+            };
+            if let Ok(login) = login7::parse(&msg.payload, limits) {
+                let mut shown = login.clone();
+                shown.password.clear();
+                shown.change_password.clear();
+                self.emit(TdsEventKind::Login {
+                    raw_redacted: redact_login(&msg.payload, &login),
+                    login: Box::new(shown),
+                });
+                self.user = non_empty(&login.username);
+                if !login.integrated_security() && login.fed_auth().is_none() {
+                    self.decide(password_credential(&login), true).await;
+                }
+            }
+        }
+        if self.deaf == Some(Then::CloseOnNext) && self.gone.is_none() {
+            return Err(EndReason::PolicyClose);
+        }
+        Ok(())
+    }
+
+    /// Whether one more login record of a connection nothing is said to is still recorded.
+    fn unheard_login(&mut self) -> bool {
+        let max = self.persona.limits.max_unheard_logins;
+        if self.unheard_logins == max {
+            self.anomaly(
+                AnomalyKind::LimitReached,
+                "more login records on a silent connection: not recorded",
+            );
+        }
+        self.unheard_logins = self.unheard_logins.saturating_add(1);
+        self.unheard_logins <= max
+    }
+
+    /// Reads a message of the pre-login or login stage, within the message limit.
+    async fn read_setup_message(&mut self) -> Flow<Message> {
+        let msg = self.read_message(Phase::Login).await?;
+        self.setup_messages = self.setup_messages.saturating_add(1);
+        if self.setup_messages > self.persona.limits.max_messages {
+            return Err(EndReason::MessageLimit);
+        }
+        Ok(msg)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1034,7 +1196,11 @@ impl Session {
         // Pre-login.
         let mut pending_login: Option<Message> = None;
         loop {
-            let msg = self.read_message(Phase::Login).await?;
+            let msg = self.read_setup_message().await?;
+            if self.deaf.is_some() {
+                self.unheard(&msg).await?;
+                continue;
+            }
             match msg.ptype {
                 ptype::PRELOGIN => {
                     if self.handle_prelogin(&msg).await? {
@@ -1063,7 +1229,8 @@ impl Session {
                         AnomalyKind::UnexpectedPacket,
                         format!("type {other:#04x} before login"),
                     );
-                    let r = self.persona.prelogin.unexpected.clone();
+                    let list = &self.persona.prelogin.before_prelogin;
+                    let r = self.unexpected_reaction(list, other);
                     self.react(&r, Stage::Prelogin).await?;
                 }
             }
@@ -1086,8 +1253,12 @@ impl Session {
         loop {
             let msg = match pending_login.take() {
                 Some(m) => m,
-                None => self.read_message(Phase::Login).await?,
+                None => self.read_setup_message().await?,
             };
+            if self.deaf.is_some() {
+                self.unheard(&msg).await?;
+                continue;
+            }
             match msg.ptype {
                 ptype::LOGIN7 => {
                     // After a refused login a client that is gone has no second try: the
@@ -1105,7 +1276,8 @@ impl Session {
                         AnomalyKind::UnexpectedPacket,
                         format!("type {other:#04x} before login"),
                     );
-                    let r = self.persona.prelogin.unexpected.clone();
+                    let list = &self.persona.prelogin.before_login;
+                    let r = self.unexpected_reaction(list, other);
                     self.react(&r, Stage::Login).await?;
                 }
             }
@@ -1175,7 +1347,8 @@ impl Session {
             self.persona.framing.first_packet_id,
             self.persona.limits.max_packet_len,
             t.accept_raw_records,
-        );
+        )
+        .constant_packet_id(self.persona.framing.packet_id == PacketIdMode::Constant);
         let summary = self.do_upgrade(Box::new(adapter), false).await?;
         ctl.finish_handshake();
         self.in_band_tls = true;
@@ -1197,13 +1370,25 @@ impl Session {
             Ok(p) => p,
             Err(e) => {
                 self.anomaly(AnomalyKind::MalformedPrelogin, e.to_string());
-                let r = self.persona.prelogin.on_malformed.clone();
+                let cfg = &self.persona.prelogin;
+                let r = match (&cfg.on_empty_payload, &cfg.on_unterminated) {
+                    (Some(r), _) if msg.payload.is_empty() => r,
+                    (_, Some(r)) if !prelogin::is_terminated(&msg.payload) => r,
+                    _ => &cfg.on_malformed,
+                }
+                .clone();
                 self.react(&r, Stage::Prelogin).await?;
                 return Ok(false);
             }
         };
         if !p.issues.is_empty() {
             self.anomaly(AnomalyKind::PreloginIrregular, p.issues.join("; "));
+        }
+        if p.options.is_empty()
+            && let Some(r) = self.persona.prelogin.on_empty.clone()
+        {
+            self.react(&r, Stage::Prelogin).await?;
+            return Ok(false);
         }
         let client_enc = p.encryption();
         self.emit(TdsEventKind::PreLogin {
@@ -1215,28 +1400,49 @@ impl Session {
             fed_auth_required: p.fed_auth_required(),
             prelogin: p.clone(),
         });
-        let (answer, mode) = self.persona.encryption.rule(client_enc);
+        let encryption = &self.persona.encryption;
+        let (answer, mode, reply) = match client_enc {
+            None if p.has(prelogin::option::ENCRYPTION) => encryption.unreadable(),
+            value => encryption.decide(value),
+        };
         self.emit(TdsEventKind::EncryptionNegotiated {
             client: client_enc,
             answer,
             mode,
         });
-        let mut options = Vec::new();
-        for item in &self.persona.prelogin.response {
-            if item.when == crate::persona::OptionWhen::ClientSent && !p.has(item.token) {
-                continue;
-            }
-            let value = match &item.value {
-                PreloginValue::Hex(h) => h.0.clone(),
-                PreloginValue::Encryption => vec![answer],
-                PreloginValue::Random { len } => {
-                    let mut v = vec![0u8; usize::from(*len)];
-                    self.env.fill_random(&mut v);
-                    v
-                }
-            };
-            options.push((item.token, value));
+        if !reply {
+            self.enc_mode = Some(mode);
+            return Err(EndReason::PolicyClose);
         }
+        let cfg = &self.persona.prelogin;
+        let value_of = |value: &PreloginValue| match value {
+            PreloginValue::Hex(h) => Some(h.0.clone()),
+            PreloginValue::Encryption => Some(vec![answer]),
+            PreloginValue::Random { len } => {
+                let mut v = vec![0u8; usize::from(*len)];
+                self.env.fill_random(&mut v);
+                Some(v)
+            }
+            PreloginValue::Omit => None,
+        };
+        let options: Vec<(u8, Vec<u8>)> = match cfg.order {
+            OptionOrder::Persona => cfg
+                .response
+                .iter()
+                .filter(|item| item.when != OptionWhen::ClientSent || p.has(item.token))
+                .filter_map(|item| Some((item.token, value_of(&item.value)?)))
+                .collect(),
+            OptionOrder::Client => p
+                .options
+                .iter()
+                .filter_map(
+                    |o| match cfg.response.iter().find(|item| item.token == o.token) {
+                        Some(item) => Some((o.token, value_of(&item.value)?)),
+                        None => (cfg.unlisted == Unlisted::Empty).then(|| (o.token, Vec::new())),
+                    },
+                )
+                .collect(),
+        };
         self.mars_offered = options
             .iter()
             .any(|(token, value)| *token == prelogin::option::MARS && value.first() == Some(&1));
@@ -1262,7 +1468,13 @@ impl Session {
             Ok(l) => l,
             Err(e) => {
                 self.anomaly(AnomalyKind::MalformedLogin, e.to_string());
-                let r = self.persona.login.malformed.clone();
+                let cfg = &self.persona.login;
+                let r = match (&cfg.malformed_empty, &cfg.malformed_short) {
+                    (Some(r), _) if msg.payload.is_empty() => r,
+                    (_, Some(r)) if msg.payload.len() < login7::FIXED_LEN_70 => r,
+                    _ => &cfg.malformed,
+                }
+                .clone();
                 self.react(&r, Stage::Login).await?;
                 return Ok(false);
             }
@@ -1278,6 +1490,30 @@ impl Session {
             let detail = serde_json_lite(&login.issues);
             self.anomaly(AnomalyKind::LoginIrregular, detail);
         }
+        if let Some(reaction) = &self.persona.login.embedded_nul
+            && has_nul(&login)
+        {
+            let reaction = reaction.clone();
+            self.anomaly(AnomalyKind::LoginIrregular, "a NUL character in a text");
+            self.user = non_empty(&login.username);
+            if !login.integrated_security() && login.fed_auth().is_none() {
+                self.decide(password_credential(&login), true).await;
+            }
+            self.react(&reaction, Stage::Login).await?;
+            return Ok(false);
+        }
+        if let Some(limit) = &self.persona.login.field_limit
+            && longest_name(&login) > usize::from(limit.max_chars)
+        {
+            let reaction = limit.reaction.clone();
+            self.anomaly(AnomalyKind::LoginIrregular, "a name longer than is taken");
+            self.user = non_empty(&login.username);
+            if !login.integrated_security() && login.fed_auth().is_none() {
+                self.decide(password_credential(&login), true).await;
+            }
+            self.react(&reaction, Stage::Login).await?;
+            return Ok(false);
+        }
         if self.in_band_tls && self.enc_mode == Some(EncMode::LoginOnly) {
             // Encryption covered the login record only: continue in clear on the socket.
             self.wire.set_io(Box::new(self.shared.clone()));
@@ -1289,7 +1525,10 @@ impl Session {
         self.vars.user = login.username.clone();
         self.vars.app = login.app_name.clone();
         self.vars.client_host = login.hostname.clone();
+        self.vars.client_library = login.client_interface.clone();
         self.vars.requested_database = login.database.clone();
+        self.vars.requested_language = login.language.clone();
+        self.vars.requested_packet_size = login.packet_size.to_string();
         self.user = non_empty(&login.username);
 
         let Some(version) = self.persona.login.version_for(login.tds_version) else {
@@ -1311,11 +1550,17 @@ impl Session {
         } else {
             return self.fail(FailureReason::BadPacketSize).await;
         };
+        let negotiated = (negotiated - negotiated % ps.multiple_of.max(1)).max(ps.min);
         self.vars.packet_size = negotiated.to_string();
 
-        let outcome = if login.integrated_security() {
+        let integrated = login.integrated_security()
+            && !(self.persona.login.sspi.ignore_empty && login.sspi.is_empty());
+        let outcome = if integrated {
             self.sspi_auth(&login).await?
-        } else if let Some(fa) = login.fed_auth() {
+        } else if let Some(fa) = login
+            .fed_auth()
+            .filter(|_| !self.persona.login.ignore_fedauth)
+        {
             self.fed_auth(&login, fa).await?
         } else {
             self.sql_auth(&login).await?
@@ -1410,6 +1655,14 @@ impl Session {
             FailureReason::UnknownDatabase => fl.unknown_database.clone(),
             FailureReason::UnsupportedVersion => fl.unsupported_version.clone(),
             FailureReason::BadPacketSize => fl.bad_packet_size.clone(),
+            FailureReason::EmptyPassword => fl
+                .empty_password
+                .clone()
+                .unwrap_or_else(|| fl.wrong_password.clone()),
+            FailureReason::PasswordChangeRefused => fl
+                .password_change
+                .clone()
+                .unwrap_or_else(|| fl.wrong_password.clone()),
             FailureReason::LockedOut => match &self.persona.login.lockout {
                 Some(l) => l.failure.clone(),
                 None => fl.wrong_password.clone(),
@@ -1469,19 +1722,22 @@ impl Session {
     }
 
     async fn sql_auth(&mut self, login: &Login7) -> Flow<Result<String, FailureReason>> {
-        let cred = CapturedCredential {
-            mechanism: "sql-login".into(),
-            username: non_empty(&login.username),
-            domain: non_empty(&login.database),
-            workstation: non_empty(&login.hostname),
-            secret: secret_of(&login.password),
-        };
+        let cred = password_credential(login);
         if login.username.is_empty() {
             self.decide(cred, true).await;
             return Ok(Err(FailureReason::EmptyUser));
         }
+        // Logins the server refuses whatever the policy would say.
+        let failures = &self.persona.login.failures;
+        let refused = if !login.change_password.is_empty() && failures.password_change.is_some() {
+            Some(FailureReason::PasswordChangeRefused)
+        } else if login.password.is_empty() && failures.empty_password.is_some() {
+            Some(FailureReason::EmptyPassword)
+        } else {
+            None
+        };
         let locked = self.locked_out(&login.username);
-        let decision = self.decide(cred, locked).await;
+        let decision = self.decide(cred, locked || refused.is_some()).await;
         if !login.change_password.is_empty() {
             let new_cred = CapturedCredential {
                 mechanism: "sql-login-new-password".into(),
@@ -1498,6 +1754,9 @@ impl Session {
         }
         if locked {
             return Ok(Err(FailureReason::LockedOut));
+        }
+        if let Some(reason) = refused {
+            return Ok(Err(reason));
         }
         Ok(match decision {
             AuthDecision::Accept { principal } => Ok(principal),
@@ -1674,11 +1933,171 @@ impl Session {
     }
 
     fn new_transaction(&mut self) {
-        let mut d = u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref()));
-        if d == 0 {
-            d = 1;
-        }
+        let d = match self.persona.session.transaction_ids {
+            Some(ids) => {
+                let d = self.next_transaction.unwrap_or(ids.first);
+                self.next_transaction = Some(d.saturating_add(ids.step));
+                d
+            }
+            None => u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref())).max(1),
+        };
         self.transaction = Some(d);
+    }
+
+    /// No transaction is open any more.
+    fn end_transaction(&mut self) {
+        self.tran_depth = 0;
+        self.transaction = None;
+        self.savepoints.clear();
+        self.transaction_name.clear();
+    }
+
+    /// What an error of this answer does to an open transaction. `unknown`: it is the
+    /// persona's answer to what no responder knows.
+    fn abort_on_error(&mut self, mut answer: Vec<u8>, unknown: bool) -> Flow<Vec<u8>> {
+        let Some(cfg) = &self.persona.session.error_in_transaction else {
+            return Ok(answer);
+        };
+        if self.tran_depth == 0 || (unknown && cfg.keep_on_miss) {
+            return Ok(answer);
+        }
+        let Some((at, error)) = reframe::first_error_outside(&answer, self.tds_version, &cfg.keep)
+        else {
+            return Ok(answer);
+        };
+        let notice = (!cfg
+            .silent
+            .iter()
+            .any(|s| error.message.contains(s.as_str())))
+        .then(|| cfg.notice.clone());
+        if let Some(specs) = notice {
+            let tokens = self.render(&specs)?;
+            answer.splice(at..at, tokens);
+        }
+        self.end_transaction();
+        Ok(answer)
+    }
+
+    /// Whether a remote procedure call was refused before anything ran, so that an open
+    /// transaction stays.
+    fn refused_before_running(&self, checked: bool, info: Option<&AnswerInfo>) -> bool {
+        let Some(cfg) = &self.persona.session.error_in_transaction else {
+            return false;
+        };
+        checked && cfg.checks_keep
+            || info
+                .and_then(|i| i.rule.as_ref())
+                .is_some_and(|rule| cfg.keep_rules.contains(rule))
+    }
+
+    /// With a transaction open, some refusals are the last thing a connection is told.
+    fn close_after_refusal(&mut self, answer: &[u8]) {
+        let Some(cfg) = &self.persona.session.error_in_transaction else {
+            return;
+        };
+        if self.tran_depth > 0
+            && reframe::first_error_outside(answer, self.tds_version, &[])
+                .is_some_and(|(_, error)| cfg.close.contains(&error.number))
+        {
+            self.deaf = Some(Then::CloseOnNext);
+        }
+    }
+
+    fn set_option(&mut self, name: String, value: String) {
+        if let Some(slot) = self.options.iter_mut().find(|(n, _)| *n == name) {
+            slot.1 = value;
+        } else if self.options.len() < MAX_OPTIONS {
+            self.options.push((name, value));
+        }
+    }
+
+    /// Keeps what a statement text says about `NOCOUNT`.
+    fn note_nocount(&mut self, tokens: &[Token]) {
+        if let Some(on_off) = tokens.windows(3).rev().find_map(|w| match w {
+            [set, name, value]
+                if set.is_word("SET")
+                    && name.is_word("NOCOUNT")
+                    && (value.is_word("ON") || value.is_word("OFF")) =>
+            {
+                Some(value.value.clone())
+            }
+            _ => None,
+        }) {
+            self.set_option("NOCOUNT".into(), on_off);
+        }
+    }
+
+    /// The words of a statement that answers name.
+    fn note_words(&mut self, tokens: &[Token]) {
+        self.vars.first_word = tokens.first().map(|t| t.raw.clone()).unwrap_or_default();
+        self.vars.last_word = tokens.last().map(|t| t.raw.clone()).unwrap_or_default();
+        self.vars.isolation_level = tokens
+            .iter()
+            .position(|t| t.is_word("LEVEL"))
+            .and_then(|i| tokens.get(i.saturating_add(1)..))
+            .map(|rest| {
+                let words: Vec<&str> = rest.iter().take(4).map(|t| t.raw.as_str()).collect();
+                words.join(" ")
+            })
+            .unwrap_or_default();
+    }
+
+    /// The answer as sent under the session's options.
+    fn apply_options(&self, answer: Vec<u8>) -> Vec<u8> {
+        let quiet = self.persona.session.honour_nocount
+            && self
+                .options
+                .iter()
+                .any(|(n, v)| n == "NOCOUNT" && v.eq_ignore_ascii_case("ON"));
+        if quiet {
+            reframe::without_counts(answer, self.tds_version)
+        } else {
+            answer
+        }
+    }
+
+    /// An answer under `SET ROWCOUNT`: it limits every result, those of procedures too.
+    fn limit_rows(&self, answer: Vec<u8>) -> Vec<u8> {
+        if !self.persona.session.honour_rowcount {
+            return answer;
+        }
+        match self
+            .options
+            .iter()
+            .find(|(n, _)| n == "ROWCOUNT")
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+        {
+            Some(max) if max > 0 => reframe::limit_rows(answer, self.tds_version, max),
+            _ => answer,
+        }
+    }
+
+    /// The builtin form of a batch the engine answers itself, if any.
+    fn own_builtin(&self, tokens: &[Token]) -> Option<Builtin> {
+        let b = builtin(tokens)?;
+        // Save points are the engine's only where the persona says how they are answered.
+        if matches!(b, Builtin::Save(_)) && self.persona.session.batch_transaction_names.is_none() {
+            return None;
+        }
+        if let (Builtin::SetOptions(opts), Some(cfg)) = (&b, &self.persona.session.set_options)
+            && (quoted_count(tokens, &cfg.counts)
+                || opts.iter().any(|(name, value)| {
+                    cfg.counts.contains(name) && !is_count(value, cfg.count_max)
+                }))
+        {
+            // Not a number it takes: the responder knows what the server says.
+            return None;
+        }
+        if let (Builtin::SetOptions(opts), Some(cfg)) = (&b, &self.persona.session.set_options)
+            && unknown_option(tokens, &cfg.known).is_none()
+            && opts.iter().any(|(name, value)| {
+                name == "TRANSACTION ISOLATION LEVEL" && !cfg.isolation_levels.contains(value)
+            })
+        {
+            // A level the server does not take: the responder knows what it says.
+            return None;
+        }
+        Some(b)
     }
 
     async fn command_loop(&mut self) -> Flow<()> {
@@ -1688,16 +2107,27 @@ impl Session {
             if self.messages > self.persona.limits.max_messages {
                 return Err(EndReason::MessageLimit);
             }
-            if msg.ignored {
+            if self.deaf.is_some() {
+                self.unheard(&msg).await?;
+                continue;
+            }
+            if msg.ignored && self.persona.session.honour_ignore_status {
                 self.anomaly(
                     AnomalyKind::IgnoredMessage,
                     format!("type {:#04x}", msg.ptype),
                 );
                 continue;
             }
-            let reset = msg.first_status
-                & (status::RESET_CONNECTION | status::RESET_CONNECTION_SKIP_TRAN)
-                != 0;
+            // The reset that keeps the transaction may be refused, and the request with it.
+            let skip_tran = msg.first_status & status::RESET_CONNECTION_SKIP_TRAN != 0;
+            let refusal = self
+                .persona
+                .session
+                .reset_skip_transaction
+                .clone()
+                .filter(|_| skip_tran);
+            let reset = msg.first_status & status::RESET_CONNECTION != 0
+                || (skip_tran && refusal.is_none());
             let mut prefix = Vec::new();
             if reset {
                 self.vars.old_database = self.vars.database.clone();
@@ -1705,19 +2135,46 @@ impl Session {
                 self.options.clear();
                 self.language = self.persona.login.language.clone();
                 self.vars.language = self.language.clone();
-                if msg.first_status & status::RESET_CONNECTION_SKIP_TRAN == 0 {
-                    self.transaction = None;
+                // A refused request to keep the transaction keeps nothing.
+                if !skip_tran || refusal.is_some() {
+                    self.end_transaction();
+                }
+                if self
+                    .persona
+                    .session
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|c| c.dropped_on_reset)
+                {
+                    self.prepared.clear();
+                    self.next_handle = 1;
                 }
                 let specs = self.persona.session.reset_ack.clone();
                 prefix = self.render(&specs)?;
+            }
+            let mut refused = None;
+            if let Some(r) = &refusal {
+                if r.close_next_in_transaction && !reset && self.tran_depth > 0 {
+                    self.deaf = Some(Then::CloseOnNext);
+                }
+                self.anomaly(
+                    AnomalyKind::MalformedRequest,
+                    "reset that keeps the transaction asked for",
+                );
+                refused = Some(self.render(&r.tokens)?);
             }
             match msg.ptype {
                 // A further try sent behind a refused one: a credential like the first.
                 ptype::LOGIN7 if !self.logged_in && self.gone.is_some() => {
                     self.handle_login(&msg).await?;
                 }
-                ptype::SQL_BATCH => self.handle_batch(&msg, prefix, reset).await?,
-                ptype::RPC => self.handle_rpc(&msg, prefix, reset).await?,
+                ptype::SQL_BATCH => self.handle_batch(&msg, prefix, reset, refused).await?,
+                ptype::RPC => self.handle_rpc(&msg, prefix, reset, refused).await?,
+                _ if let Some(tokens) = refused => {
+                    let mut b = prefix;
+                    b.extend(tokens);
+                    self.send(&b, Stage::Session).await?;
+                }
                 ptype::ATTENTION => {
                     self.emit(TdsEventKind::Attention);
                     let specs = self.persona.session.attention.clone();
@@ -1732,6 +2189,7 @@ impl Session {
                         AnomalyKind::UnexpectedPacket,
                         format!("type {other:#04x} after login"),
                     );
+                    self.vars.request_first_byte = c_char_hex(msg.payload.first().copied());
                     let r = self.persona.session.unexpected.clone();
                     self.react(&r, Stage::Session).await?;
                 }
@@ -1830,9 +2288,52 @@ impl Session {
         d
     }
 
-    /// The builtin answer for state statements, if the batch is one.
-    fn builtin_answer(&mut self, b: Builtin) -> Flow<(Vec<u8>, &'static str)> {
+    /// The answer to a `BEGIN`, `SAVE` or `ROLLBACK` whose name the server does not take.
+    fn refused_name(&mut self, name: Option<&TranName>) -> Flow<Option<(Vec<u8>, &'static str)>> {
+        let Some(cfg) = &self.persona.session.batch_transaction_names else {
+            return Ok(None);
+        };
+        let specs = match name {
+            Some(TranName::Variable(name)) => {
+                self.vars.savepoint = name.clone();
+                cfg.variable.clone()
+            }
+            Some(TranName::Name(name)) => {
+                let length = name.chars().count();
+                if length <= usize::from(cfg.max_length) {
+                    return Ok(None);
+                }
+                self.vars.savepoint = name.clone();
+                self.vars.name_length = length.to_string();
+                cfg.too_long.clone()
+            }
+            None => return Ok(None),
+        };
+        Ok(Some((self.render(&specs)?, "builtin:transaction-name")))
+    }
+
+    fn save_point(&mut self, name: Vec<u8>, max: u16) {
+        while self.savepoints.len() >= usize::from(max) {
+            self.savepoints.pop_front();
+        }
+        self.savepoints.push_back(name);
+    }
+
+    /// Rolls back to the latest save point of that name, if there is one.
+    fn roll_back_to(&mut self, name: &[u8]) -> bool {
+        let Some(at) = self.savepoints.iter().rposition(|s| s == name) else {
+            return false;
+        };
+        let consumed = self.persona.session.rollback_consumes_savepoint;
+        self.savepoints
+            .truncate(at.saturating_add(usize::from(!consumed)));
+        true
+    }
+
+    /// The builtin answer for state statements, if the batch of `tokens` is one.
+    fn builtin_answer(&mut self, b: Builtin, tokens: &[Token]) -> Flow<(Vec<u8>, &'static str)> {
         let s = self.persona.session.clone();
+        let statements = set_statement_count(tokens);
         Ok(match b {
             Builtin::Use(db) => match self.persona.login.find_database(&db).map(str::to_owned) {
                 Some(canon) => {
@@ -1846,37 +2347,150 @@ impl Session {
                 }
             },
             Builtin::SetOptions(opts) => {
+                if let Some(cfg) = &s.set_options
+                    && let Some(option) = unknown_option(tokens, &cfg.known)
+                        .or_else(|| not_a_switch_value(tokens, &cfg.switches))
+                {
+                    self.vars.option = option.to_owned();
+                    return Ok((self.render(&cfg.unknown)?, "builtin:set-unknown"));
+                }
+                let own_language = statements == 1
+                    && matches!(opts.as_slice(), [(k, v)] if k == "LANGUAGE"
+                        && v.eq_ignore_ascii_case(&self.persona.login.language));
                 for (k, v) in opts {
                     if k == "LANGUAGE" {
+                        if s.set_language_any {
+                            continue;
+                        }
                         self.language = v.clone();
                         self.vars.language = v.clone();
                     }
-                    if let Some(slot) = self.options.iter_mut().find(|(n, _)| *n == k) {
-                        slot.1 = v;
-                    } else if self.options.len() < MAX_OPTIONS {
-                        self.options.push((k, v));
-                    }
+                    self.set_option(k, v);
                 }
-                (self.render(&s.set_batch)?, "builtin:set")
+                // Whether each `SET` statement of the batch is a `SET LANGUAGE`.
+                let languages: Vec<bool> = tokens
+                    .windows(2)
+                    .filter_map(|w| match w {
+                        [set, next] if set.is_word("SET") => Some(next.is_word("LANGUAGE")),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(specs) = s
+                    .set_language
+                    .as_deref()
+                    .filter(|_| s.set_language_any && languages.contains(&true))
+                {
+                    let mut out = Vec::new();
+                    for (i, language) in languages.iter().enumerate() {
+                        if out.len() >= self.persona.limits.max_answer_bytes {
+                            break;
+                        }
+                        let tokens = if *language { specs } else { &s.set_batch };
+                        let mut part = self.render(tokens)?;
+                        if i + 1 < languages.len() {
+                            reframe::mark_more(&mut part, 0, self.tds_version);
+                        }
+                        out.extend(part);
+                    }
+                    (out, "builtin:set-language")
+                } else if let Some(specs) = s.set_language.as_deref().filter(|_| own_language) {
+                    (self.render(specs)?, "builtin:set-language")
+                } else if statements == 1
+                    && let Some(specs) = s
+                        .set_options
+                        .as_ref()
+                        .zip(tokens.get(1))
+                        .and_then(|(cfg, word)| cfg.answers.get(&word.value))
+                {
+                    (self.render(specs)?, "builtin:set")
+                } else {
+                    let mut out = Vec::new();
+                    if let Some(more) = &s.set_batch_more {
+                        for _ in 1..statements {
+                            if out.len() >= self.persona.limits.max_answer_bytes {
+                                break;
+                            }
+                            out.extend(self.render(more)?);
+                        }
+                    }
+                    out.extend(self.render(&s.set_batch)?);
+                    (out, "builtin:set")
+                }
             }
-            Builtin::BeginTransaction => {
-                self.new_transaction();
+            Builtin::BeginTransaction(name) => {
+                if let Some(answer) = self.refused_name(name.as_ref())? {
+                    return Ok(answer);
+                }
+                let name = match &name {
+                    Some(TranName::Name(n)) => ucs2::encode(n),
+                    _ => Vec::new(),
+                };
+                self.open_transaction(&name);
                 (self.render(&s.begin_transaction)?, "builtin:begin")
             }
-            Builtin::Commit => {
-                let b = self.render(&s.commit_transaction)?;
-                self.transaction = None;
+            Builtin::Save(name) => {
+                if let Some(answer) = self.refused_name(Some(&name))? {
+                    return Ok(answer);
+                }
+                // Not reached without the configuration: see `own_builtin`.
+                let Some(cfg) = &s.batch_transaction_names else {
+                    return Ok((self.render(&s.miss)?, "builtin:save"));
+                };
+                let (TranName::Name(name) | TranName::Variable(name)) = name;
+                self.vars.savepoint = name.clone();
+                if self.tran_depth == 0 {
+                    (self.render(&cfg.save_without_transaction)?, "builtin:save")
+                } else {
+                    self.save_point(ucs2::encode(&name), cfg.max_savepoints);
+                    (self.render(&cfg.save)?, "builtin:save")
+                }
+            }
+            Builtin::Commit(_) => {
+                let specs = match &s.commit_without_transaction {
+                    Some(without) if self.tran_depth == 0 => without,
+                    _ => &s.commit_transaction,
+                };
+                let b = self.render(specs)?;
+                self.tran_depth = self.tran_depth.saturating_sub(1);
+                if self.tran_depth == 0 {
+                    self.end_transaction();
+                }
                 (b, "builtin:commit")
             }
-            Builtin::Rollback => {
-                let b = self.render(&s.rollback_transaction)?;
-                self.transaction = None;
+            Builtin::Rollback(name) => {
+                if let Some(answer) = self.refused_name(name.as_ref())? {
+                    return Ok(answer);
+                }
+                if let (Some(cfg), Some(TranName::Name(name))) = (&s.batch_transaction_names, &name)
+                {
+                    self.vars.savepoint = name.clone();
+                    if self.tran_depth == 0 {
+                        let b = self.render(&cfg.rollback_name_without_transaction)?;
+                        return Ok((b, "builtin:rollback-savepoint"));
+                    }
+                    let name = ucs2::encode(name);
+                    if self.roll_back_to(&name) {
+                        let b = self.render(&cfg.rollback_savepoint)?;
+                        return Ok((b, "builtin:rollback-savepoint"));
+                    }
+                    if name != self.transaction_name {
+                        let b = self.render(&cfg.unknown_savepoint)?;
+                        return Ok((b, "builtin:rollback-savepoint"));
+                    }
+                }
+                let specs = match &s.rollback_without_transaction {
+                    Some(without) if self.tran_depth == 0 => without,
+                    _ => &s.rollback_transaction,
+                };
+                let b = self.render(specs)?;
+                self.end_transaction();
                 (b, "builtin:rollback")
             }
         })
     }
 
     async fn ask_responder(&mut self, request: Request<'_>) -> Answer {
+        self.vars.trancount = self.tran_depth.to_string();
         let view = self.view();
         let handler = self.handler.clone();
         let ctx = RequestContext {
@@ -1886,11 +2500,18 @@ impl Session {
             vars: &self.vars,
             env: self.env.as_ref(),
             login_ack: self.login_ack.as_ref(),
+            statement_runs_as_batch: self.persona.session.rpc_statement.is_some(),
         };
         handler.responder().respond(&ctx).await
     }
 
-    async fn handle_batch(&mut self, msg: &Message, prefix: Vec<u8>, reset: bool) -> Flow<()> {
+    async fn handle_batch(
+        &mut self,
+        msg: &Message,
+        prefix: Vec<u8>,
+        reset: bool,
+        refused: Option<Vec<u8>>,
+    ) -> Flow<()> {
         let lim = &self.persona.limits;
         let batch = match parse_sql_batch(&msg.payload, is_wide(self.tds_version), lim.max_headers)
         {
@@ -1911,7 +2532,7 @@ impl Session {
                 "unterminated literal or comment",
             );
         }
-        let normalized = normalize(&lexed.tokens);
+        let normalized = normalize_lexed(&lexed);
         let facts = classify(
             self.handler.classifier(),
             &Input {
@@ -1919,11 +2540,36 @@ impl Session {
                 calls: Vec::new(),
             },
         );
-        let (bytes, answer) = match builtin(&lexed.tokens) {
+        let odd_length = self
+            .persona
+            .session
+            .batch_odd_length
+            .clone()
+            .filter(|_| batch.text_raw.len() % 2 == 1);
+        let run = self.gone.is_none() && refused.is_none();
+        if run {
+            self.note_words(&lexed.tokens);
+            self.note_nocount(&lexed.tokens);
+        }
+        let (bytes, answer) = match self.own_builtin(&lexed.tokens) {
             // Nothing is run or looked up for a client that is gone.
             _ if self.gone.is_some() => (Vec::new(), unanswered()),
+            _ if let Some(tokens) = refused => (
+                tokens,
+                AnswerInfo {
+                    source: ResponseSource::Exact,
+                    rule: Some("builtin:reset-skip-transaction".into()),
+                },
+            ),
+            _ if let Some(specs) = &odd_length => (
+                self.render(specs)?,
+                AnswerInfo {
+                    source: ResponseSource::Exact,
+                    rule: Some("builtin:odd-length".into()),
+                },
+            ),
             Some(b) => {
-                let (bytes, rule) = self.builtin_answer(b)?;
+                let (bytes, rule) = self.builtin_answer(b, &lexed.tokens)?;
                 (
                     bytes,
                     AnswerInfo {
@@ -1987,6 +2633,7 @@ impl Session {
         let (text, truncated) = cap_chars(&batch.text, max);
         let (norm_cap, _) = cap_chars(&normalized, max);
         let is_miss = answer.source == ResponseSource::Miss;
+        let unknown = is_miss && answer.rule.is_none();
         self.emit(TdsEventKind::Batch {
             text: text.clone(),
             truncated,
@@ -2005,6 +2652,13 @@ impl Session {
                 raw: cap_bytes(&batch.text_raw),
             }));
         }
+        let bytes = if run {
+            let bytes = self.abort_on_error(bytes, unknown)?;
+            let bytes = self.limit_rows(bytes);
+            self.apply_options(bytes)
+        } else {
+            bytes
+        };
         let d = self.pace(is_miss);
         self.wait(d).await;
         let mut out = prefix;
@@ -2012,7 +2666,13 @@ impl Session {
         self.send(&out, Stage::Session).await
     }
 
-    async fn handle_rpc(&mut self, msg: &Message, prefix: Vec<u8>, reset: bool) -> Flow<()> {
+    async fn handle_rpc(
+        &mut self,
+        msg: &Message,
+        prefix: Vec<u8>,
+        reset: bool,
+        refused: Option<Vec<u8>>,
+    ) -> Flow<()> {
         let lim = &self.persona.limits;
         let limits = RpcLimits {
             max_calls: lim.max_rpc_calls,
@@ -2055,19 +2715,37 @@ impl Session {
         if gone {
             answer = unanswered();
         }
-        let relayed_first = if mode == RelayMode::First && !gone {
+        let run = !gone && refused.is_none();
+        if let Some(tokens) = refused {
+            answer.rule = Some("builtin:reset-skip-transaction".into());
+            out.extend(tokens);
+        }
+        let relayed_first = if mode == RelayMode::First && run {
             self.relay(msg).await
         } else {
             None
         };
         let mut misses: Vec<MissRequest> = Vec::new();
         let mut full = false;
+        // Where the answer to the call before starts in `out`.
+        let mut previous: Option<usize> = None;
         for call in &req.calls {
             let proc = call.proc.display_name();
-            let statement = statement_of(call);
+            let bare = self.bare_call(call, &proc);
+            let seen = bare.as_ref().unwrap_or(call);
+            let name = seen.proc.display_name();
+            let prepared = if !run || relayed_first.is_some() {
+                PreparedCall::Plain
+            } else {
+                self.prepared_call(seen, &name)
+            };
+            let statement = match &prepared {
+                PreparedCall::Execute(text) | PreparedCall::Store(_, text) => Some(text.clone()),
+                _ => statement_of(seen),
+            };
             let normalized = statement
                 .as_deref()
-                .map(|s| normalize(&lex(s, self.handler.classifier().max_tokens).tokens));
+                .map(|s| normalize_lexed(&lex(s, self.handler.classifier().max_tokens)));
             let pcall = ProcCall {
                 name: proc.rsplit('.').next().unwrap_or(&proc).to_uppercase(),
                 full_name: proc.clone(),
@@ -2077,15 +2755,7 @@ impl Session {
                     .map(|p| CallArg {
                         name: non_empty(&p.name.to_uppercase()),
                         value: p.rendered().unwrap_or_default(),
-                        is_string: matches!(
-                            p.type_info.code(),
-                            code::NVARCHAR
-                                | code::NCHAR
-                                | code::NTEXT
-                                | code::BIGVARCHAR
-                                | code::BIGCHAR
-                                | code::TEXT
-                        ),
+                        is_string: is_text_type(p.type_info.code()),
                     })
                     .collect(),
             };
@@ -2115,7 +2785,7 @@ impl Session {
                     .collect(),
                 complete: call.complete,
             });
-            if relayed_first.is_some() || full || gone {
+            if relayed_first.is_some() || full || !run {
                 continue;
             }
             if out.len() >= self.persona.limits.max_answer_bytes {
@@ -2126,40 +2796,52 @@ impl Session {
                 );
                 continue;
             }
-            let ans = self
-                .ask_responder(Request::Rpc {
-                    call,
-                    statement: statement.as_deref(),
-                    normalized: normalized.as_deref(),
-                })
-                .await;
-            match ans {
-                Answer::Respond {
-                    tokens,
-                    source,
-                    rule,
-                } => {
-                    out.extend(tokens);
-                    if answer.source != ResponseSource::Miss {
-                        answer = AnswerInfo { source, rule };
-                    }
-                }
-                Answer::Miss => {
-                    let specs = self.persona.session.miss.clone();
-                    out.extend(self.render(&specs)?);
-                    answer = AnswerInfo {
-                        source: ResponseSource::Miss,
-                        rule: None,
-                    };
-                    let st = statement.as_deref().map(|s| cap_chars(s, max_text).0);
-                    let nm = normalized.as_deref().map(|s| cap_chars(s, max_text).0);
-                    misses.push(MissRequest::Rpc {
-                        proc,
-                        statement: st,
-                        normalized: nm,
-                        raw: cap_bytes(&msg.payload),
-                    });
-                }
+            self.vars.procedure.clone_from(&proc);
+            let CallAnswer {
+                tokens,
+                info,
+                missed,
+                refused: checked,
+            } = self
+                .answer_call(
+                    seen,
+                    &name,
+                    prepared,
+                    req.unknown_type.as_ref(),
+                    statement.as_deref(),
+                    normalized.as_deref(),
+                )
+                .await?;
+            let tokens = if self.refused_before_running(checked, info.as_ref()) {
+                tokens
+            } else {
+                self.abort_on_error(tokens, missed && info.is_none())?
+            };
+            let tokens = self.apply_options(tokens);
+            // Only the answer to the last call says that the response is over.
+            if let Some(from) = previous {
+                reframe::mark_more(&mut out, from, self.tds_version);
+            }
+            previous = Some(out.len());
+            out.extend(tokens);
+            if let Some(info) = info
+                && answer.source != ResponseSource::Miss
+            {
+                answer = info;
+            }
+            if missed {
+                answer = AnswerInfo {
+                    source: ResponseSource::Miss,
+                    rule: None,
+                };
+                let st = statement.as_deref().map(|s| cap_chars(s, max_text).0);
+                let nm = normalized.as_deref().map(|s| cap_chars(s, max_text).0);
+                misses.push(MissRequest::Rpc {
+                    proc,
+                    statement: st,
+                    normalized: nm,
+                    raw: cap_bytes(&msg.payload),
+                });
             }
         }
         let relayed = match relayed_first {
@@ -2194,6 +2876,376 @@ impl Session {
         self.send(&out, Stage::Session).await
     }
 
+    /// A statement procedure named through one of the persona's qualifiers is that procedure:
+    /// the call under its own name, when the name has one. Other procedures keep theirs: what
+    /// a qualified name means is the responder's to say.
+    fn bare_call(&self, call: &RpcCall, proc: &str) -> Option<RpcCall> {
+        let cfg = self.persona.session.rpc_statement.as_ref()?;
+        let lower = proc.to_ascii_lowercase();
+        let rest = cfg.qualifiers.iter().find_map(|q| {
+            lower
+                .strip_prefix(q.as_str())
+                .filter(|rest| StatementProc::of(rest).is_some())
+        })?;
+        // ASCII lower-casing keeps the byte positions.
+        let name = proc.get(proc.len().checked_sub(rest.len())?..)?.to_owned();
+        Some(RpcCall {
+            proc: ProcRef::Name { name },
+            ..call.clone()
+        })
+    }
+
+    /// The answer to one call of an RPC request, before what the session does to it.
+    async fn answer_call(
+        &mut self,
+        call: &RpcCall,
+        name: &str,
+        prepared: PreparedCall,
+        unknown_type: Option<&UnknownType>,
+        statement: Option<&str>,
+        normalized: Option<&str>,
+    ) -> Flow<CallAnswer> {
+        let procedure = self
+            .persona
+            .session
+            .rpc_statement
+            .clone()
+            .zip(StatementProc::of(name));
+        // What the engine answers without looking anything up.
+        let mut own = None;
+        // A parameter of a type the server does not have, read or not.
+        let refused = self
+            .persona
+            .session
+            .rpc_parameter_types
+            .as_ref()
+            .and_then(|types| {
+                call.params
+                    .iter()
+                    .zip(1..)
+                    .find(|(p, _)| !types.contains(&p.type_info.code()))
+            });
+        if let Some((p, number)) = refused {
+            let number: usize = number;
+            self.vars.param_number = number.to_string();
+            self.vars.param_name.clone_from(&p.name);
+            self.vars.param_type = format!("{:02X}", p.type_info.code());
+            own = self.persona.session.rpc_unknown_type.clone();
+        } else if !call.complete
+            && let Some(u) = unknown_type
+        {
+            self.vars.param_number = u.parameter.to_string();
+            self.vars.param_name.clone_from(&u.name);
+            self.vars.param_type = format!("{:02X}", u.data_type);
+            own = self.persona.session.rpc_unknown_type.clone();
+        }
+        if own.is_none()
+            && let ProcRef::Id { id } = call.proc
+        {
+            own = self.persona.session.proc_id_answers.get(&id).cloned();
+        }
+        // Said of a call without parameters by name, unless the responder says otherwise.
+        let mut bare = None;
+        if own.is_none()
+            && let Some(cfg) = &self.persona.session.rpc_statement
+            && (procedure.is_some() || matches!(call.proc, ProcRef::Id { .. }))
+        {
+            let minimum = cfg
+                .minimum_parameters
+                .get(&name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0);
+            if call.params.len() < usize::from(minimum) {
+                self.vars.minimum = minimum.to_string();
+                let too_few = Some(cfg.too_few_parameters.clone());
+                if call.params.is_empty() && matches!(call.proc, ProcRef::Name { .. }) {
+                    bare = too_few;
+                } else {
+                    own = too_few;
+                }
+            } else if let Some((_, kind)) = &procedure
+                && let Some(p) = kind
+                    .statement_index()
+                    .and_then(|i| statement_param(call, i))
+                && !p.value.null
+                && !is_text_type(p.type_info.code())
+            {
+                own = Some(cfg.not_text.clone());
+            }
+        }
+        if own.is_none() && bare.is_none() {
+            own = match (&prepared, &call.proc) {
+                (PreparedCall::HandleNotInt, _) => self
+                    .persona
+                    .session
+                    .prepared
+                    .as_ref()
+                    .map(|c| c.handle_not_int.clone()),
+                (PreparedCall::UnknownHandle, _) => self
+                    .persona
+                    .session
+                    .prepared
+                    .as_ref()
+                    .map(|c| c.unknown_handle.clone()),
+                (_, ProcRef::Id { id }) if proc_name_for_id(*id).is_none() => {
+                    self.persona.session.unknown_proc_id.clone()
+                }
+                _ => None,
+            };
+        }
+        if let Some(specs) = own {
+            let tokens = self.render(&specs)?;
+            self.close_after_refusal(&tokens);
+            return Ok(CallAnswer {
+                refused: true,
+                ..CallAnswer::own(tokens)
+            });
+        }
+
+        let lexed = lex(
+            statement.unwrap_or_default(),
+            self.handler.classifier().max_tokens,
+        );
+        // A statement that is only prepared is not run.
+        let runs = !matches!(procedure, Some((_, StatementProc::Prepare)));
+        if procedure.is_some() {
+            self.note_words(&lexed.tokens);
+            if runs {
+                self.note_nocount(&lexed.tokens);
+            }
+        }
+        let looked_up = self
+            .ask_responder(Request::Rpc {
+                call,
+                statement,
+                normalized,
+            })
+            .await;
+        let Some((cfg, kind)) = procedure else {
+            return Ok(match looked_up {
+                Answer::Respond {
+                    tokens,
+                    source,
+                    rule,
+                } => CallAnswer {
+                    tokens: self.limit_rows(tokens),
+                    // A rule may answer and still say that it does not know the procedure.
+                    missed: source == ResponseSource::Miss,
+                    info: Some(AnswerInfo { source, rule }),
+                    refused: false,
+                },
+                Answer::Miss => {
+                    let session = &self.persona.session;
+                    let specs = session.rpc_miss.as_ref().unwrap_or(&session.miss).clone();
+                    CallAnswer {
+                        tokens: self.render(&specs)?,
+                        info: None,
+                        missed: true,
+                        refused: false,
+                    }
+                }
+            });
+        };
+
+        let success = match kind {
+            StatementProc::Prepare | StatementProc::PrepExec => &cfg.success_with_handle,
+            _ => &cfg.success,
+        };
+        let builtin = self.own_builtin(&lexed.tokens);
+        let mut answer = match looked_up {
+            // Handles are forgotten by the engine; only a recorded answer says more.
+            Answer::Respond {
+                tokens,
+                source,
+                rule,
+            } if kind == StatementProc::Unprepare => CallAnswer {
+                tokens,
+                info: Some(AnswerInfo { source, rule }),
+                missed: false,
+                refused: false,
+            },
+            Answer::Respond {
+                tokens,
+                source,
+                rule,
+            } if bare.is_some() => CallAnswer {
+                tokens,
+                info: Some(AnswerInfo { source, rule }),
+                missed: false,
+                refused: false,
+            },
+            _ if let Some(specs) = bare => {
+                let tokens = self.render(&specs)?;
+                self.close_after_refusal(&tokens);
+                CallAnswer {
+                    refused: true,
+                    ..CallAnswer::own(tokens)
+                }
+            }
+            _ if kind == StatementProc::Unprepare || lexed.tokens.is_empty() => {
+                CallAnswer::own(self.render(success)?)
+            }
+            _ if let Some(b) = builtin => {
+                if !runs {
+                    CallAnswer::own(self.render(success)?)
+                } else {
+                    let (tokens, rule) = self.builtin_answer(b, &lexed.tokens)?;
+                    CallAnswer {
+                        tokens,
+                        info: Some(AnswerInfo {
+                            source: ResponseSource::Exact,
+                            rule: Some(rule.into()),
+                        }),
+                        missed: false,
+                        refused: false,
+                    }
+                }
+            }
+            Answer::Respond {
+                tokens,
+                source,
+                rule,
+            } => CallAnswer {
+                tokens,
+                // A rule may answer and still say that it does not know the statement.
+                missed: source == ResponseSource::Miss,
+                info: Some(AnswerInfo { source, rule }),
+                refused: false,
+            },
+            Answer::Miss => CallAnswer {
+                tokens: self.render(&self.persona.session.miss.clone())?,
+                info: None,
+                missed: true,
+                refused: false,
+            },
+        };
+        answer.tokens = self.limit_rows(answer.tokens);
+        // The answer of a batch is put in the frame of the procedure that ran it.
+        if reframe::is_batch_answer(&answer.tokens, self.tds_version) {
+            let failed = reframe::first_error_outside(
+                &answer.tokens,
+                self.tds_version,
+                &cfg.statement_errors,
+            )
+            .is_some();
+            answer.tokens = if !runs && !failed {
+                let mut t = reframe::first_metadata(&answer.tokens, self.tds_version);
+                t.extend(self.render(success)?);
+                t
+            } else {
+                let (mut t, ran) = reframe::into_procedure(
+                    &answer.tokens,
+                    self.tds_version,
+                    &cfg.statement_errors,
+                );
+                if ran {
+                    t.extend(self.render(success)?);
+                }
+                t
+            };
+        }
+        if let PreparedCall::Store(handle, text) = prepared {
+            // A preparation that failed hands out no handle; a preparation and execution
+            // does, whatever became of the execution.
+            let failed = reframe::first_error_outside(
+                &answer.tokens,
+                self.tds_version,
+                &cfg.statement_errors,
+            )
+            .is_some();
+            if kind == StatementProc::PrepExec || !failed {
+                self.keep_prepared(handle, text);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Keeps the statement prepared under `handle`.
+    fn keep_prepared(&mut self, handle: u32, text: String) {
+        let Some(max) = self
+            .persona
+            .session
+            .prepared
+            .as_ref()
+            .map(|c| c.max_statements)
+        else {
+            return;
+        };
+        self.next_handle = handle.saturating_add(1);
+        while self.prepared.len() >= max {
+            self.prepared.pop_front();
+        }
+        // Bounded by the message limit for each of at most `max` statements; the oldest go
+        // first.
+        let kept: usize = self.prepared.iter().map(|(_, t)| t.len()).sum();
+        if kept.saturating_add(text.len()) > self.persona.limits.max_message_bytes {
+            self.prepared.clear();
+        }
+        self.prepared.push_back((handle, text));
+    }
+
+    /// Keeps the handle table for `sp_prepare` and friends; sets `{handle}`.
+    fn prepared_call(&mut self, call: &RpcCall, proc: &str) -> PreparedCall {
+        if self.persona.session.prepared.is_none() {
+            return PreparedCall::Plain;
+        }
+        // With statement procedures configured, a handle is given only once it is known
+        // whether the preparation failed.
+        let later = self.persona.session.rpc_statement.is_some();
+        let name = proc.rsplit('.').next().unwrap_or(proc).to_lowercase();
+        let first_int = || {
+            call.params
+                .first()
+                .and_then(|p| p.rendered())
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        match name.as_str() {
+            "sp_prepare" | "sp_prepexec" => {
+                let Some(text) = statement_of(call) else {
+                    return PreparedCall::Plain;
+                };
+                let handle = self.next_handle;
+                self.vars.handle = handle.to_string();
+                if later {
+                    PreparedCall::Store(handle, text)
+                } else {
+                    self.keep_prepared(handle, text);
+                    PreparedCall::Plain
+                }
+            }
+            "sp_execute" => {
+                if call
+                    .params
+                    .first()
+                    .is_some_and(|p| !is_int_type(p.type_info.code()))
+                    && self
+                        .persona
+                        .session
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|c| !c.handle_not_int.is_empty())
+                {
+                    return PreparedCall::HandleNotInt;
+                }
+                let handle = first_int().unwrap_or(0);
+                self.vars.handle = handle.to_string();
+                self.prepared
+                    .iter()
+                    .find(|(h, _)| i64::from(*h) == handle)
+                    .map_or(PreparedCall::UnknownHandle, |(_, t)| {
+                        PreparedCall::Execute(t.clone())
+                    })
+            }
+            "sp_unprepare" => {
+                let handle = first_int().unwrap_or(0);
+                self.vars.handle = handle.to_string();
+                self.prepared.retain(|(h, _)| i64::from(*h) != handle);
+                PreparedCall::Plain
+            }
+            _ => PreparedCall::Plain,
+        }
+    }
+
     async fn handle_tm(&mut self, msg: &Message, prefix: Vec<u8>) -> Flow<()> {
         let lim = self.persona.limits.max_headers;
         let req = match parse_transaction_manager(&msg.payload, is_wide(self.tds_version), lim) {
@@ -2214,43 +3266,381 @@ impl Session {
         }
         let s = self.persona.session.clone();
         let (bytes, answer) = match req.request_type {
-            tm::BEGIN_XACT => {
-                self.new_transaction();
-                (self.render(&s.tm_begin)?, Some("builtin:tm-begin"))
-            }
-            tm::COMMIT_XACT => {
-                let b = self.render(&s.tm_commit)?;
-                self.transaction = None;
-                (b, Some("builtin:tm-commit"))
-            }
-            tm::ROLLBACK_XACT => {
-                let b = self.render(&s.tm_rollback)?;
-                self.transaction = None;
-                (b, Some("builtin:tm-rollback"))
-            }
+            tm::BEGIN_XACT => self.tm_begin(&req.data)?,
+            tm::COMMIT_XACT => self.tm_end(&req.data, true)?,
+            tm::ROLLBACK_XACT => self.tm_end(&req.data, false)?,
+            tm::SAVE_XACT if s.transaction_manager.is_some() => self.tm_save(&req.data)?,
             other => {
-                self.misses = self.misses.saturating_add(1);
-                self.emit(TdsEventKind::Miss(MissRequest::TransactionManager {
-                    request_type: other,
-                }));
-                (self.render(&s.miss)?, None)
+                let own = match other {
+                    tm::SAVE_XACT => &s.tm_save,
+                    _ => &s.tm_unknown,
+                };
+                self.vars.request_type = other.to_string();
+                if let Some(specs) = own {
+                    (self.render(specs)?, TmAnswer::Answered("builtin:tm"))
+                } else {
+                    self.misses = self.misses.saturating_add(1);
+                    self.emit(TdsEventKind::Miss(MissRequest::TransactionManager {
+                        request_type: other,
+                    }));
+                    (self.render(&s.miss)?, TmAnswer::Missed)
+                }
             }
+        };
+        let (source, rule) = match answer {
+            TmAnswer::Answered(rule) => (ResponseSource::Exact, Some(rule.to_owned())),
+            TmAnswer::Missed => (ResponseSource::Miss, None),
+            TmAnswer::Short(_) => (ResponseSource::Exact, Some("builtin:tm-short".into())),
         };
         self.emit(TdsEventKind::TransactionManager {
             request_type: req.request_type,
-            answer: AnswerInfo {
-                source: if answer.is_some() {
-                    ResponseSource::Exact
-                } else {
-                    ResponseSource::Miss
-                },
-                rule: answer.map(str::to_owned),
-            },
+            answer: AnswerInfo { source, rule },
         });
+        if let TmAnswer::Short(reaction) = answer {
+            self.anomaly(
+                AnomalyKind::MalformedRequest,
+                "transaction-manager request cut short",
+            );
+            return self.react(&reaction, Stage::Session).await;
+        }
         let mut out = prefix;
         out.extend(bytes);
         self.send(&out, Stage::Session).await
     }
+
+    /// The request for a new transaction: the isolation level and, when the persona reads it,
+    /// the name.
+    fn tm_begin(&mut self, data: &[u8]) -> Flow<(Vec<u8>, TmAnswer)> {
+        let s = self.persona.session.clone();
+        let isolation = data.first().copied().unwrap_or(0);
+        let mut name: &[u8] = &[];
+        if let Some(cfg) = &s.transaction_manager {
+            let Some((read, _)) = data.get(1..).and_then(b_varbyte) else {
+                return Ok((Vec::new(), TmAnswer::Short(cfg.short_request.clone())));
+            };
+            name = read;
+            if let Some(bytes) = self.long_name(cfg, &[name], false)? {
+                return Ok((bytes, TmAnswer::Answered("builtin:tm-name-too-long")));
+            }
+            self.vars.isolation = isolation.to_string();
+            if isolation > cfg.max_isolation {
+                let bytes = self.render(&cfg.invalid_isolation)?;
+                return Ok((bytes, TmAnswer::Answered("builtin:tm-begin-refused")));
+            }
+            if let Some(specs) = cfg.refused_isolation.get(&isolation) {
+                // The answer names the transaction that was started and taken back.
+                let open = self.transaction;
+                self.new_transaction();
+                let bytes = self.render(specs);
+                self.transaction = open;
+                return Ok((bytes?, TmAnswer::Answered("builtin:tm-begin-refused")));
+            }
+        }
+        self.open_transaction(name);
+        let specs = match &s.tm_begin_isolation {
+            Some(with) if isolation != 0 => with,
+            _ => &s.tm_begin,
+        };
+        Ok((self.render(specs)?, TmAnswer::Answered("builtin:tm-begin")))
+    }
+
+    /// A begin: the outermost one names the transaction, and a nested one keeps its
+    /// descriptor.
+    fn open_transaction(&mut self, name: &[u8]) {
+        if self.tran_depth == 0 || self.transaction.is_none() {
+            self.savepoints.clear();
+            self.transaction_name = name.to_vec();
+            self.new_transaction();
+        }
+        self.tran_depth = self.tran_depth.saturating_add(1);
+    }
+
+    /// Commit or rollback, with the name and new-transaction flag behind it.
+    fn tm_end(&mut self, data: &[u8], commit: bool) -> Flow<(Vec<u8>, TmAnswer)> {
+        let s = self.persona.session.clone();
+        let rule = if commit {
+            "builtin:tm-commit"
+        } else {
+            "builtin:tm-rollback"
+        };
+        let plain = if commit { &s.tm_commit } else { &s.tm_rollback };
+        let Some(cfg) = &s.transaction_manager else {
+            let bytes = self.render(plain)?;
+            if commit && self.tran_depth > 1 {
+                self.tran_depth -= 1;
+            } else {
+                self.end_transaction();
+            }
+            return Ok((bytes, TmAnswer::Answered(rule)));
+        };
+        let short = || (Vec::new(), TmAnswer::Short(cfg.short_request.clone()));
+        let Some((name, rest)) = b_varbyte(data) else {
+            return Ok(short());
+        };
+        let Some((&flags, rest)) = rest.split_first() else {
+            return Ok(short());
+        };
+        // The new transaction: its isolation level and name.
+        let next = if flags & 1 == 0 {
+            None
+        } else {
+            let Some((&isolation, rest)) = rest.split_first() else {
+                return Ok(short());
+            };
+            let Some((next_name, _)) = b_varbyte(rest) else {
+                return Ok(short());
+            };
+            Some((isolation, next_name.to_vec()))
+        };
+        let next_name = next.as_ref().map_or(&[][..], |(_, n)| n);
+        if let Some(bytes) = self.long_name(cfg, &[name, next_name], true)? {
+            return Ok((bytes, TmAnswer::Answered("builtin:tm-name-too-long")));
+        }
+        if name.len() % 2 == 1 {
+            let bytes = self.render(&cfg.odd_name)?;
+            return Ok((bytes, TmAnswer::Answered(rule)));
+        }
+        // A rollback to a save point keeps the transaction; a save point goes before the
+        // transaction of the same name.
+        let to_savepoint = !commit && !name.is_empty() && self.tran_depth > 0;
+        let found = to_savepoint && self.roll_back_to(name);
+        if to_savepoint && (found || name != self.transaction_name) {
+            self.vars.savepoint = ucs2::decode_lossy(name);
+            let specs = if found {
+                &cfg.rollback_savepoint
+            } else {
+                &cfg.unknown_savepoint
+            };
+            let bytes = self.render(specs)?;
+            return Ok((bytes, TmAnswer::Answered("builtin:tm-rollback-savepoint")));
+        }
+        let open = self.tran_depth > 0;
+        let and_begin = match (commit, open) {
+            (true, true) => &cfg.commit_and_begin,
+            (true, false) => &cfg.commit_without_and_begin,
+            (false, true) => &cfg.rollback_and_begin,
+            (false, false) => &cfg.rollback_without_and_begin,
+        };
+        let ending = match (&next, open) {
+            (Some(_), _) => &and_begin.end,
+            (None, true) => plain,
+            (None, false) if commit => &cfg.commit_without_transaction,
+            (None, false) => &cfg.rollback_without_transaction,
+        };
+        let mut bytes = Vec::new();
+        if next.as_ref().is_some_and(|(isolation, _)| *isolation != 0) {
+            bytes = self.render(&cfg.isolation_prefix)?;
+        }
+        if !open {
+            // Even with nothing to end, the answer names a transaction.
+            self.new_transaction();
+        }
+        let part = self.render(ending);
+        if commit && self.tran_depth > 1 {
+            self.tran_depth -= 1;
+        } else {
+            self.end_transaction();
+        }
+        bytes.extend(part?);
+        if let Some((_, next_name)) = next {
+            self.open_transaction(&next_name);
+            let part = self.render(&and_begin.begin)?;
+            bytes.extend(part);
+        }
+        Ok((bytes, TmAnswer::Answered(rule)))
+    }
+
+    /// The answer to a request one of whose names is over the persona's limit. `closes`:
+    /// the request is one after which the persona may stop answering.
+    fn long_name(
+        &mut self,
+        cfg: &TransactionManagerConfig,
+        names: &[&[u8]],
+        closes: bool,
+    ) -> Flow<Option<Vec<u8>>> {
+        let Some(max) = cfg.max_name_bytes else {
+            return Ok(None);
+        };
+        let Some(name) = names.iter().find(|n| n.len() > usize::from(max)) else {
+            return Ok(None);
+        };
+        self.vars.name_length = name.len().to_string();
+        if closes && cfg.long_name_closes {
+            self.deaf = Some(Then::CloseOnNext);
+        }
+        Ok(Some(self.render(&cfg.name_too_long)?))
+    }
+
+    /// A save point.
+    fn tm_save(&mut self, data: &[u8]) -> Flow<(Vec<u8>, TmAnswer)> {
+        let s = self.persona.session.clone();
+        let Some(cfg) = &s.transaction_manager else {
+            return Ok((Vec::new(), TmAnswer::Missed));
+        };
+        let name = b_varbyte(data).map_or(&[][..], |(name, _)| name);
+        if let Some(bytes) = self.long_name(cfg, &[name], true)? {
+            return Ok((bytes, TmAnswer::Answered("builtin:tm-name-too-long")));
+        }
+        let specs = if name.is_empty() {
+            s.tm_save.as_ref().unwrap_or(&s.miss)
+        } else if name.len() % 2 == 1 {
+            &cfg.odd_name
+        } else if self.tran_depth == 0 {
+            &cfg.save_without_transaction
+        } else {
+            self.save_point(name.to_vec(), cfg.max_savepoints);
+            &cfg.save
+        };
+        self.vars.savepoint = ucs2::decode_lossy(name);
+        Ok((self.render(specs)?, TmAnswer::Answered("builtin:tm-save")))
+    }
+}
+
+/// A name with its length in one byte, and what follows it.
+fn b_varbyte(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&len, rest) = data.split_first()?;
+    let len = usize::from(len);
+    Some((rest.get(..len)?, rest.get(len..)?))
+}
+
+/// What became of a transaction-manager request.
+enum TmAnswer {
+    Answered(&'static str),
+    Missed,
+    /// Too short to be one: the persona's reaction.
+    Short(Reaction),
+}
+
+/// The procedures that carry a statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatementProc {
+    ExecuteSql,
+    Prepare,
+    PrepExec,
+    Execute,
+    Unprepare,
+}
+
+impl StatementProc {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "sp_executesql" => Self::ExecuteSql,
+            "sp_prepare" => Self::Prepare,
+            "sp_prepexec" => Self::PrepExec,
+            "sp_execute" => Self::Execute,
+            "sp_unprepare" => Self::Unprepare,
+            _ => return None,
+        })
+    }
+
+    /// Where the statement stands among the parameters.
+    fn statement_index(self) -> Option<usize> {
+        match self {
+            Self::ExecuteSql => Some(0),
+            Self::Prepare | Self::PrepExec => Some(2),
+            Self::Execute | Self::Unprepare => None,
+        }
+    }
+}
+
+/// The statement parameter of a call, by name or by position.
+fn statement_param(call: &RpcCall, index: usize) -> Option<&RpcParam> {
+    call.params
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("@stmt") || p.name.eq_ignore_ascii_case("@statement"))
+        .or_else(|| call.params.get(index))
+}
+
+fn is_text_type(c: u8) -> bool {
+    matches!(
+        c,
+        code::NVARCHAR | code::NCHAR | code::NTEXT | code::BIGVARCHAR | code::BIGCHAR | code::TEXT
+    )
+}
+
+fn is_int_type(c: u8) -> bool {
+    matches!(
+        c,
+        code::INT1 | code::INT2 | code::INT4 | code::INT8 | code::INTN
+    )
+}
+
+/// The first `SET` option of a batch that is not one of `known`, as written.
+fn unknown_option<'t>(tokens: &'t [Token], known: &[String]) -> Option<&'t str> {
+    tokens.windows(2).find_map(|w| match w {
+        [set, name]
+            if set.is_word("SET") && name.kind == Kind::Word && !known.contains(&name.value) =>
+        {
+            Some(name.raw.as_str())
+        }
+        _ => None,
+    })
+}
+
+/// The word of the first `SET` that gives a switch another value than `ON` or `OFF`.
+fn not_a_switch_value<'t>(tokens: &'t [Token], switches: &[String]) -> Option<&'t str> {
+    tokens.windows(3).find_map(|w| match w {
+        [set, name, value]
+            if set.is_word("SET")
+                && name.kind == Kind::Word
+                && switches.contains(&name.value)
+                && !(value.is_word("ON") || value.is_word("OFF") || value.is_punct(',')) =>
+        {
+            Some(name.raw.as_str())
+        }
+        _ => None,
+    })
+}
+
+/// Whether `value` is an unsigned number of at most `max`.
+fn is_count(value: &str, max: Option<u64>) -> bool {
+    value.bytes().all(|c| c.is_ascii_digit())
+        && max.is_none_or(|max| value.parse::<u64>().is_ok_and(|v| v <= max))
+}
+
+/// Whether a `SET` of one of `counts` gives its number in quotes.
+fn quoted_count(tokens: &[Token], counts: &[String]) -> bool {
+    tokens.windows(3).any(|w| match w {
+        [set, name, value] => {
+            set.is_word("SET") && counts.contains(&name.value) && value.kind == Kind::String
+        }
+        _ => false,
+    })
+}
+
+/// The answer to one procedure call.
+struct CallAnswer {
+    tokens: Vec<u8>,
+    /// Where it came from; `None` leaves what is reported for the request.
+    info: Option<AnswerInfo>,
+    missed: bool,
+    /// Refused by the engine's own checks: nothing was looked up or run.
+    refused: bool,
+}
+
+impl CallAnswer {
+    fn own(tokens: Vec<u8>) -> Self {
+        Self {
+            tokens,
+            info: None,
+            missed: false,
+            refused: false,
+        }
+    }
+}
+
+/// What the handle table says about one procedure call.
+enum PreparedCall {
+    /// Nothing to add.
+    Plain,
+    /// A statement to keep under this handle once it is known to have been prepared.
+    Store(u32, String),
+    /// `sp_execute` of this statement.
+    Execute(String),
+    /// `sp_execute` of a handle nothing was prepared under.
+    UnknownHandle,
+    /// `sp_execute` of a handle that is not a number.
+    HandleNotInt,
 }
 
 /// The answer of a request nothing was done for.

@@ -112,9 +112,9 @@ function Replay({
   return (
     <section className={styles.panel} aria-label={`Lab replay ${r.id}`}>
       <div className={styles.txHead}>
-        <h4 className={styles.txTitle}>
+        <h3 className={styles.txTitle}>
           <span className={styles.mono}>{r.id}</span>
-        </h4>
+        </h3>
         <Badge tone={REPLAY_TONE[r.status]}>{REPLAY_LABEL[r.status]}</Badge>
         {r.reference_misbehaved && <Badge tone="danger">A reference misbehaved</Badge>}
       </div>
@@ -262,7 +262,7 @@ function ReferenceDetail({
       />
       {(r.differences ?? []).length > 0 && (
         <div>
-          <h4 className={styles.txTitle}>Where they differ</h4>
+          <h3 className={styles.txTitle}>Where they differ</h3>
           <ul className={styles.reasons} aria-label="Differences">
             {(r.differences ?? []).map((d, i) => (
               <li key={i} className={styles.mono}>

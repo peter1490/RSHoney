@@ -855,6 +855,104 @@ pub struct Variable {
     /// value. Absent: the statement changes the session's value.
     #[serde(default)]
     pub global_error: Option<String>,
+    /// Only a `GLOBAL` value exists: `SET GLOBAL` changes what `SELECT @@name` reads.
+    #[serde(default)]
+    pub global_only: bool,
+    /// A file-name variable: a value is accepted only when its directory (a relative name is
+    /// under the `datadir` variable) is one of these; else `invalid_error` answers. Empty: no
+    /// such restriction.
+    #[serde(default)]
+    pub directories: Vec<String>,
+    /// Error key answering a number given to a variable with `directories`.
+    #[serde(default)]
+    pub type_error: Option<String>,
+    /// What kind of value `SET` takes, checked for every value written (also a computed one).
+    /// The errors are those of the persona keys `wrong_type`, `wrong_value`,
+    /// `truncated_value`, `unknown_engine`, `unknown_time_zone`, `unknown_charset`,
+    /// `unknown_collation`, `collation_mismatch` and a list's `unsupported`. The warnings of
+    /// the keys `utf8_alias`, `utf8mb3_deprecated` and `utf8mb3_collation` are raised when the
+    /// persona has them.
+    #[serde(default)]
+    pub check: Option<ValueCheck>,
+    /// The variable has no `GLOBAL` value: the global listings leave it out, and reading
+    /// `@@global.name` answers the persona's `not_global_variable`.
+    #[serde(default)]
+    pub session_only: bool,
+}
+
+/// The kind of value a variable takes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValueCheck {
+    /// An integer (`TRUE` and `FALSE` are 1 and 0). A number outside the limits is cut to
+    /// the limit, and one that is not a multiple of `block` rounded down, with the warning
+    /// `truncated_value`.
+    Integer {
+        /// Lowest value.
+        min: i64,
+        /// Highest value.
+        max: u64,
+        /// The unit the value is kept in.
+        #[serde(default = "one")]
+        block: u64,
+        /// Error key answering a value outside the limits, instead of cutting it.
+        #[serde(default)]
+        outside: Option<String>,
+    },
+    /// A number with a fraction, shown with `places` decimals and cut to the limits.
+    Number {
+        /// Lowest value, as a decimal literal.
+        min: String,
+        /// Highest value, as a decimal literal.
+        max: String,
+        /// Decimals shown.
+        places: u8,
+        /// Error key for a value above `max`; without one it is cut to `max` with a warning,
+        /// as a value below `min` is.
+        #[serde(default)]
+        above: Option<String>,
+    },
+    /// One of these names, or its position in the list.
+    Enumeration {
+        /// Names as the server keeps them.
+        values: Vec<String>,
+    },
+    /// A list of members (`sql_mode`, `log_output`), by name or as the bits of a number.
+    Set {
+        /// Names by bit; empty for a bit the server does not support.
+        members: Vec<String>,
+        /// Members that turn others on.
+        #[serde(default)]
+        expands: BTreeMap<String, Vec<String>>,
+        /// An empty list is a value.
+        #[serde(default)]
+        empty: bool,
+        /// Error key for a number with unsupported bits (`{value}`: those bits).
+        #[serde(default)]
+        unsupported: Option<String>,
+    },
+    /// A storage engine.
+    Engine {
+        /// Lower-case name or alias to the name the server keeps.
+        names: BTreeMap<String, String>,
+    },
+    /// `SYSTEM`, an offset from -13:59 to +14:00, or one of these names.
+    TimeZone {
+        /// Zone names the server has loaded.
+        zones: Vec<String>,
+    },
+    /// A character set of the persona, by name or collation number.
+    CharacterSet {
+        /// `NULL` is allowed.
+        #[serde(default)]
+        null: bool,
+    },
+    /// A collation of the persona, by name or number.
+    Collation,
+}
+
+fn one() -> u64 {
+    1
 }
 
 /// Session tracking.
@@ -870,6 +968,10 @@ pub struct TrackConfig {
     /// Report variables marked `track`.
     #[serde(default)]
     pub system_variables: bool,
+    /// Report that a transaction was begun by a statement, and that it ended. The server
+    /// sends this whatever `session_track_transaction_info` says.
+    #[serde(default)]
+    pub transaction: bool,
     /// Report the schema named in the handshake response in the login OK.
     #[serde(default)]
     pub login_schema: bool,
@@ -895,11 +997,22 @@ pub enum SetOptionReply {
 pub struct SessionConfig {
     /// Databases that exist.
     pub databases: Vec<String>,
+    /// Those of them whose name ignores case (`information_schema`).
+    #[serde(default)]
+    pub ignore_case_databases: Vec<String>,
     /// System variables.
     pub variables: Vec<Variable>,
     /// Autocommit at login.
     #[serde(default = "yes")]
     pub autocommit: bool,
+    /// A query that holds only comments is answered with OK (and preparing one refused with
+    /// `unsupported_prepared`), not with `empty_query`.
+    #[serde(default)]
+    pub comment_only_ok: bool,
+    /// The server's own number in `/*!NNNNN … */` (`80413` for 8.4.13): the content of a
+    /// comment with a higher one is not read. Absent: every such comment is code.
+    #[serde(default)]
+    pub comment_version: Option<u32>,
     /// Session tracking.
     #[serde(default)]
     pub track: TrackConfig,
@@ -933,6 +1046,62 @@ pub struct SessionConfig {
     /// negotiated rather than listed in `greeting.advertised_only`.
     #[serde(default)]
     pub optional_metadata: Option<OptionalMetadata>,
+    /// Statements that commit the open transaction, and so end its savepoints.
+    #[serde(default)]
+    pub implicit_commit: Option<ImplicitCommit>,
+    /// What a read-only transaction refuses.
+    #[serde(default)]
+    pub read_only: Option<ReadOnly>,
+}
+
+/// The statements that commit implicitly. A statement the engine does not answer (a miss)
+/// commits nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplicitCommit {
+    /// Leading words (lower case).
+    pub statements: Vec<Vec<String>>,
+    /// Leading words that commit nothing, although `statements` names their start.
+    #[serde(default)]
+    pub except: Vec<Vec<String>>,
+    /// Refusals made while the statement is read: a statement answered with one of these
+    /// commits nothing. Any other refusal comes after the commit.
+    #[serde(default)]
+    pub unless_errors: Vec<u16>,
+}
+
+/// What a read-only transaction, or a session set to read only, refuses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnly {
+    /// The session variable that says the session is read only.
+    pub variable: String,
+    /// Persona error a refused statement gets.
+    pub error: String,
+    /// Persona error when the characteristics of the next transaction are set while one is
+    /// open.
+    pub in_progress_error: String,
+    /// The refused statements.
+    pub refuses: Vec<ReadOnlyRule>,
+    /// Leading words of statements, beside those that name tables and those that end a
+    /// transaction, that use up the access mode given to the next transaction alone.
+    #[serde(default)]
+    pub used_by: Vec<Vec<String>>,
+}
+
+/// Statements a read-only transaction refuses in place of the answer they would have got.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyRule {
+    /// Leading words (lower case).
+    pub statements: Vec<Vec<String>>,
+    /// The statement must also hold one of these word sequences; empty: any statement.
+    #[serde(default)]
+    pub containing: Vec<Vec<String>>,
+    /// Refusals the server makes before it looks at the access mode: these are sent as
+    /// they are.
+    #[serde(default)]
+    pub earlier_errors: Vec<u16>,
 }
 
 /// Optional result-set metadata (`optional_resultset_metadata`): the column count carries a
@@ -1253,6 +1422,8 @@ const PLACEHOLDERS: &[&str] = &[
     "max",
     "plugin",
     "value",
+    "collation",
+    "charset",
     "query",
     "now",
     "now_unix",
@@ -1501,6 +1672,10 @@ impl MyPersona {
         if let Some(k) = &self.auth.no_plugin_auth_error {
             need("auth.no_plugin_auth_error", k)?;
         }
+        if let Some(r) = &self.session.read_only {
+            need("session.read_only.error", &r.error)?;
+            need("session.read_only.in_progress_error", &r.in_progress_error)?;
+        }
         if !self.session.database_access.is_empty() {
             need("session.database_access", "database_access_denied")?;
         }
@@ -1555,9 +1730,69 @@ impl MyPersona {
                 &v.default_error,
                 &v.invalid_error,
                 &v.global_error,
+                &v.type_error,
             ];
             for k in keys.into_iter().flatten() {
                 need(&format!("session.variables[{i}]"), k)?;
+            }
+            if let Some(check) = &v.check {
+                let at = format!("session.variables[{i}].check");
+                let keys: &[&str] = match check {
+                    ValueCheck::Integer { block, outside, .. } => {
+                        if *block == 0 {
+                            return Err(perr(at, "`block` must be positive"));
+                        }
+                        if let Some(k) = outside {
+                            need(&at, k)?;
+                        }
+                        &["wrong_type", "truncated_value"]
+                    }
+                    ValueCheck::Number {
+                        min, max, above, ..
+                    } => {
+                        if min.parse::<f64>().is_err() || max.parse::<f64>().is_err() {
+                            return Err(perr(at, "`min` and `max` must be numbers"));
+                        }
+                        if let Some(k) = above {
+                            need(&at, k)?;
+                        }
+                        &["wrong_type", "truncated_value"]
+                    }
+                    ValueCheck::Enumeration { .. } => &["wrong_value"],
+                    ValueCheck::Set {
+                        members,
+                        unsupported,
+                        ..
+                    } => {
+                        if members.len() > 64 {
+                            return Err(perr(at, "at most 64 members"));
+                        }
+                        if let Some(k) = unsupported {
+                            need(&at, k)?;
+                        }
+                        &["wrong_type", "wrong_value"]
+                    }
+                    ValueCheck::Engine { .. } => &["wrong_type", "wrong_value", "unknown_engine"],
+                    ValueCheck::TimeZone { .. } => {
+                        &["wrong_type", "wrong_value", "unknown_time_zone"]
+                    }
+                    ValueCheck::CharacterSet { .. } => &["wrong_value", "unknown_charset"],
+                    ValueCheck::Collation => {
+                        &["wrong_value", "unknown_collation", "collation_mismatch"]
+                    }
+                };
+                for k in keys {
+                    need(&at, k)?;
+                }
+            }
+            if v.session_only {
+                need(&format!("session.variables[{i}]"), "not_global_variable")?;
+            }
+            if !v.directories.is_empty() && v.invalid_error.is_none() {
+                return Err(perr(
+                    format!("session.variables[{i}]"),
+                    "`directories` needs `invalid_error`",
+                ));
             }
         }
         if let Some(k) = self

@@ -674,6 +674,7 @@ impl Stage for Credentials {
                 key.clone(),
                 hints,
                 vec![Derived {
+                    revision: None,
                     key: format!("{key}/finding"),
                     publish: true,
                     record: DerivedRecord::Finding(record),

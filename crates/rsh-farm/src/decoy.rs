@@ -234,6 +234,17 @@ fn push_routes(
 /// Builds a decoy version.
 pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, FarmError> {
     let id = decoy.id.to_string();
+    // The one exception to deny-all the farm cannot make: refused, never silently ignored.
+    if let Some(cb) = &decoy.egress.controlled_callback {
+        return Err(FarmError::build(
+            &id,
+            format!(
+                "egress.controlled_callback to {} is not provided by this farm (no path leaves \
+                 a twin network but the fake internet): remove it from the decoy",
+                cb.destination
+            ),
+        ));
+    }
     let persona = inputs.catalog.persona(&decoy.persona)?;
     let facts = runtime_facts(&persona.persona);
     let auth = HoneyAuth::from_persona(&persona.persona);

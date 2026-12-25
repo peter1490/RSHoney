@@ -482,3 +482,73 @@ async fn a_bind_with_a_name_that_is_no_dn_keeps_its_credential() {
         Some("jsmith")
     );
 }
+
+/// Wherever a wrong declared length puts the cut, the password is recorded, whole and once.
+#[tokio::test]
+async fn a_password_is_recorded_wherever_a_wrong_length_cuts() {
+    const SECRET: &str = "Cut-Anywhere-Secret-42";
+    let change = ProtocolOp::ModifyRequest(ModifyRequest {
+        dn: Octets::from(USER),
+        changes: vec![Change {
+            operation: 2,
+            modification: PartialAttribute {
+                name: Octets::from("userPassword"),
+                values: vec![Octets::from(SECRET)],
+            },
+        }],
+    });
+    let requests = [
+        encode_minimal(&LdapMessage::new(2, simple_bind(USER, SECRET))),
+        encode_minimal(&LdapMessage::new(2, change)),
+    ];
+    let ahead = encode_minimal(&LdapMessage::new(1, search("", 0, "(objectClass=*)", &[])));
+    let behind = encode_minimal(&LdapMessage::new(3, ProtocolOp::UnbindRequest));
+    let once = |events: &[LdapEvent]| {
+        credentials(events)
+            .iter()
+            .filter(|c| holds(c, SECRET))
+            .count()
+    };
+    for request in &requests {
+        assert!(request[1] < 0x80, "one byte of length");
+        // A request ahead declares more than it has, and takes in the start of this one.
+        for extra in 1..=request.len() + 3 {
+            let mut bytes = ahead.clone();
+            bytes[1] += u8::try_from(extra).expect("a short message");
+            bytes.extend_from_slice(request);
+            // Enough behind, that the frame is complete whatever it declares.
+            bytes.extend_from_slice(&behind);
+            let events = run(&captured(), &bytes).await;
+            assert_eq!(once(&events), 1, "{extra} more declared: {events:?}");
+        }
+        // The request itself declares less than it has.
+        for short in 1..=usize::from(request[1]) - 8 {
+            let mut bytes = request.clone();
+            bytes[1] -= u8::try_from(short).expect("a short message");
+            let events = run(&captured(), &bytes).await;
+            assert_eq!(once(&events), 1, "{short} less declared: {events:?}");
+        }
+    }
+}
+
+/// A request over the size limit that the persona reads to its end before judging it: what
+/// came of one is recorded when the client leaves first, and nothing behind a whole one is
+/// served.
+#[tokio::test]
+async fn an_oversize_request_read_to_its_end_is_recorded() {
+    let mut setup = Setup::new("alpha");
+    let mut persona = (*setup.persona).clone();
+    persona.limits.decode.max_message_bytes = 1024;
+    persona.limits.max_message_bytes_authenticated = None;
+    persona.malformed.oversized_read_up_to = Some(1 << 20);
+    setup.persona = Arc::new(persona);
+    // Declares 4,096 bytes of content and sends a few hundred.
+    let mut cut = vec![0x30, 0x82, 0x10, 0x00, 0x02, 0x01, 0x01];
+    cut.resize(600, 0x41);
+    let events = run(&setup, &cut).await;
+    let recorded: Vec<&LdapEvent> = events
+        .iter()
+        .filter(|e| matches!(e, LdapEvent::Anomaly { raw, .. } if raw.0 == cut))
+        .collect();
+    assert_eq!(recorded.len(), 1, "{events:?}");
+}

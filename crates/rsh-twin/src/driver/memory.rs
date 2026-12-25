@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
+use tokio::sync::Notify;
 
 use super::{DriverCapabilities, EnforcedLimits, ServiceEndpoint, TwinDriver, TwinHealth};
 use crate::error::TwinError;
@@ -29,6 +30,7 @@ struct MemInner {
     fail_pause: bool,
     unhealthy: BTreeSet<TwinId>,
     all_unhealthy: bool,
+    ended: BTreeMap<TwinId, String>,
     created: u64,
     destroyed: u64,
 }
@@ -37,6 +39,7 @@ struct MemInner {
 #[derive(Debug, Default)]
 pub struct MemoryDriver {
     inner: Mutex<MemInner>,
+    ended: Notify,
 }
 
 impl MemoryDriver {
@@ -83,6 +86,15 @@ impl MemoryDriver {
     /// Every twin reports unhealthy while `on` is set.
     pub fn set_all_unhealthy(&self, on: bool) {
         self.inner.lock().all_unhealthy = on;
+    }
+
+    /// Ends the twin as a sandbox process that died would: [`TwinDriver::watch`] resolves.
+    pub fn end_twin(&self, id: &TwinId, reason: &str) {
+        self.inner
+            .lock()
+            .ended
+            .insert(id.clone(), reason.to_owned());
+        self.ended.notify_waiters();
     }
 
     /// Twins that currently exist.
@@ -241,7 +253,22 @@ impl TwinDriver for MemoryDriver {
                 inner.destroyed = inner.destroyed.saturating_add(1);
             }
             inner.unhealthy.remove(id);
+            inner.ended.remove(id);
             Ok(())
+        })
+    }
+
+    fn watch<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, String> {
+        Box::pin(async move {
+            loop {
+                // Registered before looking, so that no end goes by in between.
+                let mut woken = std::pin::pin!(self.ended.notified());
+                woken.as_mut().enable();
+                if let Some(reason) = self.inner.lock().ended.get(id).cloned() {
+                    return reason;
+                }
+                woken.await;
+            }
         })
     }
 

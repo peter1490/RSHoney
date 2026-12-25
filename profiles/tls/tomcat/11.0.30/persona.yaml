@@ -1,0 +1,343 @@
+name: tomcat-11.0.30
+description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-24T06:44:32Z.
+versions:
+- TLSv1.3
+- TLSv1.2
+cipher_suites:
+- TLS_AES_128_GCM_SHA256
+- TLS_AES_256_GCM_SHA384
+- TLS_CHACHA20_POLY1305_SHA256
+- TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+- TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+- TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+- TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+- TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+- TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
+- TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
+- TLS_DHE_RSA_WITH_AES_128_GCM_SHA256
+- TLS_DHE_RSA_WITH_AES_256_GCM_SHA384
+- TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+- TLS_DHE_RSA_WITH_AES_128_CBC_SHA
+- TLS_DHE_RSA_WITH_AES_256_CBC_SHA
+- TLS_DHE_RSA_WITH_AES_128_CBC_SHA256
+- TLS_DHE_RSA_WITH_AES_256_CBC_SHA256
+cipher_preference: client
+tls13_without_common_suite: fail
+groups:
+- x25519
+- secp256r1
+- secp384r1
+- secp521r1
+- x448
+- ffdhe2048
+- ffdhe3072
+- ffdhe4096
+- ffdhe6144
+- ffdhe8192
+group_preference: client
+group_tuples:
+- - x25519
+  - secp256r1
+  - secp384r1
+  - secp521r1
+  - x448
+  - ffdhe2048
+  - ffdhe3072
+  - ffdhe4096
+  - ffdhe6144
+  - ffdhe8192
+signature_schemes:
+- rsa_pss_rsae_sha256
+- rsa_pss_rsae_sha384
+- rsa_pss_rsae_sha512
+- rsa_pkcs1_sha256
+- rsa_pkcs1_sha384
+- rsa_pkcs1_sha512
+- rsa_pkcs1_sha224
+signature_preference: client
+tls12_missing_signature_algorithms: refuse
+dhe:
+  params:
+    mode: explicit
+    p: ffffffffffffffffadf85458a2bb4a9aafdc5620273d3cf1d8b9c583ce2d3695a9e13641146433fbcc939dce249b3ef97d2fe363630c75d8f681b202aec4617ad3df1ed5d5fd65612433f51f5f066ed0856365553ded1af3b557135e7f57c935984f0c70e0e68b77e2a689daf3efe8721df158a136ade73530acca4f483a797abc0ab182b324fb61d108a94bb2c8e3fbb96adab760d7f4681d4f42a3de394df4ae56ede76372bb190b07a7c8ee0a6d709e02fce1cdf7e2ecc03404cd28342f619172fe9ce98583ff8e4f1232eef28183c3fe3b1b4c6fad733bb5fcbc2ec22005c58ef1837d1683b2c6f34a26c1b2effa886b423861285c97ffffffffffffffff
+    g: '02'
+  negotiate_ffdhe: true
+  on_no_common_ffdhe: skip_dhe
+  pad_public_value: true
+  exponent_bits: 0
+server_hello:
+  tls12_extensions:
+  - type: max_fragment_length
+    when: if_offered
+  - type: extended_master_secret
+    when: if_offered
+  - type: session_ticket
+    when: if_offered
+  - type: renegotiation_info
+    when: if_offered
+  tls13_extensions:
+  - type: supported_versions
+    when: if_offered
+  - type: key_share
+    when: if_offered
+  - type: pre_shared_key
+    when: if_offered
+  random: random
+  session_id:
+    mode: random
+    length: 32
+  session_id_with_ticket: null
+  empty_extensions_block: omit
+  tls12_resumption_extensions: null
+encrypted_extensions:
+- type: max_fragment_length
+  when: if_offered
+- type: supported_groups
+  when: if_offered
+  data: 00060018001d0017
+encrypted_extensions_resumption: null
+hello_retry:
+  enabled: true
+  prefer_server_group: false
+  cookie_len: 67
+  extensions:
+  - type: supported_versions
+    when: if_offered
+  - type: cookie
+    when: always
+  - type: key_share
+    when: if_offered
+alpn:
+  protocols: []
+  preference: server
+  on_no_overlap:
+    action: continue
+sni:
+  on_unknown:
+    action: continue
+  ack: matched
+sessions:
+  tls12_tickets: true
+  tls12_ticket_lifetime_hint: 86400
+  tls13_ticket_count: 1
+  tls13_ticket_lifetime: 86400
+  tls13_ticket_nonce_len: 1
+  ticket_len: 1273
+  tls12_ticket_len: 1283
+  tls12_session_id_resumption: true
+  tls12_ticket_resumption: true
+  tls12_renew_ticket_on_resumption: true
+  tls12_session_lifetime: 86400
+  ems_mismatch:
+    action: continue
+  tls13_psk_resumption: true
+  tls13_ticket_use: reusable
+  tls13_ticket_age_tolerance_ms: null
+  tls13_ticket_count_on_resumption: 1
+  tls13_session_lifetime: null
+  tls12_resume_under_other_name: true
+  tls13_resume_under_other_name: true
+records:
+  max_fragment: 16384
+  handshake_fragment: 16384
+  coalesce_handshake: true
+  single_write_flight: false
+  first_ccs_alert_version: TLSv1.2
+  initial_record_version:
+    mode: negotiated
+  gcm_explicit_nonce: sequence
+  tls13_compat_ccs: if_client_session_id
+downgrade:
+  sentinel: true
+  honor_fallback_scsv: false
+post_handshake:
+  renegotiation:
+    action: alert
+    level: 1
+    description: no_renegotiation
+    linger_ms: 0
+  client_renegotiation: refuse
+  heartbeat: ignore
+  reply_close_notify: true
+  hello_request: null
+reactions:
+  not_tls:
+    action: alert
+    level: 2
+    description: internal_error
+    linger_ms: 0
+  sslv2_hello:
+    action: continue
+  malformed_hello:
+    action: close
+  unsupported_version:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+  no_common_cipher:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  no_common_group:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  no_common_signature:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  no_null_compression:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  inappropriate_fallback:
+    action: alert
+    level: 2
+    description: inappropriate_fallback
+    linger_ms: 0
+  missing_extension:
+    action: alert
+    level: 2
+    description: missing_extension
+    linger_ms: 0
+  unexpected_message:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  bad_record:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  record_overflow:
+    action: close
+  bad_record_mac:
+    action: alert
+    level: 2
+    description: bad_record_mac
+    linger_ms: 0
+  bad_key_exchange:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  bad_finished:
+    action: alert
+    level: 2
+    description: decrypt_error
+    linger_ms: 0
+  bad_psk:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  bad_psk_binder:
+    action: alert
+    level: 2
+    description: decrypt_error
+    linger_ms: 0
+  unimplemented:
+    action: alert
+    level: 2
+    description: internal_error
+    linger_ms: 0
+  timeout:
+    action: close
+  renegotiation_info_mismatch:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  not_tls_prefixed:
+  - prefixes:
+    - 'GET '
+    - 'HEAD '
+    - 'POST '
+    - OPTIO
+    reaction:
+      action: respond
+      data: 485454502f312e3120343030200d0a436f6e74656e742d547970653a20746578742f706c61696e3b636861727365743d5554462d380d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a42616420526571756573740d0a5468697320636f6d62696e6174696f6e206f6620686f737420616e6420706f727420726571756972657320544c532e0d0a
+      linger_ms: 0
+  first_record_unknown_type:
+    action: alert
+    level: 2
+    description: internal_error
+    linger_ms: 0
+  unknown_record_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  alert_before_hello:
+    action: close
+  peer_alert:
+  - descriptions:
+    - close_notify
+    reaction:
+      action: alert
+      level: 1
+      description: close_notify
+      linger_ms: 0
+  invalid_max_fragment_length:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  http_methods:
+    any:
+      action: respond
+      data: 485454502f312e3120343030200d0a436f6e74656e742d547970653a20746578742f706c61696e3b636861727365743d5554462d380d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a42616420526571756573740d0a5468697320636f6d62696e6174696f6e206f6620686f737420616e6420706f727420726571756972657320544c532e0d0a
+      linger_ms: 0
+  duplicate_extension:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  trailing_hello_bytes:
+    action: close
+  empty_extension_list:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  server_name_value:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  oversized_message:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  malformed_alert:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  unknown_alert_level:
+    action: close
+  record_version_change:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+limits:
+  handshake_timeout_ms: 460000
+  handshake_idle_timeout_ms: 60000
+  max_record_len: 18432
+  max_handshake_message: 65536
+  max_handshake_records: 512
+  max_empty_records: 32
+  max_warning_alerts: 32
+  max_captured_bytes: 65536
+  max_early_data: 65536
+  max_hang_ms: 120000
+  max_renegotiations: 16
+  max_queued_output: 65536

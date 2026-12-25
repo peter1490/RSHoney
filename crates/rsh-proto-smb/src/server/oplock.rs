@@ -4,14 +4,17 @@
 //! share a [`crate::CachingScope`]. So are share modes (MS-FSA 2.1.5.1.2), and the `CREATE`s
 //! that wait for a break to be acknowledged.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::path::parse_create_name;
-use super::{Conn, FrameOutcome, Lease, Open, Reply, Request, nt};
-use crate::events::{AnomalyKind, SmbEvent};
-use crate::fs::OpenId;
+use super::{Conn, FrameOutcome, Lease, Open, Reply, Request, name_key, nt};
+use rsh_base::ConnInfo;
+
+use crate::events::{AnomalyKind, SmbEvent, SmbHandler};
+use crate::fs::{OpenId, SmbPath};
 use crate::scope::{Conflict, Delivery, Done, Holding, LeaseId, Others, Sharing};
 use crate::smb2::{self, FileId, Header, cmd, flags, msg};
 use crate::wire::{Put, Reader, from_utf16le};
@@ -88,6 +91,8 @@ const MAX_LOOKS: u8 = 8;
 
 /// A new open, before anything of it is done.
 pub(crate) struct Newcomer<'a> {
+    /// The name asked for (see [`super::name_key`]).
+    pub(crate) name: &'a str,
     /// [`Open::file_key`] of the file.
     pub(crate) file: &'a str,
     /// `RequestedOplockLevel` and the create contexts.
@@ -137,11 +142,98 @@ pub(crate) enum Broken {
     Lease([u8; 16]),
 }
 
+/// The `ParentLeaseKey` of the version 2 lease request of a `CREATE` that asks for a lease.
+pub(crate) fn parent_lease_key(
+    requested: u8,
+    contexts: &[(Vec<u8>, Vec<u8>)],
+    dialect: u16,
+) -> Option<[u8; 16]> {
+    if requested != LEVEL_LEASE || dialect < 0x0300 {
+        return None;
+    }
+    let (parent, _) = parse_lease(find_context(contexts, b"RqLs")?)?.v2?;
+    parent
+}
+
 /// `now` plus `ms` milliseconds; "about a century" when that is past the clock.
 fn later(now: Instant, ms: u64) -> Instant {
     now.checked_add(Duration::from_millis(ms))
         .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 86_400)))
         .unwrap_or(now)
+}
+
+/// What a durable open remembers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DurableInfo {
+    create_guid: [u8; 16],
+    timeout_ms: u32,
+}
+
+/// A durable open whose connection has ended, kept for the client to take up again.
+pub(crate) struct Durable {
+    /// [`Open::file_key`] of the file.
+    pub(crate) file: String,
+    pub(crate) expires: Instant,
+    /// Account that opened it: nobody else takes it up.
+    user: Option<String>,
+    info: DurableInfo,
+    open: Open,
+    lease: Option<([u8; 16], Lease)>,
+    /// The `ClientGuid` of the connection that opened it, which a leased open must come back
+    /// from.
+    client_guid: [u8; 16],
+    /// Where its connection reported to, for the `FileClose` of an open nobody takes up.
+    handler: Arc<dyn SmbHandler>,
+    conn: ConnInfo,
+}
+
+impl Durable {
+    /// Closes an open that its client has not taken up again and no longer can.
+    pub(crate) fn abandon(self) {
+        let Durable {
+            open,
+            handler,
+            conn,
+            ..
+        } = self;
+        if let super::Target::File { path, handle, .. } = &open.target {
+            let event = SmbEvent::FileClose {
+                open: handle.id,
+                session_id: open.session_id,
+                share: open.share_name.clone(),
+                path: path.to_string(),
+                bytes_read: open.bytes_read,
+                bytes_written: open.bytes_written,
+            };
+            handler.event(&conn, event);
+        }
+        // The filesystem closes its handle after the event.
+        drop(open);
+    }
+
+    /// The file `file` that had the name `name` is at `to` now.
+    pub(crate) fn renamed(&mut self, file: &str, name: &str, to_file: &str, to: &SmbPath) {
+        if self.file != file || self.open.name_key().as_deref() != Some(name) {
+            return;
+        }
+        to_file.clone_into(&mut self.file);
+        if let super::Target::File { path, .. } = &mut self.open.target {
+            *path = to.clone();
+        }
+        self.open.disposed = false;
+        if let Some((_, lease)) = &mut self.lease {
+            to_file.clone_into(&mut lease.file);
+            lease.name = super::name_key(&self.open.share_name, to);
+        }
+    }
+}
+
+impl std::fmt::Debug for Durable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Durable")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An `SMB2_CREATE_REQUEST_LEASE` (`RqLs`) context, version 1 or 2.
@@ -170,6 +262,32 @@ fn parse_lease(data: &[u8]) -> Option<LeaseRequest> {
         None
     };
     Some(LeaseRequest { key, state, v2 })
+}
+
+/// The `RqLs` context of a response: what lease `key` holds now.
+fn lease_response(key: [u8; 16], lease: &Lease, parent: Option<[u8; 16]>) -> Vec<u8> {
+    let mut lflags = if lease.breaking_to.is_some() {
+        LEASE_FLAG_BREAKING
+    } else {
+        0
+    };
+    let mut ctx = Vec::with_capacity(52);
+    ctx.put_slice(&key);
+    ctx.put_u32(lease.state);
+    if lease.version2 {
+        if parent.is_some() {
+            lflags |= LEASE_FLAG_PARENT_SET;
+        }
+        ctx.put_u32(lflags);
+        ctx.put_u64(0);
+        ctx.put_slice(&parent.unwrap_or([0u8; 16]));
+        ctx.put_u16(lease.epoch);
+        ctx.put_u16(0);
+    } else {
+        ctx.put_u32(lflags);
+        ctx.put_u64(0);
+    }
+    ctx
 }
 
 /// Caching granted to a new open.
@@ -215,20 +333,28 @@ impl Conn {
     /// whether it has to wait for them.
     pub(crate) fn arbitrate(&mut self, new: &Newcomer<'_>) -> Arbitration {
         let p = self.persona.clone();
+        // A durable open nobody holds goes when another open disturbs its file.
+        if let Some(scope) = &self.scope
+            && !(is_stat_open(new.sharing.access) && !new.truncating)
+        {
+            scope.purge(new.file);
+        }
         let op = p.files.oplocks.filter(|_| self.neg.is_some());
         let violation = p.status.sharing_violation.filter(|_| new.exists);
         if op.is_none() && violation.is_none() {
             return Arbitration::Open(Others::default());
         }
+        let dialect = self.neg.as_ref().map_or(0, |n| n.dialect);
         let lease = match op {
-            Some(_) if new.requested == LEVEL_LEASE => {
-                find_context(new.contexts, b"RqLs").and_then(parse_lease)
-            }
+            Some(op) if new.requested == LEVEL_LEASE => find_context(new.contexts, b"RqLs")
+                .filter(|d| !(op.lease_v2_needs_smb3 && dialect < 0x0300 && d.len() >= 52))
+                .and_then(parse_lease),
             _ => None,
         };
         let own_key = lease.map(|l| l.key);
-        if own_key.is_some_and(|k| self.leases.get(&k).is_some_and(|e| e.file != new.file)) {
-            // MS-SMB2 3.3.5.9.8: a lease key names one file.
+        let taken = |e: &Lease| e.file != new.file || e.name != new.name;
+        if own_key.is_some_and(|k| self.leases.get(&k).is_some_and(taken)) {
+            // MS-SMB2 3.3.5.9.8: a lease key names one file, by the name it was opened with.
             return Arbitration::Refused(p.status.invalid_parameter);
         }
         let lease_id = own_key.and_then(|key| self.lease_id(key));
@@ -236,11 +362,15 @@ impl Conn {
         let stat = is_stat_open(new.sharing.access) && !new.truncating;
         let holding = Holding {
             file: new.file.to_owned(),
+            name: new.name.to_owned(),
+            create_guid: None,
             lease: lease_id,
             stat: stat && lease_id.is_none(),
             exclusive: false,
             handle: false,
             breaking: false,
+            oplock: false,
+            delete_pending: false,
             sharing: new.sharing,
         };
         let mut others = Others::default();
@@ -258,6 +388,8 @@ impl Conn {
             others.breaking |= elsewhere.breaking;
             others.clash |= elsewhere.clash;
             others.clash_cached |= elsewhere.clash_cached;
+            others.oplock |= elsewhere.oplock;
+            others.lease_handle |= elsewhere.lease_handle;
         }
         let clash = violation.is_some() && others.clash;
         let breaks = op.is_some_and(|o| o.send_breaks);
@@ -325,6 +457,7 @@ impl Conn {
     pub(crate) fn grant_caching(
         &mut self,
         file: &str,
+        name: &str,
         is_directory: bool,
         requested: u8,
         contexts: &[(Vec<u8>, Vec<u8>)],
@@ -343,7 +476,9 @@ impl Conn {
         };
         let (dialect, caps) = (neg.dialect, neg.entry.capabilities);
         let lease = if requested == LEVEL_LEASE {
-            find_context(contexts, b"RqLs").and_then(parse_lease)
+            find_context(contexts, b"RqLs")
+                .filter(|d| !(op.lease_v2_needs_smb3 && dialect < 0x0300 && d.len() >= 52))
+                .and_then(parse_lease)
         } else {
             None
         };
@@ -353,6 +488,8 @@ impl Conn {
         let shut_out = stat && others.exclusive;
         // A file with byte-range locks gives no new read caching (MS-FSA 2.1.5.17).
         let locked = self.locks.any_locked(file);
+        let oplock_beside = op.handle_leases_exclude_oplocks && others.oplock;
+        let handle_lease_beside = op.handle_leases_exclude_oplocks && others.lease_handle;
         let others = others.any;
         if requested == LEVEL_LEASE {
             let Some(l) = lease else {
@@ -362,10 +499,12 @@ impl Conn {
                 return CachingGrant::fixed(LEVEL_NONE);
             }
             let v2 = l.v2.filter(|_| dialect >= 0x0300);
-            let allowed = if shut_out {
+            let mut allowed = if shut_out {
                 0
             } else if is_directory {
-                if v2.is_some() && caps & smb2::CAP_DIRECTORY_LEASING != 0 {
+                if (v2.is_some() || op.directory_leases_for_v1)
+                    && (caps & smb2::CAP_DIRECTORY_LEASING != 0 || op.directory_leases_unadvertised)
+                {
                     op.directory_lease_states & (LEASE_R | LEASE_H)
                 } else {
                     0
@@ -373,15 +512,22 @@ impl Conn {
             } else {
                 op.file_lease_states
             };
+            if oplock_beside {
+                allowed &= LEASE_R;
+            }
             if allowed == 0 && !shut_out {
                 return CachingGrant::fixed(LEVEL_NONE);
             }
             // A lease is held even when nothing of the request can be granted: later requests
             // with its key upgrade it.
-            let asked = valid_state(l.state & allowed);
+            let mut asked = valid_state(l.state & allowed);
+            if op.keep_unknown_lease_bits && asked != 0 {
+                asked |= l.state & !(LEASE_R | LEASE_H | LEASE_W);
+            }
             let (parent, epoch) = v2.unwrap_or((None, 0));
             let entry = self.leases.entry(l.key).or_insert_with(|| Lease {
                 file: file.to_owned(),
+                name: name.to_owned(),
                 state: 0,
                 breaking_to: None,
                 read_break_due: false,
@@ -400,27 +546,7 @@ impl Conn {
                     entry.epoch = entry.epoch.wrapping_add(1);
                 }
             }
-            let mut lflags = if entry.breaking_to.is_some() {
-                LEASE_FLAG_BREAKING
-            } else {
-                0
-            };
-            let mut ctx = Vec::with_capacity(52);
-            ctx.put_slice(&l.key);
-            ctx.put_u32(entry.state);
-            if entry.version2 {
-                if parent.is_some() {
-                    lflags |= LEASE_FLAG_PARENT_SET;
-                }
-                ctx.put_u32(lflags);
-                ctx.put_u64(0);
-                ctx.put_slice(&parent.unwrap_or([0u8; 16]));
-                ctx.put_u16(entry.epoch);
-                ctx.put_u16(0);
-            } else {
-                ctx.put_u32(lflags);
-                ctx.put_u64(0);
-            }
+            let ctx = lease_response(l.key, entry, parent);
             let handle_caching = entry.state & LEASE_H != 0;
             return CachingGrant {
                 response_level: LEVEL_LEASE,
@@ -430,7 +556,11 @@ impl Conn {
                 handle_caching,
             };
         }
-        if is_directory || rank(requested) == 0 || shut_out {
+        if is_directory
+            || rank(requested) == 0
+            || shut_out
+            || (op.no_oplock_for_attribute_opens && stat)
+        {
             return CachingGrant::fixed(LEVEL_NONE);
         }
         let mut level = if rank(requested) <= rank(op.max_level) {
@@ -446,7 +576,7 @@ impl Conn {
                 LEVEL_NONE
             };
         }
-        if locked && level == LEVEL_II {
+        if (locked && level == LEVEL_II) || handle_lease_beside {
             level = LEVEL_NONE;
         }
         CachingGrant {
@@ -458,14 +588,14 @@ impl Conn {
         }
     }
 
-    /// Answers a `CREATE` that waits with the interim `STATUS_PENDING` and keeps it.
-    pub(crate) fn park(
+    /// Keeps a request that waits for breaks, to be run again.
+    fn park_request(
         &mut self,
         req: &Request<'_>,
         file: String,
         lease_key: Option<[u8; 16]>,
         others: Vec<Delivery>,
-    ) -> Reply {
+    ) -> u64 {
         let (async_id, deadline, looks) = match self.resuming.take() {
             Some(again) => again,
             None => {
@@ -490,6 +620,18 @@ impl Conn {
             deadline,
             looks,
         });
+        async_id
+    }
+
+    /// Answers a `CREATE` that waits with the interim `STATUS_PENDING` and keeps it.
+    pub(crate) fn park(
+        &mut self,
+        req: &Request<'_>,
+        file: String,
+        lease_key: Option<[u8; 16]>,
+        others: Vec<Delivery>,
+    ) -> Reply {
+        let async_id = self.park_request(req, file, lease_key, others);
         let mut r = Reply::with_status(nt::PENDING, self.pending_body());
         r.async_id = Some(async_id);
         r.no_sign = true;
@@ -536,13 +678,23 @@ impl Conn {
             self.resuming = Some((p.async_id, p.deadline, p.looks.saturating_add(1)));
             self.may_wait = !expired;
             self.encrypt_for = p.encrypted.then_some(p.session_id);
-            let reply = self.create(&req).await;
+            let parked = self.parked.len();
+            let reply = if p.hdr.command == cmd::SET_INFO {
+                self.set_info(&req).await
+            } else {
+                self.create(&req).await
+            };
             self.may_wait = false;
             self.resuming = None;
-            self.encrypt_for = None;
-            if reply.status != nt::PENDING {
+            if p.hdr.command == cmd::SET_INFO {
+                // One that waits again has been kept again.
+                if self.parked.len() == parked {
+                    self.complete_deferred(&p, reply);
+                }
+            } else if reply.status != nt::PENDING {
                 self.complete_create(&p, reply);
             }
+            self.encrypt_for = None;
         }
     }
 
@@ -559,6 +711,13 @@ impl Conn {
 
     /// Ends a `CREATE` that waited with `status`, and reports it like any other refused open.
     pub(crate) fn abandon_create(&mut self, p: &ParkedCreate, status: u32) {
+        if p.hdr.command == cmd::SET_INFO {
+            let encrypt_for =
+                std::mem::replace(&mut self.encrypt_for, p.encrypted.then_some(p.session_id));
+            self.complete_deferred(p, Reply::err(status));
+            self.encrypt_for = encrypt_for;
+            return;
+        }
         let share = self
             .sessions
             .get(&p.session_id)
@@ -567,9 +726,9 @@ impl Conn {
         if let Some(c) = msg::parse_create(&p.msg, 16) {
             let name = from_utf16le(&c.name);
             let path = parse_create_name(&name).map_or(name, |path| path.to_string());
-            self.counters.open = self.counters.open.wrapping_add(1);
+            let id = self.next_open_id();
             self.emit(SmbEvent::FileOpen {
-                open: OpenId(self.counters.open),
+                open: id,
                 session_id: p.session_id,
                 share: share.unwrap_or_default(),
                 path,
@@ -586,6 +745,24 @@ impl Conn {
             std::mem::replace(&mut self.encrypt_for, p.encrypted.then_some(p.session_id));
         self.complete_create(p, Reply::err(status));
         self.encrypt_for = encrypt_for;
+    }
+
+    /// Queues the response of a request that waited and was answered with no interim.
+    fn complete_deferred(&mut self, p: &ParkedCreate, mut reply: Reply) {
+        if reply.sign.is_none() {
+            reply.sign = self.response_key(p.session_id, p.hdr.flags & flags::SIGNED != 0);
+        }
+        let req = Request {
+            hdr: p.hdr.clone(),
+            msg: &p.msg,
+            session_id: p.session_id,
+            tree_id: p.tree_id,
+            chain_file: None,
+        };
+        let built = self.build(&req, false, reply);
+        if let Some(frame) = self.assemble(vec![built]) {
+            self.async_out.push(frame);
+        }
     }
 
     /// Queues the final asynchronous response of a `CREATE` that waited.
@@ -640,11 +817,15 @@ impl Conn {
         };
         Holding {
             file: file.to_owned(),
+            name: o.name_key().unwrap_or_default(),
+            create_guid: o.create_guid.and_then(|g| self.lease_id(g)),
             lease,
             stat: lease.is_none() && o.oplock == LEVEL_NONE && is_stat_open(o.granted),
             exclusive: self.caches_writes(o),
             handle: self.caches_handle(o),
             breaking,
+            oplock: lease.is_none() && rank(o.oplock) >= 1,
+            delete_pending: o.disposed,
             sharing: Sharing {
                 access: o.granted,
                 share: o.share,
@@ -653,12 +834,13 @@ impl Conn {
     }
 
     /// The refusal of a deletion or rename of `file` (an [`Open::file_key`]) that names no
-    /// open, when an open does not share it (share modes).
-    pub(crate) fn pinned(&self, file: &str) -> Option<u32> {
+    /// open, when an open does not share it or `share` does not allow what an open does
+    /// (share modes).
+    pub(crate) fn pinned(&self, file: &str, share: u32) -> Option<u32> {
         let status = self.persona.status.sharing_violation?;
         let wanted = Sharing {
             access: super::file::access::DELETE,
-            share: 0x7,
+            share,
         };
         let here = self.opens.values().any(|o| {
             let held = Sharing {
@@ -667,7 +849,7 @@ impl Conn {
             };
             o.file_key().as_deref() == Some(file) && held.clashes(wanted)
         });
-        (here || self.scope.as_ref().is_some_and(|s| s.pins(file))).then_some(status)
+        (here || self.scope.as_ref().is_some_and(|s| s.pins(file, share))).then_some(status)
     }
 
     /// Whether a break of `file` outside lease `key` is still to be acknowledged.
@@ -723,12 +905,98 @@ impl Conn {
             {
                 holders.push(Holder::Lease {
                     key: k,
-                    to: valid_state(l.state & !(LEASE_H | LEASE_W)),
+                    to: valid_state(l.state & !LEASE_H),
                 });
             }
         }
         for h in holders {
             self.send_break(h);
+        }
+    }
+
+    /// Asks the leases of `file` outside lease `key` to give up handle caching.
+    fn break_lease_handles(&mut self, file: &str, key: Option<[u8; 16]>) {
+        let holders: Vec<Holder> = self
+            .leases
+            .iter()
+            .filter(|(k, l)| {
+                Some(**k) != key
+                    && l.file == file
+                    && l.breaking_to.is_none()
+                    && l.state & LEASE_H != 0
+            })
+            .map(|(k, l)| Holder::Lease {
+                key: *k,
+                to: valid_state(l.state & !LEASE_H),
+            })
+            .collect();
+        for h in holders {
+            self.send_break(h);
+        }
+    }
+
+    /// Before a rename or a deletion through an open with lease `key`: asks the other leases of
+    /// the file for their handle caching, and keeps the request until they have answered.
+    /// `true` when the request waits and is not to be run now.
+    pub(crate) fn wait_for_handle_leases(
+        &mut self,
+        req: &Request<'_>,
+        file: &str,
+        key: Option<[u8; 16]>,
+    ) -> bool {
+        let Some(op) = self.persona.files.oplocks.filter(|o| o.send_breaks) else {
+            return false;
+        };
+        self.break_lease_handles(file, key);
+        let own = key.and_then(|k| self.lease_id(k));
+        let mut told = Vec::new();
+        let elsewhere = self
+            .scope
+            .as_ref()
+            .is_some_and(|s| s.handle_leased(file, own));
+        if elsewhere && let Some(scope) = &self.scope {
+            told = scope.publish(file, || Conflict::Handles {
+                file: file.to_owned(),
+                lease: own,
+            });
+        }
+        let here = self
+            .leases
+            .iter()
+            .any(|(k, l)| Some(*k) != key && l.file == file && l.breaking_to.is_some());
+        let room = self.resuming.is_some()
+            || self.parked.len() < self.persona.limits.max_waiting_creates as usize;
+        if (here || elsewhere) && op.ack_timeout_ms > 0 && self.may_wait && room {
+            self.park_request(req, file.to_owned(), key, told);
+            return true;
+        }
+        self.delivering.extend(told);
+        false
+    }
+
+    /// Something changed in the directory that holds `child` of `share`: its leases are over.
+    pub(crate) fn break_directory_of(
+        &mut self,
+        share: &str,
+        child: &SmbPath,
+        parent_key: Option<[u8; 16]>,
+    ) {
+        if child.is_root() || !self.persona.files.oplocks.is_some_and(|o| o.send_breaks) {
+            return;
+        }
+        // A directory goes by its name.
+        let file = name_key(share, &child.parent());
+        self.break_all(&file, parent_key);
+        let lease = parent_key.and_then(|k| self.lease_id(k));
+        if let Some(scope) = &self.scope {
+            let told = scope.publish(&file, || Conflict::Opened {
+                file: file.clone(),
+                lease,
+                truncated: true,
+                asks: None,
+                waits: false,
+            });
+            self.delivering.extend(told);
         }
     }
 
@@ -880,7 +1148,19 @@ impl Conn {
             scope.alive();
         }
         let mut awaited = None;
-        if let Some(op) = self.persona.files.oplocks
+        if let Conflict::Renamed { from, to } = &conflict {
+            // Not a matter of caching: the opens of the name follow it.
+            self.orphans.remove(from);
+            self.follow_rename(from, to);
+        } else if let Conflict::Unmarked { name } = &conflict {
+            for o in self.opens.values_mut() {
+                if o.disposed && o.name_key().as_ref() == Some(name) {
+                    o.disposed = false;
+                    self.scope_dirty = true;
+                }
+            }
+            self.orphans.remove(name);
+        } else if let Some(op) = self.persona.files.oplocks
             && op.send_breaks
         {
             let guid = self.neg.as_ref().map(|n| n.client_guid);
@@ -904,8 +1184,13 @@ impl Conn {
                     }
                     awaited = waits.then_some(file);
                 }
+                Conflict::Renamed { .. } | Conflict::Unmarked { .. } => {}
                 Conflict::Written { file, lease } => {
                     self.break_readers_of(&file, own(lease));
+                }
+                Conflict::Handles { file, lease } => {
+                    self.break_lease_handles(&file, own(lease));
+                    awaited = Some(file);
                 }
             }
         }
@@ -1115,6 +1400,16 @@ impl Conn {
                 let Some(o) = self.opens.get_mut(&v) else {
                     return Reply::err(st.file_closed);
                 };
+                if let Some(status) = self
+                    .persona
+                    .files
+                    .oplocks
+                    .and_then(|op| op.bad_ack_level_status)
+                    && o.oplock_breaking_to.is_some()
+                    && !matches!(level, LEVEL_NONE | LEVEL_II)
+                {
+                    return Reply::err(status);
+                }
                 let Some(to) = o.oplock_breaking_to.take() else {
                     return Reply::err(st.invalid_oplock_protocol);
                 };
@@ -1210,26 +1505,272 @@ impl Conn {
         if (v1 && v2) || (has(b"DH2Q") && has(b"DH2C")) {
             return Err(st.invalid_parameter);
         }
-        if has(b"DHnC") || has(b"DH2C") {
+        if (has(b"DHnC") || has(b"DH2C")) && !d.reconnect {
             return Err(d.reconnect_status.unwrap_or(st.object_name_not_found));
         }
         Ok(())
     }
 
-    /// The answer to a durable-handle request context `name` (`DHnQ` or `DH2Q`), if granted.
+    /// Whether a `CREATE` with these contexts takes up a durable open instead of making one.
+    pub(crate) fn reconnects(&self, contexts: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        self.persona.files.durable.is_some_and(|d| d.reconnect)
+            && contexts
+                .iter()
+                .any(|(n, _)| matches!(n.as_slice(), b"DHnC" | b"DH2C"))
+    }
+
+    /// Takes up the durable open a `DHnC` or `DH2C` names (MS-SMB2 3.3.5.9.7, 3.3.5.9.12). A
+    /// `DHnC` takes up an open made by either request context; a `DH2C` one whose
+    /// `CreateGuid` it repeats (all zeros for a `DHnQ`). An open under a lease needs the lease
+    /// context with its key, from the same `ClientGuid`, and the name it is open under; an
+    /// open without a lease takes no lease context, and the name is not looked at. The
+    /// requested access and oplock level of the request are never looked at. A refused
+    /// reconnect leaves the open to be taken up later.
+    /// `taken` is set to the number and the present path of the open that was taken up.
+    pub(crate) async fn reconnect(
+        &mut self,
+        req: &Request<'_>,
+        contexts: &[(Vec<u8>, Vec<u8>)],
+        share_name: &str,
+        share_index: usize,
+        path: &SmbPath,
+        taken: &mut Option<(OpenId, String)>,
+    ) -> Reply {
+        let p = self.persona.clone();
+        let st = p.status;
+        let gone = p
+            .files
+            .durable
+            .and_then(|d| d.reconnect_status)
+            .unwrap_or(st.object_name_not_found);
+        let v2 = find_context(contexts, b"DH2C");
+        let data = v2.or_else(|| find_context(contexts, b"DHnC"));
+        let Some(data) = data.filter(|d| d.len() >= if v2.is_some() { 36 } else { 16 }) else {
+            return Reply::err(st.invalid_parameter);
+        };
+        let mut r = Reader::new(data);
+        let (Some(persistent), Some(_volatile)) = (r.u64(), r.u64()) else {
+            return Reply::err(st.invalid_parameter);
+        };
+        let guid = v2.and_then(|_| r.array::<16>());
+        let user = self
+            .sessions
+            .get(&req.session_id)
+            .and_then(|s| s.principal.username.clone());
+        let share = share_name.to_uppercase();
+        let kept = self.scope.as_ref().and_then(|scope| {
+            scope.reclaim(|d| {
+                d.open.file_id.persistent == persistent
+                    && d.open.share_name.to_uppercase() == share
+                    && guid.is_none_or(|g| g == d.info.create_guid)
+            })
+        });
+        let Some(durable) = kept else {
+            return Reply::err(gone);
+        };
+        let asked_lease = find_context(contexts, b"RqLs").and_then(parse_lease);
+        let client = self.neg.as_ref().map_or([0; 16], |n| n.client_guid);
+        let refused = if durable.user != user {
+            let status = p.files.durable.and_then(|d| d.other_user_status);
+            Some(status.unwrap_or(st.access_denied))
+        } else if let Some(key) = durable.open.lease_key {
+            let same = asked_lease.is_some_and(|l| l.key == key) && client == durable.client_guid;
+            if !same {
+                Some(gone)
+            } else {
+                let name = name_key(&durable.open.share_name, path);
+                (durable.open.name_key() != Some(name)).then_some(st.invalid_parameter)
+            }
+        } else {
+            find_context(contexts, b"RqLs").map(|_| gone)
+        };
+        if let Some(status) = refused {
+            // It stays for a request that names it rightly.
+            if let Some(scope) = &self.scope {
+                scope.keep(durable, p.limits.max_durable_opens as usize);
+            }
+            return Reply::err(status);
+        }
+        let Durable {
+            mut open, lease, ..
+        } = durable;
+        let meta = match &open.target {
+            super::Target::File {
+                fs, handle, path, ..
+            } => fs.stat_open(handle.id, path).await,
+            super::Target::Pipe { .. } => Err(crate::fs::FsError::NotFound),
+        };
+        let Ok(meta) = meta else {
+            return Reply::err(gone);
+        };
+        let file_id = FileId {
+            persistent,
+            volatile: self.alloc_file_id().volatile,
+        };
+        open.file_id = file_id;
+        open.session_id = req.session_id;
+        open.tree_id = req.tree_id;
+        open.share_index = share_index;
+        // The filesystem and the events go on knowing the open by the number it was made
+        // with, which no other open of the scope is given.
+        if let super::Target::File {
+            handle,
+            path,
+            meta: held,
+            ..
+        } = &mut open.target
+        {
+            *taken = Some((handle.id, path.to_string()));
+            *held = meta.clone();
+        }
+        let level = if open.lease_key.is_some() {
+            LEVEL_LEASE
+        } else {
+            open.oplock
+        };
+        if let Some((key, mut l)) = lease {
+            l.session_id = req.session_id;
+            l.tree_id = req.tree_id;
+            self.leases.entry(key).or_insert(l);
+        }
+        let lease_context = match (open.lease_key, find_context(contexts, b"RqLs")) {
+            (Some(key), Some(_)) => self.leases.get(&key).map(|l| lease_response(key, l, None)),
+            _ => None,
+        };
+        let answered: Vec<(&[u8], Vec<u8>)> = lease_context
+            .map(|c| (&b"RqLs"[..], c))
+            .into_iter()
+            .collect();
+        let attrs = super::file::attrs_of(&meta);
+        let body = msg::create_response(
+            level,
+            super::file::ACTION_OPENED,
+            &attrs,
+            file_id,
+            &answered,
+            self.pads_empty(),
+        );
+        self.scope_dirty = true;
+        self.opens.insert(file_id.volatile, open);
+        let mut reply = Reply::ok(body);
+        reply.file_id = Some(file_id);
+        reply
+    }
+
+    /// Keeps the durable opens of this ending connection for their client to take up again.
+    pub(crate) fn keep_durables(&mut self) {
+        let Some(limit) = self
+            .persona
+            .files
+            .durable
+            .filter(|d| d.reconnect)
+            .map(|_| self.persona.limits.max_durable_opens as usize)
+        else {
+            return;
+        };
+        if self.scope.is_none() || limit == 0 {
+            return;
+        }
+        let mut held: Vec<u64> = self
+            .opens
+            .iter()
+            .filter(|(_, o)| o.durable.is_some() && !o.delete_option && !o.disposed)
+            .map(|(v, _)| *v)
+            .collect();
+        held.sort_unstable();
+        for v in held {
+            let Some(open) = self.opens.remove(&v) else {
+                continue;
+            };
+            let (Some(info), Some(file)) = (open.durable, open.file_key()) else {
+                continue;
+            };
+            let user = self
+                .sessions
+                .get(&open.session_id)
+                .and_then(|s| s.principal.username.clone());
+            let lease = open
+                .lease_key
+                .and_then(|k| self.leases.get(&k).map(|l| (k, l.clone())));
+            let locked = self
+                .persona
+                .files
+                .durable
+                .is_some_and(|d| d.drops_locked_opens)
+                && self.locks.holds(v);
+            self.release_locks(v);
+            if locked {
+                // Closed like any open of the ending connection.
+                self.opens.insert(v, open);
+                continue;
+            }
+            let client_guid = self.neg.as_ref().map_or([0; 16], |n| n.client_guid);
+            let expires = later(Instant::now(), info.timeout_ms.into());
+            if let Some(scope) = &self.scope {
+                scope.keep(
+                    Durable {
+                        file,
+                        expires,
+                        user,
+                        info,
+                        open,
+                        lease,
+                        client_guid,
+                        handler: self.handler.clone(),
+                        conn: self.conn.clone(),
+                    },
+                    limit,
+                );
+            }
+        }
+    }
+
+    /// The `CreateGuid` of the `DH2Q` context of a `CREATE`, where it counts.
+    pub(crate) fn asked_create_guid(&self, contexts: &[(Vec<u8>, Vec<u8>)]) -> Option<[u8; 16]> {
+        let d = self.persona.files.durable?;
+        let dialect = self.neg.as_ref().map_or(0, |n| n.dialect);
+        if !d.v2 || dialect < 0x0300 {
+            return None;
+        }
+        let data = find_context(contexts, b"DH2Q")?;
+        data.get(16..32)?.try_into().ok()
+    }
+
+    /// The status of asking with a `CreateGuid` an open of this client already has.
+    pub(crate) fn create_guid_refused(&self, guid: [u8; 16]) -> Option<u32> {
+        let status = self.persona.files.durable?.duplicate_create_guid_status?;
+        let here = self.opens.values().any(|o| o.create_guid == Some(guid));
+        let elsewhere = || {
+            let id = self.lease_id(guid);
+            match (&self.scope, id) {
+                (Some(scope), Some(id)) => scope.create_guid_held(id),
+                _ => false,
+            }
+        };
+        (here || elsewhere()).then_some(status)
+    }
+
+    /// The answer to a durable-handle request context `name` (`DHnQ` or `DH2Q`), if granted,
+    /// and what the open remembers of it.
     pub(crate) fn durable_answer(
         &self,
         name: &[u8],
         data: &[u8],
         grant: &CachingGrant,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, DurableInfo)> {
         let d = self.persona.files.durable?;
         if !grant.handle_caching {
             return None;
         }
         let dialect = self.neg.as_ref().map_or(0, |n| n.dialect);
         match name {
-            b"DHnQ" if d.v1 => Some(vec![0u8; 8]),
+            b"DHnQ" if d.v1 => Some((
+                vec![0u8; 8],
+                DurableInfo {
+                    create_guid: [0; 16],
+                    timeout_ms: d.default_timeout_ms,
+                },
+            )),
             b"DH2Q" if d.v2 && dialect >= 0x0300 => {
                 let asked = crate::wire::le_u32(data, 0)?;
                 let timeout = if asked == 0 {
@@ -1240,7 +1781,17 @@ impl Conn {
                 let mut b = Vec::with_capacity(8);
                 b.put_u32(timeout);
                 b.put_u32(0);
-                Some(b)
+                let create_guid = data
+                    .get(16..32)
+                    .and_then(|g| <[u8; 16]>::try_from(g).ok())
+                    .unwrap_or_default();
+                Some((
+                    b,
+                    DurableInfo {
+                        create_guid,
+                        timeout_ms: timeout,
+                    },
+                ))
             }
             _ => None,
         }

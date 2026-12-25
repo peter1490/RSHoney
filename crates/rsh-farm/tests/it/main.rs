@@ -25,11 +25,14 @@ mod core_visibility;
 mod e2e_http;
 mod ends_table;
 mod kill_switches;
+mod mysql_marks;
 mod proptests;
 mod raw_requests;
 mod reconcile;
+mod s3_real;
 mod safety;
 mod secrets_table;
+mod state_store;
 mod twin;
 
 // Service groups: each module starts with `#![cfg(feature = "svc-<group>")]`; its helpers are
@@ -73,3 +76,4 @@ mod svc_tds_support;
 mod svc_windows;
 #[cfg(feature = "svc-windows")]
 mod svc_windows_support;
+mod svc_world;

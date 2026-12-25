@@ -295,6 +295,90 @@ fn open_own(options: &OpenOptions, path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Checks the directory that holds the journal at `journal`: whoever can write in it can
+/// remove the journal or put another in its place, whatever the mode of the file.
+///
+/// Refused: a directory of another user than this one and root, and one that everybody can
+/// write to without the sticky bit. A directory its group can write to is reported in the
+/// log and used (a common `umask` makes them).
+#[cfg(unix)]
+fn check_directory(journal: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let directory = match journal.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let meta = fs::metadata(directory).map_err(|e| io_err(directory, "reading metadata of", e))?;
+    let mode = meta.mode() & 0o7777;
+    match directory_fault(meta.uid(), rustix::process::geteuid().as_raw(), mode) {
+        Some(DirectoryFault::Refused(why)) => Err(HoneytokenError::Storage(format!(
+            "the directory {} of the registry {why} (user {}, mode {mode:o})",
+            directory.display(),
+            meta.uid()
+        ))),
+        Some(DirectoryFault::Reported(why)) => {
+            tracing::warn!(
+                directory = %directory.display(),
+                mode = format_args!("{mode:o}"),
+                "the directory of the registry {why}"
+            );
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn check_directory(_journal: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Checks the directory that a journal at `path` would be created in, before anything is
+/// created: an open that is refused leaves nothing behind. A journal that exists is checked
+/// where it is, after it was resolved.
+fn check_before_creating(path: &Path) -> Result<()> {
+    let mut target = path.to_path_buf();
+    // A link to a file that is not there yet creates that file where the link points. The
+    // system follows at most 40.
+    for _ in 0..40 {
+        let Ok(link) = fs::read_link(&target) else {
+            break;
+        };
+        let base = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        target = base.join(link);
+    }
+    let directory = target.parent().filter(|d| !d.as_os_str().is_empty());
+    // A missing directory is what the open itself reports.
+    if target.exists() || directory.is_some_and(|d| !d.is_dir()) {
+        return Ok(());
+    }
+    check_directory(&target)
+}
+
+/// What is wrong with a directory of `owner` and `mode` for a process of `user`.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryFault {
+    Refused(&'static str),
+    Reported(&'static str),
+}
+
+#[cfg(unix)]
+fn directory_fault(owner: u32, user: u32, mode: u32) -> Option<DirectoryFault> {
+    const STICKY: u32 = 0o1000;
+    if owner != user && owner != 0 {
+        return Some(DirectoryFault::Refused("belongs to another user"));
+    }
+    // With the sticky bit only the owner of a file may remove or rename it.
+    if mode & STICKY != 0 {
+        return None;
+    }
+    if mode & 0o002 != 0 {
+        return Some(DirectoryFault::Refused("can be written to by anybody"));
+    }
+    (mode & 0o020 != 0).then_some(DirectoryFault::Reported("can be written to by its group"))
+}
+
 #[cfg(unix)]
 fn check_owner(path: &Path, owner: u32, user: u32) -> Result<()> {
     if owner == user {
@@ -377,8 +461,10 @@ impl FileRegistry {
     /// Opens (creating if missing) the journal at `path`.
     pub fn open_with(path: impl Into<PathBuf>, limits: FileRegistryLimits) -> Result<Self> {
         let path = path.into();
+        check_before_creating(&path)?;
         open_append(&path)?;
         let journal = fs::canonicalize(&path).map_err(|e| io_err(&path, "resolving", e))?;
+        check_directory(&journal)?;
 
         let lock_path = sibling(&journal, ".lock");
         let mut options = private();
@@ -752,6 +838,26 @@ mod tests {
             expires_at: None,
             parts: Vec::new(),
             exact_values: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_judged_by_its_owner_and_who_can_write_in_it() {
+        use DirectoryFault::{Refused, Reported};
+        let fault = |owner, mode| directory_fault(owner, 1000, mode);
+        for mode in [0o700, 0o750, 0o755, 0o1777, 0o1770] {
+            assert_eq!(fault(1000, mode), None, "{mode:o}");
+            assert_eq!(fault(0, mode), None, "{mode:o}");
+            assert!(matches!(fault(1001, mode), Some(Refused(_))), "{mode:o}");
+        }
+        for mode in [0o770, 0o775, 0o2770] {
+            assert!(matches!(fault(1000, mode), Some(Reported(_))), "{mode:o}");
+            assert!(matches!(fault(0, mode), Some(Reported(_))), "{mode:o}");
+        }
+        for mode in [0o777, 0o703, 0o2777] {
+            assert!(matches!(fault(1000, mode), Some(Refused(_))), "{mode:o}");
+            assert!(matches!(fault(0, mode), Some(Refused(_))), "{mode:o}");
         }
     }
 

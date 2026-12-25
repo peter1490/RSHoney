@@ -13,8 +13,8 @@ use md4::Md4;
 use md5::Md5;
 use rsh_base::{CapturedCredential, CapturedSecret};
 use rsh_honeytoken::{
-    ActiveSet, Discriminator, ExactValue, KindClass, PlacementId, RegistryRecord, Scanner,
-    TokenTrip, Transformation,
+    ActiveSet, Discriminator, ExactValue, KindClass, NotTried, PlacementId, RegistryRecord,
+    Scanner, TokenTrip, Transformation,
 };
 use serde::Deserialize;
 use sha1::Sha1;
@@ -30,6 +30,9 @@ struct Exchange {
     password: String,
     challenge: String,
     response: String,
+    /// Kerberos: a string-to-key iteration count that is not the default.
+    #[serde(default)]
+    iterations: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -38,8 +41,13 @@ struct Vectors {
 }
 
 fn exchanges() -> Vec<Exchange> {
-    let v: Vectors = serde_json::from_str(include_str!("fixtures/vectors.json")).unwrap();
-    v.challenges
+    [
+        include_str!("fixtures/vectors.json"),
+        include_str!("fixtures/vectors-extra.json"),
+    ]
+    .iter()
+    .flat_map(|text| serde_json::from_str::<Vectors>(text).unwrap().challenges)
+    .collect()
 }
 
 fn credential(x: &Exchange) -> CapturedCredential {
@@ -107,7 +115,10 @@ fn every_reference_exchange_names_the_honey_password_that_made_it() {
     for x in exchanges() {
         let mut records: Vec<_> = others().collect();
         records.push(record("planted", &[("password", &x.password)]));
-        let trips = scanner(records).check_credential(&credential(&x));
+        let extra: Vec<u32> = x.iterations.into_iter().collect();
+        let trips = scanner(records)
+            .with_kerberos_iterations(extra)
+            .check_credential(&credential(&x));
         assert_eq!(
             proven(&trips),
             [Some("planted")],
@@ -119,7 +130,9 @@ fn every_reference_exchange_names_the_honey_password_that_made_it() {
         if x.password.len() >= 8 {
             assert!(!trips[0].context.contains(&x.password));
         }
-        let trips = scanner(others().collect()).check_credential(&credential(&x));
+        let trips = scanner(others().collect())
+            .with_kerberos_iterations(x.iterations.into_iter().collect())
+            .check_credential(&credential(&x));
         assert!(proven(&trips).is_empty(), "{}", x.scheme);
     }
 }
@@ -527,4 +540,145 @@ fn a_nonce_full_of_colons_is_read_every_way_up_to_a_limit() {
         let s = planted().with_derivation_budget(rounds);
         assert_eq!(outcome(&s, &digest(&nonce(10))), expected, "{rounds}");
     }
+}
+
+/// The reasons the report gives for an exchange.
+fn reasons(s: &Scanner, cred: &CapturedCredential) -> Vec<NotTried> {
+    let report = s.check_credential_report(cred);
+    assert_eq!(report.not_all_tried, !report.not_tried.is_empty());
+    report.not_tried
+}
+
+#[test]
+fn the_report_says_why_something_was_not_tried() {
+    let s = planted();
+    assert_eq!(reasons(&s, &cram("something-else")), []);
+    assert_eq!(
+        reasons(&planted().with_challenge_budget(0), &cram(PLANTED)),
+        [NotTried::Budget]
+    );
+    let plain = |scheme: &str, challenge: &[u8], response: Vec<u8>| {
+        exchange(scheme, "alice", Some("realm"), challenge.to_vec(), response)
+    };
+    let cases = [
+        (
+            plain("illustrative-scheme", b"c", vec![0; 16]),
+            NotTried::UnknownScheme,
+        ),
+        (
+            plain("cram-md5", &vec![b'a'; 70_000], vec![0; 32]),
+            NotTried::Oversized,
+        ),
+        (
+            plain(
+                "http-digest-md5",
+                b"realm:nonce:GET:/:auth-int:00000001:c",
+                vec![b'0'; 32],
+            ),
+            NotTried::DigestBodyNotCaptured,
+        ),
+        (
+            plain("http-digest-md5", b"realm-only", vec![b'0'; 32]),
+            NotTried::Capture,
+        ),
+        (
+            plain("scram-sha-256", b"n=alice", vec![0; 32]),
+            NotTried::ScramServerFirst,
+        ),
+        (scram_with_count("1000001"), NotTried::ScramIterations),
+    ];
+    for (cred, why) in cases {
+        assert_eq!(reasons(&s, &cred), [why], "{cred:?}");
+        assert!(s.check_credential(&cred).is_empty());
+    }
+    // A report written before the reasons existed still reads.
+    let old: rsh_honeytoken::CredentialReport =
+        serde_json::from_str(r#"{"trips":[],"not_all_tried":true}"#).unwrap();
+    assert!(old.not_all_tried && old.not_tried.is_empty());
+    let json = serde_json::to_value(s.check_credential_report(&plain(
+        "illustrative-scheme",
+        b"c",
+        vec![0; 16],
+    )))
+    .unwrap();
+    assert_eq!(json["not_tried"], serde_json::json!(["unknown_scheme"]));
+}
+
+/// A SCRAM exchange that announces `count` iterations, which nothing is computed for.
+fn scram_with_count(count: &str) -> CapturedCredential {
+    exchange(
+        "scram-sha-256",
+        "alice",
+        None,
+        format!("n=alice,r=x,r=xy,s=c2FsdA==,i={count}").into_bytes(),
+        vec![0; 32],
+    )
+}
+
+#[test]
+fn lm_covers_ascii_and_says_when_a_password_depends_on_a_code_page() {
+    let lm = |password: &str| {
+        let x = exchanges()
+            .into_iter()
+            .find(|x| x.scheme == "lm" && x.password.len() > 14)
+            .unwrap();
+        let s = scanner(vec![record("planted", &[("password", password)])]);
+        (
+            proven(&s.check_credential(&credential(&x))).len(),
+            reasons(&s, &credential(&x)),
+        )
+    };
+    let long = exchanges()
+        .into_iter()
+        .find(|x| x.scheme == "lm" && x.password.len() > 14)
+        .unwrap()
+        .password;
+    assert_eq!(lm(&long), (1, vec![]));
+    // LM keeps 14 characters and no case.
+    let cut = format!("{}-another-end", long[..14].to_uppercase());
+    assert_eq!(lm(&cut), (1, vec![]));
+    assert_eq!(lm("P\u{e4}ssw\u{f6}rd"), (0, vec![NotTried::LmPassword]));
+}
+
+#[test]
+fn kerberos_counts_the_decoy_announces_are_tried() {
+    let other: Vec<Exchange> = exchanges()
+        .into_iter()
+        .filter(|x| x.iterations.is_some())
+        .collect();
+    assert_eq!(other.len(), 4);
+    for x in other {
+        let records = vec![record("planted", &[("password", &x.password)])];
+        // The default count alone does not prove it, and says nothing is missing: the
+        // capture does not tell the count.
+        let s = scanner(records.clone());
+        assert!(proven(&s.check_credential(&credential(&x))).is_empty());
+        let count = x.iterations.unwrap();
+        let s = scanner(records.clone()).with_kerberos_iterations(vec![0, 2_000_000, count]);
+        assert_eq!(
+            proven(&s.check_credential(&credential(&x))),
+            [Some("planted")]
+        );
+        // Every count is paid for.
+        let tight = scanner(records)
+            .with_kerberos_iterations(vec![count])
+            .with_derivation_budget(u64::from(count));
+        assert_eq!(reasons(&tight, &credential(&x)), [NotTried::Budget]);
+    }
+}
+
+#[test]
+fn a_password_saslprep_changes_costs_two_derivations() {
+    let x = exchanges()
+        .into_iter()
+        .find(|x| x.scheme == "scram-sha-1" && x.password.contains('\u{ad}'))
+        .unwrap();
+    let records = vec![record("planted", &[("password", &x.password)])];
+    let s = scanner(records.clone()).with_derivation_budget(2 * 4096);
+    assert_eq!(
+        proven(&s.check_credential(&credential(&x))),
+        [Some("planted")]
+    );
+    let s = scanner(records).with_derivation_budget(2 * 4096 - 1);
+    assert_eq!(reasons(&s, &credential(&x)), [NotTried::Budget]);
 }

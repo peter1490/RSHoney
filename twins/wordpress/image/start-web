@@ -1,0 +1,11 @@
+#!/bin/bash
+# PID 1, first stage. The site description arrives in the environment, which stays readable in
+# /proc/1/environ for as long as the process lives: it is written to a root-only file in tmpfs
+# and this shell is replaced by one with a clean environment.
+set -euo pipefail
+umask 077
+install -d -m 0700 /run/site
+printf '%s' "${SITE:-}" > /run/site/site.json
+printf '%s' "${SITE_VULNS:-}" > /run/site/vulns
+exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
+    LANG=C.UTF-8 /bin/bash /usr/local/sbin/run-web

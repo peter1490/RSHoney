@@ -202,9 +202,117 @@ fn build_raw(out: &Ipv4Out, flags_fragment: u16, payload: &[u8]) -> Vec<u8> {
     pkt
 }
 
+/// Checks an options area the way Linux does before it uses a received datagram
+/// (`ip_options_compile`, on a system with no CIPSO domain configured): `Ok` says whether it
+/// asks for a source route, `Err` gives the offset inside the area of the byte that makes it
+/// unusable.
+pub fn check_options(options: &[u8]) -> Result<bool, usize> {
+    check_options_routed(options).map_err(|(at, _)| at)
+}
+
+/// [`check_options`], with a refusal also saying whether a source route was accepted before
+/// the refused option: the error about it would have to travel back along that route.
+pub(crate) fn check_options_routed(options: &[u8]) -> Result<bool, (usize, bool)> {
+    let (mut at, mut source_route) = (0usize, false);
+    let (mut record_route, mut timestamp) = (false, false);
+    while let Some(&kind) = options.get(at) {
+        match kind {
+            0 => break,
+            1 => {
+                at += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let left = options.len() - at;
+        let length = usize::from(options.get(at + 1).copied().unwrap_or(0));
+        if left < 2 || length < 2 || length > left {
+            return Err((at, source_route));
+        }
+        let byte = |n: usize| options.get(at + n).map_or(0, |&b| usize::from(b));
+        match kind {
+            // Loose and strict source route.
+            131 | 137 => {
+                if length < 3 {
+                    return Err((at + 1, source_route));
+                }
+                if byte(2) < 4 {
+                    return Err((at + 2, source_route));
+                }
+                if source_route {
+                    return Err((at, source_route));
+                }
+                source_route = true;
+            }
+            // Record route: the pointer must leave room for a whole entry, or none.
+            7 => {
+                if std::mem::replace(&mut record_route, true) {
+                    return Err((at, source_route));
+                }
+                if length < 3 {
+                    return Err((at + 1, source_route));
+                }
+                let pointer = byte(2);
+                if pointer < 4 || (pointer <= length && pointer + 3 > length) {
+                    return Err((at + 2, source_route));
+                }
+            }
+            // Time stamp.
+            68 => {
+                if std::mem::replace(&mut timestamp, true) {
+                    return Err((at, source_route));
+                }
+                if length < 4 {
+                    return Err((at + 1, source_route));
+                }
+                let pointer = byte(2);
+                if pointer < 5 {
+                    return Err((at + 2, source_route));
+                }
+                // With addresses (flags 1 and 3) an entry is 8 bytes.
+                let flags = byte(3) & 0x0f;
+                if pointer <= length {
+                    let entry = if flags == 1 || flags == 3 { 8 } else { 4 };
+                    if pointer + entry - 1 > length {
+                        return Err((at + 2, source_route));
+                    }
+                } else if flags != 3 && byte(3) >> 4 == 15 {
+                    // Full, and the count of those left out cannot grow.
+                    return Err((at + 3, source_route));
+                }
+            }
+            // CIPSO: no domain of interpretation is configured, so every label is refused.
+            134 => return Err((at + if length < 8 { 1 } else { 2 }, source_route)),
+            // Router alert.
+            148 if length < 4 => return Err((at + 1, source_route)),
+            _ => {}
+        }
+        at += length;
+    }
+    Ok(source_route)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_are_refused_at_the_byte_linux_points_at() {
+        // Time stamp: a full area whose count of addresses left out is already 15, a
+        // pointer too close to the end for one entry, and one with addresses.
+        assert_eq!(check_options(&[68, 8, 9, 0xf0, 0, 0, 0, 0]), Err(3));
+        assert_eq!(check_options(&[68, 8, 9, 0xe0, 0, 0, 0, 0]), Ok(false));
+        assert_eq!(check_options(&[68, 8, 9, 0xf3, 0, 0, 0, 0]), Ok(false));
+        assert_eq!(check_options(&[68, 8, 7, 0, 0, 0, 0, 0]), Err(2));
+        assert_eq!(check_options(&[68, 8, 5, 1, 0, 0, 0, 0]), Err(2));
+        assert_eq!(check_options(&[68, 8, 5, 5, 0, 0, 0, 0]), Ok(false));
+        assert_eq!(check_options(&[68, 3, 5, 0]), Err(1));
+        // CIPSO with no domain configured.
+        assert_eq!(check_options(&[134, 6, 0, 0, 0, 1, 0, 0]), Err(1));
+        assert_eq!(check_options(&[134, 10, 0, 0, 0, 1, 1, 4, 0, 1]), Err(2));
+        // A stream identifier is ignored.
+        assert_eq!(check_options(&[136, 4, 0, 1]), Ok(false));
+    }
 
     #[test]
     fn build_then_parse_round_trips() {
@@ -275,6 +383,29 @@ mod tests {
         let last = parse(pieces.last().expect("some")).expect("parse");
         let end = usize::from(last.header.frag_offset) * 8 + last.payload.len();
         assert_eq!((end, last.header.flags & 1), (65_515, 0));
+    }
+
+    #[test]
+    fn options_are_checked_as_linux_checks_them() {
+        // As captured: profiles/tcpip/linux-6.18, ipopt4/*. The pointer counts from the
+        // start of the header, twenty bytes before the options.
+        for (options, want) in [
+            (&[131, 7, 4, 10, 1, 2, 3, 0][..], Ok(true)),
+            (&[137, 7, 8, 10, 1, 2, 3, 0], Ok(true)),
+            (&[1, 1, 1, 1], Ok(false)),
+            (&[0x5e, 4, 0, 0, 1, 1, 1, 1], Ok(false)),
+            (&[7, 2, 4, 0, 0, 0, 0, 0], Err(1)),
+            (&[148, 1, 0, 0, 0, 0, 0, 0], Err(0)),
+            (&[68, 15, 5, 0, 0, 0, 0, 0], Err(0)),
+            (&[7, 7, 1, 0, 0, 0, 0, 0], Err(2)),
+            (&[68, 3, 5, 0, 0, 0, 0, 0], Err(1)),
+            (&[148, 3, 0, 0, 0, 0, 0, 0], Err(1)),
+            // Cut off after the kind, and the end of the list.
+            (&[1, 1, 1, 7], Err(3)),
+            (&[0, 7, 0, 0], Ok(false)),
+        ] {
+            assert_eq!(check_options(options), want, "{options:?}");
+        }
     }
 
     #[test]

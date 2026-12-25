@@ -30,7 +30,8 @@
 mod caps;
 mod clock;
 mod console;
-pub mod persist;
+pub mod exposure;
+mod persist;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +44,7 @@ use rsh_alert::{
     Alert, AlertAction, CachedStateStore, Digest, DigestReason, Engine, EngineConfig,
     EngineSnapshot, MemoryStateStore, RoutedAlert, RulePack, StateStore, StateWrite,
 };
+use rsh_base::Env;
 use rsh_core::Severity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,6 +67,8 @@ use crate::stages::sessionise::activity_time;
 use self::caps::{Capped, Caps, Pending};
 use self::clock::{LaneEnv, UNSET};
 use self::console::{Console, mark_lists};
+use self::exposure::ExposureLookup;
+pub use self::exposure::{ESTATE_NAMESPACE, EstateExposureStore, ExposureConfig};
 pub use self::persist::{AlertStateStore, StatePersistConfig};
 use self::persist::{Persist, PersistTally, Warm};
 
@@ -253,6 +257,8 @@ pub struct AlertStageConfig {
     pub digests: DigestConfig,
     /// First-seen memory in rsh-store.
     pub state: StatePersistConfig,
+    /// The organisation's exposure (`estate_exposure`), read for the flaws documents name.
+    pub exposure: ExposureConfig,
 }
 
 impl Default for AlertStageConfig {
@@ -267,6 +273,7 @@ impl Default for AlertStageConfig {
             tick_lag_secs: 60,
             digests: DigestConfig::default(),
             state: StatePersistConfig::default(),
+            exposure: ExposureConfig::default(),
         }
     }
 }
@@ -339,6 +346,7 @@ impl AlertStageConfig {
         if d.rule.is_empty() || d.rule.len() > 128 {
             return Err("digests.rule must be 1 to 128 characters".into());
         }
+        self.exposure.validate()?;
         self.state.validate()
     }
 }
@@ -429,6 +437,13 @@ pub fn registration() -> StageRegistration {
                 "alert first-seen memory kept in the checkpoints only (no state store)"
             );
         }
+        let exposure = setup.services.get::<EstateExposureStore>();
+        if exposure.is_none() || !cfg.exposure.enabled {
+            tracing::info!(
+                stage = NAME,
+                "exposure documents not read: every flaw's exposure is unknown"
+            );
+        }
         let mut lane_cfg = engine_cfg.clone();
         if console.is_some() {
             lane_cfg.max_mute = lane_cfg.max_mute.max(CONSOLE_MAX_MUTE);
@@ -491,6 +506,9 @@ pub fn registration() -> StageRegistration {
                 last_digest_flush_ms: None,
                 dropped: (0, 0),
                 console,
+                started_ms: unix_ms(env.as_ref()),
+                revision: None,
+                exposure: ExposureLookup::new(exposure.clone(), env.clone(), shared.cfg.exposure),
             }))
         };
         Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>)
@@ -540,6 +558,12 @@ struct AlertStage {
     dropped: (u64, u64),
     /// The console's configuration, when the store is in use.
     console: Option<Console>,
+    /// What we run, as rsh-api says.
+    exposure: ExposureLookup,
+    /// When this lane's stage was built, Unix milliseconds.
+    started_ms: u64,
+    /// [`Derived::revision`] of the records from now on.
+    revision: Option<u64>,
 }
 
 fn severity_of(s: rsh_alert::Severity) -> Severity {
@@ -550,6 +574,12 @@ fn severity_of(s: rsh_alert::Severity) -> Severity {
         rsh_alert::Severity::High => Severity::High,
         rsh_alert::Severity::Critical => Severity::Critical,
     }
+}
+
+fn unix_ms(env: &dyn Env) -> u64 {
+    env.now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Printable text: control and bidirectional-override characters become spaces, at most
@@ -1021,7 +1051,10 @@ impl AlertStage {
                 alert.rule_id.clone(),
                 severity,
                 hints_of(alert),
-                Derived::published(key, DerivedRecord::Alert(rec)),
+                Derived {
+                    revision: self.revision,
+                    ..Derived::published(key, DerivedRecord::Alert(rec))
+                },
             ));
         }
         if suppressed > 0 {
@@ -1195,6 +1228,9 @@ impl Stage for AlertStage {
         if !item.is_active() {
             return Ok(());
         }
+        if item.replayed {
+            self.revision = Some(self.started_ms);
+        }
         if self.warm.is_some() {
             let wait = !self.warm_waited;
             self.warm_waited = true;
@@ -1203,9 +1239,18 @@ impl Stage for AlertStage {
         // Between two items: the whole of the console's configuration changes at once.
         let mut actions = self.apply_console();
         self.report_console(cx).await;
-        let docs = self.documents(item, cx);
+        let mut docs = self.documents(item, cx);
         if docs.is_empty() && self.caps.queued() == 0 && actions.is_empty() {
             return Ok(());
+        }
+        let tally = self.exposure.annotate(&mut docs).await;
+        for (name, n) in [
+            ("exposure_lookup_failed", tally.failed),
+            ("exposure_record_invalid", tally.invalid),
+        ] {
+            if n > 0 {
+                cx.count(name, n);
+            }
         }
         cx.count("documents", docs.len() as u64);
         self.clock.begin_item(cx.item_env(item));

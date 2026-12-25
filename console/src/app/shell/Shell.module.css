@@ -199,7 +199,10 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  width: min(420px, 40vw);
+  /* Gives way before anything else of the top bar does. */
+  flex: 0 1 420px;
+  min-width: 40px;
+  overflow: hidden;
   height: var(--control-height-sm);
   padding: 0 var(--space-4);
   border: 1px solid var(--color-border);
@@ -208,6 +211,33 @@
   color: var(--color-text-subtle);
   font-size: var(--text-sm);
   cursor: text;
+}
+
+.searchLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.userName {
+  display: inline-block;
+  max-width: 14ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+@media (max-width: 899px) {
+  .topbar {
+    gap: var(--space-3);
+    padding: 0 var(--space-4);
+  }
+
+  .kbd {
+    display: none;
+  }
 }
 
 .searchTrigger:hover {
@@ -234,6 +264,7 @@
 }
 
 .env {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -318,4 +349,12 @@
   min-height: 100vh;
   padding: var(--space-8);
   background: var(--color-bg);
+}
+
+/* Changes with no answer: kept in sight below the top bar while the page scrolls. */
+.notices {
+  position: sticky;
+  top: var(--topbar-height);
+  z-index: var(--z-sticky);
+  padding: var(--space-4) var(--space-8) 0;
 }

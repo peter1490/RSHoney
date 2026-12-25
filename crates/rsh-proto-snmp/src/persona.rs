@@ -112,11 +112,49 @@ pub struct SnmpPersona {
     pub notifications: NotificationsDesc,
     /// SNMPv3 engine and users; `None` when the device has no v3.
     pub v3: Option<V3Desc>,
+    /// How the statistics counters advance.
+    #[serde(default)]
+    pub counting: CountingDesc,
     /// Initial values of the agent's statistics counters (a device that has been up for a
     /// year has non-zero counters).
     pub stats_initial: BTreeMap<StatCounter, u32>,
     /// Abuse controls (amplification, rate, state bounds).
     pub safety: SafetyDesc,
+}
+
+/// How the statistics counters advance, where agents differ. The default counts what each
+/// request asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CountingDesc {
+    /// snmpInTotalReqVars counts the variable bindings of error-free responses (sets
+    /// included), not those of the read requests received.
+    pub request_vars_when_answered: bool,
+    /// snmpInTotalSetVars never advances.
+    pub set_vars_never: bool,
+    /// snmpInSetRequests advances only for a community or user that has write access.
+    pub set_requests_need_write_access: bool,
+    /// A get-bulk is not counted in snmpInGetNexts.
+    pub bulk_is_not_get_next: bool,
+    /// Every error response advances the SNMPv1 error counter its status maps to
+    /// (snmpOutNoSuchNames, snmpOutBadValues or snmpOutGenErrs).
+    pub error_status_counters: bool,
+    /// A notification, response or report PDU advances snmpUnknownPDUHandlers, and none of
+    /// snmpInTraps, snmpInGetResponses and snmpInBadCommunityNames.
+    pub unexpected_pdus_are_unknown_handlers: bool,
+    /// Reports are not counted in snmpOutPkts.
+    pub reports_not_counted_out: bool,
+    /// What an unknown PDU type adds to snmpInASNParseErrs. `None`: 1.
+    pub unknown_pdu_parse_errors: Option<u32>,
+    /// A msgID or msgMaxSize out of range is counted in snmpInASNParseErrs, not in
+    /// snmpInvalidMsgs.
+    pub header_range_is_parse_error: bool,
+    /// The answer to a user below its security level is not a get-response, and advances no
+    /// error counter.
+    pub access_denied_not_get_response: bool,
+    /// A response too large to send is counted as sent (snmpOutPkts, snmpOutGetResponses),
+    /// not as silently dropped.
+    pub unsendable_responses_count_as_sent: bool,
 }
 
 /// Origin of a clock.
@@ -289,6 +327,9 @@ pub struct LimitsDesc {
     pub max_request_size: usize,
     /// Largest number of varbinds decoded in one request; more makes it malformed.
     pub max_varbinds: usize,
+    /// Largest message the agent sends on a stream. `None`: `max_message_size`.
+    #[serde(default)]
+    pub max_stream_message_size: Option<usize>,
 }
 
 /// Varbinds of a tooBig response.
@@ -309,6 +350,20 @@ pub struct TooBigDesc {
     pub v1: TooBigVarbinds,
     /// SNMPv2c and v3.
     pub v2: TooBigVarbinds,
+    /// A v1 or v2c response that does not fit `limits.max_message_size`.
+    #[serde(default)]
+    pub community_overflow: Overflow,
+}
+
+/// What a community-based response that is too large gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Overflow {
+    /// A tooBig response (RFC 3416 §4.2.1).
+    #[default]
+    TooBig,
+    /// Nothing: the agent builds the response and the transport refuses it.
+    Silence,
 }
 
 /// Counter64 values requested over SNMPv1 (which cannot carry them).
@@ -367,6 +422,40 @@ pub struct BulkDesc {
     pub truncate: BulkTruncation,
     /// Negative non-repeaters or max-repetitions.
     pub negative: NegativeBulk,
+    /// With `r` repeaters, max-repetitions is also lowered to `max_repeater_varbinds / r`
+    /// (none at all when `r` is larger). Non-repeaters are not counted. `None`: no such rule.
+    #[serde(default)]
+    pub max_repeater_varbinds: Option<u32>,
+    /// A get-bulk response larger than the requester's msgMaxSize (SNMPv3).
+    #[serde(default)]
+    pub over_msg_max_size: BulkOverflow,
+    /// The end test of `stop_when_all_end` skips the last repeater of a row when there are
+    /// two or more (an off-by-one of net-snmp's `_reorder_getbulk`).
+    #[serde(default)]
+    pub stop_ignores_last_repeater: bool,
+}
+
+/// What a get-bulk response larger than the SNMPv3 requester's msgMaxSize gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkOverflow {
+    /// Trim it (RFC 3416).
+    #[default]
+    Truncate,
+    /// genErr with the request's variable bindings.
+    GenErr,
+}
+
+/// get-bulk inside an SNMPv1 message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkInV1 {
+    /// Drop.
+    Silence,
+    /// genErr.
+    GenErr,
+    /// Answer it as an SNMPv2c get-bulk would be (in an SNMPv1 message).
+    Process,
 }
 
 /// Classification of a get on a missing instance (SNMPv2 exceptions).
@@ -390,13 +479,31 @@ pub struct ErrorsDesc {
     /// Malformed requests.
     pub malformed: Refusal,
     /// get-bulk inside an SNMPv1 message.
-    pub bulk_in_v1: Refusal,
+    pub bulk_in_v1: BulkInV1,
     /// get-bulk.
     pub bulk: BulkDesc,
     /// Missing instances.
     pub missing: MissingDesc,
     /// Requests whose request-id is zero.
     pub zero_request_id: ZeroRequestId,
+    /// error of a set carrying a NULL value, checked before access (net-snmp does).
+    /// `None`: it is treated like any other value of the wrong type.
+    #[serde(default)]
+    pub null_set_value: Option<VersionedError>,
+    /// error-index of an SNMPv1 noSuchName when several variable bindings fail.
+    #[serde(default)]
+    pub v1_error_index: V1ErrorIndex,
+}
+
+/// Which of several failing variable bindings an SNMPv1 error names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V1ErrorIndex {
+    /// The first (RFC 3584 §4.4).
+    #[default]
+    First,
+    /// The last.
+    Last,
 }
 
 /// Requests with request-id zero.
@@ -454,6 +561,139 @@ pub struct WritesDesc {
     /// (RFC 2579), in overlay mode. Empty: sets only replace existing instances.
     #[serde(default)]
     pub rows: Vec<RowCreationDesc>,
+    /// With `no_such_elsewhere` set, `no_such` answers only names under one of these
+    /// (table columns whose rows could be created, say).
+    #[serde(default)]
+    pub no_such_in: Vec<Oid>,
+    /// Error for a name with no instance that is not under `no_such_in`. `None`: every such
+    /// name gets `no_such`.
+    #[serde(default)]
+    pub no_such_elsewhere: Option<VersionedError>,
+    /// Error for a value of the right type and length that `constraints` refuses.
+    /// `None`: `wrong_type`.
+    #[serde(default)]
+    pub wrong_value: Option<VersionedError>,
+    /// Values some writable objects refuse.
+    #[serde(default)]
+    pub constraints: Vec<ConstraintDesc>,
+    /// Subtrees whose every set fails with a fixed error (a handler that cannot act).
+    #[serde(default)]
+    pub fail: Vec<FailDesc>,
+    /// A set with no variable bindings succeeds, whatever the access.
+    #[serde(default)]
+    pub empty_set_succeeds: bool,
+    /// Whether a set by a read-only community counts in snmpInBadCommunityUses.
+    #[serde(default = "yes")]
+    pub count_bad_community_use: bool,
+    /// TestAndIncr objects (RFC 2579): a set must carry the current value, which then
+    /// advances by one.
+    #[serde(default)]
+    pub spin_locks: Vec<SpinLockDesc>,
+}
+
+/// One TestAndIncr instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpinLockDesc {
+    /// The instance.
+    pub oid: Oid,
+    /// Error for any value but the current one.
+    pub wrong_value: VersionedError,
+    /// Error for a value that is not an integer. `None`: `writes.wrong_type`.
+    #[serde(default)]
+    pub wrong_type: Option<VersionedError>,
+    /// Instances of the object other than this one that do not exist are answered as the
+    /// lock is, always with `wrong_value` for an integer (net-snmp's snmpTargetSpinLock).
+    #[serde(default)]
+    pub any_instance: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Values a writable object refuses (wrongValue).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintDesc {
+    /// The object: every instance below it is constrained. Ignored in a row column's
+    /// `check`, which needs none.
+    #[serde(default = "no_oid", skip_serializing_if = "Oid::is_empty")]
+    pub oid: Oid,
+    /// Smallest and largest integer accepted.
+    #[serde(default)]
+    pub integer: Option<(i64, i64)>,
+    /// Octet strings must be printable ASCII (space to tilde).
+    #[serde(default)]
+    pub printable: bool,
+    /// Integers accepted, as inclusive ranges. Empty: any (within `integer`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<(i64, i64)>,
+    /// Fewest and most content octets of an octet string, or arcs of an object identifier;
+    /// outside them `writes.wrong_length`.
+    #[serde(default)]
+    pub length: Option<(usize, usize)>,
+    /// An octet string must read as a number in this range: its octets up to the first NUL,
+    /// empty counting as zero.
+    #[serde(default)]
+    pub number: Option<(i64, i64)>,
+    /// Octet strings must not begin with a space.
+    #[serde(default)]
+    pub no_leading_space: bool,
+    /// Octet strings must not be empty (answered as a refused value, not a refused length).
+    #[serde(default)]
+    pub non_empty: bool,
+    /// Octet strings must not hold a NUL octet.
+    #[serde(default)]
+    pub no_nul: bool,
+    /// Octet strings are a tag or a list of tags, and these octets separate them.
+    #[serde(default)]
+    pub tags: Option<TagDesc>,
+    /// The object identifiers accepted. Empty: any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oids: Vec<Oid>,
+    /// Error for a refused value (not for a refused length). `None`: `writes.wrong_value`.
+    #[serde(default)]
+    pub error: Option<VersionedError>,
+}
+
+/// How an octet string holding SnmpTagValue or SnmpTagList (RFC 3413) is judged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagDesc {
+    /// The separator octets.
+    pub separators: Vec<u8>,
+    /// A list: tags with one separator between two, none before the first or after the last.
+    /// Otherwise a single tag, without any.
+    #[serde(default)]
+    pub list: bool,
+}
+
+fn no_oid() -> Oid {
+    Oid::from(Vec::new())
+}
+
+/// A subtree whose sets end the same way whatever the value: with an error, or (error-status
+/// 0) accepted and forgotten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailDesc {
+    /// Subtree.
+    pub oid: Oid,
+    /// The answer to a manager with write access; error-status 0 accepts the set and keeps
+    /// the old value.
+    pub error: VersionedError,
+    /// Applies to instances before their type and constraint checks.
+    #[serde(default)]
+    pub any_type: bool,
+    /// Also for names with no instance (otherwise only for instances, after their type and
+    /// constraint checks).
+    #[serde(default)]
+    pub missing: bool,
+    /// Only for these integers, as inclusive ranges. Empty: every value. The first entry
+    /// matching name and value applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<(i64, i64)>,
 }
 
 /// A table that accepts row creation through its RowStatus column.
@@ -467,7 +707,7 @@ pub struct RowCreationDesc {
     pub status_column: u32,
     /// Columns a manager may set in a created row (the status column excluded).
     pub columns: Vec<RowColumnDesc>,
-    /// Most index sub-identifiers after the column (1..=32).
+    /// Most index sub-identifiers after the column (1..=128).
     pub max_index_arcs: usize,
     /// Error for a transition the row's state does not allow: creating an existing row,
     /// activating a row with required columns missing, changing a missing row.
@@ -476,6 +716,77 @@ pub struct RowCreationDesc {
     pub wrong_value: VersionedError,
     /// Error for a cell of a missing row, or a column the table does not let managers set.
     pub no_creation: VersionedError,
+    /// Error for a column the table does not let managers set, when it differs from
+    /// `no_creation`.
+    #[serde(default)]
+    pub unknown_column: Option<VersionedError>,
+    /// createAndGo with a required column missing creates the row as notReady instead of
+    /// being refused.
+    #[serde(default)]
+    pub incomplete_create_and_go: bool,
+    /// Two status cells for one row in one request: the last one counts.
+    #[serde(default)]
+    pub repeated_status: bool,
+    /// With `repeated_status`, the first of them counts instead.
+    #[serde(default)]
+    pub first_status_counts: bool,
+    /// A column whose value names another row, parts of which the new row takes.
+    #[serde(default)]
+    pub clone: Option<RowCloneDesc>,
+    /// The status of a row made with createAndWait, when it is not notInService for a row
+    /// with every required column and notReady otherwise. A row left in createAndWait (5)
+    /// cannot be activated or taken out of service, only destroyed.
+    #[serde(default)]
+    pub wait_status: Option<i64>,
+    /// A notReady row stays notReady when its columns are set, until it is activated.
+    #[serde(default)]
+    pub stays_not_ready: bool,
+    /// The answer to notInService for an active row when it does not take the row out of
+    /// service: error-status 0 accepts and ignores it. `None`: the row becomes notInService.
+    #[serde(default)]
+    pub active_not_in_service: Option<VersionedError>,
+    /// The answer to destroy for a row that does not exist. `None`: accepted.
+    #[serde(default)]
+    pub destroy_missing: Option<VersionedError>,
+    /// The shape of the index. A set under an index of another shape is refused before its
+    /// value is looked at. `None`: every index is taken.
+    #[serde(default)]
+    pub index: Option<RowIndexDesc>,
+}
+
+/// What the index of a row must look like.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowIndexDesc {
+    /// The parts of the index, in order.
+    pub parts: Vec<IndexPart>,
+    /// The error for an index of another shape.
+    pub error: VersionedError,
+}
+
+/// One part of a row index (RFC 2578 §7.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexPart {
+    /// One sub-identifier.
+    Integer,
+    /// A length and that many octets.
+    String,
+    /// Octets to the end of the index (IMPLIED); only as the last part.
+    Implied,
+}
+
+/// Copying a row (usmUserCloneFrom). The source must be an active row, and a row is cloned
+/// once: a later set of the column is accepted and changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowCloneDesc {
+    /// The column set to the name of the source row (any of its cells).
+    pub column: u32,
+    /// Columns copied from the source.
+    pub copy: Vec<u32>,
+    /// Error when the value names no row.
+    pub no_source: VersionedError,
 }
 
 /// One settable column of a creatable row.
@@ -490,6 +801,85 @@ pub struct RowColumnDesc {
     /// Must be set before the row can become active.
     #[serde(default)]
     pub required: bool,
+    /// Value element (hex) of the column in a created row when the manager did not set it.
+    #[serde(default)]
+    pub default: Option<String>,
+    /// Values the column refuses: the first of these a value fails answers it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<ConstraintDesc>,
+    /// Values refused only for a row that is there or being made, after `checks`: a set for a
+    /// missing row is answered as missing (`missing_row`), whatever the value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_checks: Vec<ConstraintDesc>,
+    /// Answer to a set of this column of a row that does not exist and is not being
+    /// created; an error-status of 0 accepts and forgets it. `None`: `no_creation`.
+    #[serde(default)]
+    pub missing_row: Option<VersionedError>,
+    /// An accepted string is kept up to its first NUL octet, in a created row as in a row of
+    /// the tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_at_nul: bool,
+    /// The column cannot be set (it answers `unknown_column`) but a created row holds it.
+    #[serde(default)]
+    pub read_only: bool,
+    /// In a created row the column holds this length-prefixed string of the row's index,
+    /// counted from 0 (usmUserSecurityName is the index's user name).
+    #[serde(default)]
+    pub from_index: Option<usize>,
+    /// In a created row the column holds what this column of the row holds, whenever that
+    /// changes (schedOperStatus follows schedAdminStatus). Only for a `read_only` column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<u32>,
+    /// The answer to every value of the right type that `check` passes; error-status 0
+    /// accepts and forgets it. `None`: the value is stored.
+    #[serde(default)]
+    pub error: Option<VersionedError>,
+    /// Answers that depend on the value and on what the row holds. For a row that exists or
+    /// is being made, the first case that matches a value `checks` passes decides instead of
+    /// `error`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<RowCaseDesc>,
+}
+
+/// One answer of a column of a created row. Every condition that is given must hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RowCaseDesc {
+    /// The row's RowStatus is one of these. Empty: any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub status: Vec<i64>,
+    /// The row has (`true`) or has not (`false`) been cloned ([`RowCreationDesc::clone`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloned: Option<bool>,
+    /// Object identifiers that columns of the row hold.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<HeldDesc>,
+    /// The value is the one the column holds.
+    pub same: bool,
+    /// An integer within these inclusive ranges. Empty: any value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<(i64, i64)>,
+    /// One of these object identifiers. Empty: any value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub oids: Vec<Oid>,
+    /// An octet string of this many octets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<(usize, usize)>,
+    /// The error the set is refused with; `None`: it is accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<VersionedError>,
+    /// An accepted value is kept in the row (otherwise it is forgotten).
+    pub store: bool,
+}
+
+/// An object identifier a column of a row holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldDesc {
+    /// Column sub-identifier.
+    pub column: u32,
+    /// The identifier.
+    pub oid: Oid,
 }
 
 /// A delay distribution in microseconds.
@@ -761,6 +1151,18 @@ pub struct ReportsDesc {
     pub unknown_context_engine: ReportChoice,
     /// request-id when the request PDU is unreadable.
     pub request_id_when_unknown: ReportRequestId,
+    /// A privacy payload that decrypts to something that is not a scopedPDU (the wrong
+    /// key). `None`: as `decryption_error`.
+    #[serde(default)]
+    pub garbled_plaintext: Option<ReportChoice>,
+    /// Report on a confirmed-class request whose PDU is readable whether or not its
+    /// reportableFlag is set.
+    #[serde(default)]
+    pub ignore_reportable_flag: bool,
+    /// At authPriv, msgPrivacyParameters that are not eight octets are a decryption error
+    /// before the engine id and the user are looked at.
+    #[serde(default)]
+    pub priv_params_length_first: bool,
 }
 
 /// Key material of a v3 user.
@@ -829,6 +1231,10 @@ pub enum AccessDenied {
     Respond {
         /// error-status.
         error_status: i32,
+        /// error-index copies the request's error-index field (which in a get-bulk is
+        /// max-repetitions, as sent) instead of being zero.
+        #[serde(default)]
+        keep_error_index: bool,
     },
     /// Drop.
     Silence,
@@ -846,6 +1252,9 @@ pub struct V3Desc {
     pub engine_time_clock: String,
     /// msgMaxSize the agent advertises.
     pub max_message_size: i32,
+    /// msgMaxSize advertised in messages sent on a stream. `None`: `max_message_size`.
+    #[serde(default)]
+    pub stream_max_message_size: Option<i32>,
     /// Accepted clock difference in seconds (RFC 3414: 150).
     pub time_window_secs: u32,
     /// Authentication protocols the engine implements.
@@ -856,8 +1265,26 @@ pub struct V3Desc {
     pub users: Vec<UserDesc>,
     /// Context names served (the default context is the empty string).
     pub contexts: Vec<Octets>,
+    /// A context name is compared up to its first NUL octet (net-snmp takes it for a C
+    /// string).
+    #[serde(default)]
+    pub context_name_ends_at_nul: bool,
     /// Accept an empty contextEngineID as meaning this engine.
     pub accept_empty_context_engine_id: bool,
+    /// Serve a request whatever contextEngineID it names.
+    #[serde(default)]
+    pub accept_any_context_engine_id: bool,
+    /// Response, Report and Trap class messages go through the security checks, and are
+    /// counted by them, before being dropped (never reported either way).
+    #[serde(default)]
+    pub count_unreportable_classes: bool,
+    /// Responses name the contextEngineID of the request instead of this engine's.
+    #[serde(default)]
+    pub echo_context_engine_id: bool,
+    /// Drop a message whose msgMaxSize is below 484 or whose msgID is negative
+    /// (the ranges of RFC 3412 §6).
+    #[serde(default)]
+    pub enforce_header_ranges: bool,
     /// Reports.
     pub reports: ReportsDesc,
     /// VACM refusal.
@@ -937,6 +1364,17 @@ pub struct StreamDesc {
     pub max_messages: u64,
     /// Longest response delay honoured on a stream (longer delays are cut to it).
     pub max_delay_ms: u64,
+    /// Largest message read from a stream. `None`: `limits.max_request_size`.
+    #[serde(default)]
+    pub max_request_size: Option<usize>,
+    /// Judge a header only once two octets have arrived, and wait (rather than close) on an
+    /// indefinite length.
+    #[serde(default)]
+    pub wait_on_unfinished_header: bool,
+    /// Most length octets a message may be framed with (1..=8; `None`: 4). A longer length
+    /// is waited on for ever with `wait_on_unfinished_header`, else the connection closes.
+    #[serde(default)]
+    pub max_length_octets: Option<u8>,
 }
 
 impl Default for StreamDesc {
@@ -946,6 +1384,9 @@ impl Default for StreamDesc {
             max_connection_secs: 3600,
             max_messages: 10_000,
             max_delay_ms: 5_000,
+            max_request_size: None,
+            wait_on_unfinished_header: false,
+            max_length_octets: None,
         }
     }
 }
@@ -1166,8 +1607,8 @@ impl SnmpPersona {
                     "writes.rows[{i}]: entry and status_column required"
                 ));
             }
-            if !(1..=32).contains(&r.max_index_arcs) {
-                return inv(format!("writes.rows[{i}].max_index_arcs must be 1..=32"));
+            if !(1..=128).contains(&r.max_index_arcs) {
+                return inv(format!("writes.rows[{i}].max_index_arcs must be 1..=128"));
             }
             if !self.writes.writable.iter().any(|w| r.entry.starts_with(w)) {
                 return inv(format!(
@@ -1258,6 +1699,127 @@ impl SnmpPersona {
         if l.max_varbinds == 0 || l.max_varbinds > 65_535 {
             return inv("limits.max_varbinds must be in 1..=65535".into());
         }
+        const MAX_STREAM: usize = 1 << 20;
+        if self
+            .safety
+            .stream
+            .max_length_octets
+            .is_some_and(|n| !(1..=8).contains(&n))
+        {
+            return inv("safety.stream.max_length_octets must be in 1..=8".into());
+        }
+        if l.max_stream_message_size
+            .is_some_and(|v| !(484..=MAX_STREAM).contains(&v))
+        {
+            return inv("limits.max_stream_message_size must be in 484..=1048576".into());
+        }
+        if self
+            .safety
+            .stream
+            .max_request_size
+            .is_some_and(|v| !(1..=MAX_STREAM).contains(&v))
+        {
+            return inv("safety.stream.max_request_size must be in 1..=1048576".into());
+        }
+        let ordered = |c: &ConstraintDesc| {
+            c.integer
+                .iter()
+                .chain(&c.values)
+                .chain(&c.number)
+                .all(|(lo, hi)| lo <= hi)
+                && c.length.is_none_or(|(lo, hi)| lo <= hi)
+        };
+        for c in &self.writes.constraints {
+            if c.oid.arcs().is_empty() || !ordered(c) {
+                return inv("writes.constraints: an oid and lo <= hi are required".into());
+            }
+        }
+        if self
+            .writes
+            .fail
+            .iter()
+            .any(|f| f.oid.arcs().is_empty() || f.values.iter().any(|(lo, hi)| lo > hi))
+        {
+            return inv("writes.fail: an oid and lo <= hi are required".into());
+        }
+        if self
+            .writes
+            .spin_locks
+            .iter()
+            .any(|s| s.oid.arcs().is_empty())
+        {
+            return inv("writes.spin_locks need an oid".into());
+        }
+        for r in &self.writes.rows {
+            let known = |c: u32| r.columns.iter().any(|x| x.column == c);
+            if r.clone
+                .as_ref()
+                .is_some_and(|c| !known(c.column) || !c.copy.iter().all(|&x| known(x)))
+            {
+                return inv("writes.rows.clone names a column the table does not have".into());
+            }
+            if r.columns
+                .iter()
+                .flat_map(|c| c.checks.iter().chain(&c.row_checks))
+                .any(|c| !ordered(c))
+            {
+                return inv("writes.rows: a column check needs lo <= hi".into());
+            }
+        }
+        for r in &self.writes.rows {
+            for c in &r.columns {
+                if let Some(d) = &c.default
+                    && parse_hex(d)?.len() < 2
+                {
+                    return inv("writes.rows: a column default is a whole value element".into());
+                }
+            }
+        }
+        for r in &self.writes.rows {
+            if !matches!(r.wait_status, None | Some(1 | 2 | 3 | 5)) {
+                return inv("writes.rows.wait_status must be 1, 2, 3 or 5".into());
+            }
+            if let Some(shape) = &r.index
+                && (shape.parts.is_empty()
+                    || shape
+                        .parts
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .any(|p| *p == IndexPart::Implied))
+            {
+                return inv("writes.rows.index needs parts, with implied only last".into());
+            }
+            let known = |c: u32| c == r.status_column || r.columns.iter().any(|x| x.column == c);
+            for c in &r.columns {
+                if c.ends_at_nul && c.value_type != crate::value::ValueType::OctetString {
+                    return inv("writes.rows: ends_at_nul is for an octet-string column".into());
+                }
+                if let Some(of) = c.copy_of
+                    && !(c.read_only
+                        && of != c.column
+                        && r.columns
+                            .iter()
+                            .any(|x| x.column == of && x.copy_of.is_none()))
+                {
+                    return inv(
+                        "writes.rows: copy_of is for a read_only column, of another column".into(),
+                    );
+                }
+                for case in &c.cases {
+                    if !case.holds.iter().all(|h| known(h.column)) {
+                        return inv(
+                            "writes.rows: a case holds a column the table does not have".into()
+                        );
+                    }
+                    if case.values.iter().any(|(lo, hi)| lo > hi)
+                        || case.length.is_some_and(|(lo, hi)| lo > hi)
+                    {
+                        return inv("writes.rows: a case needs lo <= hi".into());
+                    }
+                }
+            }
+        }
         if !(1..=8).contains(&self.decoding.max_length_octets) {
             return inv("decoding.max_length_octets must be in 1..=8".into());
         }
@@ -1330,6 +1892,9 @@ impl SnmpPersona {
             }
             if !self.clocks.contains_key(&v3.engine_time_clock) {
                 return inv(format!("v3 clock {:?} undefined", v3.engine_time_clock));
+            }
+            if v3.stream_max_message_size.is_some_and(|v| v < 484) {
+                return inv("v3.stream_max_message_size must be ≥ 484".into());
             }
             if v3.max_message_size < 484 {
                 return inv("v3.max_message_size must be ≥ 484".into());

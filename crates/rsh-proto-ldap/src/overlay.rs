@@ -1,11 +1,13 @@
-//! Per-principal write overlay: what an accepted honey account added, changed or deleted.
+//! Write overlay: what accepted writes added, changed or deleted.
 //!
-//! The overlay is never applied to the shared directory. Each principal sees its own changes
-//! on later reads (also on later connections, since the caller keeps one overlay per decoy),
-//! and nobody else does. Every principal's overlay is bounded in entries and bytes, and the
-//! number of principals is bounded too.
+//! The overlay is never applied to the shared directory. It is kept in views, each under a key
+//! that the persona's `writes.visibility` chooses: the bound principal (the default), the
+//! author of the connection, or one key for everybody. Sessions that read a view see its
+//! changes on later reads (also on later connections, since the caller keeps one overlay per
+//! decoy), and nobody else does. Every view is bounded in entries and bytes, and the number
+//! of views is bounded too.
 //!
-//! Every accepted write is also recorded in a bounded per-principal change log, which
+//! Every accepted write is also recorded in a bounded change log of its view, which
 //! persistent searches and content synchronisation read; waiters are woken on each change.
 
 use sha2::{Digest, Sha256};
@@ -29,9 +31,21 @@ pub const MAX_CHANGES_PER_PRINCIPAL: usize = 256;
 const MAX_PASSWORDS: usize = 1024;
 const MAX_PASSWORD_VALUES: usize = 8;
 
+/// Bounds of the record of which views an author wrote.
+const MAX_AUTHORS: usize = 1024;
+const MAX_VIEWS_PER_AUTHOR: usize = 8;
+
 /// What a password is kept as: whatever its length, it takes the same room.
 pub(crate) fn password_digest(password: &[u8]) -> [u8; 32] {
     Sha256::digest(password).into()
+}
+
+/// The password a replacement took the place of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Previous {
+    /// The digests of the values replaced; `None`: what the policy accepted before.
+    pub values: Option<Vec<[u8; 32]>>,
+    pub at: SystemTime,
 }
 
 /// The passwords an author wrote to one account.
@@ -43,6 +57,8 @@ pub(crate) struct Written {
     pub only: bool,
     /// Who the account signs in as, when its owner wrote it.
     pub principal: Option<String>,
+    /// What the last replacement replaced.
+    pub previous: Option<Previous>,
 }
 
 /// Kind of a recorded change.
@@ -441,6 +457,8 @@ pub struct WriteOverlay {
     logs: Mutex<IndexMap<String, ChangeLog>>,
     /// Written passwords by (author, normalised DN), oldest first.
     passwords: Mutex<IndexMap<(String, String), Written>>,
+    /// The views each author wrote (where views are per bound identity), oldest first.
+    authored: Mutex<IndexMap<String, Vec<String>>>,
     changed: Notify,
 }
 
@@ -472,6 +490,7 @@ impl WriteOverlay {
         values: Vec<Vec<u8>>,
         replaced: bool,
         principal: Option<String>,
+        now: SystemTime,
     ) {
         let mut passwords = self.passwords.lock();
         let key = (author.to_owned(), ndn.to_owned());
@@ -480,11 +499,21 @@ impl WriteOverlay {
             values: Vec::new(),
             only: replaced,
             principal,
+            previous: None,
         };
-        if !replaced && let Some(before) = before {
+        if replaced {
+            written.previous = Some(Previous {
+                values: match &before {
+                    Some(b) if b.only => Some(b.values.clone()),
+                    _ => None,
+                },
+                at: now,
+            });
+        } else if let Some(before) = before {
             written.values = before.values;
             written.only = before.only;
             written.principal = written.principal.or(before.principal);
+            written.previous = before.previous;
         }
         written.values.extend(
             values
@@ -507,6 +536,7 @@ impl WriteOverlay {
             values: Vec::new(),
             only: true,
             principal: None,
+            previous: None,
         };
         keep(
             &mut self.passwords.lock(),
@@ -529,6 +559,39 @@ impl WriteOverlay {
         if let Some(written) = written {
             keep(&mut passwords, new_key, written);
         }
+    }
+
+    /// `author` writes to the view `key`.
+    pub(crate) fn note_author(&self, author: &str, key: &str) {
+        let mut authored = self.authored.lock();
+        if !authored.contains_key(author) && authored.len() >= MAX_AUTHORS {
+            authored.shift_remove_index(0);
+        }
+        let keys = authored.entry(author.to_owned()).or_default();
+        keys.retain(|k| k != key);
+        if keys.len() >= MAX_VIEWS_PER_AUTHOR {
+            keys.remove(0);
+        }
+        keys.push(key.to_owned());
+    }
+
+    /// Everything `author` wrote, whichever identity they wrote it as: what a later view holds
+    /// about an entry replaces what an earlier one does.
+    pub(crate) fn view_of_author(&self, author: &str) -> PrincipalView {
+        let keys = self
+            .authored
+            .lock()
+            .get(author)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = PrincipalView::default();
+        let views = self.inner.lock();
+        for view in keys.iter().filter_map(|k| views.get(k)) {
+            for (ndn, state) in &view.entries {
+                out.entries.insert(ndn.clone(), state.clone());
+            }
+        }
+        out
     }
 
     /// The passwords `author` wrote to the entry `ndn`.
@@ -641,6 +704,18 @@ impl WriteOverlay {
             }
         }
         Ok(())
+    }
+
+    /// Where `limit` views exist and `key` has none, drops the oldest view and its log, so
+    /// that a new author can still write.
+    pub(crate) fn make_room(&self, key: &str, limit: u32) {
+        let mut views = self.inner.lock();
+        if views.contains_key(key) || views.len() < limit as usize {
+            return;
+        }
+        if let Some((oldest, _)) = views.shift_remove_index(0) {
+            self.logs.lock().shift_remove(&oldest);
+        }
     }
 
     /// Sequence number of `principal`'s latest change (0: none).

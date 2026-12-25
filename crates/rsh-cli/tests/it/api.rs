@@ -73,8 +73,10 @@ fn a_valid_call_reaches_the_server_as_the_contract_says() {
         .run();
     o.expect(0);
     s.assert_valid();
-    let r = &s.requests()[0];
-    assert_eq!(r.path, "/api/v1/alerts");
+    // The filter's field names are asked for first, then the list itself.
+    let paths: Vec<String> = s.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, ["/api/v1/fields/listAlerts", "/api/v1/alerts"]);
+    let r = &s.requests()[1];
     assert_eq!(r.query_value("limit"), Some("5"));
     assert_eq!(r.query_value("q"), Some("severity:high"));
     assert_eq!(o.json(), json!({"items": [], "next_cursor": null}));

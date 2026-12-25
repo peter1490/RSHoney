@@ -19,11 +19,14 @@ pub mod edit;
 pub mod guard;
 pub mod keys;
 pub mod model;
+pub mod names;
+mod needles;
 pub mod net;
 pub mod opsec;
 pub mod ports;
 pub mod publish;
 pub mod serve;
+mod split;
 pub mod taxii;
 
 use std::collections::BTreeMap;
@@ -484,6 +487,7 @@ pub fn register(r: &mut Registrar) {
     ] {
         r.approval_executor(kind, Arc::new(SharingExecutor(kind)));
     }
+    r.repository::<names::PartnerNames>("partner_names", 4);
     r.repository::<Disclosure>("disclosure", 10_000);
     r.port(|| Arc::new(MemoryDisclosurePackager::default()) as Arc<dyn DisclosurePackager>);
     r.port(|| Arc::new(HoldingDisclosureChannel::default()) as Arc<dyn DisclosureChannel>);
@@ -906,6 +910,9 @@ async fn create_feed(ctx: Ctx, ApiJson(body): ApiJson<NewFeed>) -> Result<Respon
             ev = ev.approval(a);
         }
     }
+    // Decided before the first feed is stored (see `names`).
+    let mount = ctx.port::<taxii::TaxiiMount>()?;
+    names::fingerprint_type(&ctx, mount.fingerprint_type()).await?;
     ctx.audit_write(ev).await?;
     let v = feeds(&ctx)?.insert(&key, feed).await?;
     detail(&ctx, v, StatusCode::CREATED).await

@@ -7,10 +7,10 @@
 //! `limits.max_buffered_uploads`), and so does what a command line holds of it
 //! ([`Holding`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use parking_lot::Mutex;
@@ -19,7 +19,7 @@ use rsh_proto_ssh::{UploadBudget, UploadReservation};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::refused::RefusedData;
-use super::telemetry::{Note, Telemetry};
+use super::telemetry::{Note, Taken, Telemetry};
 
 /// Message boundaries remembered over all channels, to count the messages left unread.
 const MAX_ENDS: usize = 1 << 16;
@@ -194,6 +194,185 @@ impl ExecInputs {
     }
 }
 
+/// Most bytes typed on the `shell` channels of one connection that are kept.
+const MAX_TYPED_BYTES: usize = 64 * 1024;
+
+/// What one command line took of its input, written by whoever watches it.
+pub type TookLog = Arc<Mutex<Taken>>;
+
+/// The handles of one `shell` command line on its record.
+#[derive(Debug)]
+pub struct Typing {
+    /// Set by whoever sees the command line end by itself.
+    pub done: Arc<AtomicBool>,
+    /// What it took of what was typed.
+    pub took: TookLog,
+}
+
+/// What the client typed on one `shell` channel.
+#[derive(Debug)]
+struct Typed {
+    channel: u32,
+    data: VecDeque<u8>,
+    /// The start was forgotten, so the first line kept may not be whole.
+    cut: bool,
+    /// Set when the command line ran to its end: everything typed was then dealt with.
+    done: Arc<AtomicBool>,
+    took: TookLog,
+}
+
+impl Typed {
+    /// Forgets at most `n` of the oldest bytes; how many went.
+    fn forget(&mut self, n: usize) -> usize {
+        let n = n.min(self.data.len());
+        self.data.drain(..n);
+        self.cut |= n > 0;
+        n
+    }
+
+    /// The bytes kept, from the first line that is whole.
+    fn whole_lines(self) -> Vec<u8> {
+        let mut data = Vec::from(self.data);
+        if self.cut {
+            let from = data
+                .iter()
+                .position(|b| matches!(b, b'\r' | b'\n'))
+                .map_or(data.len(), |i| i.saturating_add(1));
+            data.drain(..from);
+        }
+        data
+    }
+}
+
+#[derive(Debug, Default)]
+struct TypedState {
+    open: HashMap<u32, Typed>,
+    closed: VecDeque<Typed>,
+    held: usize,
+}
+
+impl TypedState {
+    /// Keeps the last [`MAX_TYPED_BYTES`] of the connection: the oldest go, those of
+    /// channels that are gone first, then those of `channel`, then of the others.
+    fn make_room(&mut self, channel: u32) {
+        let mut over = self.held.saturating_sub(MAX_TYPED_BYTES);
+        if over == 0 {
+            return;
+        }
+        while over > 0 {
+            let Some(old) = self.closed.front_mut() else {
+                break;
+            };
+            over = over.saturating_sub(old.forget(over));
+            if old.data.is_empty() {
+                self.closed.pop_front();
+            }
+        }
+        if let Some(typed) = self.open.get_mut(&channel) {
+            over = over.saturating_sub(typed.forget(over));
+        }
+        for typed in self.open.values_mut() {
+            over = over.saturating_sub(typed.forget(over));
+        }
+        self.held = MAX_TYPED_BYTES.saturating_add(over);
+    }
+
+    fn close(&mut self, typed: Typed) {
+        // One that ended by itself has nothing to report: it goes with what it took.
+        if typed.done.load(Ordering::Acquire) {
+            self.held = self.held.saturating_sub(typed.data.len());
+        } else if !typed.data.is_empty() {
+            self.closed.push_back(typed);
+        }
+    }
+}
+
+/// The input of one connection's `shell` channels. A command line with a terminal is hung up
+/// with its client, and what was typed ahead of the command then running dies unread inside
+/// it: the last of each channel's input is kept here, and what no command line was reported
+/// for is recorded as received and not run.
+#[derive(Debug, Default)]
+pub struct TypedInputs {
+    state: Mutex<TypedState>,
+}
+
+impl TypedInputs {
+    /// A `shell` is started on `channel`.
+    pub fn open(&self, channel: u32) -> Typing {
+        let done = Arc::new(AtomicBool::new(false));
+        let took = TookLog::default();
+        let mut state = self.state.lock();
+        let typed = Typed {
+            channel,
+            data: VecDeque::new(),
+            cut: false,
+            done: done.clone(),
+            took: took.clone(),
+        };
+        if let Some(old) = state.open.insert(channel, typed) {
+            state.close(old);
+        }
+        Typing { done, took }
+    }
+
+    /// The number `channel` belongs to a new channel.
+    pub fn retire(&self, channel: u32) {
+        let mut state = self.state.lock();
+        if let Some(old) = state.open.remove(&channel) {
+            state.close(old);
+        }
+    }
+
+    /// `data` came for `channel`.
+    pub fn add(&self, channel: u32, data: &[u8]) {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let Some(typed) = state.open.get_mut(&channel) else {
+            return;
+        };
+        let skip = data.len().saturating_sub(MAX_TYPED_BYTES);
+        let last = data.get(skip..).unwrap_or_default();
+        if skip > 0 {
+            state.held = state.held.saturating_sub(typed.forget(usize::MAX));
+            typed.cut = true;
+        }
+        typed.data.extend(last);
+        state.held = state.held.saturating_add(last.len());
+        state.make_room(channel);
+    }
+
+    /// Hands what was typed on each channel whose command line did not end by itself to the
+    /// telemetry, once.
+    pub async fn report(&self, telemetry: &Telemetry) {
+        let all = {
+            let mut state = self.state.lock();
+            state.held = 0;
+            let mut open: Vec<_> = state.open.drain().map(|(_, t)| t).collect();
+            open.sort_by_key(|t| t.channel);
+            let mut all = std::mem::take(&mut state.closed);
+            all.extend(open);
+            all
+        };
+        for typed in all {
+            if typed.done.load(Ordering::Acquire) {
+                continue;
+            }
+            let channel = typed.channel;
+            let took = std::mem::take(&mut *typed.took.lock());
+            let data = typed.whole_lines();
+            if !data.is_empty() {
+                telemetry
+                    .deliver(Note::TypedAhead {
+                        channel,
+                        data,
+                        took,
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
 /// What one command line holds of the client's input, out of the connection's upload budget.
 #[derive(Debug)]
 pub struct Holding(UploadReservation);
@@ -288,6 +467,65 @@ mod tests {
             });
         }
         out
+    }
+
+    #[tokio::test]
+    async fn only_a_shell_that_was_cut_reports_what_was_typed() {
+        let typed = TypedInputs::default();
+        let finished = typed.open(0).done;
+        typed.add(0, b"exit\r");
+        finished.store(true, Ordering::Release);
+        let _cut = typed.open(1);
+        typed.add(1, b"sleep 30\rls\r");
+        typed.add(7, b"no shell there");
+        let (telemetry, mut rx) = Telemetry::new(64, 1024);
+        typed.report(&telemetry).await;
+        typed.report(&telemetry).await;
+        drop(telemetry);
+        let mut seen = Vec::new();
+        while let Some(n) = rx.recv().await {
+            if let Note::TypedAhead { channel, data, .. } = n {
+                seen.push((channel, data));
+            }
+        }
+        assert_eq!(seen, [(1, b"sleep 30\rls\r".to_vec())]);
+    }
+
+    #[test]
+    fn what_is_kept_of_the_typing_is_bounded() {
+        let typed = TypedInputs::default();
+        let _done = typed.open(0);
+        for _ in 0..100 {
+            typed.add(0, &[b'a'; 4096]);
+        }
+        assert_eq!(typed.state.lock().held, MAX_TYPED_BYTES);
+        // Over all the channels, closed ones too.
+        let _second = typed.open(1);
+        typed.retire(0);
+        typed.add(1, &[b'b'; 3 * MAX_TYPED_BYTES]);
+        let state = typed.state.lock();
+        assert_eq!(state.held, MAX_TYPED_BYTES);
+        assert!(state.closed.is_empty(), "the older channel was forgotten");
+    }
+
+    #[tokio::test]
+    async fn the_last_of_what_was_typed_is_kept() {
+        let typed = TypedInputs::default();
+        let _cut = typed.open(0);
+        // A paste far over what is kept, then the lines that matter.
+        for i in 0..20_000 {
+            typed.add(0, format!("echo {i}\r").as_bytes());
+        }
+        typed.add(0, b"sleep 30\rid\r");
+        let (telemetry, mut rx) = Telemetry::new(64, 1024 * 1024);
+        typed.report(&telemetry).await;
+        drop(telemetry);
+        let Some(Note::TypedAhead { data, .. }) = rx.recv().await else {
+            panic!("nothing reported");
+        };
+        assert!(data.len() <= MAX_TYPED_BYTES);
+        assert!(data.ends_with(b"echo 19999\rsleep 30\rid\r"));
+        assert!(data.starts_with(b"echo "), "a line cut in two is left out");
     }
 
     #[tokio::test]

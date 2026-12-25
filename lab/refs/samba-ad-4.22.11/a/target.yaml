@@ -1,0 +1,47 @@
+# Lab target (samba-ad-4.22.11, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh samba-ad-4.22.11; see lab/refs/samba-ad-4.22.11/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: samba-ad-4.22.11
+variant: A
+description: "Samba 4.22.11 Active Directory domain controller, persona northwind (nwt-dc01.northwind-trading.example)"
+product:
+  name: samba-ad-dc
+  version: "4.22.11"
+  package: "samba-ad-dc 2:4.22.11+dfsg-0+deb13u1, libldb2 2:2.11.0+samba4.22.11+dfsg-0+deb13u1"
+  image: "rshlab/samba-ad:4.22.11-dfsg-0-deb13u1 (local build, lab/refs/samba-ad-4.22.11/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13 (trixie), container"
+  config: "samba-tool domain provision with its defaults (SAMBA_INTERNAL DNS, rfc2307), then seed.sh"
+  deployment:
+    compose: lab/refs/samba-ad-4.22.11/compose.yaml
+    service: dc
+    network: rshlab-samba-ad-4-22-11_lab
+    published_via: "socat gateway; the server sees every TCP client as the gateway address. CLDAP (UDP 389) is reachable from the lab network only."
+    internal_ldap: dc:389
+    internal_ldaps: dc:636
+host: nwt-dc01.northwind-trading.example
+services:
+  ldap: { host: "127.0.0.1", port: 18280, sni: nwt-dc01.northwind-trading.example }
+  ldaps: { host: "127.0.0.1", port: 18281, sni: nwt-dc01.northwind-trading.example }
+facts:
+  hostname: nwt-dc01
+  fqdn: nwt-dc01.northwind-trading.example
+  domain: northwind-trading.example
+  netbios_domain: NORTHWIND
+  netbios_computer: NWT-DC01
+  realm: NORTHWIND-TRADING.EXAMPLE
+  site: Default-First-Site-Name
+  base_dn: "DC=northwind-trading,DC=example"
+  domain_components: [northwind-trading, example]
+  users: [jsmith, mlopez, dpatel, tbaker, ewilson, newstarter, night-ops, kiosk, svc-backup, svc-sql, svc-legacy]
+  user_names: ["John Smith", "Maria Lopez", "Dev Patel"]
+  user_mails:
+    - john.smith@northwind-trading.example
+    - maria.lopez@northwind-trading.example
+    - dev.patel@northwind-trading.example
+  groups: [IT-Admins, Finance, Helpdesk]
+  ous: [Staff, "Service Accounts", Workstations, Servers]
+  computers: [NWT-WS01, NWT-FS01, NWT-SQL01]
+  addresses: { server: "10.231.28.10", client_seen_by_server: "10.231.28.2" }

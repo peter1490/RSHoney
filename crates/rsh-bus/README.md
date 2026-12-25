@@ -15,7 +15,7 @@ schema. It depends only on `rsh-base` (for `Env`) and external crates.
 | `message` | `Headers`, `OutboundMessage`, `PublishAck`, `Delivery` (+ `Acker`), well-known header names, dead-letter message builder |
 | `config` | Declarative `Topology` (`StreamSpec`, `ConsumerSpec`, `KvBucketSpec`), all serde |
 | `memory` | `MemoryBus`: in-memory backend with the same semantics as JetStream |
-| `jetstream` | `JetStreamPublisher` (write-only), `JetStreamBus` (provisioning, consumers, KV), `JetStreamKv`, `NatsConfig` (servers, credentials, TLS) |
+| `jetstream` | `JetStreamPublisher` (write-only), `JetStreamBus` (provisioning, consumers, KV), `JetStreamKv`, `NatsConfig` (servers, credentials, TLS), atomic batches (NATS 2.12) |
 | `spool` | `SpoolingPublisher` (store-and-forward), `Journal` (segmented on-disk log), `codec` (record format) |
 | `telemetry` | `BusMetrics` → `HealthSnapshot`, `BusEvent`, `BusObserver`, `Telemetry` |
 | `subject` | Subject, name and key validation and matching (shared by both backends) |
@@ -58,6 +58,10 @@ let rev = kv.compare_and_set("actor.42", state, None, Some(Duration::from_secs(3
 * `publish` returns once stored: `PublishAck { stream, sequence, duplicate }`. A repeated
   idempotency key (`Nats-Msg-Id`) within the stream's deduplication window returns
   `duplicate: true` and the original sequence. No stream for the subject → `BusError::NoStream`.
+* `publish_ordered(messages, step) -> Vec<Attempt>` publishes so that no message is stored
+  after one before it failed for a passing reason: the attempts are a prefix of the messages,
+  ending at the first transient failure (by default, one `publish` after another).
+  `batches_in_order()` says whether that costs no throughput.
 * `fetch(max, max_wait)` returns up to `max` messages in stream order (redeliveries first), as
   soon as one is available, or an empty batch after `max_wait`.
   A JetStream pull still unanswered 30 s after `max_wait` fails with `Backend` (a restarted
@@ -71,6 +75,8 @@ let rev = kv.compare_and_set("actor.42", state, None, Some(Duration::from_secs(3
   (`max-deliveries` or `rejected`), `Rsh-Dlq-Detail` (sanitised, at most 512 bytes),
   `Rsh-Dlq-Original-Subject`, `Rsh-Dlq-Stream`, `Rsh-Dlq-Consumer`, `Rsh-Dlq-Sequence`,
   `Rsh-Dlq-Deliveries`, `Rsh-Dlq-Original-Msg-Id`, and `Nats-Msg-Id: dlq:<stream>:<consumer>:<seq>`.
+  A delivery carries no `Nats-*` header but `Nats-Msg-Id`: what the server adds (the batch
+  headers among them) is left out, so that a message can be published again as it came.
   If that publish fails, the original stays pending and comes back after `ack_wait`. Without
   a dead-letter subject the message is dropped and counted.
 * `bind_from_time(spec)` delivers the stream's messages published at or after `spec.start`
@@ -135,7 +141,8 @@ spooling:
   queue_max_bytes: 67108864
   max_block_ms: 50                 # longest submit() waits for queue space
   publish_timeout_ms: 2000         # slower than this counts as failed -> spool
-  batch_size: 64                   # concurrent publishes; 1 = strict order even under partial failure
+  batch_size: 64                   # messages handled together
+  order: auto                      # auto | strict | relaxed, see "Order"
   retry_initial_ms: 200
   retry_max_ms: 10000
   max_payload: 1048576
@@ -182,8 +189,8 @@ Use a second credential scoped to the bucket. Its exact permission list is not t
   `max_block_ms`. Every message gets `Rsh-Producer-Id` and, if absent, an idempotency key
   `<producer_id>-<32 hex>` from `Env` randomness.
 * A forwarder task publishes queued messages in batches. On a transient failure or a publish
-  slower than `publish_timeout_ms`, the failed message and every message after it go to the
-  journal, in order. While the journal holds anything, new messages are appended behind it.
+  slower than `publish_timeout_ms`, the failed message and every message after it (in the
+  ordered modes, see below) go to the journal, in order. While the journal holds anything, new messages are appended behind it.
   Replay is oldest first, with exponential back-off between failed attempts.
 * Permanent refusals (`BusError::is_transient() == false`, e.g. payload above the server limit)
   are dropped and counted as `dropped_rejected` so one bad message cannot block the spool.
@@ -209,6 +216,25 @@ Use a second credential scoped to the bucket. Its exact permission list is not t
   can lose that interval, a process crash loses nothing). `never` leaves it to the OS.
 * `shutdown(grace)` publishes or spools what is queued, then flushes. Dropping the publisher
   without `shutdown` aborts the forwarder and loses the memory queue (the journal is intact).
+
+### Order
+
+`order: auto` (default) publishes a batch with `publish_ordered` when the publisher says that
+costs nothing (`batches_in_order`), and all at once otherwise. `strict` always uses
+`publish_ordered`, one message after another where batches are not possible. `relaxed` always
+publishes all at once: after a partial failure, later messages of the batch may be stored
+before the replayed one.
+
+`MemoryBus` keeps order. JetStream keeps it at no cost on NATS 2.12 or later, through atomic
+batch publish: runs of messages that have an idempotency key and go to one stream are stored
+together or not at all (at most 256 a batch). A subject is batched once one of its messages
+has been acknowledged, which tells its stream. Everything else is published one at a time: the
+first message of a subject, streams without `allow_atomic_publish` (`provision` sets it on 2.12
+or later; a stream that answers that it is disabled is not asked again for 60 s), a batch the
+server declines, and an older server behind a leaf node.
+
+A `Publisher` that wraps another one has to forward `publish_ordered` and `batches_in_order`,
+or `auto` publishes its batches all at once.
 
 ## Health and metrics
 
@@ -236,6 +262,27 @@ filter subjects; KV get, put, CAS create, update and conflict, delete then re-cr
 size limit, key validation, watch order, per-key TTL expiry and `TtlNotEnabled`. The write-only
 credential test also runs against that server.
 
+On the same server image:
+
+* `tests/batches.rs`: a batch is stored together and in order (600 messages in three batches);
+  a message too large for the stream is refused alone and the others keep their order; a
+  stream without `allow_atomic_publish` and two interleaved streams; a paused server stops the
+  run at the first message, and sending it again keeps the order; key listing asks the server
+  for the keys under a prefix only.
+* `tests/spool.rs`: a publisher that loses some messages of a batch still ends in order.
+* `tests/topologies.rs`: a leaf node with a JetStream domain of its own in front of the server
+  that holds the data (publish, consume, KV, batches, through the leaf), and accounts that only
+  import: a platform account with the whole JetStream API under a prefix, and a farm account
+  that imports the event subjects and reads nothing. The imports and exports that setup needs:
+
+  ```
+  DATA exports:     { service: "$JS.API.>", response_type: stream }, "$JS.ACK.>", "$JS.FC.>",
+                    "$KV.>", "rsh.farm.>", { stream: "_INBOX_platform.>" }
+  PLATFORM imports: "$JS.API.>" as "JS.data.API.>", "$KV.>" as "JS.data.API.$KV.>",
+                    "$JS.ACK.>", "$JS.FC.>", "rsh.farm.>", the inbox stream
+  FARM imports:     "rsh.farm.>"
+  ```
+
 **Assumed, not verified.**
 
 * TLS, NKey, token and `.creds` authentication: config paths only. Only user and password are
@@ -249,34 +296,36 @@ credential test also runs against that server.
 
 ## Known gaps and follow-ups
 
-* Ordering under a partially failed concurrent batch. Later messages of the batch may already
-  be stored before the failed one is replayed (duplicates are deduplicated). Use
-  `batch_size: 1` where strict order matters more than throughput.
+* With `order: relaxed`, or `auto` where batches are not possible (NATS before 2.12), later
+  messages of a partly failed batch may be stored before the failed one is replayed
+  (duplicates are deduplicated). `strict` keeps the order at one round trip a message.
+* A batch whose final acknowledgement is lost is published again one message at a time; the
+  idempotency keys make that safe within the deduplication window.
 * Dead-lettering is publish-then-terminate. A crash in between yields a duplicate in the
   quarantine stream, deduplicated by its `Nats-Msg-Id` within that stream's window.
 * The server-side consumer redelivers without limit (`max_deliver: -1`). The delivery limit is
   enforced by this crate when a consumer runs, using the policy stored in consumer metadata
   (`rsh.max_deliveries`, `rsh.dead_letter_subject`).
-* A JetStream domain was run against one server that has that domain (NATS 2.12), and an
-  API prefix through account-level subject mappings of that server. A leaf-node setup and a
-  cross-account import were not run.
+* Topologies were run with user and password on NATS 2.12 only: no operator-mode (JWT)
+  accounts, gateways, superclusters or a replicated cluster.
 * `BusError::TooLarge { limit: 0 }` remains possible only when the client has no server info
   yet (not connected).
 * No OpenTelemetry exporter, and no HTTP endpoint: `prometheus_text` renders, the caller
   serves (rsh-workers serves it as `rsh_workers_bus_*` on its operations endpoint).
-* `KvStore::keys(prefix, limit)` (default `Unsupported` for other implementations): the memory bucket filters its live keys; JetStream reads every key of
-  the bucket (`Store::keys`, headers only, last value per subject) and filters by prefix
-  client-side, so its cost grows with the bucket, not the prefix. Callers bound it with a
-  timeout.
+* `KvStore::keys(prefix, limit)` (default `Unsupported` for other implementations): the
+  memory bucket filters its live keys; JetStream asks an ordered consumer for the subjects
+  under the prefix only (headers only, last value per subject), so its cost grows with the
+  keys under the prefix (up to its last `.`; the rest of the prefix is filtered here).
 * `KvStore::keys_after(prefix, after, limit)`: the smallest `limit` live keys above `after`, in
   byte order, for a caller that must reach every key of a large bucket (the workers' orphan
-  sweep). The server has no cursor, so JetStream still reads every key on each call and keeps
-  at most `limit + 1` of them in memory.
+  sweep). The server has no cursor, so JetStream reads every key under the prefix on each call
+  and keeps at most `limit + 1` of them in memory.
 
 ## Tests
 
 ```
-cargo test                  # unit + memory suite + spool + property tests + JetStream (Docker)
+cargo test                  # unit + memory suite + spool + property tests + JetStream, batches
+                            # and topologies (Docker)
 cargo test --test jetstream_suite -- --nocapture   # prints a skip notice without Docker/image
 ```
 

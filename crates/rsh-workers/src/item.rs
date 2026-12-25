@@ -268,6 +268,7 @@ impl WorkItem {
             .count();
         let key = crate::idempotency::derived_key(&self.key, stage, kind, n);
         self.derived.push(Derived {
+            revision: None,
             key,
             publish,
             record,

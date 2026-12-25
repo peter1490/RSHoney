@@ -209,12 +209,17 @@ pub struct FastResponse {
 impl FastResponse {
     /// DER element.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(false)
+    }
+
+    /// DER element; see [`crate::msg::EncKdcRepPart::encode_with`].
+    pub fn encode_with(&self, signed_nonce: bool) -> Vec<u8> {
         der::explicit_sequence(
             &[
                 (0, Some(encode_padata(&self.padata))),
                 (1, self.strengthen_key.as_ref().map(EncryptionKey::encode)),
                 (2, self.finished.as_ref().map(FastFinished::encode)),
-                (3, Some(der::integer(i64::from(self.nonce)))),
+                (3, Some(super::kdc::nonce_integer(self.nonce, signed_nonce))),
             ],
             &[],
         )
@@ -642,10 +647,16 @@ pub fn decode_pk_as_req(
             out.supported_cms_types = cms;
         }
     }
+    // The sender may repeat the certificates element: the limit is one for the request.
+    let mut examined = 0_usize;
     for part in sd_parts.iter().skip(3) {
         if is_context(part, 0) && part.tag.constructed {
-            if let Ok(certs) = dec.children(part, 5, "certificates") {
-                for c in certs.iter().take(MAX_CERTIFICATES) {
+            let room = MAX_CERTIFICATES.saturating_sub(examined);
+            if room > 0
+                && let Ok(certs) = dec.children(part, 5, "certificates")
+            {
+                for c in certs.iter().take(room) {
+                    examined = examined.saturating_add(1);
                     if let Some(s) = summarize_certificate(dec, c, 6) {
                         out.certificates.push(s);
                     }

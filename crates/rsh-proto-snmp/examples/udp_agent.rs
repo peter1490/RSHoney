@@ -1,4 +1,5 @@
-//! Drives the sans-IO agent from a UDP socket.
+//! Drives the sans-IO agent from a UDP socket, and from TCP connections on the same address
+//! (SNMP over TCP, RFC 3430).
 //!
 //! ```text
 //! cargo run --example udp_agent -- <persona.yaml> <tree.yaml> [bind-address]
@@ -9,14 +10,15 @@
 //! integration crate.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rsh_base::{Env, SystemEnv};
+use rsh_base::{ConnInfo, Env, SystemEnv, Transport};
+use rsh_proto_snmp::stream::serve_connection;
 use rsh_proto_snmp::{
     AgentConfig, ObjectStore, SnmpAgent, SnmpEvent, SnmpObserver, SnmpPersona, TreeDescriptor,
 };
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
 
 /// Prints every event as one JSON line.
 struct PrintObserver;
@@ -49,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("tree warning: {w}");
     }
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
-    let mut agent = SnmpAgent::new(AgentConfig {
+    let agent = SnmpAgent::new(AgentConfig {
         persona: Arc::new(persona),
         store: Arc::new(store),
         env: env.clone(),
@@ -57,12 +59,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth_policy: None,
         decoy_id: "example".into(),
     })?;
+    let agent = Arc::new(Mutex::new(agent));
     let sock = UdpSocket::bind(bind).await?;
     let local = sock.local_addr()?;
-    eprintln!("listening on udp/{local}");
+    let listener = TcpListener::bind(local).await?;
+    eprintln!("listening on udp/{local} and tcp/{local}");
     let mut buf = vec![0u8; 65_535];
     loop {
-        let wait = agent
+        let wait = lock(&agent)?
             .poll_timeout()
             .map(|due| due.saturating_sub(env.monotonic()))
             .unwrap_or(Duration::from_secs(3600));
@@ -70,19 +74,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             r = sock.recv_from(&mut buf) => {
                 let (n, peer) = r?;
                 let datagram = buf.get(..n).unwrap_or(&[]);
-                for t in agent.handle_datagram(env.monotonic(), peer, local, datagram) {
+                let out = lock(&agent)?.handle_datagram(env.monotonic(), peer, local, datagram);
+                for t in out {
                     sock.send_to(&t.payload, t.to).await?;
                 }
             }
+            r = listener.accept() => {
+                let (stream, peer) = r?;
+                let mut conn = ConnInfo::for_test();
+                conn.peer = peer;
+                conn.local = stream.local_addr()?;
+                conn.transport = Transport::Tcp;
+                tokio::spawn(serve_connection(stream, conn, agent.clone(), env.clone()));
+            }
             _ = tokio::time::sleep(wait) => {
-                for t in agent.handle_timeout(env.monotonic()) {
+                let out = lock(&agent)?.handle_timeout(env.monotonic());
+                for t in out {
                     sock.send_to(&t.payload, t.to).await?;
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                agent.flush_summaries();
+                lock(&agent)?.flush_summaries();
                 return Ok(());
             }
         }
     }
+}
+
+fn lock(agent: &Mutex<SnmpAgent>) -> Result<MutexGuard<'_, SnmpAgent>, &'static str> {
+    agent.lock().map_err(|_| "agent lock poisoned")
 }

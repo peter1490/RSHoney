@@ -222,8 +222,51 @@ fn pad(out: &mut Vec<u8>, v: &[u8], align: Align, width: usize) {
     }
 }
 
+/// What `LIST` options change in a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LineStyle {
+    /// `-n`: numeric owner and group.
+    pub numeric: bool,
+    /// `-h`: short sizes (`listing.human_sizes`).
+    pub human: bool,
+    /// `-F`: `/` after a directory's name and after a link's target that is one.
+    pub classify: bool,
+    /// What `-F` puts after the target of a link: `/` or `*`.
+    pub target_suffix: Option<u8>,
+}
+
 /// Renders one long-listing line (without line ending).
 pub fn long_line(rules: &ListingRules, name: &[u8], meta: &FileMeta, now: i64) -> Vec<u8> {
+    styled_line(rules, name, meta, now, LineStyle::default())
+}
+
+/// The size as `-h` writes it: below `integer_below` in full, above it in the largest unit
+/// with one decimal.
+fn human_size(rules: &ListingRules, size: u64) -> String {
+    let Some(h) = &rules.human_sizes else {
+        return size.to_string();
+    };
+    if size < h.integer_below {
+        return size.to_string();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let mut value = size as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit.saturating_add(1) < h.units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1}{}", h.units.get(unit).map_or("", String::as_str))
+}
+
+/// [`long_line`] with the options of a `LIST` argument.
+pub(crate) fn styled_line(
+    rules: &ListingRules,
+    name: &[u8],
+    meta: &FileMeta,
+    now: i64,
+    style: LineStyle,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(80);
     for item in &rules.line.items {
         match item {
@@ -236,10 +279,13 @@ pub fn long_line(rules: &ListingRules, name: &[u8], meta: &FileMeta, now: i64) -
                 let value: Vec<u8> = match field {
                     Field::Mode => mode_string(meta).into_bytes(),
                     Field::Nlink => meta.nlink.to_string().into_bytes(),
+                    Field::Owner if style.numeric => meta.uid.to_string().into_bytes(),
+                    Field::Group if style.numeric => meta.gid.to_string().into_bytes(),
                     Field::Owner => meta.owner.clone().into_bytes(),
                     Field::Group => meta.group.clone().into_bytes(),
                     Field::Uid => meta.uid.to_string().into_bytes(),
                     Field::Gid => meta.gid.to_string().into_bytes(),
+                    Field::Size if style.human => human_size(rules, meta.size).into_bytes(),
                     Field::Size => meta.size.to_string().into_bytes(),
                     Field::SizeOrDir => {
                         if meta.is_dir() {
@@ -249,15 +295,28 @@ pub fn long_line(rules: &ListingRules, name: &[u8], meta: &FileMeta, now: i64) -
                         }
                     }
                     Field::Mtime => list_date(rules, meta.mtime, now).into_bytes(),
-                    Field::Name => name
-                        .iter()
-                        .copied()
-                        .filter(|&b| b != b'\r' && b != b'\n')
-                        .collect(),
+                    Field::Name => {
+                        let mut v: Vec<u8> = name
+                            .iter()
+                            .copied()
+                            .filter(|&b| b != b'\r' && b != b'\n')
+                            .collect();
+                        if style.classify && !matches!(meta.kind, FileKind::Symlink { .. }) {
+                            if meta.is_dir() {
+                                v.push(b'/');
+                            } else if meta.mode & 0o111 != 0 {
+                                v.push(b'*');
+                            }
+                        }
+                        v
+                    }
                     Field::Link => match &meta.kind {
                         FileKind::Symlink { target } => {
                             let mut v = rules.link_arrow.clone().into_bytes();
                             v.extend(target.iter().copied().filter(|&b| b != b'\r' && b != b'\n'));
+                            if style.classify {
+                                v.extend(style.target_suffix);
+                            }
                             v
                         }
                         _ => Vec::new(),
@@ -279,6 +338,28 @@ pub(crate) struct ListArgs {
     pub directory: bool,
     /// Path argument, if any.
     pub path: Option<Vec<u8>>,
+    /// `-R`.
+    pub recursive: bool,
+    /// `-A` without `-a`.
+    pub almost_all: bool,
+    /// `-t`: newest first.
+    pub by_time: bool,
+    /// `-S`: largest first.
+    pub by_size: bool,
+    /// `-r`.
+    pub reverse: bool,
+    /// `-F`.
+    pub classify: bool,
+    /// `-n`.
+    pub numeric: bool,
+    /// `-h`.
+    pub human: bool,
+    /// `-L`: show what a link leads to.
+    pub follow: bool,
+    /// A name that begins with a dot, listed by itself, is left out (set for `LIST`).
+    pub hide_dot_names: bool,
+    /// A link named with a `/` behind it lists nothing (set for `LIST`).
+    pub empty_for_link_slash: bool,
 }
 
 /// Splits option words from the path according to the persona.
@@ -297,7 +378,19 @@ pub(crate) fn parse_list_args_with(
         all: false,
         directory: false,
         path: None,
+        recursive: false,
+        almost_all: false,
+        by_time: false,
+        by_size: false,
+        reverse: false,
+        classify: false,
+        numeric: false,
+        human: false,
+        follow: false,
+        hide_dot_names: false,
+        empty_for_link_slash: false,
     };
+    let mut every = false;
     let Some(mut rest) = arg else { return out };
     if mode != ListFlags::AsPath {
         loop {
@@ -317,8 +410,23 @@ pub(crate) fn parse_list_args_with(
                         continue;
                     }
                     match b {
-                        b'a' | b'A' => out.all = true,
+                        b'a' => {
+                            every = true;
+                            out.all = true;
+                        }
+                        b'A' => {
+                            out.all = true;
+                            out.almost_all = true;
+                        }
                         b'd' => out.directory = true,
+                        b'R' => out.recursive = true,
+                        b't' => out.by_time = true,
+                        b'S' => out.by_size = true,
+                        b'r' => out.reverse = true,
+                        b'F' => out.classify = true,
+                        b'n' => out.numeric = true,
+                        b'h' => out.human = true,
+                        b'L' => out.follow = true,
                         _ => {}
                     }
                 }
@@ -332,12 +440,33 @@ pub(crate) fn parse_list_args_with(
     if !rest.is_empty() {
         out.path = Some(rest.to_vec());
     }
+    // `-a` wins over `-A`.
+    out.almost_all &= !every;
     out
 }
 
 fn trim_start(v: &[u8]) -> &[u8] {
     let n = v.iter().take_while(|&&b| b == b' ').count();
     v.get(n..).unwrap_or(&[])
+}
+
+/// Applies `-t` and `-S` to entries already in the persona's order. Ties keep that order,
+/// and `-r` turns round the time or size comparison only, so alone it changes nothing.
+pub(crate) fn reorder(entries: &mut [DirEntry], args: &ListArgs) {
+    let key = |e: &DirEntry| {
+        if args.by_time {
+            e.meta.mtime
+        } else {
+            i64::try_from(e.meta.size).unwrap_or(i64::MAX)
+        }
+    };
+    if args.by_time || args.by_size {
+        // Newest and largest first, unless reversed.
+        entries.sort_by(|a, b| {
+            let order = key(b).cmp(&key(a));
+            if args.reverse { order.reverse() } else { order }
+        });
+    }
 }
 
 /// Applies hidden-file rules and the sort order.
@@ -386,6 +515,16 @@ pub(crate) fn total_blocks(entries: &[DirEntry]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// What the facts of a node depend on, besides the node.
+pub(crate) struct FactWho {
+    /// The session may change it.
+    pub writable: bool,
+    /// The session may read it.
+    pub readable: bool,
+    /// The name `UNIX.ownername` and `UNIX.groupname` give, if not the node's own.
+    pub name: Option<String>,
+}
+
 /// Kind of an MLSx line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MlsKind {
@@ -401,7 +540,7 @@ pub(crate) fn facts(
     meta: &FileMeta,
     kind: MlsKind,
     full_path: &[u8],
-    writable: bool,
+    who: &FactWho,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     for (spec, on) in rules.facts.iter().zip(enabled.iter()) {
@@ -418,16 +557,30 @@ pub(crate) fn facts(
             }),
             Fact::Size => (!meta.is_dir()).then(|| meta.size.to_string()),
             Fact::Modify => format_unix(&rules.modify_format, meta.mtime, 0),
-            Fact::Perm => Some(match (meta.is_dir(), writable) {
+            Fact::Perm => Some(match (meta.is_dir(), who.writable) {
                 (true, true) => rules.perm.dir_writable.clone(),
-                (true, false) => rules.perm.dir.clone(),
+                (true, false) => (!who.readable)
+                    .then(|| rules.perm.dir_unreadable.clone())
+                    .flatten()
+                    .unwrap_or_else(|| rules.perm.dir.clone()),
                 (false, true) => rules.perm.file_writable.clone(),
-                (false, false) => rules.perm.file.clone(),
+                (false, false) => (!who.readable)
+                    .then(|| rules.perm.file_unreadable.clone())
+                    .flatten()
+                    .unwrap_or_else(|| rules.perm.file.clone()),
             }),
-            Fact::Unique => Some(format!("{:x}", fnv1a(full_path))),
-            Fact::UnixMode => Some(format!("{:04o}", meta.mode & 0o7777)),
-            Fact::UnixOwner => Some(meta.owner.clone()),
-            Fact::UnixGroup => Some(meta.group.clone()),
+            Fact::Unique => Some(match rules.unique_device {
+                // A file number of the size real filesystems give.
+                Some(dev) => format!("{dev:X}U{:X}", fnv1a(full_path) & 0x00ff_ffff),
+                None => format!("{:x}", fnv1a(full_path)),
+            }),
+            Fact::UnixMode => Some(if rules.mode_leading_zero {
+                format!("0{:o}", meta.mode & 0o7777)
+            } else {
+                format!("{:04o}", meta.mode & 0o7777)
+            }),
+            Fact::UnixOwner => Some(who.name.clone().unwrap_or_else(|| meta.owner.clone())),
+            Fact::UnixGroup => Some(who.name.clone().unwrap_or_else(|| meta.group.clone())),
             Fact::UnixUid => Some(meta.uid.to_string()),
             Fact::UnixGid => Some(meta.gid.to_string()),
         };
@@ -451,6 +604,27 @@ pub(crate) fn enabled_names(rules: &MlstRules, enabled: &[bool]) -> String {
         }
     }
     s
+}
+
+/// The facts of `list` (`name;name;`) that the server has, in the client's order and as often
+/// as asked, spelled as the server spells them. A name without its `;` is ignored.
+pub(crate) fn requested_names(rules: &MlstRules, list: &[u8]) -> String {
+    let mut out = String::new();
+    let mut parts = list.split(|&b| b == b';').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() || out.len() > 1024 {
+            break;
+        }
+        let spec = rules
+            .facts
+            .iter()
+            .find(|f| part.eq_ignore_ascii_case(f.name.as_bytes()));
+        if let Some(spec) = spec {
+            out.push_str(&spec.name);
+            out.push(';');
+        }
+    }
+    out
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -495,6 +669,18 @@ mod tests {
             classify: None,
             unreadable: None,
             glob: None,
+            missing_after_data: None,
+            recursive: false,
+            unreadable_is_empty: false,
+            nlst_directory_order: false,
+            almost_all_without_dots: false,
+            human_sizes: None,
+            link_argument_from_cwd: false,
+            recursive_dot_is_bare: false,
+            nlst_skips_dangling_links: false,
+            nlst_drops_dot_slash: false,
+            nlst_ignores_directory_flag: false,
+            hidden_names_need_all: false,
         }
     }
 

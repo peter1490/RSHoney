@@ -11,6 +11,7 @@
 //! * the sample itself only when the partner accepts samples **and** the connector is told
 //!   to (`send_samples`), as the encrypted archive the platform built.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -109,6 +110,8 @@ fn hash_algorithm(name: &str) -> Option<HashAlgorithm> {
     }
 }
 
+/// What of `bundle` may leave. The values of one bundle share one reading budget: what is
+/// left once it is used up is withheld. Reading them is processor work, for a blocking thread.
 fn clear(
     bundle: &CtiBundle,
     filter: &OpsecFilter,
@@ -117,7 +120,9 @@ fn clear(
     let policy = GuardPolicy::default();
     let a = &bundle.artifact;
     let may = |c: &Canon| protection(c, filter).is_none() && allow_match(c, allow).is_none();
-    let text = |s: &str| !s.is_empty() && !filter.is_sensitive(s);
+    let session = RefCell::new(filter.session());
+    let clean = |s: &str| session.borrow_mut().scrub(s).1 == 0;
+    let text = |s: &str| !s.is_empty() && clean(s);
     let mut hashes = Vec::new();
     for (algorithm, value) in [
         (HashAlgorithm::Sha256, a.sha256.to_hex()),
@@ -163,7 +168,7 @@ fn clear(
                 .flatten()
         });
         match canonicalize(kind, &i.value, algorithm, None, &policy) {
-            Ok(c) if may(&c) && !filter.is_sensitive(&c.value()) => {
+            Ok(c) if may(&c) && clean(&c.value()) => {
                 if indicators.len() < MAX_INDICATORS && seen.insert(c.key()) {
                     indicators.push(c);
                 }
@@ -267,7 +272,10 @@ impl CtiPush {
             .into_iter()
             .map(|(_, v)| v.value)
             .collect();
-        clear(bundle, &OpsecFilter::new(&snapshot), &allow)
+        let bundle = bundle.clone();
+        tokio::task::spawn_blocking(move || clear(&bundle, &OpsecFilter::new(&snapshot), &allow))
+            .await
+            .map_err(|_| CtiError::Unavailable("the outbound guard did not finish".into()))?
     }
 
     fn id(&self, kind: &str, key: &str) -> String {

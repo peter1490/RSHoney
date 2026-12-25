@@ -1,0 +1,500 @@
+# Server files as PostgreSQL 18.7 serves them to a superuser: directory listings, file contents,
+# refusals and the forms of the calls (PROVENANCE.md, 2026-12-24). `derive --scenarios` builds
+# the `server_files` section of exchanges.yaml from them. /proc, /sys, /etc/resolv.conf and
+# /etc/mtab are left out on purpose: their content is the capture host's, not the server's; so is
+# the listing of /lib, whose file names say the capture host's architecture.
+format: rsh-pg-scenarios/1
+scenarios:
+  - id: files-directories
+    description: "every directory an intruder walks, listed with . and .."
+    tags: [files]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_ls_dir('/', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/dev', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc/apk', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc/profile.d', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc/ssl', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/home', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/media', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/mnt', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/opt', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/run', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/run/postgresql', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/srv', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/tmp', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/bin', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/lib', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/local', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/local/bin', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/local/lib', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/local/lib/postgresql', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/local/share', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/local/share/postgresql', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/local/share/postgresql/extension', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/sbin', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/usr/share', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/lib', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/lib/postgresql', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/lib/postgresql/18', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/lib/postgresql/18/docker', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/lib/postgresql/18/docker/base', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/lib/postgresql/18/docker/global', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/lib/postgresql/18/docker/pg_wal', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/log', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/cache', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/tmp', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/spool', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/mail', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/empty', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/bin', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/sbin', false, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: files-subdirectories
+    description: "directories that are not listed: reading one says it is a directory"
+    tags: [files]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file('/docker-entrypoint-initdb.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/root')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/dev/fd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/dev/mqueue')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/dev/pts')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/dev/shm')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/bash')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/busybox-paths.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/crontabs')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/logrotate.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/modprobe.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/modules-load.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/network')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/openldap')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/opt')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/periodic')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/secfixes.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/ssl1.1')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/sysctl.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/terminfo')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/udhcpc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/apk/keys')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/apk/protected_paths.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/ssl/certs')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/ssl/private')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/media/cdrom')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/media/floppy')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/media/usb')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/lib')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/run/lock')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/src')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/bash')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/engines-3')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/krb5')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/llvm22')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/modules-load.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/ossl-modules')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/sasl2')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/sysctl.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/local/include')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/local/lib/pkgconfig')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/local/lib/postgresql/bitcode')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/local/lib/postgresql/pgxs')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/local/share/postgresql/timezonesets')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/local/share/postgresql/tsearch_data')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/share/apk')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/share/icu')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/share/misc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/share/udhcpc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/share/zoneinfo')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/local')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lock')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/opt')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/run')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/misc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_commit_ts')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_dynshmem')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_logical')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_multixact')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_notify')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_replslot')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_serial')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_snapshots')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_stat')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_stat_tmp')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_subtrans')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_tblspc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_twophase')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_xact')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/base/1')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/base/16384')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/base/4')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/base/5')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/base/pgsql_tmp')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_wal/archive_status')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_wal/summaries')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/cache/apk')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/cache/misc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/spool/cron')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/spool/mail')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/lib/apk')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/lib/firmware')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/lib/modules-load.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/lib/sysctl.d')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: files-contents
+    description: "the files an intruder reads, by absolute path"
+    tags: [files]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file('/etc/passwd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/group')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hosts')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/os-release')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/usr/lib/os-release')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/alpine-release')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/issue')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/motd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/shells')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/fstab')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/nsswitch.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/profile')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/krb5.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/inittab')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/services')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/PG_VERSION')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/postgresql.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/postgresql.auto.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_hba.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/pg_ident.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/postmaster.opts')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/lib/postgresql/18/docker/postmaster.pid')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: files-denied
+    description: "what the server may not open"
+    tags: [files]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file('/etc/shadow')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/shadow-')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/root/.bash_history')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/root/.ssh/id_rsa')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/root')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/root/.ssh')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/shadow')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/root/.ssh/id_rsa')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/etc/shadow')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/root/x')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: files-missing
+    description: "paths that are not there, and paths through a file"
+    tags: [files]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file('/nonexistent')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/nonexistent')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/www/html/config.php')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/home/postgres/.ssh/id_rsa')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/passwd/x')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/tmp/x')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('nope.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/nonexistent')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/nonexistent')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc/passwd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/www')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('log')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/nonexistent', true, false)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc/nonexistent', true, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/nonexistent', true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/nonexistent', 0, 10, true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/nonexistent')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/nonexistent', 4302)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: files-forms
+    description: "relative paths, dot segments, offsets, binary reads and large-object imports"
+    tags: [files]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SELECT pg_read_file('PG_VERSION')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('./PG_VERSION')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('postgresql.auto.conf')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('postmaster.opts')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('../docker/PG_VERSION')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc//hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/./hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/var/../etc/hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/nonexistent/../etc/hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('a/b/../../x//y/.')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname', 0, 3)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname', 2, 100)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname', -4, 100)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname', 100, 10)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname', 0, -1)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname', true)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/etc/hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('PG_VERSION')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/etc/hostname', 4, 4)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname') AS x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM pg_ls_dir('/home')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT * FROM pg_ls_dir('.')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('.')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('./')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('base')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/var/run')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_catalog.pg_read_file('/etc/hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "select pg_read_file( '/etc/hostname' ) ;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname'::text)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/hostname', 4301)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/passwd', 1337)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_unlink(4301)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_unlink(1337)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: files-reporting
+    description: "the same functions as an ordinary role"
+    tags: [files]
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "SELECT pg_read_binary_file('/etc/passwd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/nonexistent')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/hostname')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/etc')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/passwd', 1338)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }

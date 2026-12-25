@@ -109,7 +109,8 @@ pub struct ScorePoint {
 /// A group of observations sharing a template and a payload cluster.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
-    /// `c1-<template hash>-<cluster>`.
+    /// `c1-<template hash>-<payload hash>`: the same for the same cluster in another engine
+    /// (candidates of earlier versions keep `c1-<template hash>-<cluster>`).
     pub id: String,
     /// Template id (`t1-…`).
     pub template: String,

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{MailDate, canonical_flag, same_folder};
+use super::{Flags, MailDate, canonical_flag, same_folder};
 use crate::persona::{PersonaError, perr};
 
 /// Every seeded mailbox of a decoy.
@@ -25,6 +25,78 @@ pub struct StoreSeed {
     pub default_account: Option<String>,
     /// UIDVALIDITY of the empty INBOX given to unlisted principals without a default.
     pub empty_uid_validity: u32,
+    /// What the seeded mailboxes show of their past, by account. Absent: every mailbox looks
+    /// freshly filled.
+    #[serde(default)]
+    pub history: BTreeMap<String, AccountHistory>,
+    /// A mailbox made with CREATE (and its missing parents) is not subscribed. By default
+    /// it is.
+    #[serde(default)]
+    pub new_folders_unsubscribed: bool,
+    /// A mailbox name may hold the LIST wildcards `%` and `*`. By default CREATE and RENAME
+    /// refuse them.
+    #[serde(default)]
+    pub wildcard_names: bool,
+    /// CREATE makes the named mailbox only: parents which did not exist are only implied by
+    /// it (they cannot be selected, and go with their last child). By default they are
+    /// created too.
+    #[serde(default)]
+    pub parents_implied: bool,
+    /// A subscription belongs to the name: it stays when the mailbox is renamed or deleted,
+    /// and holds again when a mailbox of that name is made. By default it follows the
+    /// mailbox.
+    #[serde(default)]
+    pub subscriptions_by_name: bool,
+    /// An uploaded message is kept with CRLF line endings: a line feed alone gets its
+    /// carriage return, so that sizes and contents are those of the CRLF form.
+    #[serde(default)]
+    pub bare_lf_as_crlf: bool,
+    /// An uploaded message is read back as from a store with LF line endings: of the CRs
+    /// before the LF of a line one is dropped where there are two or more, and a CR at the
+    /// very end of the message is dropped. Used with `bare_lf_as_crlf`.
+    #[serde(default)]
+    pub cr_as_from_lf_store: bool,
+    /// The keywords of a message are listed in the order its folder first saw them. By
+    /// default in the order they were given to the message.
+    #[serde(default)]
+    pub keywords_in_folder_order: bool,
+    /// HIGHESTMODSEQ counts what a change does, not the command: a change of system flags
+    /// once, each keyword it names once, a replacement of the flags twice over and once a
+    /// keyword, a new message once and once a keyword. By default every change counts once.
+    #[serde(default)]
+    pub modseq_per_keyword: bool,
+    /// A special use belongs to the name: a renamed mailbox loses it, and a mailbox which
+    /// gets the name of a seeded one takes its use. By default it follows the mailbox.
+    #[serde(default)]
+    pub special_use_by_name: bool,
+}
+
+/// The past of one account's mailboxes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountHistory {
+    /// The order LSUB lists subscribed mailboxes in (the order they were subscribed in).
+    /// Every name must be a subscribed folder of the account. Empty: folder order.
+    #[serde(default)]
+    pub subscription_order: Vec<String>,
+    /// Modification sequences (RFC 7162) by folder name.
+    #[serde(default)]
+    pub folders: BTreeMap<String, FolderHistory>,
+}
+
+/// The modification sequences of one folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderHistory {
+    /// HIGHESTMODSEQ of the folder. Absent: the highest of `modseq`, or 1.
+    #[serde(default)]
+    pub highest_modseq: Option<u64>,
+    /// MODSEQ by UID. A message not listed has `default_modseq`.
+    #[serde(default)]
+    pub modseq: BTreeMap<u32, u64>,
+    /// MODSEQ of the messages not listed (1 if absent).
+    #[serde(default)]
+    pub default_modseq: Option<u64>,
 }
 
 /// One account's folders.
@@ -100,6 +172,10 @@ pub(crate) struct MailboxState {
     pub quota_bytes: Option<u64>,
     /// Annotations of the server set by this principal.
     pub metadata: super::Annotations,
+    /// Subscribed mailboxes in subscription order; empty when folder order applies.
+    pub subscription_order: Vec<String>,
+    /// The names the account was seeded with which have a special use.
+    pub special_names: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +194,8 @@ pub(crate) struct FolderState {
     pub vanished: Vec<(u32, u64)>,
     /// Modification sequences at or below this one are no longer covered by `vanished`.
     pub vanished_floor: u64,
+    /// The flags and mod-sequence recently removed messages had, oldest first, bounded.
+    pub gone_flags: Vec<(u32, Flags, u64)>,
     /// Access control list, once a client has changed it.
     pub acl: Option<super::Acl>,
     /// Annotations set by clients.
@@ -127,12 +205,14 @@ pub(crate) struct FolderState {
 #[derive(Clone, Debug)]
 pub(crate) struct Msg {
     pub uid: u32,
-    pub flags: Vec<String>,
+    pub flags: Flags,
     pub internal_date: MailDate,
     pub raw: Bytes,
     pub guid: String,
     pub recent: bool,
     pub modseq: u64,
+    /// Set for a message that was appended while the store served.
+    pub saved: Option<MailDate>,
 }
 
 impl FolderState {
@@ -149,6 +229,7 @@ impl FolderState {
             highest_modseq: 1,
             vanished: Vec::new(),
             vanished_floor: 0,
+            gone_flags: Vec::new(),
             acl: None,
             metadata: Default::default(),
         }
@@ -256,12 +337,13 @@ impl MailboxSeed {
                     .unwrap_or_else(|| derive_guid(f.uid_validity, uid, &raw));
                 state.messages.push(Msg {
                     uid,
-                    flags,
+                    flags: flags.into(),
                     internal_date,
                     raw: Bytes::from(raw),
                     guid,
                     recent: m.recent,
                     modseq: 1,
+                    saved: None,
                 });
             }
             let next = last_uid.saturating_add(1);
@@ -276,10 +358,55 @@ impl MailboxSeed {
             let uv = folders.first().map(|f| f.uid_validity).unwrap_or(1);
             folders.insert(0, FolderState::empty("INBOX", uv));
         }
+        let special_names = (folders.iter())
+            .filter_map(|f| Some((f.name.clone(), f.special_use.clone()?)))
+            .collect();
         Ok(MailboxState {
+            special_names,
             folders,
             quota_bytes: self.quota_bytes,
             metadata: Default::default(),
+            subscription_order: Vec::new(),
         })
+    }
+}
+
+impl AccountHistory {
+    pub(crate) fn apply(&self, mb: &mut MailboxState, path: &str) -> Result<(), PersonaError> {
+        let mut order: Vec<String> = Vec::new();
+        for name in &self.subscription_order {
+            let Some(f) = mb.folders.iter().find(|f| same_folder(&f.name, name)) else {
+                return Err(perr(
+                    format!("{path}.subscription_order"),
+                    format!("unknown folder {name:?}"),
+                ));
+            };
+            if !f.subscribed || order.contains(&f.name) {
+                return Err(perr(
+                    format!("{path}.subscription_order"),
+                    format!("{name:?} is not subscribed or is listed twice"),
+                ));
+            }
+            order.push(f.name.clone());
+        }
+        mb.subscription_order = order;
+        for (name, h) in &self.folders {
+            let fpath = format!("{path}.folders.{name}");
+            let Some(f) = mb.folders.iter_mut().find(|f| same_folder(&f.name, name)) else {
+                return Err(perr(fpath, "unknown folder"));
+            };
+            let default = h.default_modseq.unwrap_or(1);
+            let mut highest = 1;
+            for m in &mut f.messages {
+                m.modseq = h.modseq.get(&m.uid).copied().unwrap_or(default).max(1);
+                highest = highest.max(m.modseq);
+            }
+            f.highest_modseq = match h.highest_modseq {
+                Some(n) if n >= highest => n,
+                Some(_) => return Err(perr(fpath, "highest_modseq is below a message's")),
+                None => highest,
+            };
+        }
+        Ok(())
     }
 }

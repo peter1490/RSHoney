@@ -3,9 +3,11 @@
 //! An identifier is a UUIDv7 written as `<prefix>_<26 characters>`: the prefix names the kind of
 //! object (`dcy_` for a decoy, `ses_` for a session…), the suffix is the 128-bit UUID in
 //! lower-case Crockford base32, most significant bits first (the TypeID layout). Because a UUIDv7
-//! starts with its creation time in milliseconds and the alphabet is in ASCII order, sorting the
-//! strings sorts the objects by creation time (to the millisecond; order inside one millisecond
-//! is random).
+//! starts with its creation time and the alphabet is in ASCII order, sorting the strings sorts
+//! the objects by creation time: to the millisecond by the UUID's own time field, and inside a
+//! millisecond by the clock's fraction of it, written where RFC 9562 (§6.2, method 3) allows it,
+//! in the twelve bits after the version (a step of about 244 ns). Identifiers made in the same
+//! step are in random order; an [`IdGenerator`] orders even those, and a clock that steps back.
 //!
 //! Parsing is strict: wrong prefix, wrong length, upper case, a character outside the alphabet, a
 //! value above 128 bits, or a UUID that is not version 7 / RFC 4122 variant are all rejected.
@@ -139,12 +141,14 @@ pub type AlertId = Id<kind::Alert>;
 pub type CaseId = Id<kind::Case>;
 
 impl<K: IdKind> Id<K> {
-    /// A new identifier stamped with `env`'s wall clock and filled with `env`'s randomness.
+    /// A new identifier stamped with `env`'s wall clock (the fraction of the millisecond
+    /// included, see the module) and filled with `env`'s randomness.
     pub fn generate(env: &dyn Env) -> Self {
-        let millis = env_millis(env);
+        let (millis, fraction) = env_instant(env);
         let random: [u8; 10] = random_array(env);
         let uuid = uuid::Builder::from_unix_timestamp_millis(millis, &random).into_uuid();
-        Self::from_value(uuid.as_u128())
+        let value = uuid.as_u128() & !(RAND_A_MAX << RAND_A_SHIFT);
+        Self::from_value(value | (u128::from(fraction) << RAND_A_SHIFT))
     }
 
     /// A new identifier from `generator`: ordered after every identifier the generator issued
@@ -201,12 +205,23 @@ const RANDOM_MASK: u128 = (1u128 << 74) - 1;
 
 /// Milliseconds since the Unix epoch of `env`'s wall clock, in the 48 bits a UUIDv7 holds.
 fn env_millis(env: &dyn Env) -> u64 {
-    env.now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-        & MILLIS_MASK
+    env_instant(env).0
 }
+
+/// The wall clock as milliseconds since the Unix epoch and the fraction of the millisecond
+/// in 4096ths.
+fn env_instant(env: &dyn Env) -> (u64, u16) {
+    let since = env.now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let millis = u64::try_from(since.as_millis()).unwrap_or(u64::MAX) & MILLIS_MASK;
+    let nanos = since.subsec_nanos() % 1_000_000;
+    // Below 4096: `nanos` is below a million.
+    let fraction = u64::from(nanos) * 4_096 / 1_000_000;
+    (millis, u16::try_from(fraction).unwrap_or(0))
+}
+
+/// Where a UUIDv7 holds the twelve bits after its version.
+const RAND_A_SHIFT: u32 = 64;
+const RAND_A_MAX: u128 = 0xFFF;
 
 /// Assembles a UUIDv7 from its timestamp and 74 random bits.
 fn v7_from_parts(millis: u64, random74: u128) -> u128 {
@@ -557,6 +572,30 @@ mod tests {
         assert_eq!(s.parse::<DecoyId>().unwrap(), id);
         assert_eq!(id.uuid().get_version_num(), 7);
         assert_eq!(id.timestamp_millis(), 1_767_225_600_000);
+    }
+
+    #[test]
+    fn ids_of_one_millisecond_sort_by_their_fraction() {
+        let env = TestEnv::default();
+        let mut ids = Vec::new();
+        // A microsecond apart: four millisecond boundaries on the way.
+        for _ in 0..4_000 {
+            ids.push(SessionId::generate(&env));
+            env.advance(Duration::from_micros(1));
+        }
+        assert!(ids.windows(2).all(|w| w[0].to_string() < w[1].to_string()));
+        assert!(ids.windows(2).all(|w| w[0].uuid() < w[1].uuid()));
+        for id in &ids {
+            assert_eq!(id.uuid().get_version_num(), 7);
+            assert_eq!(id.to_string().parse::<SessionId>().unwrap(), *id);
+        }
+        assert_eq!(ids[0].timestamp_millis(), 1_767_225_600_000);
+        assert_eq!(ids[3_999].timestamp_millis(), 1_767_225_600_003);
+        // The same clock and seed give the same identifier.
+        assert_eq!(
+            SessionId::generate(&TestEnv::new(5, 9)),
+            SessionId::generate(&TestEnv::new(5, 9))
+        );
     }
 
     #[test]

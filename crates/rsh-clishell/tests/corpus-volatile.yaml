@@ -1,0 +1,3 @@
+# Lines of the corpus whose output differs between two runs of the same system, and how they are
+# compared instead. See tests/corpus.rs.
+[]

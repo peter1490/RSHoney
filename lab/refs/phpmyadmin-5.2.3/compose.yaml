@@ -1,0 +1,144 @@
+# Lab reference: phpMyAdmin 5.2.3 (official image, Apache 2.4.72 and mod_php 8.3.38 on Debian),
+# with MariaDB 11.8.10 (official image) behind it, one pair per persona.
+#
+# Instances (lab/refs/phpmyadmin-5.2.3/<variant>/target.yaml):
+#   a  persona northwind   web-a  10.231.31.10   https://db.northwind-trading.example   db-a 10.231.31.20
+#   b  persona kestrel     web-b  10.231.31.11   https://portal.kestrel.test            db-b 10.231.31.21
+#
+# Published on 127.0.0.1 only, through the gateway (socat, byte-for-byte):
+#   18310 -> web-a:80  http        18311 -> web-a:443 https
+#   18312 -> web-b:80  http        18313 -> web-b:443 https
+#
+# The image ships an HTTP virtual host only. The TLS virtual host is added as an administrator
+# would add it: conf/tls.conf and `a2enmod ssl` before the image's own entrypoint.
+#
+# Network "lab" is internal (no egress): the version check of the running application fails.
+# Start with lab/up.sh phpmyadmin-5.2.3, stop with lab/down.sh phpmyadmin-5.2.3.
+name: rshlab-phpmyadmin-5-2-3
+
+x-web: &web
+  image: phpmyadmin:5.2.3-apache@sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65
+  restart: "no"
+  # No raw sockets (root in the container would reach this host over the bridge) and no
+  # core dumps (the host's crash reporter would write them on this disk).
+  cap_drop: [NET_RAW]
+  ulimits: { core: { soft: 1, hard: 1 } }
+  mem_limit: 512m
+  entrypoint: ["/bin/sh", "-c", "a2enmod -q ssl && exec /docker-entrypoint.sh apache2-foreground"]
+  healthcheck:
+    # A static file: the check starts no PHP session.
+    test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1/favicon.ico"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 60s
+    start_interval: 2s
+
+x-db: &db
+  image: mariadb:11.8.10-noble@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
+  restart: "no"
+  cap_drop: [NET_RAW]
+  ulimits: { core: { soft: 1, hard: 1 } }
+  mem_limit: 512m
+  healthcheck:
+    test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 180s
+    start_interval: 3s
+
+services:
+  db-a:
+    <<: *db
+    hostname: nwt-db01
+    domainname: northwind-trading.example
+    environment:
+      MARIADB_ROOT_PASSWORD: "Lab-Root-2026!"
+    volumes:
+      - ./initdb/northwind:/docker-entrypoint-initdb.d:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.31.20
+        aliases: [db01.northwind-trading.example]
+
+  db-b:
+    <<: *db
+    hostname: kes-db-02
+    domainname: kestrel.test
+    environment:
+      MARIADB_ROOT_PASSWORD: "Kestrel-Root-2025#"
+    volumes:
+      - ./initdb/kestrel:/docker-entrypoint-initdb.d:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.31.21
+        aliases: [db02.kestrel.test]
+
+  web-a:
+    <<: *web
+    hostname: nwt-pma01
+    domainname: northwind-trading.example
+    environment:
+      PMA_HOST: db01.northwind-trading.example
+      PMA_SERVER_NAME: db.northwind-trading.example
+    volumes:
+      - ./conf/tls.conf:/etc/apache2/conf-enabled/zz-tls.conf:ro
+      - ../../out/certs/northwind/db:/etc/apache2/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.31.10
+        aliases: [db.northwind-trading.example]
+    depends_on:
+      db-a: { condition: service_healthy }
+
+  web-b:
+    <<: *web
+    hostname: kes-dbadmin-1
+    domainname: kestrel.test
+    environment:
+      PMA_HOST: db02.kestrel.test
+      PMA_SERVER_NAME: portal.kestrel.test
+    volumes:
+      - ./conf/tls.conf:/etc/apache2/conf-enabled/zz-tls.conf:ro
+      - ../../out/certs/kestrel/www:/etc/apache2/tls:ro
+    networks:
+      lab:
+        ipv4_address: 10.231.31.11
+        aliases: [portal.kestrel.test]
+    depends_on:
+      db-b: { condition: service_healthy }
+
+  gateway:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    mem_limit: 64m
+    environment:
+      FORWARDS: "18310=web-a:80 18311=web-a:443 18312=web-b:80 18313=web-b:443"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18310:18310"
+      - "127.0.0.1:18311:18311"
+      - "127.0.0.1:18312:18312"
+      - "127.0.0.1:18313:18313"
+    networks:
+      lab:
+        ipv4_address: 10.231.31.2
+      edge: {}
+    depends_on:
+      web-a: { condition: service_healthy }
+      web-b: { condition: service_healthy }
+
+networks:
+  lab:
+    labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" }
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{ subnet: 10.231.31.0/24 }]
+  edge: { labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" } }

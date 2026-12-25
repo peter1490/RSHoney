@@ -13,6 +13,11 @@
 //!   a redelivered or reprocessed message is recognised whatever the event's other contents.
 //! * Memory: at most `max_pending` events wait for their receipts; past that, `write` waits
 //!   for the outstanding receipts before queueing more.
+//! * Roll-ups: the event store keeps one row per event whatever is written, but its roll-ups
+//!   count every write. An event marked as possibly written before (a replay after a crash, a
+//!   redelivery) is looked up first and not written again; the row of the first write stays.
+//!   When the lookup fails it is written, and counted twice until the day's roll-ups are
+//!   rebuilt.
 //! * Recordings: the last event of a session names the manifest of its recording
 //!   (`rshoney.capture.manifest_sha256`). Its `recordings` row is written before the event is
 //!   queued, and a failure fails the write, so no checkpoint passes an unregistered one.
@@ -20,9 +25,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use rsh_store::events::{Ingester, Receipt};
+use rsh_core::Timestamp;
+use rsh_store::events::columns::KEY_COLUMN;
+use rsh_store::events::{Filter, Ingester, Receipt, SearchQuery, TimeRange};
 use rsh_store::jobs::{NewRecording, register_recording};
 use rsh_store::state::StateStore;
 use serde_json::json;
@@ -44,7 +52,14 @@ pub struct EventSinkStats {
     pub resubmitted: AtomicU64,
     /// Events refused as unacceptable (kept as documents).
     pub rejected: AtomicU64,
+    /// Events of a replay found stored and not written again.
+    pub replays_skipped: AtomicU64,
+    /// Lookups for replayed events that failed (those events were written).
+    pub replay_lookups_failed: AtomicU64,
 }
+
+/// Events looked up in one query.
+const LOOKUP_CHUNK: usize = 500;
 
 struct Pending {
     event: StoredEvent,
@@ -65,6 +80,7 @@ pub struct StoreEventSink {
     docs: DocStore,
     max_pending: usize,
     recordings: Option<Arc<dyn StateStore>>,
+    replay_check: Option<Arc<dyn rsh_store::events::EventStore>>,
     inflight: Mutex<Inflight>,
     stats: Arc<EventSinkStats>,
 }
@@ -98,6 +114,16 @@ fn recording_of(ev: &rsh_core::Event) -> Option<NewRecording> {
     })
 }
 
+/// The identifier the event is stored under.
+fn identifier(e: &StoredEvent) -> String {
+    e.event
+        .event
+        .id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| e.key.clone())
+}
+
 /// The event as written: with an identifier (the pipeline key when it had none).
 fn prepared(e: &StoredEvent) -> rsh_core::Event {
     let mut ev = e.event.clone();
@@ -117,6 +143,7 @@ impl StoreEventSink {
             docs,
             max_pending: max_pending.max(1),
             recordings: None,
+            replay_check: None,
             inflight: Mutex::new(Inflight::default()),
             stats: Arc::new(EventSinkStats::default()),
         }
@@ -127,6 +154,59 @@ impl StoreEventSink {
     pub fn registering_in(mut self, state: Arc<dyn StateStore>) -> Self {
         self.recordings = Some(state);
         self
+    }
+
+    /// Looks replayed events up in `events` and does not write those it holds, so that its
+    /// roll-ups count them once.
+    pub fn checking_replays_in(mut self, events: Arc<dyn rsh_store::events::EventStore>) -> Self {
+        self.replay_check = Some(events);
+        self
+    }
+
+    /// The identifiers of the replayed events of `batch` that are stored already.
+    async fn already_stored(&self, batch: &[StoredEvent]) -> HashSet<String> {
+        let mut found = HashSet::new();
+        let Some(store) = &self.replay_check else {
+            return found;
+        };
+        let mut wanted: Vec<(Timestamp, String)> = batch
+            .iter()
+            .filter(|e| e.replayed)
+            .map(|e| (e.event.timestamp, identifier(e)))
+            .collect();
+        wanted.sort();
+        for chunk in wanted.chunks(LOOKUP_CHUNK) {
+            let (Some(first), Some(last)) = (chunk.first(), chunk.last()) else {
+                continue;
+            };
+            let to = last
+                .0
+                .checked_add(Duration::from_millis(1))
+                .unwrap_or(last.0);
+            let mut query = SearchQuery::new(
+                TimeRange::new(first.0, to),
+                Filter::In {
+                    column: KEY_COLUMN.to_owned(),
+                    values: chunk.iter().map(|(_, id)| id.clone().into()).collect(),
+                },
+                u32::try_from(chunk.len().saturating_mul(2)).unwrap_or(u32::MAX),
+            );
+            query.columns = Some(vec![KEY_COLUMN.to_owned()]);
+            match store.search(&query).await {
+                Ok(page) => found.extend(page.rows.into_iter().map(|r| r.key)),
+                Err(error) => {
+                    self.stats
+                        .replay_lookups_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        %error,
+                        events = chunk.len(),
+                        "replayed events not looked up: the roll-ups may count them twice"
+                    );
+                }
+            }
+        }
+        found
     }
 
     async fn register(&self, e: &StoredEvent) -> Result<(), SinkError> {
@@ -230,6 +310,7 @@ impl EventStore for StoreEventSink {
 
     async fn write(&self, batch: &[StoredEvent]) -> Result<(), SinkError> {
         let mut infl = self.inflight.lock().await;
+        let stored = self.already_stored(batch).await;
         for e in batch {
             // A batch retried after an error is not queued twice.
             if infl.keys.contains(&e.key) {
@@ -244,6 +325,10 @@ impl EventStore for StoreEventSink {
             }
             // Before it is queued: a retry of this batch then does both or neither.
             self.register(e).await?;
+            if e.replayed && stored.contains(&identifier(e)) {
+                self.stats.replays_skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             self.submit(&mut infl, e.clone()).await?;
         }
         Ok(())

@@ -696,6 +696,9 @@ fn common(name: &str, checkout: &str, memory: &str, pids: &str) -> Vec<String> {
         name,
         "--security-opt",
         "no-new-privileges",
+        // Asked for: a daemon on cgroup v1 shares the host's unless told otherwise.
+        "--cgroupns",
+        "private",
         "--memory",
         memory,
         "--memory-swap",

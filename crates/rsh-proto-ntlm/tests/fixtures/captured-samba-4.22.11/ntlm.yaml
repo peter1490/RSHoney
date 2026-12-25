@@ -1,0 +1,80 @@
+# NTLMSSP / SPNEGO persona (rsh-proto-ntlm schema) of the lab reference `samba-4.22.11`:
+# Samba 4.22.11 smbd (Debian 13), standalone server NWT-FS01. The CHALLENGE messages and SPNEGO
+# answers of the 21 logons in acceptor.json (this directory, 2026-12-24) match what these values give,
+# byte for byte except the server challenge and time. Rules for client flag sets those logons did
+# not send rest on earlier probes whose record was not kept: treat them as UNVERIFIED.
+
+identity:
+  nb_computer_name: NWT-FS01
+  # A standalone Samba server names itself as the NetBIOS domain in MsvAvNbDomainName.
+  nb_domain_name: NWT-FS01
+  dns_computer_name: nwt-fs01.northwind-trading.example
+  dns_domain_name: northwind-trading.example
+  os_version: { major: 6, minor: 1, build: 0, revision: 15 }
+flags:
+  # Copied from the client: observed one by one with the ss-raw-ntlm-* probes.
+  echo:
+    - NEGOTIATE_56
+    - NEGOTIATE_KEY_EXCH
+    - NEGOTIATE_128
+    - NEGOTIATE_EXTENDED_SESSIONSECURITY
+    - NEGOTIATE_ALWAYS_SIGN
+    - NEGOTIATE_SEAL
+    - NEGOTIATE_SIGN
+    - REQUEST_TARGET
+    - NEGOTIATE_OEM
+    - NEGOTIATE_UNICODE
+  # Set even when the client does not ask (ss-raw-ntlm-no-ntlm-flag, ss-raw-ntlm-unicode-only).
+  always: "NEGOTIATE_NTLM|NEGOTIATE_VERSION"
+  rules:
+    - client_has: [REQUEST_TARGET]
+      set: [NEGOTIATE_TARGET_INFO, TARGET_TYPE_SERVER]
+    - client_has: [NEGOTIATE_UNICODE]
+      clear: [NEGOTIATE_OEM]
+    # A client that offers neither character set is taken for an OEM one (refusals.json).
+    - client_lacks: [NEGOTIATE_UNICODE, NEGOTIATE_OEM]
+      set: [NEGOTIATE_OEM]
+target_name:
+  source: { kind: nb_computer_name }
+  when: if_requested
+  target_type: server
+target_info:
+  - kind: nb_domain_name
+  - kind: nb_computer_name
+  - kind: dns_domain_name
+  - kind: dns_computer_name
+  - kind: timestamp
+  - kind: eol
+layout:
+  version_field: always
+  payload_order: [target_name, target_info]
+  alignment: 1
+  empty_field_offset: position
+  reserved: "0000000000000000"
+  trailing_padding: 0
+# What smbd turns away although it can read it (refusals.json). `ntlm auth = ntlmv2-only` is the
+# default of this version.
+strictness:
+  second_negotiate: reject
+  field_outside_message: reject
+  session_key_length: reject
+  undecodable_av_pairs: reject
+  av_pairs_not_echoed: reject
+  ntlmv1_known_account: reject
+spnego:
+  hint_mechs: ["1.3.6.1.4.1.311.2.2.10"]
+  hint_name: "not_defined_in_RFC4178@please_ignore"
+  supported_mech_in_first_response: true
+  non_preferred_state: request_mic
+  # NTLMSSP first without a token is answered accept-incomplete, and a reply that only named
+  # the mechanism is followed by one that names it again (acceptor.json, cases spnego_*).
+  preferred_without_token_state: accept_incomplete
+  repeat_supported_mech: true
+  mech_list_mic: if_client_sent
+  reject_token: false
+  raw_ntlm_passthrough: true
+limits:
+  max_token_len: 65536
+  max_av_pairs: 16
+  max_legs: 4
+  max_mech_types: 8

@@ -37,9 +37,25 @@ pub use self::journal::{
 };
 
 use crate::error::BusError;
-use crate::message::{OutboundMessage, header};
+use crate::message::{OutboundMessage, PublishAck, header};
 use crate::telemetry::{BusEvent, DropReason, HealthSnapshot, Telemetry};
 use crate::traits::Publisher;
+
+/// Whether the bus must store the messages of a batch in the order they were submitted when
+/// some of them fail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchOrder {
+    /// Keep the order when the publisher says that costs no throughput
+    /// ([`Publisher::batches_in_order`]); publish all at once otherwise.
+    #[default]
+    Auto,
+    /// Keep the order whatever it costs ([`Publisher::publish_ordered`]).
+    Strict,
+    /// Publish a batch all at once: after a partial failure, later messages may be stored
+    /// before the replayed one.
+    Relaxed,
+}
 
 /// Configuration of a [`SpoolingPublisher`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,9 +76,12 @@ pub struct SpoolingConfig {
     /// A publish not acknowledged within this time counts as failed, in milliseconds.
     #[serde(default = "default_publish_timeout")]
     pub publish_timeout_ms: u64,
-    /// Messages published concurrently (1 gives strict ordering even under partial failure).
+    /// Messages published at once.
     #[serde(default = "default_batch")]
     pub batch_size: usize,
+    /// Whether the messages of a batch reach the bus in order even when some of them fail.
+    #[serde(default)]
+    pub order: BatchOrder,
     /// First delay before retrying the bus after a failure, in milliseconds.
     #[serde(default = "default_retry_initial")]
     pub retry_initial_ms: u64,
@@ -111,6 +130,7 @@ impl SpoolingConfig {
             max_block_ms: default_max_block(),
             publish_timeout_ms: default_publish_timeout(),
             batch_size: default_batch(),
+            order: BatchOrder::default(),
             retry_initial_ms: default_retry_initial(),
             retry_max_ms: default_retry_max(),
             max_payload: default_max_payload(),
@@ -446,8 +466,22 @@ enum PublishOutcome {
     Transient(BusError),
 }
 
+/// Publishes a batch. The outcomes are in the order of the messages; when the order is kept,
+/// they stop at the first transient failure.
 async fn publish_all(shared: &Arc<Shared>, msgs: &[OutboundMessage]) -> Vec<PublishOutcome> {
     let timeout = Duration::from_millis(shared.cfg.publish_timeout_ms);
+    let ordered = match shared.cfg.order {
+        BatchOrder::Auto => shared.inner.batches_in_order(),
+        BatchOrder::Strict => true,
+        BatchOrder::Relaxed => false,
+    };
+    if ordered {
+        let attempts = shared.inner.publish_ordered(msgs, timeout).await;
+        return attempts
+            .into_iter()
+            .map(|a| outcome(shared, a.outcome, a.took))
+            .collect();
+    }
     let futs = msgs.iter().map(|m| {
         let inner = shared.inner.clone();
         let m = m.clone();
@@ -458,28 +492,35 @@ async fn publish_all(shared: &Arc<Shared>, msgs: &[OutboundMessage]) -> Vec<Publ
         }
     });
     let results = futures::future::join_all(futs).await;
-    let metrics = &shared.telemetry.metrics;
     results
         .into_iter()
-        .map(|(r, elapsed)| match r {
-            Ok(Ok(ack)) => {
-                metrics.add_published(ack.duplicate, elapsed);
-                PublishOutcome::Ok
-            }
-            Ok(Err(e)) => {
-                metrics.add_publish_failure();
-                if e.is_transient() {
-                    PublishOutcome::Transient(e)
-                } else {
-                    PublishOutcome::Permanent(e)
-                }
-            }
-            Err(_) => {
-                metrics.add_publish_failure();
-                PublishOutcome::Transient(BusError::Timeout("publish acknowledgement".into()))
-            }
+        .map(|(r, elapsed)| {
+            let r = r.unwrap_or_else(|_| Err(BusError::Timeout("publish acknowledgement".into())));
+            outcome(shared, r, elapsed)
         })
         .collect()
+}
+
+fn outcome(
+    shared: &Shared,
+    result: Result<PublishAck, BusError>,
+    took: Duration,
+) -> PublishOutcome {
+    let metrics = &shared.telemetry.metrics;
+    match result {
+        Ok(ack) => {
+            metrics.add_published(ack.duplicate, took);
+            PublishOutcome::Ok
+        }
+        Err(e) => {
+            metrics.add_publish_failure();
+            if e.is_transient() {
+                PublishOutcome::Transient(e)
+            } else {
+                PublishOutcome::Permanent(e)
+            }
+        }
+    }
 }
 
 fn set_connected(shared: &Shared, connected: bool) {

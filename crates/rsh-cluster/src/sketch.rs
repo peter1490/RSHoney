@@ -66,6 +66,20 @@ impl CountMinSketch {
         }
     }
 
+    /// Takes back one earlier [`increment`](Self::increment) of `d`. Only an occurrence that
+    /// was added may be taken back: then no estimate falls below the true count. A counter
+    /// that saturated stays.
+    pub fn decrement(&mut self, d: &ValueDigest) {
+        for row in 0..self.depth {
+            if let Some(i) = self.slot(d, row)
+                && let Some(c) = self.counters.get_mut(i)
+                && *c != u32::MAX
+            {
+                *c = c.saturating_sub(1);
+            }
+        }
+    }
+
     /// Upper-bound estimate of the number of occurrences.
     pub fn estimate(&self, d: &ValueDigest) -> u32 {
         (0..self.depth)
@@ -108,6 +122,34 @@ mod tests {
             s.increment(&ValueDigest::of("t", &[&i.to_le_bytes()]));
         }
         assert!(s.estimate(&a) >= 7);
+    }
+
+    #[test]
+    fn taking_back_what_was_added_keeps_the_rest_an_upper_bound() {
+        // A sketch narrow enough to collide.
+        let mut s = CountMinSketch::new(16, 2);
+        let digests: Vec<ValueDigest> = (0..100u32)
+            .map(|i| ValueDigest::of("t", &[&i.to_le_bytes()]))
+            .collect();
+        for (i, d) in digests.iter().enumerate() {
+            for _ in 0..=i % 3 {
+                s.increment(d);
+            }
+        }
+        for (i, d) in digests.iter().enumerate().take(50) {
+            for _ in 0..=i % 3 {
+                s.decrement(d);
+            }
+        }
+        for (i, d) in digests.iter().enumerate().skip(50) {
+            assert!(s.estimate(d) > u32::try_from(i % 3).unwrap(), "{i}");
+        }
+        for (i, d) in digests.iter().enumerate().skip(50) {
+            for _ in 0..=i % 3 {
+                s.decrement(d);
+            }
+        }
+        assert!(digests.iter().all(|d| s.estimate(d) == 0));
     }
 
     #[test]

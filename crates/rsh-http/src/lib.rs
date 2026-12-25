@@ -36,6 +36,7 @@ mod exchange;
 mod grammar;
 mod handler;
 mod head;
+mod pace;
 mod plan;
 mod policy;
 mod raw;
@@ -60,16 +61,17 @@ pub use grammar::{
 };
 pub use handler::{BodyAction, BodyInfo, HttpHandler, TakenStream};
 pub use head::{HeaderField, HttpVersion, RequestHead, TargetForm, VersionToken};
+pub use pace::{ReadVerdict, read_verdict};
 pub use plan::{
     After, BodySpec, ChunkSpec, ChunkedSpec, HeaderSpec, HexCase, Interim, LastChunkSpec, Message,
     Payload, ResponsePlan, Segment, WriteMode,
 };
 pub use policy::{
-    ConnPolicy, EofPolicy, FramingErrorAction, FramingPrecedence, HalfClosePolicy, HeaderEdit,
-    HeaderTimerStart, InterimPolicy, LastRequestPolicy, LeftoverAction, LeftoverPolicy,
-    LimitResponses, Limits, LineCutoff, LingerOnClose, LingerPolicy, MinRate, NonHttpPolicy, OnEof,
-    OnHalfClose, OnLimit, OnTimeout, ParsePolicy, PolicyError, SignatureAction, TimeoutRule,
-    Timeouts, VersionSyntax,
+    ConnPolicy, ContinueWhenBodyArrived, EofPolicy, FramingErrorAction, FramingPrecedence,
+    HalfClosePolicy, HeaderEdit, HeaderTimerStart, InterimPolicy, LastRequestPolicy,
+    LeftoverAction, LeftoverPolicy, LimitResponses, Limits, LineCutoff, LingerOnClose,
+    LingerPolicy, MinRate, NonHttpPolicy, OnEof, OnHalfClose, OnLimit, OnTimeout, ParsePolicy,
+    PolicyError, SignatureAction, TimeoutRule, Timeouts, VersionSyntax,
 };
 pub use raw::RawBytes;
 pub use response::{

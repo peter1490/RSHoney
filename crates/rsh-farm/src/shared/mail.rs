@@ -16,12 +16,13 @@ use rsh_core::event::{
     AnomalyDetail, ArtifactDetail, ArtifactOrigin, Event, File, FileArtifact, Hashes, LineCommand,
     LineDetail, Payload,
 };
-use rsh_recorder::{BodyMeta, BodyRole, BodyWriter};
+use rsh_recorder::{ArtifactEntry, BodyMeta, BodyRole, BodyWriter, RecorderError, SessionHandle};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::services::{DecoyContext, SessionCtx};
+use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
 
 pub use crate::shared::credentials::{aborted_credential, any_account_for};
@@ -285,10 +286,143 @@ pub struct CapturedMessage {
     pub key: String,
     /// The stored object, when the recording kept it.
     pub object: Option<StoredObject>,
+    /// The message holds a persona password: its object is marked.
+    pub holds_password: bool,
     /// The first bytes of the message (at most [`MAX_HEAD_BYTES`]).
     pub head: Vec<u8>,
     /// Principals whose mailbox received a copy (SMTP local delivery).
     pub delivered: Vec<String>,
+}
+
+/// Most bytes of a body held in memory until it is known whether it holds a password.
+pub const MAX_HELD_BODY: usize = 1 << 20;
+/// Bytes kept from the previous chunk so that a password split between two is still found.
+const SCAN_OVERLAP: usize = 512;
+
+/// Looks for a persona password in a body that arrives in chunks.
+#[derive(Debug)]
+pub struct PasswordScan {
+    auth: Arc<HoneyAuth>,
+    tail: Vec<u8>,
+    found: bool,
+}
+
+impl PasswordScan {
+    /// A scan for the passwords of `auth`'s accounts.
+    pub fn new(auth: Arc<HoneyAuth>) -> Self {
+        Self {
+            auth,
+            tail: Vec::new(),
+            found: false,
+        }
+    }
+
+    /// Looks at the next chunk; whether it, with the end of what came before, holds a
+    /// password.
+    pub fn feed(&mut self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let mut window = std::mem::take(&mut self.tail);
+        window.extend_from_slice(chunk);
+        let holds = self.auth.contains_password(&window);
+        self.found |= holds;
+        let keep = window.len().min(SCAN_OVERLAP);
+        self.tail = window.split_off(window.len().saturating_sub(keep));
+        holds
+    }
+
+    /// Whether a password was seen.
+    pub fn found(&self) -> bool {
+        self.found
+    }
+}
+
+enum Held {
+    Memory(Vec<u8>),
+    Stream(Box<BodyWriter>),
+    Lost,
+}
+
+/// A body stored in the recording with the access mark
+/// ([`access`](crate::shared::access)) when it holds a persona password. The mark is part of
+/// the label, which is fixed when storing begins: a body is therefore held in memory up to
+/// [`MAX_HELD_BODY`] and stored once complete. A longer one is streamed, and only the event
+/// that names it can say that it holds a password ([`MarkedBody::finish`]).
+pub struct MarkedBody {
+    recorder: SessionHandle,
+    meta: BodyMeta,
+    name: String,
+    scan: PasswordScan,
+    state: Held,
+}
+
+impl std::fmt::Debug for MarkedBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkedBody")
+            .field("name", &self.name)
+            .field("holds_password", &self.scan.found())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MarkedBody {
+    /// A body labelled `name` (which may be a name the client chose), with the role, stream
+    /// and media type of `meta`.
+    pub fn new(ctx: &SessionCtx, meta: BodyMeta, name: &str, auth: Arc<HoneyAuth>) -> Self {
+        Self {
+            recorder: ctx.recorder.clone(),
+            meta,
+            name: name.to_owned(),
+            scan: PasswordScan::new(auth),
+            state: Held::Memory(Vec::new()),
+        }
+    }
+
+    /// Appends bytes. A storage failure is returned once; the body is then not stored.
+    pub async fn write(&mut self, chunk: &[u8]) -> Result<(), RecorderError> {
+        if !self.scan.found() {
+            self.scan.feed(chunk);
+        }
+        match std::mem::replace(&mut self.state, Held::Lost) {
+            Held::Memory(mut held) => {
+                if held.len().saturating_add(chunk.len()) <= MAX_HELD_BODY {
+                    held.extend_from_slice(chunk);
+                    self.state = Held::Memory(held);
+                    return Ok(());
+                }
+                let mut meta = self.meta.clone();
+                meta.label = Some(access::escaped(&self.name));
+                let mut writer = self.recorder.body_writer(meta).await?;
+                writer.write(&held).await?;
+                writer.write(chunk).await?;
+                self.state = Held::Stream(Box::new(writer));
+                Ok(())
+            }
+            Held::Stream(mut writer) => {
+                writer.write(chunk).await?;
+                self.state = Held::Stream(writer);
+                Ok(())
+            }
+            Held::Lost => Err(RecorderError::AlreadyFinished),
+        }
+    }
+
+    /// Commits the object; returns it and whether it holds a persona password (the event
+    /// that names it then says `access: credential`).
+    pub async fn finish(self) -> Result<(ArtifactEntry, bool), RecorderError> {
+        let holds = self.scan.found();
+        let entry = match self.state {
+            Held::Memory(held) => {
+                let mut meta = self.meta;
+                meta.label = Some(access::label(&self.name, holds));
+                self.recorder.store_body(meta, &held).await?
+            }
+            Held::Stream(writer) => writer.finish().await?,
+            Held::Lost => return Err(RecorderError::AlreadyFinished),
+        };
+        Ok((entry, holds))
+    }
 }
 
 /// Messages captured by a sink, waiting for the engine event that reports them.
@@ -317,9 +451,9 @@ impl ObjectSlot {
     }
 }
 
-/// Streams one message into the recording and keeps its head for the event.
+/// Stores one message in the recording and keeps its head for the event.
 pub struct MessageCapture {
-    body: Option<BodyWriter>,
+    body: Option<MarkedBody>,
     head: Vec<u8>,
 }
 
@@ -333,21 +467,14 @@ impl std::fmt::Debug for MessageCapture {
 }
 
 impl MessageCapture {
-    /// Opens a body in the recording (`label` names the origin). When the recorder refuses
-    /// (body limit), the message is still received, only not stored.
-    pub async fn open(ctx: &SessionCtx, label: &str) -> Self {
+    /// A message labelled `label` (its origin). One that holds a password of `auth`'s
+    /// accounts is marked ([`MarkedBody`]). When the recorder refuses it (body limit), the
+    /// message is still received, only not stored.
+    pub fn new(ctx: &SessionCtx, label: &str, auth: Arc<HoneyAuth>) -> Self {
         let mut meta = BodyMeta::new(BodyRole::Upload);
-        meta.label = Some(label.to_owned());
         meta.media_type = Some("message/rfc822".into());
-        let body = match ctx.recorder.body_writer(meta).await {
-            Ok(w) => Some(w),
-            Err(e) => {
-                tracing::debug!(error = %e, "message not stored");
-                None
-            }
-        };
         Self {
-            body,
+            body: Some(MarkedBody::new(ctx, meta, label, auth)),
             head: Vec::new(),
         }
     }
@@ -359,23 +486,27 @@ impl MessageCapture {
             self.head
                 .extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or(&[]));
         }
-        if let Some(w) = self.body.as_mut()
-            && let Err(e) = w.write(chunk).await
+        if let Some(body) = self.body.as_mut()
+            && let Err(e) = body.write(chunk).await
         {
             tracing::debug!(error = %e, "message storage failed");
             self.body = None;
         }
     }
 
-    /// Commits the stored object and returns it with the message head.
-    pub async fn finish(self) -> (Option<StoredObject>, Vec<u8>) {
+    /// Commits the stored object and returns it, whether it holds a password, and the
+    /// message head.
+    pub async fn finish(self) -> (Option<StoredObject>, bool, Vec<u8>) {
         let stored = match self.body {
-            Some(w) => match w.finish().await {
-                Ok(entry) => Some(StoredObject {
-                    sha256: entry.sha256.to_hex(),
-                    size: entry.size,
-                    truncated: entry.truncated,
-                }),
+            Some(body) => match body.finish().await {
+                Ok((entry, holds)) => Some((
+                    StoredObject {
+                        sha256: entry.sha256.to_hex(),
+                        size: entry.size,
+                        truncated: entry.truncated,
+                    },
+                    holds,
+                )),
                 Err(e) => {
                     tracing::debug!(error = %e, "message not committed");
                     None
@@ -383,17 +514,26 @@ impl MessageCapture {
             },
             None => None,
         };
-        (stored, self.head)
+        match stored {
+            Some((object, holds)) => (Some(object), holds, self.head),
+            None => (None, false, self.head),
+        }
     }
 }
 
-/// The `rshoney.file` event of a stored message (dataset of uploaded artifacts).
+/// The `rshoney.file` event of a stored message (dataset of uploaded artifacts);
+/// `holds_password`: the object is marked.
 pub fn file_event(
     ctx: &SessionCtx,
     via: &str,
     object: &StoredObject,
     name: Option<String>,
+    holds_password: bool,
 ) -> Event {
+    let mut extra = Map::new();
+    if holds_password {
+        extra.insert("access".into(), Value::String("credential".into()));
+    }
     ctx.emitter.event(Payload::File(FileArtifact {
         file: File {
             name: name.clone(),
@@ -410,6 +550,7 @@ pub fn file_event(
             names: name.map(|n| vec![n]),
             via: Some(via.to_owned()),
             object: Some(object.object_ref()),
+            extra,
             ..ArtifactDetail::default()
         },
     }))
@@ -575,7 +716,44 @@ mod tests {
         );
     }
 
+    fn scan() -> PasswordScan {
+        let persona = rsh_core::persona::Persona::from_yaml_str(
+            r#"
+persona: gw
+host: { hostname: gw }
+os: { family: other, name: Demo, version: "1" }
+timezone: UTC
+install_date: 2025-01-01T00:00:00Z
+last_boot: 2026-01-01T00:00:00Z
+accounts:
+  - { username: a, password: "Tulip-Harbour-42", role: user, honey: true, services: ["*"] }
+"#,
+        )
+        .expect("persona");
+        PasswordScan::new(Arc::new(HoneyAuth::from_persona(&persona)))
+    }
+
     proptest::proptest! {
+        #[test]
+        fn a_password_is_found_however_the_stream_is_cut(
+            before in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..1500),
+            after in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..1500),
+            cuts in proptest::collection::vec(1usize..700, 0..8),
+        ) {
+            let mut body = before;
+            body.extend_from_slice(b"Tulip-Harbour-42");
+            body.extend_from_slice(&after);
+            let mut scan = scan();
+            let mut rest = body.as_slice();
+            for n in cuts {
+                let (chunk, tail) = rest.split_at(n.min(rest.len()));
+                scan.feed(chunk);
+                rest = tail;
+            }
+            scan.feed(rest);
+            proptest::prop_assert!(scan.found());
+        }
+
         #[test]
         fn text_helpers_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
             let _ = parse_head(&bytes);

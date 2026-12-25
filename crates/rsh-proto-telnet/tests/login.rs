@@ -245,6 +245,11 @@ async fn password_only_login() {
         mechanism: None,
         before_prompt: vec![],
         after_line: vec![],
+        newline_without_echo: None,
+        eof: None,
+        signals: vec![],
+        extra_newline_at: None,
+        prompt_before_setup: false,
     }];
     let mut h = start(p);
     h.client.read_until(b"Access code: ").await;

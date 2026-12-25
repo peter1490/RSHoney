@@ -17,7 +17,7 @@ pub mod caps {
     /// Deepest nesting the reader will ever follow.
     pub const MAX_DEPTH: u32 = 48;
     /// Most elements in one SEQUENCE or SEQUENCE OF.
-    pub const MAX_ELEMENTS: usize = 1024;
+    pub const MAX_ELEMENTS: usize = 65_536;
     /// Longest long-form length, in octets.
     pub const MAX_LENGTH_OCTETS: u8 = 4;
     /// Most anomalies recorded for one message.
@@ -154,6 +154,16 @@ pub enum Deviation {
     EmptySequence,
     /// BOOLEAN true encoded with an octet other than 0xFF.
     BooleanEncoding,
+    /// In a SEQUENCE read as extensible, an element that no remaining field matches (unknown,
+    /// repeated or out of order): it and everything after it are ignored.
+    SequenceExtension,
+    /// A KerberosTime whose month, day, hour, minute or second is out of range, read by
+    /// carrying the excess over (month 13 is January of the next year).
+    TimeRange,
+    /// Microseconds outside 0..=999999 (read as a signed 32-bit value).
+    MicrosecondsRange,
+    /// A nonce above 2³¹−1: the nonce is a signed 32-bit integer in some implementations.
+    NonceRange,
 }
 
 /// Whether a deviation is accepted. Either way it is reported as an anomaly.
@@ -199,6 +209,24 @@ pub struct Tolerances {
     pub empty_sequence: Tolerance,
     /// [`Deviation::BooleanEncoding`].
     pub boolean_encoding: Tolerance,
+    /// [`Deviation::SequenceExtension`]. Accept: SEQUENCEs are read as extensible, which takes
+    /// the place of `unknown_field` and `field_order` and of the duplicate-field refusal.
+    /// Absent: reject.
+    #[serde(default)]
+    pub sequence_extension: Tolerance,
+    /// [`Deviation::TimeRange`]. Absent: reject.
+    #[serde(default)]
+    pub time_range: Tolerance,
+    /// [`Deviation::MicrosecondsRange`]. Absent: reject.
+    #[serde(default)]
+    pub microseconds_range: Tolerance,
+    /// [`Deviation::NonceRange`]. Absent: accept.
+    #[serde(default = "accept")]
+    pub nonce_range: Tolerance,
+}
+
+fn accept() -> Tolerance {
+    Tolerance::Accept
 }
 
 impl Tolerances {
@@ -207,9 +235,13 @@ impl Tolerances {
         Self::all(Tolerance::Reject)
     }
 
-    /// Accepts every deviation.
+    /// Accepts every deviation. SEQUENCEs are not read as extensible: unknown and
+    /// out-of-order fields stay readable.
     pub fn lenient() -> Self {
-        Self::all(Tolerance::Accept)
+        Self {
+            sequence_extension: Tolerance::Reject,
+            ..Self::all(Tolerance::Accept)
+        }
     }
 
     fn all(t: Tolerance) -> Self {
@@ -228,6 +260,10 @@ impl Tolerances {
             msg_type_mismatch: t,
             empty_sequence: t,
             boolean_encoding: t,
+            sequence_extension: t,
+            time_range: t,
+            microseconds_range: t,
+            nonce_range: t,
         }
     }
 
@@ -248,6 +284,10 @@ impl Tolerances {
             Deviation::MsgTypeMismatch => self.msg_type_mismatch,
             Deviation::EmptySequence => self.empty_sequence,
             Deviation::BooleanEncoding => self.boolean_encoding,
+            Deviation::SequenceExtension => self.sequence_extension,
+            Deviation::TimeRange => self.time_range,
+            Deviation::MicrosecondsRange => self.microseconds_range,
+            Deviation::NonceRange => self.nonce_range,
         }
     }
 }
@@ -556,8 +596,27 @@ impl<'p> Decoder<'p> {
             extra: Vec::new(),
         };
         let mut last: Option<u32> = None;
+        let extensible = self.tolerances.sequence_extension == Tolerance::Accept;
+        let mut ignored = false;
         for child in children {
             let is_known = child.tag.class == CLASS_CONTEXT && known.contains(&child.tag.number);
+            if extensible {
+                // Only a later field may follow: the first element that is none ends what is
+                // read of the SEQUENCE.
+                let matches =
+                    is_known && child.tag.constructed && last.is_none_or(|l| child.tag.number > l);
+                if ignored || !matches {
+                    if !ignored {
+                        self.deviation(Deviation::SequenceExtension, at)?;
+                        ignored = true;
+                    }
+                    fields.extra.push(RawField {
+                        tag: child.tag,
+                        raw: child.raw.to_vec(),
+                    });
+                    continue;
+                }
+            }
             if !is_known {
                 self.deviation(Deviation::UnknownField, at)?;
                 fields.extra.push(RawField {
@@ -633,13 +692,28 @@ impl<'p> Decoder<'p> {
         Err(DecodeError::Malformed("UInt32 out of range"))
     }
 
-    /// Microseconds (0..=999999).
+    /// Microseconds (0..=999999). Another signed 32-bit value is a
+    /// [`Deviation::MicrosecondsRange`], read as its two's-complement reinterpretation.
     pub fn microseconds(&mut self, tlv: &Tlv<'_>, at: &'static str) -> Result<u32, DecodeError> {
         let v = self.integer(tlv, at)?;
-        u32::try_from(v)
-            .ok()
-            .filter(|u| *u <= 999_999)
-            .ok_or(DecodeError::Malformed("Microseconds out of range"))
+        if let Ok(u) = u32::try_from(v)
+            && u <= 999_999
+        {
+            return Ok(u);
+        }
+        let i =
+            i32::try_from(v).map_err(|_| DecodeError::Malformed("Microseconds out of range"))?;
+        self.deviation(Deviation::MicrosecondsRange, at)?;
+        Ok(u32::from_ne_bytes(i.to_ne_bytes()))
+    }
+
+    /// A nonce: a UInt32, where a value above 2³¹−1 is also a [`Deviation::NonceRange`].
+    pub fn nonce(&mut self, tlv: &Tlv<'_>, at: &'static str) -> Result<u32, DecodeError> {
+        let v = self.integer(tlv, at)?;
+        if u32::try_from(v).is_ok_and(|u| i32::try_from(u).is_err()) {
+            self.deviation(Deviation::NonceRange, at)?;
+        }
+        self.uint32(tlv, at)
     }
 
     /// OCTET STRING contents.

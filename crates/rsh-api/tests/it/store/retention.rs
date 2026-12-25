@@ -22,7 +22,7 @@ use rsh_api::backend::{BackendLimits, StoreBackend};
 use rsh_api::ids::CaseItemId;
 use rsh_api::inventory::StandInPolicy;
 use rsh_api::modules::admin::settings::{
-    AlertSessionCoverage, CURRENT, RetentionApplier, RetentionCounts, RetentionGuard,
+    AlertSessionCoverage, CURRENT, NotEnforced, RetentionApplier, RetentionCounts, RetentionGuard,
     RetentionPassView, RetentionRecord, RetentionSettings, Shield, Uncovered,
 };
 use rsh_api::modules::cases::model::{
@@ -176,7 +176,12 @@ impl World {
     /// What the applier says is not enforced for the settings in a view.
     async fn why(&self, view: &Value) -> String {
         let settings: RetentionSettings = serde_json::from_value(view["settings"].clone()).unwrap();
-        self.retention.drift(&settings).await.unwrap().join("; ")
+        let found = self.retention.drift(&settings).await.unwrap();
+        found
+            .into_iter()
+            .map(|r| r.detail)
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     fn lease(&self) -> Lease {
@@ -194,6 +199,16 @@ impl World {
     }
 }
 
+/// The reason codes a view of the retention settings gives.
+fn codes(view: &Value) -> Vec<String> {
+    view["not_enforced"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["reason"].as_str().map(str::to_owned))
+        .collect()
+}
+
 #[tokio::test]
 async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
     let w = world().await;
@@ -204,6 +219,34 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
     assert_eq!(r.json["enforced"], false, "{}", r.text());
     let why = w.why(&r.json).await;
     assert!(why.contains("no expiry pass has run yet"), "{why}");
+    // Nothing has set the rules of any store yet, and no pass has run.
+    let found = codes(&r.json);
+    assert_eq!(
+        found.last().map(String::as_str),
+        Some("no_pass"),
+        "{}",
+        r.text()
+    );
+    assert!(found.len() > 1, "{}", r.text());
+    assert!(
+        found[..found.len() - 1].iter().all(|c| c == "store_rules"),
+        "{}",
+        r.text()
+    );
+    let details = r.json["not_enforced"].as_array().unwrap();
+    assert_eq!(
+        details.last().unwrap()["detail"],
+        "no expiry pass has run yet"
+    );
+    for store in ["events:", "captures bucket:", "profiles bucket:"] {
+        assert!(
+            details
+                .iter()
+                .any(|d| d["detail"].as_str().unwrap().starts_with(store)),
+            "{store} {}",
+            r.text()
+        );
+    }
 
     w.event(398, "expired").await;
     w.event(10, "kept").await;
@@ -221,6 +264,7 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
     assert_eq!(r.json["enforced"], false, "{}", r.text());
     assert_eq!(r.json["last_pass"]["counted_only"], true, "{}", r.text());
     assert_eq!(r.json["last_pass"]["counts"]["events"], 1, "{}", r.text());
+    assert_eq!(codes(&r.json), ["counted_only"], "{}", r.text());
     // Asked again within the interval (a change woke it): it counts again.
     w.env.advance(EVERY / 2);
     let record = w.pass(&lease).await.unwrap();
@@ -238,6 +282,7 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
     assert_eq!(r.json["enforced"], true, "{}", r.text());
     assert_eq!(r.json["last_pass"]["counted_only"], false, "{}", r.text());
     assert!(w.why(&r.json).await.is_empty());
+    assert!(r.json.get("not_enforced").is_none(), "{}", r.text());
 
     // Another process leaves the pass to the holder of the lease.
     assert!(w.pass(&w.lease()).await.is_none());
@@ -259,6 +304,7 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
     assert_eq!(r.json["enforced"], false, "{}", r.text());
     let why = w.why(&r.json).await;
     assert!(why.contains("with these settings"), "{why}");
+    assert_eq!(codes(&r.json), ["settings_not_passed"], "{}", r.text());
     w.pass(&lease).await.unwrap();
     let r = w.h.get(RET, &admin).await;
     assert_eq!(r.json["enforced"], true, "{}", r.text());
@@ -274,6 +320,11 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
     assert_eq!(r.json["enforced"], false, "{}", r.text());
     let why = w.why(&r.json).await;
     assert!(why.contains("deletes rows by itself"), "{why}");
+    assert!(
+        codes(&r.json).contains(&"store_rules".to_owned()),
+        "{}",
+        r.text()
+    );
     w.pass(&lease).await.unwrap();
     assert!(holds_no_delete_rule(&w).await);
     let r = w.h.get(RET, &admin).await;
@@ -388,7 +439,7 @@ impl RetentionApplier for Half {
     fn drift<'a>(
         &'a self,
         s: &'a RetentionSettings,
-    ) -> rsh_base::BoxFuture<'a, Result<Vec<String>, String>> {
+    ) -> rsh_base::BoxFuture<'a, Result<Vec<NotEnforced>, String>> {
         self.0.drift(s)
     }
 
@@ -519,7 +570,7 @@ impl RetentionApplier for Overtaken {
     fn drift<'a>(
         &'a self,
         s: &'a RetentionSettings,
-    ) -> rsh_base::BoxFuture<'a, Result<Vec<String>, String>> {
+    ) -> rsh_base::BoxFuture<'a, Result<Vec<NotEnforced>, String>> {
         self.inner.drift(s)
     }
 }
@@ -1046,7 +1097,7 @@ impl RetentionApplier for Watched {
     fn drift<'a>(
         &'a self,
         s: &'a RetentionSettings,
-    ) -> rsh_base::BoxFuture<'a, Result<Vec<String>, String>> {
+    ) -> rsh_base::BoxFuture<'a, Result<Vec<NotEnforced>, String>> {
         self.inner.drift(s)
     }
 
@@ -1387,6 +1438,7 @@ async fn holds_are_recorded_and_enforced_when_retention_is_not_applied() {
     assert_eq!(r.code(), "not_configured", "{}", r.text());
     let r = w.h.get(RET, &admin).await;
     assert_eq!(r.json["enforced"], false, "{}", r.text());
+    assert_eq!(codes(&r.json), ["not_applied"], "{}", r.text());
     assert!(r.json.get("last_pass").is_none(), "{}", r.text());
 
     let r =
@@ -2674,6 +2726,11 @@ async fn retention_says_why_it_has_not_started() {
     let r = w.h.get(RET, &w.h.token("ada", &["admin"])).await;
     let why = w.why(&r.json).await;
     assert!(why.contains("retention has not started"), "{why}");
+    assert!(
+        codes(&r.json).contains(&"not_started".to_owned()),
+        "{}",
+        r.text()
+    );
     captures.refuse_retention(false);
     w.retention.prepare(true).await.unwrap();
     let why = w.why(&r.json).await;

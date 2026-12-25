@@ -33,6 +33,10 @@ pub struct LdapDescriptor {
     pub persona: String,
     /// Directory (`ldap-directory/<name>`): schema, naming contexts, entries, honeytokens.
     pub directory: String,
+    /// Directory entries taken from the persona's world, added to `directory` (whose own
+    /// entries win).
+    #[serde(default)]
+    pub world: Option<crate::catalog::world::directory::WorldDirectory>,
     /// Enumeration-shape table (`ldap-shapes/<name>`); absent: the engine's heuristic table.
     #[serde(default)]
     pub shapes: Option<String>,

@@ -24,8 +24,9 @@ use rsh_base::{BoxFuture, Env};
 use rsh_proto_smb::persona::PathLimitsPersona;
 use rsh_proto_smb::{BasicInfo, FileMeta, FsError, OpenIntent, SmbFilesystem, SmbPath, StreamInfo};
 use rsh_vfs::{
-    Actor, BaseTree, CreateOptions, FileHandle, FileType, Manifest, OpenOptions, RenameOptions,
-    Stat, TemplateProvider, VPath, Vfs, VfsError, VfsEvent, VfsEventKind, VfsObserver, attr,
+    Actor, BaseTree, BlobStore, CreateOptions, FileHandle, FileType, Manifest, OpenOptions,
+    RenameOptions, Stat, TemplateProvider, VPath, Vfs, VfsError, VfsEvent, VfsEventKind,
+    VfsObserver, attr,
 };
 use sha2::{Digest, Sha256};
 
@@ -79,10 +80,11 @@ const STREAM_SUFFIX: usize = 512;
 /// Most bytes of a persona path limit a filesystem follows.
 const MAX_PATH_LIMIT: u32 = 64 * 1024;
 
-/// Deepest tree a persona's limits make a share take. rsh-vfs frees a tree by recursion: the
-/// reference's 2,049 levels overflow the 2 MiB stack of a worker thread, which would end the
-/// whole node.
-const MAX_FOLLOWED_DEPTH: usize = 512;
+/// Deepest tree a persona's limits make a share take: what the captured server takes.
+const MAX_FOLLOWED_DEPTH: usize = 2049;
+/// Deepest tree a worker thread is trusted with. `rsh-vfs` walks a tree by recursion, so a
+/// deeper share is only worked on, and freed, on deeper stacks (`super::deep`).
+const SHALLOW_DEPTH: usize = 512;
 
 /// Widens a share's filesystem to what the persona's server accepts. That server bounds a
 /// path by its bytes (`files.path_limits`), so neither the depth nor the length limit of the
@@ -110,8 +112,8 @@ fn follow_path_limits(
 }
 
 impl ShareWorld {
-    /// Builds the share `name` from its descriptor entry and manifest text. With the
-    /// persona's path limits, the filesystem takes every path they allow.
+    /// [`Self::from_manifest`] over a manifest's text, for tests.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         name: &str,
@@ -123,8 +125,28 @@ impl ShareWorld {
         store: Option<Arc<dyn rsh_vfs::OverlayStore>>,
         paths: Option<&PathLimitsPersona>,
     ) -> Result<Self, String> {
-        let mut manifest =
+        let manifest =
             Manifest::from_yaml(manifest).map_err(|e| format!("share {name}: manifest: {e}"))?;
+        Self::from_manifest(
+            name, spec, manifest, None, errors, env, observer, store, paths,
+        )
+    }
+
+    /// Builds the share `name` from its descriptor entry and parsed manifest (with what the
+    /// decoy's world added to it) and the store of its files without text. With the
+    /// persona's path limits, the filesystem takes every path they allow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_manifest(
+        name: &str,
+        spec: &ShareSpec,
+        mut manifest: Manifest,
+        blobs: Option<Arc<dyn BlobStore>>,
+        errors: ErrorMap,
+        env: Arc<dyn Env>,
+        observer: Arc<dyn VfsObserver>,
+        store: Option<Arc<dyn rsh_vfs::OverlayStore>>,
+        paths: Option<&PathLimitsPersona>,
+    ) -> Result<Self, String> {
         if manifest.rules.flavor != rsh_vfs::Flavor::Windows {
             return Err(format!(
                 "share {name}: the manifest must use the windows flavour"
@@ -142,7 +164,7 @@ impl ShareWorld {
         if manifest.rules.max_depth > MAX_FOLLOWED_DEPTH {
             return Err(format!(
                 "share {name}: manifest rules.max_depth {} is above {MAX_FOLLOWED_DEPTH}: a \
-                 deeper tree could not be freed without overflowing a worker's stack",
+                 deeper tree could overflow the stack that frees it",
                 manifest.rules.max_depth
             ));
         }
@@ -168,6 +190,9 @@ impl ShareWorld {
         if let Some(store) = store {
             builder = builder.overlay_store(store);
         }
+        if let Some(blobs) = blobs {
+            builder = builder.blob_store(blobs);
+        }
         for (provider, template) in &spec.providers {
             builder = builder.provider(provider.clone(), Arc::new(TemplateProvider::new(template)));
         }
@@ -186,6 +211,11 @@ impl ShareWorld {
     /// The virtual filesystem.
     pub fn vfs(&self) -> &Vfs {
         &self.vfs
+    }
+
+    /// Whether the share takes trees too deep for a worker thread's stack.
+    pub fn is_deep(&self) -> bool {
+        self.vfs.rules().max_depth > SHALLOW_DEPTH
     }
 
     /// The honey file at canonical path `path`, if it is one.
@@ -1120,7 +1150,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let (name, spec) = d.shares.iter().next().unwrap_or_else(|| panic!("a share"));
         let manifest =
-            fixture("illustrative-share-public.yaml").replace("max_depth: 64", "max_depth: 2049");
+            fixture("illustrative-share-public.yaml").replace("max_depth: 64", "max_depth: 2050");
         let built = ShareWorld::build(
             name,
             spec,
@@ -1132,15 +1162,26 @@ mod tests {
             None,
         );
         let why = built.err().unwrap_or_default();
-        assert!(why.contains("max_depth 2049 is above 512"), "{why}");
+        assert!(why.contains("max_depth 2050 is above 2049"), "{why}");
     }
 
     #[test]
     fn a_share_takes_the_depth_the_personas_server_takes() {
-        const DEEPEST: usize = MAX_FOLLOWED_DEPTH;
+        takes_depth(MAX_FOLLOWED_DEPTH, crate::services::smb::deep::STACK);
+    }
+
+    /// What a worker thread is trusted with needs well under its 2 MiB.
+    #[test]
+    fn a_share_a_worker_serves_needs_little_stack() {
+        takes_depth(SHALLOW_DEPTH, 768 * 1024);
+    }
+
+    /// Makes a tree `deepest` levels deep in a share whose persona takes paths that long, on a
+    /// thread with `stack` bytes: saved, restored elsewhere, renamed, then freed.
+    fn takes_depth(deepest: usize, stack: usize) {
         let limits = PathLimitsPersona {
             max_name_bytes: 255,
-            max_parent_bytes: 4095,
+            max_parent_bytes: u32::try_from(2 * deepest - 3).unwrap_or(u32::MAX),
         };
         let path = |depth: usize| vec!["a"; depth].join("/");
         let test = move || {
@@ -1152,15 +1193,16 @@ mod tests {
                     Arc::new(rsh_vfs::MemoryOverlayStore::new());
                 let room = |s: &mut ShareSpec| s.config.quota.max_nodes = 4096;
                 let world = world_for(room, Some(store.clone()), Some(&limits));
+                assert_eq!(world.is_deep(), deepest > SHALLOW_DEPTH);
                 let actor = Actor::new("deep").with_session("s");
                 let vfs = world.vfs();
-                for depth in 1..=DEEPEST {
+                for depth in 1..=deepest {
                     vfs.mkdir(&actor, &vfs_root(), &path(depth), None)
                         .await
                         .unwrap_or_else(|e| panic!("depth {depth}: {e:?}"));
                 }
                 let deeper = vfs
-                    .mkdir(&actor, &vfs_root(), &path(DEEPEST + 1), None)
+                    .mkdir(&actor, &vfs_root(), &path(deepest + 1), None)
                     .await;
                 assert_eq!(deeper.map(|_| ()), Err(VfsError::PathTooLong));
                 vfs.persist(&actor)
@@ -1170,7 +1212,7 @@ mod tests {
                 // Restored by another node with the same limits.
                 let other = world_for(room, Some(store), Some(&limits));
                 let vfs = other.vfs();
-                vfs.stat(&actor, &vfs_root(), &path(DEEPEST), true)
+                vfs.stat(&actor, &vfs_root(), &path(deepest), true)
                     .await
                     .unwrap_or_else(|e| panic!("restored: {e:?}"));
                 vfs.rename(&actor, &vfs_root(), "a", "b", RenameOptions::default())
@@ -1190,7 +1232,7 @@ mod tests {
             });
         };
         std::thread::Builder::new()
-            .stack_size(768 * 1024)
+            .stack_size(stack)
             .spawn(test)
             .unwrap_or_else(|e| panic!("{e}"))
             .join()

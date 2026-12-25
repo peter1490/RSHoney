@@ -42,9 +42,13 @@ let mut stop = session.stop_signal();                                // fail-clo
 session.spill().await?;          // optional: write captures so far now (also automatic, see spill)
 
 let done: FinishedSession = session.finish().await?;  // manifest, manifest_json, manifest_sha256
+// Err(RecorderError::CaptureLost { finished, lost }): fail-closed, the manifest is stored but
+// the artifacts named in `lost` are not. recorder.capture_lost() is true until a later
+// session is stored whole.
 ```
 
-Durable chain heads (`checkpoint` module):
+Durable chain heads (`checkpoint` module; `recover_chain_within(store, source, max_walk)`
+is `recover_chain` with another walk limit):
 
 ```rust
 let store: Arc<dyn CheckpointStore> = Arc::new(FileCheckpointStore::new(path, true));
@@ -52,6 +56,11 @@ let (chain, report) = recover_chain(&*store, &dir_sink).await?;   // repairs, th
 let recorder = Recorder::with_checkpoint(config, sink, observer, env, signer, chain, store);
 recorder.save_checkpoint().await?;                                // on demand (also automatic)
 ```
+
+`CheckpointStore::claim()` (default: no claim) is what keeps a store to one recorder.
+`ObjectSink::record_chain_head` and `ObjectSource::recorded_heads` (defaults: nothing) are
+what recover manifests stored while the checkpoint store was failing; `MemorySink` and
+`DirSink` implement both. A sink that wraps another forwards them.
 
 `ManifestChain::observe(head) -> bool` moves a head forward only (a manifest found in storage
 that the checkpoint does not know); `ManifestChain::checkpoint() -> ChainCheckpoint`.
@@ -113,7 +122,13 @@ storage failure, so it never stops a fail-closed session. A sink that wraps anot
   bodies, streams, notes, key log, raw packet size and raw interfaces.
 * **Failure policy.** `ContinueUnrecorded` (the default, for Replica traffic) reports the
   failure and keeps serving. `FailClosed` (for twins) sets the `StopSignal`, and every wrapped
-  stream's next read or write then fails. The manifest lists each failure.
+  stream's next read or write then fails. The manifest lists each failure. A session cannot
+  be stopped by the failure of its own *final* write, which comes when it is over; instead,
+  when a capture or the manifest cannot be stored then, `finish` returns
+  `RecorderError::CaptureLost` (the manifest was stored) or the storage error (it was not),
+  and every session started from then on is told to stop at once, until one is stored whole
+  (a session that lost spilled content, or a body or file, to a failed write is not).
+  The same holds for a session finished in the background because it was dropped.
 * **Cancellation.** `finish()` runs in its own task, so cancelling the caller does not interrupt
   it. Dropping a `SessionRecorder` without calling `finish()` finishes the session in the
   background with end reason `cancelled`. Objects become visible only when committed:
@@ -142,7 +157,19 @@ storage failure, so it never stops a fail-closed session. A sink that wraps anot
   that follows its head, re-hashes the object store: a stored manifest advances the head, a
   missing one is dropped. The repaired checkpoint is saved. `FileCheckpointStore` replaces its
   file atomically (temporary file, sync, rename, directory sync); files over 16 MiB are refused.
-  A failed checkpoint save is a storage failure of the session; the manifest is still stored.
+  A failed checkpoint save is a storage failure of the session; the manifest is still stored,
+  and the object store is told its head (`record_chain_head`; `DirSink` keeps one head per
+  decoy, the latest, under `chain-heads/`). `recover_chain` takes such a head when it is
+  newer than the checkpoint's and the stored manifests lead from it back to it, reading at
+  most `MAX_CHAIN_WALK` (1,048,576) of them: a head farther than that makes recovery fail
+  (`recover_chain_within` takes another limit) rather than start a second branch of the
+  decoy's chain. It reads at most `MAX_RECORDED_HEADS` (4096) heads over all decoys; with
+  more, it logs a warning and sets `RecoveryReport::heads_unread`.
+* **One recorder per checkpoint.** `recover_chain` and `Recorder::with_checkpoint` claim the
+  store before reading it. `FileCheckpointStore` holds an exclusive lock on `<file>.lock`,
+  which the operating system releases when the process ends, however it ends. A second
+  recorder on the same file fails at `recover_chain`; one built without it records every
+  save as a storage failure and never writes the file.
 
 ## Manifest reference (`rshoney.recorder.session-manifest/1`)
 
@@ -201,12 +228,28 @@ copied into every manifest.
 
 Verified:
 
-* **Wireshark `tshark` (Alpine 3.21 package, Docker).** It follows the synthesised TCP
-  stream and returns the original bytes in both directions. With IP and TCP checksum
-  validation on, it reports no TCP/IP expert warnings.
+* **Wireshark `tshark` (Debian trixie package, Docker; `tests/tshark/Dockerfile`).** It
+  follows the synthesised TCP stream and returns the original bytes in both directions, and
+  with IP and TCP checksum validation on reports no TCP/IP expert warnings. It also reads an
+  IPv6 session whose capture was spilled, the UDP conversation and caller-supplied raw
+  packets, and the decoded companion `inflated.pcapng` (it names the IMAP commands of the
+  decompressed stream).
 * **Embedded key log.** Over a real TLS 1.3 session (rustls), tshark decrypts the wire capture
   using only the embedded DSB. With the DSB removed, it decrypts nothing.
-  Run these checks with `cargo test --test tshark -- --ignored`.
+  `cargo test --test tshark` runs these checks when the image is present
+  (`docker build -t rsh-recorder-tshark:1 crates/rsh-recorder/tests/tshark`) and prints
+  `SKIPPED` when it is not.
+* **Decoded companions.** `tests/inflate.rs` replays a captured IMAP `COMPRESS=DEFLATE`
+  session between mbsync and Dovecot 2.4.1 (`tests/fixtures/captured-dovecot-2.4.1-compress`)
+  and compares the companion byte for byte with what Dovecot logged above its compression,
+  with and without spilling; a zlib stream made by zlib 1.3
+  (`tests/fixtures/zlib-1.3-stream`); cut, corrupt and over-expanding input; and marks that
+  arrive late.
+* **Durability.** `tests/durability.rs` fails the final writes of fail-closed and
+  continue-unrecorded sessions and a spill, finishes with a body still being written,
+  restarts after a checkpoint outage (memory and directory sinks), refuses to fork a chain
+  whose newer head is past the walk limit, and holds a checkpoint from a second process that
+  is then killed.
 * **Independent parsers.** `pcap-parser` checks the PCAPNG block structure. `etherparse` checks
   IPv4 header, TCP and UDP checksums and lengths. Sequence continuity is checked in every test.
 
@@ -238,20 +281,21 @@ Assumed, not verified:
   recording gap inside the compressed region, at `inflate.max_output_bytes` per direction, at
   `inflate.max_ratio` (plus 1 MiB of slack), on corrupt input, and when a mark arrives after a
   spill already wrote the bytes it designates (`late_mark`); the manifest's `inflated`
-  records say which. The companion's timestamps are those of the compressed chunks. Untested.
-* Without spilling, fail-closed covers storage failures during the session (bodies, spills) but
-  cannot stop a session because the *final* capture write failed.
+  records say which. The companion's timestamps are those of the compressed chunks.
+* Fail-closed after a lost final write is a latch for the whole recorder, released by the next
+  session stored whole. With a sink that stores manifests and refuses captures, a session can
+  release it and the next one set it again.
 * Spill and body waits use tokio timers and the runtime handle of the recording task; outside a
   tokio runtime spilling does not start.
 * A spill that fails abandons the captures that earlier spills had filled: their content is lost
   (the manifest lists the failure and marks the capture `truncated`).
-* One `CheckpointStore` per recorder: two recorders sharing a checkpoint file overwrite each
-  other's heads. Signing-key management (rotation, distribution of `TrustedKey`s) belongs to the
-  integrating crate.
-* A manifest stored while the checkpoint store was failing is not found by `recover_chain`; the
-  integrator can list manifests and call `ManifestChain::observe`, and `verify_chain_recovering`
-  still reads such a chain without reporting a fork.
+* Signing-key management (rotation, distribution of `TrustedKey`s) belongs to the integrating
+  crate.
+* A manifest stored while the checkpoint store was failing is found again only through a sink
+  that keeps recorded heads. Otherwise the integrator can list manifests and call
+  `ManifestChain::observe`; `verify_chain_recovering` reads such a chain without reporting a
+  fork.
 * No transaction events (FR-20 "decoded transactions"): those come from the protocol engines.
   This crate passes them through as notes.
-* The spill, checkpoint-recovery, pending-body and directory-sync paths compile against the
-  existing tests but have no dedicated tests yet.
+* Spilling is covered by the tshark and companion tests; of its own failure paths, only a
+  failed capture write is tested. The directory syncs have no dedicated test.

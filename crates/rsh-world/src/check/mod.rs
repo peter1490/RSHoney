@@ -7,6 +7,7 @@
 
 mod content;
 mod dns;
+mod host;
 mod names;
 mod network;
 mod refs;
@@ -102,6 +103,8 @@ pub enum Rule {
     LimitExceeded,
     /// A DNS zone contradicts itself or the hosts.
     Dns,
+    /// The files of a lived-in host contradict each other, its accounts or its packages.
+    HostFiles,
 }
 
 /// One finding.
@@ -286,6 +289,7 @@ pub fn check(world: &World, options: &CheckOptions) -> Vec<Finding> {
     network::check(world, options, &mut sink);
     dns::check(world, &mut sink);
     content::check(world, options, &mut sink);
+    host::check(world, &mut sink);
     let mut findings = sink.findings;
     findings.sort_by(|a, b| {
         b.severity

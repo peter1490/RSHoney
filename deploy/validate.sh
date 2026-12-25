@@ -4,16 +4,20 @@
 #
 #   deploy/validate.sh            run everything available
 #   deploy/validate.sh --strict   a SKIP counts as a failure (CI with Docker);
-#                                 role-convergence, not set up in CI, is left out
+#                                 role-convergence and backup-restore, not set
+#                                 up in CI, are left out
 #   deploy/validate.sh --list     list the checks
 #   deploy/validate.sh CHECK...   run only these checks
 #
-# config-render and runbooks run the real binaries: from $RSH_BIN_DIR (a cargo
+# config-render, runbooks and seed-job run the real binaries: from $RSH_BIN_DIR (a cargo
 # target/debug directory) when set, otherwise they are built with cargo. On macOS
 # give Linux binaries there and this machine's own in $RSH_HOST_BIN_DIR.
-# RSH_DEPLOY_NO_PRIVILEGED=1 skips the two checks that start privileged
-# containers: twin-egress, and role-convergence (which also mounts the Docker
-# socket).
+# RSH_DEPLOY_NO_PRIVILEGED=1 skips the checks that start privileged containers
+# or add SYS_ADMIN: twin-egress, nft-drift, farm-guard, and role-convergence
+# (which also mounts the Docker socket).
+# RSH_DEPLOY_HTTPS_PROXY / RSH_DEPLOY_CA_BUNDLE: the HTTPS proxy (as a
+# container sees it) and CA file for `tofu init`, where there is no direct
+# access to the provider registry. The proxy is given to image builds too.
 #
 # Needs bash and Python 3.11+ (no third-party package). Container checks use
 # small pinned tool images, one at a time, with no network (--network none)
@@ -41,6 +45,8 @@ TOFU_CACHE_VOLUME="rsh-deploy-tofu-plugins"
 
 STRICT=0
 VERBOSE=${RSH_DEPLOY_VERBOSE:-0}
+# shellcheck source=tests/build-proxy.sh
+. "$DEPLOY/tests/build-proxy.sh"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rsh-deploy-validate.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 PASS=0; FAIL=0; SKIP=0
@@ -48,18 +54,18 @@ declare -a SUMMARY=()
 
 CHECKS=(
   zone-model zone-unit-tests zone-conformance zone-negative-fixtures
-  nft-syntax twin-egress
+  nft-syntax nft-drift farm-guard twin-egress
   tofu-fmt tofu-validate-test
   k8s-render k8s-schemas k8s-zone-conformance
   policy-unit-tests policy-k8s policy-zonerules policy-tofu policy-ansible
-  shell-syntax dockerfile-lint
+  shell-syntax dockerfile-lint build-proxy
   config-render systemd-units docker-daemon fetch-proxy alert-rules runbooks
-  nats-permissions ansible-lint role-convergence
+  nats-permissions ansible-lint role-convergence backup-restore rotate-bundle-key seed-job
 )
 [ ! -f "$DEPLOY/ansible/tests/kill-switch-test.sh" ] || CHECKS+=(kill-switch)
-# Checks left out of a --strict run: CI does not build the images they need
-# (README.md, "Tests and evidence"). Naming one runs it.
-UNPROVEN=(role-convergence)
+# Checks left out of a --strict run: CI does not build or pull the images they
+# need (README.md, "Tests and evidence"). Naming one runs it.
+UNPROVEN=(role-convergence backup-restore)
 
 have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 have_image() { docker image inspect "$1" >/dev/null 2>&1; }
@@ -114,18 +120,30 @@ c_zone_negative_fixtures() {
 ensure_nettest() {
   have_image "$IMG_NETTEST" && return 0
   [ "${RSH_DEPLOY_NO_PULL:-0}" = 1 ] && return 1
-  docker build -q -t "$IMG_NETTEST" -f "$DEPLOY/tools/nettest.Dockerfile" "$DEPLOY/tools" >/dev/null 2>&1
+  docker build -q ${BUILD_PROXY[@]+"${BUILD_PROXY[@]}"} -t "$IMG_NETTEST" -f "$DEPLOY/tools/nettest.Dockerfile" "$DEPLOY/tools" >/dev/null 2>&1
 }
 c_nft_syntax() {
   have_docker || skip "Docker not available"
   ensure_nettest || skip "cannot build $IMG_NETTEST (offline?)"
-  docker run --rm --name rsh-deploy-nftcheck --network none --cap-add NET_ADMIN \
+  docker run --rm --name "rsh-deploy-nftcheck-$$" --network none --cap-add NET_ADMIN \
     -v "$DEPLOY:/deploy:ro" "$IMG_NETTEST" -c '
       rc=0
       for f in /deploy/ansible/inventories/*/zone-rules/*.nft /deploy/ansible/roles/twin_host/files/*.nft; do
         if nft -c -f "$f"; then echo "ok $f"; else echo "FAIL $f"; rc=1; fi
       done
       exit $rc'
+}
+c_nft_drift() {
+  [ "${RSH_DEPLOY_NO_PRIVILEGED:-0}" != 1 ] || skip "RSH_DEPLOY_NO_PRIVILEGED=1: needs SYS_ADMIN in a container"
+  have_docker || skip "Docker not available"
+  ensure_nettest || skip "cannot build $IMG_NETTEST (offline?)"
+  "$DEPLOY/tests/nft-drift/run.sh" "$IMG_NETTEST"
+}
+c_farm_guard() {
+  [ "${RSH_DEPLOY_NO_PRIVILEGED:-0}" != 1 ] || skip "RSH_DEPLOY_NO_PRIVILEGED=1: needs SYS_ADMIN in a container"
+  have_docker || skip "Docker not available"
+  ensure_nettest || skip "cannot build $IMG_NETTEST (offline?)"
+  "$DEPLOY/tests/farm-guard/run.sh" "$IMG_NETTEST"
 }
 c_twin_egress() {
   [ "${RSH_DEPLOY_NO_PRIVILEGED:-0}" != 1 ] || skip "RSH_DEPLOY_NO_PRIVILEGED=1: needs a privileged container"
@@ -138,14 +156,20 @@ c_twin_egress() {
 c_tofu_fmt() {
   have_docker || skip "Docker not available"
   need_image "$IMG_TOFU" || skip "image $IMG_TOFU not available"
-  docker run --rm --name rsh-deploy-tofu-fmt --network none --entrypoint tofu \
+  docker run --rm --name "rsh-deploy-tofu-fmt-$$" --network none --entrypoint tofu \
     -v "$DEPLOY/tofu:/tofu:ro" -w /tofu "$IMG_TOFU" fmt -check -recursive -diff .
 }
 c_tofu_validate_test() {
   have_docker || skip "Docker not available"
   need_image "$IMG_TOFU" || skip "image $IMG_TOFU not available"
   docker volume create "$TOFU_CACHE_VOLUME" >/dev/null
-  docker run --rm --name rsh-deploy-tofu --entrypoint sh -e TF_PLUGIN_CACHE_DIR=/cache \
+  # `tofu init` is the one step that needs the network. Behind an HTTPS proxy,
+  # name it (as a container sees it) and the CA it re-signs with.
+  local net=()
+  [ -z "${RSH_DEPLOY_HTTPS_PROXY:-}" ] || net+=(-e "HTTPS_PROXY=$RSH_DEPLOY_HTTPS_PROXY" -e "HTTP_PROXY=$RSH_DEPLOY_HTTPS_PROXY")
+  [ -z "${RSH_DEPLOY_CA_BUNDLE:-}" ] || net+=(-v "$RSH_DEPLOY_CA_BUNDLE:/etc/rsh-ca.pem:ro" -e SSL_CERT_FILE=/etc/rsh-ca.pem)
+  docker run --rm --name "rsh-deploy-tofu-$$" --entrypoint sh -e TF_PLUGIN_CACHE_DIR=/cache \
+    ${net[@]+"${net[@]}"} \
     -e TF_IN_AUTOMATION=1 -v "$TOFU_CACHE_VOLUME:/cache" -v "$DEPLOY/tofu:/src:ro" "$IMG_TOFU" -c '
       cp -r /src /w && cd /w || exit 1
       rc=0
@@ -175,7 +199,7 @@ c_k8s_render() {
   need_image "$IMG_KUSTOMIZE" || skip "image $IMG_KUSTOMIZE not available"
   local e rc=0
   for e in dev prod; do
-    docker run --rm --name rsh-deploy-kustomize --network none -v "$DEPLOY/k8s:/k8s:ro" \
+    docker run --rm --name "rsh-deploy-kustomize-$$" --network none -v "$DEPLOY/k8s:/k8s:ro" \
       "$IMG_KUSTOMIZE" build "/k8s/overlays/$e" >"$WORK/render-$e.yaml" || rc=1
     echo "$e: $(grep -c '^kind:' "$WORK/render-$e.yaml") objects"
   done
@@ -186,7 +210,7 @@ c_k8s_schemas() {
   have_docker || skip "Docker not available"
   rendered || skip "no rendered manifests (k8s-render did not run)"
   need_image "$IMG_KUBECONFORM" || skip "image $IMG_KUBECONFORM not available"
-  docker run --rm --name rsh-deploy-kubeconform --network none -v "$DEPLOY/k8s/schemas:/schemas:ro" \
+  docker run --rm --name "rsh-deploy-kubeconform-$$" --network none -v "$DEPLOY/k8s/schemas:/schemas:ro" \
     -v "$WORK:/r:ro" "$IMG_KUBECONFORM" -strict -summary \
     -schema-location '/schemas/{{ .ResourceKind }}{{ .KindSuffix }}.json' \
     -schema-location '/schemas/{{ .Group }}/{{ .ResourceKind }}_{{ .ResourceAPIVersion }}.json' \
@@ -201,7 +225,7 @@ c_k8s_zone_conformance() {
 
 # ----------------------------------------------------------------- policies
 conftest() {
-  docker run --rm --name rsh-deploy-conftest --network none -v "$DEPLOY:/deploy:ro" -v "$WORK:/r:ro" \
+  docker run --rm --name "rsh-deploy-conftest-$$" --network none -v "$DEPLOY:/deploy:ro" -v "$WORK:/r:ro" \
     -w /deploy "$IMG_CONFTEST" "$@"
 }
 conftest_ready() { have_docker || return 1; need_image "$IMG_CONFTEST"; }
@@ -251,33 +275,40 @@ c_kill_switch() {
   have_docker || skip "Docker not available"
   if ! have_image "$image"; then
     [ "${RSH_DEPLOY_NO_PULL:-0}" != 1 ] || skip "image $image absent"
-    docker build -q -t "$image" -f "$DEPLOY/ansible/tests/kill-switch.Dockerfile" "$DEPLOY/ansible/tests" \
+    docker build -q ${BUILD_PROXY[@]+"${BUILD_PROXY[@]}"} -t "$image" -f "$DEPLOY/ansible/tests/kill-switch.Dockerfile" "$DEPLOY/ansible/tests" \
       >/dev/null || skip "cannot build $image (offline?)"
   fi
   bash "$DEPLOY/ansible/tests/kill-switch-test.sh" "$image"
 }
 c_runbooks() { "$DEPLOY/tests/runbooks/run.sh"; }
+# The runbook's commands against compose.yaml, with stand-in images.
+c_rotate_bundle_key() { "$DEPLOY/tests/rotate-bundle-key/run.sh"; }
+c_seed_job() { "$DEPLOY/tests/seed/run.sh"; }
 
 # ----------------------------------------------------------------- scripts, images
 c_shell_syntax() {
   local f rc=0
   for f in "$DEPLOY/validate.sh" "$DEPLOY"/ansible/tests/*.sh "$DEPLOY"/tests/*.sh "$DEPLOY"/tests/*/*.sh \
-    "$DEPLOY"/compose/bootstrap/*.sh "$DEPLOY/ansible/roles/twin_host/files/rsh-twin-egress-selftest"; do
+    "$DEPLOY"/compose/*.sh "$DEPLOY"/compose/bootstrap/*.sh "$DEPLOY"/backup/*.sh "$DEPLOY"/tools/*.sh \
+    "$DEPLOY/ansible/roles/twin_host/files/rsh-twin-egress-selftest"; do
     bash -n "$f" && echo "ok $f" || rc=1
   done
   # Compiled in memory: nothing is written into the tree.
   python_ok && { python3 -B -c 'import ast, sys
 for p in sys.argv[1:]:
     ast.parse(open(p, encoding="utf-8").read(), p)' "$DEPLOY/zones/zonectl.py" "$DEPLOY/zones/miniyaml.py" \
-    "$DEPLOY/ansible/plugins/lookup/rsh_secret.py" "$DEPLOY/tools/nats-accounts.py" "$DEPLOY"/tests/*/*.py || rc=1; }
+    "$DEPLOY/ansible/plugins/lookup/rsh_secret.py" "$DEPLOY"/tools/*.py "$DEPLOY"/tests/*/*.py || rc=1; }
   return $rc
 }
+# Every image the checks build gets the proxy (a stand-in docker records the builds).
+c_build_proxy() { "$DEPLOY/tests/build-proxy/run.sh"; }
 c_dockerfile_lint() {
   have_docker || skip "Docker not available"
   need_image "$IMG_HADOLINT" || skip "image $IMG_HADOLINT not available"
   local f rc=0
-  for f in tools/nettest.Dockerfile tools/ansible-tools.Dockerfile ansible/tests/target.Dockerfile; do
-    docker run --rm -i --name rsh-deploy-hadolint --network none "$IMG_HADOLINT" hadolint - <"$DEPLOY/$f" && echo "ok $f" || rc=1
+  for f in tools/nettest.Dockerfile tools/ansible-tools.Dockerfile ansible/tests/target.Dockerfile \
+    ansible/tests/kill-switch.Dockerfile; do
+    docker run --rm -i --name "rsh-deploy-hadolint-$$" --network none "$IMG_HADOLINT" hadolint - <"$DEPLOY/$f" && echo "ok $f" || rc=1
   done
   return $rc
 }
@@ -286,9 +317,13 @@ c_dockerfile_lint() {
 c_ansible_lint() {
   have_docker || skip "Docker not available"
   have_image "$IMG_ANSIBLE" || skip "image $IMG_ANSIBLE absent (~1 GB; build deploy/tools/ansible-tools.Dockerfile to enable)"
-  docker run --rm --name rsh-deploy-ansible-lint --network none -v "$DEPLOY:/deploy:ro" -w /deploy/ansible \
+  docker run --rm --name "rsh-deploy-ansible-lint-$$" --network none -v "$DEPLOY:/deploy:ro" -w /deploy/ansible \
     -e ANSIBLE_CONFIG=/deploy/ansible/ansible.cfg -e HOME=/tmp "$IMG_ANSIBLE" sh -c '
       ansible-playbook --syntax-check -i inventories/prod/hosts.yml playbooks/*.yml && ansible-lint --offline'
+}
+c_backup_restore() {
+  have_docker || skip "Docker not available"
+  "$DEPLOY/tests/backup/run.sh" dev && "$DEPLOY/tests/backup/run.sh" compose
 }
 c_role_convergence() {
   [ "${RSH_DEPLOY_NO_PRIVILEGED:-0}" != 1 ] || skip "RSH_DEPLOY_NO_PRIVILEGED=1: needs privileged containers and the Docker socket"
@@ -302,7 +337,7 @@ for a in "$@"; do
   case "$a" in
     --strict) STRICT=1 ;;
     --list) printf '%s\n' "${CHECKS[@]}"; exit 0 ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) selected+=("$a") ;;
   esac
 done
@@ -326,6 +361,8 @@ for name in "${selected[@]}"; do
     zone-conformance) d="generated artefacts permit only listed flows, no drift" ;;
     zone-negative-fixtures) d="every bad fixture is caught" ;;
     nft-syntax) d="nft -c on the generated host rulesets" ;;
+    nft-drift) d="tools/nft-drift.sh tells a changed host firewall" ;;
+    farm-guard) d="compose farm cannot reach out, client addresses kept" ;;
     twin-egress) d="twin network containment in containers" ;;
     tofu-fmt) d="tofu fmt -check" ;;
     tofu-validate-test) d="tofu validate + tofu test (mocked providers)" ;;
@@ -339,16 +376,20 @@ for name in "${selected[@]}"; do
     policy-ansible) d="Ansible data vs project rules" ;;
     shell-syntax) d="bash -n, py_compile" ;;
     dockerfile-lint) d="hadolint" ;;
+    build-proxy) d="image builds are given the proxy" ;;
     config-render) d="every shipped configuration, parsed by the real binary" ;;
     systemd-units) d="systemd-analyze verify and security of the rendered units" ;;
     docker-daemon) d="dockerd --validate of the twin hosts' daemon.json" ;;
     fetch-proxy) d="real tinyproxy + nftables refuse what they must" ;;
     alert-rules) d="promtool check and test; metric names vs crates" ;;
-    runbooks) d="every command, route, file and alert named exists" ;;
+    runbooks) d="every command, script, route and alert named exists" ;;
     nats-permissions) d="a farm node's credential against a real nats-server" ;;
     kill-switch) d="playbooks/kill-switch.yml in a container" ;;
     ansible-lint) d="syntax-check + ansible-lint (production profile)" ;;
     role-convergence) d="each role converges twice without change" ;;
+    backup-restore) d="backup, data loss and restore on the dev and compose stores" ;;
+    rotate-bundle-key) d="the single-host signing-key rotation, run as written" ;;
+    seed-job) d="the compose seed job against the real API, with kill switches engaged" ;;
     *) d="" ;;
   esac
   run_check "$name" "$d" "$fn"

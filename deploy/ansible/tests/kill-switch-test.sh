@@ -11,7 +11,7 @@ if [ "${1:-}" != --inside ]; then
   HERE=$(cd "$(dirname "$0")" && pwd)
   DEPLOY=$(cd "$HERE/../.." && pwd)
   IMAGE=${1:-rsh-deploy-killswitch:local}
-  NAME=${2:-rsh-deploy-killswitch}
+  NAME=${2:-rsh-deploy-killswitch-$$}
   command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 || { echo "SKIP: Docker not available"; exit 77; }
   docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "SKIP: image $IMAGE not present"; exit 77; }
   trap 'docker rm -f "$NAME" >/dev/null 2>&1' EXIT INT TERM

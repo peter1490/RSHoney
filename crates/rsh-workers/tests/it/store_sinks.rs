@@ -2,12 +2,13 @@
 //! store outages, the typed rows, and hostile records through the storage mapping.
 
 use crate::support;
+use crate::support::docker;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rsh_base::{BoxFuture, Env, TestEnv};
+use rsh_base::{BoxFuture, Env, SystemEnv, TestEnv};
 use rsh_core::ids::Id;
 use rsh_core::{Event, Severity, Timestamp};
 use rsh_store::StoreError;
@@ -21,7 +22,8 @@ use rsh_store::state::model::{
     Actor, ActorLink, Alert, AlertStatus, Campaign, CampaignStatus, Feed, Honeytoken, Indicator,
     ObjectRecord, TokenState, TokenTrip,
 };
-use rsh_store::state::{RecordingRow, RecordingStatus, StateStoreExt};
+use rsh_store::state::{AlertDetails, RecordingRow, RecordingStatus, StateStoreExt};
+use rsh_workers::alias::{ALIAS_RECORD_KIND, AliasKind, resolve_alias};
 use rsh_workers::harness::{Harness, TEST_START_UNIX_SECS};
 use rsh_workers::records::{
     AlertAction, AlertRecord, AlertState, Derived, DerivedRecord, FindingRecord, FindingSubject,
@@ -125,6 +127,25 @@ async fn samples_go_through_the_store_doubles_once() {
 
     let events = stored(backends.events.as_ref()).await;
     assert_eq!(events.len(), samples.len(), "every event once");
+    // The roll-ups count each once too: what the crashed run wrote was not written again.
+    let start = i64::try_from(TEST_START_UNIX_SECS).unwrap();
+    let rows = backends
+        .events
+        .rollup(&RollupQuery {
+            rollup: Rollup::EventsHourly,
+            range: TimeRange::new(
+                Timestamp::from_unix_seconds(start - 30 * 86_400).unwrap(),
+                Timestamp::from_unix_seconds(start + 30 * 86_400).unwrap(),
+            ),
+            filters: Vec::new(),
+            group_by: Vec::new(),
+            order_by: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    let counted: u64 = rows.iter().map(|r| r.count("events")).sum();
+    assert_eq!(counted, u64::try_from(samples.len()).unwrap(), "{rows:?}");
     let v = support::schema();
     for ev in &events {
         let errs = support::schema_errors(&v, ev);
@@ -185,6 +206,7 @@ async fn the_last_event_of_a_session_registers_its_recording_once() {
             capture
         });
         StoredEvent {
+            replayed: false,
             key: format!("evt:{n}"),
             event: ev,
         }
@@ -592,6 +614,57 @@ async fn an_alert_is_one_row_that_follows_the_engine() {
     );
 }
 
+#[tokio::test]
+async fn a_replay_in_another_order_rewrites_an_alerts_texts() {
+    let env = env(15);
+    let (backends, sinks) = direct(&env);
+    let write = async |key: &str, title: &str, count: u64, revision: Option<u64>| {
+        let mut record = alert(AlertAction::Updated, count, 60);
+        record.title = title.into();
+        record.summary = Some(format!("{title}, {count} time(s)"));
+        let mut written = Derived::published(key, DerivedRecord::Alert(record));
+        written.revision = revision;
+        sinks.derived.write(&[written]).await.unwrap();
+        let row = backends
+            .state
+            .list_all::<Alert>(vec![], 10)
+            .await
+            .unwrap()
+            .remove(0)
+            .record;
+        let details = backends
+            .state
+            .list_all::<AlertDetails>(vec![], 10)
+            .await
+            .unwrap()
+            .remove(0)
+            .record;
+        assert_eq!(row.title, details.title);
+        assert_eq!(row.summary, details.summary);
+        (row.title, row.occurrences)
+    };
+    let first = write("r/1", "as the first run saw it", 3, None).await;
+    assert_eq!(first, ("as the first run saw it".to_owned(), 3));
+    // The same firings without a replay: the first texts stand.
+    let same = write("r/2", "another text", 3, None).await;
+    assert_eq!(same.0, "as the first run saw it");
+    // A replay starts from the beginning: its first record says less than what is stored
+    // and changes nothing, and must not use up what its later records are entitled to.
+    let opened = write("r/2a", "as the replay opened it", 1, Some(2_000)).await;
+    assert_eq!(opened, ("as the first run saw it".to_owned(), 3));
+    // A later run that counts as many says it better.
+    let replayed = write("r/3", "as the replay saw it", 3, Some(2_000)).await;
+    assert_eq!(replayed, ("as the replay saw it".to_owned(), 3));
+    // Neither that run's earlier records nor an older run's undo it.
+    let behind = write("r/4", "part of the replay", 2, Some(2_000)).await;
+    assert_eq!(behind, ("as the replay saw it".to_owned(), 3));
+    let older = write("r/5", "the first run again", 3, Some(1_000)).await;
+    assert_eq!(older, ("as the replay saw it".to_owned(), 3));
+    // More firings still count, whichever run.
+    let more = write("r/6", "one more firing", 4, None).await;
+    assert_eq!(more, ("one more firing".to_owned(), 4));
+}
+
 fn cluster_finding(kind: &str, detail: serde_json::Value, at: i64) -> DerivedRecord {
     DerivedRecord::Finding(FindingRecord {
         stage: "cluster".into(),
@@ -602,6 +675,115 @@ fn cluster_finding(kind: &str, detail: serde_json::Value, at: i64) -> DerivedRec
         summary: String::new(),
         detail,
     })
+}
+
+fn alias_record(seq: u64, from: &str, to: Option<&str>) -> Derived {
+    Derived::stored(
+        format!("cluster:{seq}:alias:{from}"),
+        DerivedRecord::Custom(rsh_workers::records::CustomRecord {
+            kind: ALIAS_RECORD_KIND.into(),
+            body: json!({"kind": "actor", "from": from, "to": to, "at": seq, "seq": seq}),
+        }),
+    )
+}
+
+fn joined(seq: u64, actor: &str, source: &str) -> Derived {
+    Derived::stored(
+        format!("cluster:{seq}:source_joined"),
+        cluster_finding(
+            "source_joined",
+            json!({"seq": seq, "type": "source_joined", "actor": actor, "source": source,
+                   "previous": null, "cause": {"by": "evidence"}}),
+            i64::try_from(seq).unwrap() * 60,
+        ),
+    )
+}
+
+#[tokio::test]
+async fn a_late_record_of_an_absorbed_actor_is_written_under_the_one_that_took_it_in() {
+    let env = env(19);
+    let (backends, sinks) = direct(&env);
+    let merged = Derived::stored(
+        "cluster:3:actors_merged",
+        cluster_finding(
+            "actors_merged",
+            json!({"seq": 3, "type": "actors_merged", "survivor": "act_000001",
+                   "absorbed": ["act_000002"], "size": 2, "cause": {"by": "settle"}}),
+            180,
+        ),
+    );
+    sinks
+        .derived
+        .write(&[
+            joined(1, "act_000001", "source:203.0.113.5"),
+            joined(2, "act_000002", "source:198.51.100.4"),
+        ])
+        .await
+        .unwrap();
+    sinks
+        .derived
+        .write(&[alias_record(3, "act_000002", Some("act_000001")), merged])
+        .await
+        .unwrap();
+    let held = async || {
+        resolve_alias(backends.docs.as_ref(), AliasKind::Actor, "act_000002")
+            .await
+            .unwrap()
+    };
+    assert_eq!(held().await, "act_000001");
+    let actor = async |label: &str| {
+        backends
+            .state
+            .list_all::<Actor>(vec![], 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.record)
+            .find(|a| a.label == label)
+            .unwrap()
+    };
+    let tag = "merged_into:act_000001".to_owned();
+    assert!(actor("act_000002").await.tags.contains(&tag));
+    // A membership that arrives late under the old identifier joins the survivor.
+    sinks
+        .derived
+        .write(&[joined(4, "act_000002", "source:192.0.2.77")])
+        .await
+        .unwrap();
+    let survivor = actor("act_000001").await.id;
+    let links = backends
+        .state
+        .list_all::<ActorLink>(vec![], 20)
+        .await
+        .unwrap();
+    let late = links
+        .iter()
+        .find(|l| l.record.target == "192.0.2.77")
+        .unwrap();
+    assert_eq!(late.record.actor_id, survivor);
+    // Its own again (the merge was undone): the tag and the merge link go, and records
+    // naming it are its own.
+    sinks
+        .derived
+        .write(&[alias_record(5, "act_000002", None)])
+        .await
+        .unwrap();
+    assert_eq!(held().await, "act_000002");
+    let two = actor("act_000002").await;
+    assert!(!two.tags.iter().any(|t| t.starts_with("merged_into:")));
+    let links = backends
+        .state
+        .list_all::<ActorLink>(vec![], 20)
+        .await
+        .unwrap();
+    assert!(!links.iter().any(|l| l.record.relation == "merged_into"));
+    // The older merge written again (a replay) does not bring the alias back.
+    sinks
+        .derived
+        .write(&[alias_record(3, "act_000002", Some("act_000001"))])
+        .await
+        .unwrap();
+    assert_eq!(held().await, "act_000002");
 }
 
 #[tokio::test]
@@ -1270,4 +1452,108 @@ fn settings_round_trip_and_validate() {
     let bad: Result<StoreSinkSettings, _> = serde_json::from_value(json!({"doc_shards": 0}));
     assert!(bad.unwrap().validate().is_err());
     let _ = TestEnv::default().now();
+}
+
+/// What keeps a replay's events out of the roll-ups, on a real ClickHouse: its roll-ups count
+/// every row inserted, and the lookup finds those of the crashed run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_event_is_not_counted_again_on_clickhouse() {
+    use rsh_store::events::EventStore as _;
+    const PASSWORD: &str = "rsh-workers-replay";
+    let _one = docker::stack_lock().lock().await;
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let test_xml = format!(
+        "{manifest}/tests/fixtures/e2e/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-workers-test.xml:ro"
+    );
+    let Some(ch) = docker::Container::start(
+        "replay-ch",
+        docker::CLICKHOUSE_IMAGE,
+        &[
+            ("CLICKHOUSE_DB", "rsh"),
+            ("CLICKHOUSE_USER", "rsh"),
+            ("CLICKHOUSE_PASSWORD", PASSWORD),
+        ],
+        &["--memory", "768m", "-v", &test_xml],
+        8123,
+    ) else {
+        println!("SKIPPED: rsh-workers replay lookup: no Docker or no local ClickHouse image");
+        return;
+    };
+    let env = env(61);
+    let mut conn = rsh_store::StoreConfig::default();
+    conn.clickhouse.url = format!("http://127.0.0.1:{}", ch.port);
+    conn.clickhouse.database = "rsh".into();
+    conn.clickhouse.user = "rsh".into();
+    conn.clickhouse.password = rsh_store::Secret::new(PASSWORD);
+    // Rows expire by event date; the test's dates are the test clock's.
+    conn.retention.events_total_days = 20_000;
+    conn.retention.events_hot_days = 20_000;
+    conn.retention.source_rollup_days = 20_000;
+    conn.retention.aggregates_days = None;
+    let clickhouse = Arc::new(
+        rsh_store::events::ClickHouseEventStore::new(
+            conn.clickhouse.clone(),
+            conn.retention.clone(),
+            Arc::new(SystemEnv::default()),
+        )
+        .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while clickhouse.ensure_schema().await.is_err() {
+        assert!(Instant::now() < deadline, "clickhouse:\n{}", ch.logs());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let mut backends = StoreBackends::memory(env.clone());
+    backends.events = clickhouse.clone();
+    let sinks = StoreSinks::build(&backends, env.clone(), &settings()).unwrap();
+    let events = sinks.sinks().events.unwrap();
+    let decoy = support::decoy_id(&env);
+    let sid = support::session_id(&env);
+    let batch: Vec<StoredEvent> = (0..20_u64)
+        .map(|n| {
+            let base = support::sample(rsh_core::Dataset::Connection);
+            let secs = i64::try_from(n).unwrap();
+            StoredEvent {
+                replayed: false,
+                key: format!("evt:replay-{n}"),
+                event: support::readdress(base, &sid, "198.51.100.9", &decoy, secs, n),
+            }
+        })
+        .collect();
+    events.write(&batch[..15]).await.unwrap();
+    events.flush().await.unwrap();
+    let counted = async || {
+        let start = i64::try_from(TEST_START_UNIX_SECS).unwrap();
+        let rows = clickhouse
+            .rollup(&RollupQuery {
+                rollup: Rollup::EventsHourly,
+                range: TimeRange::new(
+                    Timestamp::from_unix_seconds(start - 86_400).unwrap(),
+                    Timestamp::from_unix_seconds(start + 86_400).unwrap(),
+                ),
+                filters: Vec::new(),
+                group_by: Vec::new(),
+                order_by: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        rows.iter().map(|r| r.count("events")).sum::<u64>()
+    };
+    assert_eq!(counted().await, 15);
+    // The bus gives everything again, the five never written included.
+    let replayed: Vec<StoredEvent> = batch
+        .iter()
+        .cloned()
+        .map(|e| StoredEvent {
+            replayed: true,
+            ..e
+        })
+        .collect();
+    events.write(&replayed).await.unwrap();
+    events.flush().await.unwrap();
+    assert_eq!(counted().await, 20);
+    let stats = sinks.events.stats();
+    assert_eq!(stats.replays_skipped.load(Ordering::Relaxed), 15);
+    assert_eq!(stats.replay_lookups_failed.load(Ordering::Relaxed), 0);
 }

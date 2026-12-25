@@ -1,0 +1,17 @@
+Return-Path: <mlopez@northwind-trading.example>
+Delivered-To: jsmith@northwind-trading.example
+Date: Mon, 16 Mar 2026 09:14:02 +0000
+From: Maria Lopez <mlopez@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Subject: Welcome to the new mail server
+Message-ID: <20260316091402.A1B2@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+Hi John,
+
+The mail migration finished over the weekend. Your folders should look the
+same as before. Tell me if anything is missing.
+
+Maria

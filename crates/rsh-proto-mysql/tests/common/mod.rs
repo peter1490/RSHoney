@@ -975,9 +975,18 @@ impl TlsUpgrader for RustlsUpgrader {
                 .await
                 .map_err(|e| UpgradeError(e.to_string()))?;
             let (_, c) = s.get_ref();
+            // The names `TlsSummary` asks for: `TLSv1.3` and the IANA suite name.
+            let version = c
+                .protocol_version()
+                .map(|v| format!("{v:?}").replacen("v1_", "v1.", 1))
+                .unwrap_or_default();
+            let cipher_suite = c
+                .negotiated_cipher_suite()
+                .map(|s| format!("{:?}", s.suite()).replacen("TLS13_", "TLS_", 1))
+                .unwrap_or_default();
             let summary = TlsSummary {
-                version: format!("{:?}", c.protocol_version()),
-                cipher_suite: format!("{:?}", c.negotiated_cipher_suite().map(|s| s.suite())),
+                version,
+                cipher_suite,
                 sni: c.server_name().map(str::to_owned),
                 alpn: c
                     .alpn_protocol()

@@ -191,9 +191,10 @@ async fn link_errors() {
         v.link(&a, &cwd, "/plain", "/no/where").await,
         Err(VfsError::ParentNotFound)
     );
+    // As Linux answers (`link_new_slash` in tests/fixtures/captured-linux).
     assert_eq!(
         v.link(&a, &cwd, "/plain", "/tmp/x/").await,
-        Err(VfsError::NotADirectory)
+        Err(VfsError::NotFound)
     );
     // A symbolic link is followed.
     v.link(&a, &cwd, "/sym", "/tmp/via").await.unwrap();
@@ -450,7 +451,9 @@ async fn open_modes_and_errors() {
         v.write_at(&a, &h, Some(0), b"x").await,
         Err(VfsError::PermissionDenied)
     );
-    assert_eq!(v.set_len(&a, &h, 0).await, Err(VfsError::PermissionDenied));
+    // `ftruncate` on such a descriptor is EINVAL (`ftrunc_read_only` in
+    // tests/fixtures/captured-linux).
+    assert_eq!(v.set_len(&a, &h, 0).await, Err(VfsError::InvalidArgument));
     v.close(&a, &h).await.unwrap();
 
     let append = OpenOptions {
@@ -759,4 +762,182 @@ async fn a_handle_needs_the_permission_it_is_opened_for() {
     }
     assert!(f.vfs.open(&u, &cwd, "/etc/shadow", read).await.is_err());
     assert_eq!(f.read_str(&u, "/etc/hostname").await.unwrap(), "web01\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Access times through handles
+// ---------------------------------------------------------------------------------------------
+
+/// The access-time modes that write on a read.
+const ATIME: [AtimeMode; 2] = [
+    AtimeMode::Relatime {
+        relatime_secs: 86_400,
+    },
+    AtimeMode::Strict,
+];
+
+/// The first read through a read-only handle on an unchanged base file copies the entry up:
+/// the handle is counted once, so closing it lets the file go.
+#[tokio::test]
+async fn a_read_that_moves_the_access_time_counts_the_handle_once() {
+    for atime in ATIME {
+        let mut cfg = config("fs-links", WorldMode::Private);
+        cfg.atime = atime;
+        let f = Fx::with(MANIFEST, cfg);
+        let a = actor("a");
+        let cwd = f.cwd();
+        let before = stat(&f, &a, "/plain").await.meta.atime;
+        f.env.advance(std::time::Duration::from_secs(90_000));
+        let first = open(&f, &a, "/plain", read_only()).await;
+        let second = open(&f, &a, "/plain", read_only()).await;
+        check(&f, &a).await;
+        assert_eq!(read_handle(&f, &a, &first).await.unwrap(), "plain");
+        check(&f, &a).await;
+        assert!(
+            stat(&f, &a, "/plain").await.meta.atime > before,
+            "{atime:?}"
+        );
+        assert_eq!(read_handle(&f, &a, &second).await.unwrap(), "plain");
+        check(&f, &a).await;
+        f.vfs.unlink(&a, &cwd, "/plain").await.unwrap();
+        f.vfs.close(&a, &first).await.unwrap();
+        check(&f, &a).await;
+        f.vfs.close(&a, &second).await.unwrap();
+        check(&f, &a).await;
+        assert_eq!(f.vfs.usage(&a).await.unwrap().bytes, 0, "{atime:?}");
+    }
+}
+
+/// Files read, rewritten, removed and closed give their bytes back: an inode that kept a
+/// handle counted twice would stay charged until the quota was full.
+#[tokio::test]
+async fn removed_files_give_their_quota_back_with_access_times_on() {
+    let entries: String = (0..12)
+        .map(|i| format!("  - {{ path: /d/f{i}, type: file, content: {{ inline: \"x\" }} }}\n"))
+        .collect();
+    let manifest = format!("{MANIFEST}{entries}");
+    for atime in ATIME {
+        let mut cfg = config("fs-links", WorldMode::Private);
+        cfg.atime = atime;
+        let f = Fx::with(&manifest, cfg);
+        let a = actor("a");
+        let cwd = f.cwd();
+        for i in 0..12 {
+            let path = format!("/d/f{i}");
+            let h = open(&f, &a, &path, read_only()).await;
+            assert_eq!(read_handle(&f, &a, &h).await.unwrap(), "x");
+            f.vfs
+                .write_file(&a, &cwd, &path, &[0u8; 200_000])
+                .await
+                .unwrap_or_else(|e| panic!("{atime:?} write {i}: {e}"));
+            f.vfs.unlink(&a, &cwd, &path).await.unwrap();
+            f.vfs.close(&a, &h).await.unwrap();
+            check(&f, &a).await;
+        }
+        let usage = f.vfs.usage(&a).await.unwrap();
+        assert_eq!(usage.bytes, 0, "{atime:?}: {usage:?}");
+    }
+}
+
+/// Operations on handles and names, in any order.
+#[derive(Clone, Debug)]
+enum HandleOp {
+    Open(usize, bool),
+    Read(usize),
+    Write(usize),
+    Close(usize),
+    Unlink(usize),
+    Rename(usize, usize),
+    Link(usize, usize),
+    Replace(usize),
+}
+
+/// Names of base files (some of them links of one another) and of files that are not there.
+const NAMES: [&str; 7] = [
+    "/data/a", "/data/b", "/other/c", "/plain", "/secret", "/tmp/x", "/tmp/y",
+];
+
+fn handle_op() -> impl proptest::strategy::Strategy<Value = HandleOp> {
+    use proptest::prelude::*;
+    let name = 0..NAMES.len();
+    prop_oneof![
+        4 => (name.clone(), any::<bool>()).prop_map(|(p, w)| HandleOp::Open(p, w)),
+        4 => (0usize..8).prop_map(HandleOp::Read),
+        2 => (0usize..8).prop_map(HandleOp::Write),
+        3 => (0usize..8).prop_map(HandleOp::Close),
+        2 => name.clone().prop_map(HandleOp::Unlink),
+        1 => (name.clone(), name.clone()).prop_map(|(a, b)| HandleOp::Rename(a, b)),
+        1 => (name.clone(), name.clone()).prop_map(|(a, b)| HandleOp::Link(a, b)),
+        1 => name.prop_map(HandleOp::Replace),
+    ]
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+    /// The overlay's accounts hold after every operation, whatever writes the access times.
+    #[test]
+    fn handles_keep_the_accounts_under_every_access_time_mode(
+        ops in proptest::collection::vec(handle_op(), 1..40),
+        mode in 0usize..3,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut cfg = config("fs-links", WorldMode::Private);
+            cfg.atime = [AtimeMode::Never, ATIME[0], ATIME[1]][mode];
+            let f = Fx::with(MANIFEST, cfg);
+            let a = actor("a");
+            let cwd = f.cwd();
+            let mut held: Vec<FileHandle> = Vec::new();
+            for op in ops {
+                match op {
+                    HandleOp::Open(p, write) => {
+                        let o = if write { read_write() } else { read_only() };
+                        if let Ok((h, _)) = f.vfs.open(&a, &cwd, NAMES[p], o).await {
+                            held.push(h);
+                        }
+                    }
+                    HandleOp::Read(i) => {
+                        if let Some(h) = held.get(i) {
+                            let _ = f.vfs.read_at(&a, h, 0, 16).await;
+                        }
+                    }
+                    HandleOp::Write(i) => {
+                        if let Some(h) = held.get(i) {
+                            let _ = f.vfs.write_at(&a, h, Some(1), b"data").await;
+                        }
+                    }
+                    HandleOp::Close(i) => {
+                        if i < held.len() {
+                            let h = held.remove(i);
+                            f.vfs.close(&a, &h).await.unwrap();
+                        }
+                    }
+                    HandleOp::Unlink(p) => {
+                        let _ = f.vfs.unlink(&a, &cwd, NAMES[p]).await;
+                    }
+                    HandleOp::Rename(p, q) => {
+                        let _ = f
+                            .vfs
+                            .rename(&a, &cwd, NAMES[p], NAMES[q], RenameOptions { replace: true })
+                            .await;
+                    }
+                    HandleOp::Link(p, q) => {
+                        let _ = f.vfs.link(&a, &cwd, NAMES[p], NAMES[q]).await;
+                    }
+                    HandleOp::Replace(p) => {
+                        let _ = f.vfs.write_file(&a, &cwd, NAMES[p], b"replaced").await;
+                    }
+                }
+                check(&f, &a).await;
+            }
+            for h in held {
+                f.vfs.close(&a, &h).await.unwrap();
+                check(&f, &a).await;
+            }
+        });
+    }
 }

@@ -226,6 +226,9 @@ pub enum AnomalyKind {
     BadTcpChecksum,
     /// UDP checksum wrong (dropped).
     BadUdpChecksum,
+    /// TCP options the persona drops unanswered (`tcp.option_filter`): an authentication
+    /// option with no key, or a length that cannot be followed.
+    TcpOptionsRefused,
     /// ICMP checksum wrong (dropped).
     BadIcmpChecksum,
     /// A fragment: reassembled when the persona's `fragments` section says so, else dropped.

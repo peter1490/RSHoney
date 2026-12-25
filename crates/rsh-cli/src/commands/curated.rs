@@ -5,9 +5,7 @@
 use serde_json::{Map, Value, json};
 
 use super::api::download;
-use super::{
-    Call, fetch_etag, fetch_list, list_query, normalize_etag, print_list, print_object, send,
-};
+use super::{Call, fetch_etag, fetch_list, normalize_etag, print_list, print_object, send};
 use crate::Ctx;
 use crate::cli::{
     AlertsCmd, ApprovalsCmd, DecoyTarget, DecoysCmd, ExploitsCmd, ExportFormat, FeedsCmd,
@@ -17,7 +15,7 @@ use crate::exit::{CliError, Exit};
 use crate::output::table::{self, Table};
 
 /// Columns of `rsh sessions search`.
-const SESSION_COLS: &[(&str, &str)] = &[
+pub(crate) const SESSION_COLS: &[(&str, &str)] = &[
     ("id", "/id"),
     ("started", "/started_at"),
     ("source", "/source_ip"),
@@ -31,7 +29,7 @@ const SESSION_COLS: &[(&str, &str)] = &[
     ("creds", "/credential_count"),
 ];
 /// Columns of `rsh alerts ls`.
-const ALERT_COLS: &[(&str, &str)] = &[
+pub(crate) const ALERT_COLS: &[(&str, &str)] = &[
     ("id", "/id"),
     ("raised", "/raised_at"),
     ("severity", "/severity"),
@@ -112,8 +110,7 @@ pub(crate) async fn list_cmd(
     cols: &[(&str, &str)],
 ) -> Result<Exit, CliError> {
     let op = ctx.op(op_id)?;
-    let mut call = Call::new(op);
-    call.query = list_query(l);
+    let call = Call::new(op).list_args(l);
     let r = fetch_list(ctx, call, l.all, l.max_items).await?;
     print_list(ctx, &r, Some(cols), l.all)?;
     Ok(Exit::Success)
@@ -196,8 +193,7 @@ pub async fn sessions(ctx: &mut Ctx<'_>, c: SessionsCmd) -> Result<Exit, CliErro
             force,
         } => {
             let op = ctx.op("searchSessions")?;
-            let mut call = Call::new(op);
-            call.query = list_query(&list);
+            let mut call = Call::new(op).list_args(&list);
             call.query.retain(|(k, _)| k != "limit");
             let f = match format {
                 ExportFormat::Csv => "csv",

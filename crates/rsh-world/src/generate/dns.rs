@@ -14,7 +14,7 @@ use crate::model::{
     DnsData, DnsRecord, DnsView, DnsZone, DnsZoneId, Host, HostAddress, HostId, HostRole,
     SubDomain, SubnetId, World, Zone, next_number,
 };
-use crate::packs::DnsNaming;
+use crate::packs::{DnsDomain, DnsNaming};
 
 use super::hosts_of_role;
 
@@ -246,12 +246,62 @@ fn desired(w: &World, naming: &DnsNaming) -> Builder {
         }
     }
 
+    // Service location records.
+    for s in &naming.services {
+        let Some(h) = first_of(s.role) else { continue };
+        if inside(&public_subnets, h).next().is_none() {
+            continue;
+        }
+        let domain = match s.domain {
+            DnsDomain::Internal => internal,
+            DnsDomain::Mail => w.domains.mail.as_str(),
+        };
+        let data = DnsData::Srv {
+            priority: 0,
+            weight: 100,
+            port: s.port,
+            target: h.fqdn.clone(),
+        };
+        b.add(DnsView::Internal, domain, server, &s.name, data);
+    }
+
+    // Text records of the mail domain, inside and out.
+    if first_of(HostRole::MailServer).is_some() {
+        for t in &naming.texts {
+            let value = t.value.replace("{domain}", &w.domains.mail);
+            b.add(
+                DnsView::Internal,
+                &w.domains.mail,
+                server,
+                &t.name,
+                DnsData::Txt(value.clone()),
+            );
+            b.add(
+                DnsView::Public,
+                &w.domains.mail,
+                None,
+                &t.name,
+                DnsData::Txt(value),
+            );
+        }
+    }
+
     // Service names.
     for (role, names) in &naming.aliases {
         let Some(h) = first_of(*role) else { continue };
         for name in names {
             let data = DnsData::Cname(h.fqdn.clone());
             b.add(DnsView::Internal, internal, server, name, data);
+        }
+    }
+
+    // Each inside zone names its server.
+    if naming.name_servers
+        && let Some(dc) = first_of(HostRole::DomainController)
+        && inside(&public_subnets, dc).next().is_some()
+    {
+        for z in b.zones.iter_mut().filter(|z| z.view == DnsView::Internal) {
+            z.add(APEX, DnsData::Ns(dc.fqdn.clone()));
         }
     }
     b

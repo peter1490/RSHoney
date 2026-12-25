@@ -223,6 +223,13 @@ impl BaseTree {
             .collect()
     }
 
+    /// Whether any file of the tree takes its content from the blob store.
+    pub(crate) fn has_blobs(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(n.kind, BaseKind::File(BaseContent::Blob { .. })))
+    }
+
     /// Checks that every blob the manifest refers to is present, intact and of the declared
     /// size. Returns the problems found, keyed by path.
     pub async fn verify_blobs(&self, store: &dyn BlobStore) -> Vec<(String, BlobProblem)> {

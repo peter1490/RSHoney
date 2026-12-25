@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::crypto::{Etype, Key};
+use crate::events::KdcEventKind;
 use crate::heuristics::{FactTracker, HeuristicTable};
-use crate::persona::{Bucket, KdcPersona, Lockout, RateConfig};
+use crate::kdc::Answer;
+use crate::persona::{Bucket, ErrorAction, KdcPersona, Lockout, Lookaside, Outcome, RateConfig};
 use crate::principal::PlantedKeys;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -431,12 +433,52 @@ struct Lockouts {
     entries: HashMap<String, LockEntry>,
 }
 
+/// A reply kept for a repetition of its request.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedReply {
+    pub bytes: Vec<u8>,
+    pub outcome: Option<Outcome>,
+    pub action: ErrorAction,
+    pub message: &'static str,
+    pub error_code: Option<i32>,
+    /// Events still owed: the reply has not reached the client yet (it did not fit).
+    pub pending: Vec<KdcEventKind>,
+}
+
+/// The replay cache: replies by request digest, oldest first.
+#[derive(Default)]
+struct Replays {
+    entries: HashMap<[u8; 32], (u64, CachedReply)>,
+    order: std::collections::VecDeque<[u8; 32]>,
+    bytes: usize,
+}
+
+impl Replays {
+    /// Forgets replies past their time, then the oldest until the bounds hold.
+    fn trim(&mut self, cfg: &Lookaside, now: u64) {
+        while let Some(key) = self.order.front() {
+            let expired = self
+                .entries
+                .get(key)
+                .is_none_or(|(at, _)| now.saturating_sub(*at) >= u64::from(cfg.ttl_secs));
+            if !expired && self.entries.len() <= cfg.max_entries && self.bytes <= cfg.max_bytes {
+                break;
+            }
+            if let Some((_, old)) = self.entries.remove(key) {
+                self.bytes = self.bytes.saturating_sub(old.bytes.len());
+            }
+            self.order.pop_front();
+        }
+    }
+}
+
 /// Keys derived from a policy-planted password, with the password's fingerprint.
 type PolicyKeys = ([u8; 32], Arc<PlantedKeys>);
 
 /// Shared state of one decoy.
 pub struct DecoyState {
     secrets: DecoySecrets,
+    replays: Mutex<Replays>,
     lockouts: Mutex<Lockouts>,
     rates: Mutex<RateBudgets>,
     rate_events: Mutex<RateEvents>,
@@ -444,6 +486,8 @@ pub struct DecoyState {
     policy_keys: Mutex<HashMap<String, PolicyKeys>>,
     store: Arc<dyn TicketStore>,
     store_id: String,
+    /// The last stamp of the `clock_count` microsecond mode: (seconds, microseconds).
+    last_stamp: Mutex<(i64, u32)>,
 }
 
 impl std::fmt::Debug for DecoyState {
@@ -461,6 +505,7 @@ impl DecoyState {
     pub fn new(env: &dyn Env, persona: &KdcPersona, heuristics: HeuristicTable) -> Self {
         Self {
             secrets: DecoySecrets::generate(env, &persona.encryption.supported),
+            replays: Mutex::new(Replays::default()),
             lockouts: Mutex::new(Lockouts::default()),
             rates: Mutex::new(RateBudgets::default()),
             rate_events: Mutex::new(RateEvents::default()),
@@ -468,6 +513,7 @@ impl DecoyState {
             policy_keys: Mutex::new(HashMap::new()),
             store: Arc::new(MemoryTicketStore::default()),
             store_id: String::new(),
+            last_stamp: Mutex::new((0, 0)),
         }
     }
 
@@ -504,6 +550,27 @@ impl DecoyState {
         s.store = store;
         s.store_id = decoy_id;
         s
+    }
+
+    /// The stamp of the `clock_count` microsecond mode for a clock reading of (`secs`,
+    /// `micros`), as MIT's `krb5_us_timeofday` gives it: within one second every further
+    /// stamp is one microsecond after the last, whatever the clock says, and a count that
+    /// passes the second carries into the next one.
+    pub(crate) fn stamp(&self, secs: i64, micros: u32) -> (i64, u32) {
+        let mut last = lock(&self.last_stamp);
+        let (last_secs, last_micros) = *last;
+        let count_on =
+            secs == last_secs.saturating_sub(1) || (secs == last_secs && micros >= last_micros);
+        let next = if count_on {
+            match last_micros.checked_add(1) {
+                Some(u) if u < 1_000_000 => (last_secs, u),
+                _ => (last_secs.saturating_add(1), 0),
+            }
+        } else {
+            (secs, micros)
+        };
+        *last = next;
+        next
     }
 
     /// Records a ticket this decoy issued.
@@ -596,6 +663,65 @@ impl DecoyState {
             .entries
             .get(principal)
             .is_some_and(|e| e.locked_until > now)
+    }
+
+    /// The reply kept for the request with digest `key`. Events still owed for it are handed
+    /// over once, when the reply fits in `max`.
+    pub(crate) fn replay(
+        &self,
+        cfg: &Lookaside,
+        key: &[u8; 32],
+        now: u64,
+        max: Option<usize>,
+    ) -> Option<CachedReply> {
+        let mut g = lock(&self.replays);
+        g.trim(cfg, now);
+        let (_, reply) = g.entries.get_mut(key)?;
+        let mut out = reply.clone();
+        if max.is_none_or(|m| reply.bytes.len() <= m) {
+            reply.pending.clear();
+        } else {
+            out.pending.clear();
+        }
+        Some(out)
+    }
+
+    /// Keeps the answer to the request with digest `key`. `max` is the size limit of the
+    /// transport it was asked over: a larger reply was not delivered.
+    pub(crate) fn remember_reply(
+        &self,
+        cfg: &Lookaside,
+        key: [u8; 32],
+        now: u64,
+        answer: &Answer,
+        max: Option<usize>,
+    ) {
+        let Some(bytes) = answer.bytes.as_ref() else {
+            return;
+        };
+        if bytes.len() > cfg.max_bytes {
+            return;
+        }
+        let undelivered = max.is_some_and(|m| bytes.len() > m);
+        let reply = CachedReply {
+            bytes: bytes.clone(),
+            outcome: answer.outcome,
+            action: answer.action,
+            message: answer.message,
+            error_code: answer.error_code,
+            pending: if undelivered {
+                answer.on_sent.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        let mut g = lock(&self.replays);
+        g.bytes = g.bytes.saturating_add(reply.bytes.len());
+        match g.entries.insert(key, (now, reply)) {
+            Some((_, old)) => g.bytes = g.bytes.saturating_sub(old.bytes.len()),
+            None => g.order.push_back(key),
+        }
+        g.trim(cfg, now);
     }
 
     /// Records a failed pre-authentication; returns true if the account just got locked.

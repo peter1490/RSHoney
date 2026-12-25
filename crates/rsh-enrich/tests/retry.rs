@@ -518,3 +518,117 @@ async fn a_restored_pair_keeps_its_age() {
     assert_eq!(m.calls(), 0);
     assert_eq!(after.provider_retry_stats().gave_up, 1);
 }
+
+#[tokio::test]
+async fn lookups_skipped_by_an_open_circuit_are_queued() {
+    let env = env_at(3_600);
+    let m = mock("rep");
+    let e = one(
+        &env,
+        &m,
+        ProviderPolicy {
+            enabled: true,
+            burst: 100,
+            rate_per_sec: 100.0,
+            breaker_failures: 1,
+            breaker_cooldown_secs: 1_000,
+            ..ProviderPolicy::default()
+        },
+    );
+    m.set_default(Err(ProviderError::Timeout));
+    look_up(&e, 0..1).await;
+    // The circuit is open: nothing is sent, and the addresses wait for it.
+    look_up(&e, 1..4).await;
+    assert_eq!((m.calls(), e.pending_provider_retries()), (1, 3));
+    env.advance(Duration::from_secs(999));
+    assert_eq!(e.retry_provider_requests().await, 0);
+    env.advance(Duration::from_secs(1));
+    m.set_default(Ok(ProviderAnswer::NotFound));
+    // One probe, then the rest.
+    assert_eq!(e.retry_provider_requests().await, 1);
+    env.advance(Duration::from_secs(1));
+    assert_eq!(e.retry_provider_requests().await, 2);
+    let stats = e.provider_retry_stats();
+    assert_eq!((stats.queued, stats.gave_up), (0, 0), "{stats:?}");
+    assert_eq!(m.calls(), 4);
+}
+
+fn with_quota_file(path: &std::path::Path, env: &Arc<TestEnv>, m: &Arc<MockProvider>) -> Enricher {
+    let mut cfg = config();
+    cfg.providers.quota_file = Some(path.to_owned());
+    Enricher::builder(cfg, env.clone())
+        .provider(
+            m.clone(),
+            ProviderPolicy {
+                enabled: true,
+                burst: 100,
+                rate_per_sec: 100.0,
+                daily_quota: Some(3),
+                ..ProviderPolicy::default()
+            },
+        )
+        .build()
+        .expect("build")
+}
+
+#[tokio::test]
+async fn the_quota_used_today_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("quota.json");
+    let env = env_at(3_600);
+    let m = mock("rep");
+    let e = with_quota_file(&path, &env, &m);
+    look_up(&e, 0..2).await;
+    drop(e);
+    // The next process has one call left today.
+    let e = with_quota_file(&path, &env, &m);
+    assert_eq!(e.provider_health()[0].quota_used_today, 2);
+    look_up(&e, 10..13).await;
+    assert_eq!(m.calls(), 3);
+    assert_eq!(e.pending_provider_retries(), 2);
+    drop(e);
+    let e = with_quota_file(&path, &env, &m);
+    look_up(&e, 20..21).await;
+    assert_eq!(m.calls(), 3, "used up");
+    drop(e);
+    // And a new day is a new quota.
+    env.advance(Duration::from_secs(86_400));
+    let e = with_quota_file(&path, &env, &m);
+    look_up(&e, 30..31).await;
+    assert_eq!(m.calls(), 4);
+    assert_eq!(e.provider_health()[0].quota_used_today, 1);
+}
+
+#[tokio::test]
+async fn the_quota_is_counted_before_the_request_is_sent() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("quota.json");
+    let env = env_at(3_600);
+    let (m, gate) = MockProvider::gated("rep");
+    let m = Arc::new(m);
+    m.set_default(Ok(ProviderAnswer::NotFound));
+    let e = with_quota_file(&path, &env, &m);
+    e.prefetch(addr(0), None);
+    for _ in 0..200 {
+        if m.in_flight() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(m.in_flight(), 1);
+    // The process dies here: what it sent is on record.
+    let written = std::fs::read_to_string(&path).expect("quota file");
+    assert!(written.contains("\"used\":1"), "{written}");
+    gate.add_permits(1);
+}
+
+#[tokio::test]
+async fn a_broken_quota_file_stops_the_start() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("quota.json");
+    std::fs::write(&path, "not json").expect("write");
+    let mut cfg = config();
+    cfg.providers.quota_file = Some(path);
+    let built = Enricher::builder(cfg, env_at(0)).build();
+    assert!(built.is_err());
+}

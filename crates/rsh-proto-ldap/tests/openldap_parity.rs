@@ -281,3 +281,144 @@ fn run(fx: engine::Fixture, wire: Vec<u8>) -> Result<(), TestCaseError> {
         Ok(())
     })
 }
+
+/// What one load of a directory or one write draws anew, taken out: entry identifiers,
+/// change sequence numbers, password hashes, times of the writes and generated passwords.
+fn comparable(frame: &str) -> String {
+    let bytes = hex::decode(frame).expect("hex");
+    let limits = rsh_proto_ldap::ber::DecodeLimits {
+        max_message_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    let lenient = rsh_proto_ldap::ber::Tolerance::lenient();
+    let mut message = rsh_proto_ldap::decode_message(&bytes, limits, lenient)
+        .expect("a frame decodes")
+        .message;
+    match &mut message.op {
+        ProtocolOp::SearchResultEntry(entry) => {
+            for a in &mut entry.attributes {
+                let name = String::from_utf8_lossy(&a.name.0).to_ascii_lowercase();
+                for v in &mut a.values {
+                    let time = v.0.len() >= 15
+                        && v.0.ends_with(b"Z")
+                        && v.0[..14].iter().all(u8::is_ascii_digit);
+                    if matches!(name.as_str(), "entryuuid" | "entrycsn") || time {
+                        v.0 = b"#".to_vec();
+                    } else if v.0.starts_with(b"{SSHA}") {
+                        v.0 = b"{SSHA}#".to_vec();
+                    }
+                }
+            }
+        }
+        // SEQUENCE { genPasswd [0] eight characters }.
+        ProtocolOp::ExtendedResponse { value: Some(v), .. }
+            if v.0.len() == 12 && v.0.starts_with(&[0x30, 0x0a, 0x80, 0x08]) =>
+        {
+            v.0 = b"#".to_vec();
+        }
+        _ => {}
+    }
+    format!("{message:?}")
+}
+
+/// Whether a scenario may change the directory, so that it is replayed on its own.
+fn writes(sc: &scenario::Scenario) -> bool {
+    use scenario::{ReqOp, Step};
+    let changes = |hexed: &str| {
+        let (frames, _) = scenario::split_frames(&scenario::unhex(hexed));
+        frames.iter().any(|f| {
+            let lenient = rsh_proto_ldap::ber::Tolerance::lenient();
+            rsh_proto_ldap::decode_message(f, Default::default(), lenient).is_ok_and(|d| {
+                matches!(
+                    d.message.op,
+                    ProtocolOp::AddRequest(_)
+                        | ProtocolOp::ModifyRequest(_)
+                        | ProtocolOp::DelRequest(_)
+                        | ProtocolOp::ModifyDnRequest(_)
+                        | ProtocolOp::ExtendedRequest { .. }
+                )
+            })
+        })
+    };
+    sc.steps.iter().any(|step| match step {
+        Step::Send(r) => matches!(
+            r.op,
+            ReqOp::Add { .. }
+                | ReqOp::Modify { .. }
+                | ReqOp::Delete { .. }
+                | ReqOp::ModDn { .. }
+                | ReqOp::Passmod { .. }
+                | ReqOp::Extended { .. }
+        ),
+        Step::SendHex(h) => changes(h),
+        _ => false,
+    })
+}
+
+/// Assertion values that are not of their attribute's syntax, compare and matched-values
+/// judgments, DN and filter forms, bytes after an operation and password modify: each set
+/// was recorded in file order on a freshly loaded server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_judges_values_names_and_password_changes_as_slapd_did() {
+    let dir = engine::fixture_dir();
+    let fx = Arc::new(engine::load(&dir));
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect(name);
+    for (set, count) in [("compare", 643), ("rules", 274)] {
+        let scenarios =
+            scenario::parse_scenarios(&read(&format!("{set}-scenarios.yaml"))).expect("scenarios");
+        let reference: Transcripts =
+            serde_json::from_str(&read(&format!("{set}-reference.json"))).expect("recording");
+        assert_eq!(scenarios.len(), count, "{set}");
+        assert_eq!(reference.len(), count, "{set}");
+        let tls = Arc::new(engine::RustlsUpgrader::self_signed());
+        let handler = engine::handler(&fx, tls.clone());
+        let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+        let permits = Arc::new(tokio::sync::Semaphore::new(16));
+        let mut running = tokio::task::JoinSet::new();
+        for sc in scenarios {
+            let alone = if writes(&sc) { 16 } else { 1 };
+            let permit = permits
+                .clone()
+                .acquire_many_owned(alone)
+                .await
+                .expect("open");
+            let (fx, handler, tls, env) = (fx.clone(), handler.clone(), tls.clone(), env.clone());
+            running.spawn(async move {
+                let got = engine::run_in_memory(&sc, &fx, handler, tls, env).await;
+                drop(permit);
+                (sc.id, got)
+            });
+        }
+        let told = |t: &scenario::Transcript| -> Vec<(String, Vec<String>)> {
+            t.observed
+                .iter()
+                .map(|o| {
+                    let frames = o.frames.iter().map(|f| comparable(f));
+                    (o.end.clone(), frames.collect())
+                })
+                .collect()
+        };
+        let mut failures = Vec::new();
+        let mut compared = 0;
+        while let Some(done) = running.join_next().await {
+            let (id, got) = done.expect("a scenario panicked");
+            let want = reference
+                .get(&id)
+                .unwrap_or_else(|| panic!("{id} is not recorded"));
+            compared += 1;
+            let (want, got) = (told(want), told(&got));
+            if want != got {
+                let first = want.iter().zip(&got).find(|(a, b)| a != b);
+                failures.push(format!("{id}: reference and engine {first:.600?}"));
+            }
+        }
+        assert_eq!(compared, count, "{set}");
+        failures.sort();
+        assert!(
+            failures.is_empty(),
+            "{set}: {} differences\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+}

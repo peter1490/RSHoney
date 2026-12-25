@@ -9,18 +9,18 @@ groups:
         labels: { severity: critical, job: rsh-api }
         annotations:
           summary: "Prometheus has no rsh-api target: nothing of it is scraped"
-          runbook: deploy/runbooks/missing-signal.md
+          runbook: deploy/runbooks/alerts.md#rshtargetmissing
       - alert: RshTargetMissing
         expr: 'absent(up{job="rsh-workers"})'
         for: 5m
         labels: { severity: critical, job: rsh-workers }
         annotations:
           summary: "Prometheus has no rsh-workers target: nothing of it is scraped"
-          runbook: deploy/runbooks/missing-signal.md
+          runbook: deploy/runbooks/alerts.md#rshtargetmissing
       - alert: RshTargetMissing
         expr: 'absent(up{job="rsh-intake"})'
         for: 5m
         labels: { severity: critical, job: rsh-intake }
         annotations:
           summary: "Prometheus has no rsh-intake target: nothing of it is scraped"
-          runbook: deploy/runbooks/missing-signal.md
+          runbook: deploy/runbooks/alerts.md#rshtargetmissing

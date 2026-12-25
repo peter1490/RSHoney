@@ -45,6 +45,7 @@ fn captured(events: &[MyEvent]) -> Vec<(String, String)> {
                 decision,
                 verified,
                 path: Some(PasswordPath::Statement),
+                ..
             } => {
                 assert_eq!(credential.mechanism, "mysql_statement");
                 assert_eq!(*decision, AuthDecision::Reject);

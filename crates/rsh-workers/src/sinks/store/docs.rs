@@ -115,6 +115,12 @@ doc_kinds! {
     StageState => "stage_state",
     /// Publications confirmed delivered (publish stage ledger).
     DeliveryLedger => "delivery_ledger",
+    /// Absorbed identifier → the one that took it in ([`crate::alias`], which lays out its
+    /// own namespaces; named here for the retention).
+    Alias => "alias",
+    /// The latest run that wrote an alert with a revision (`alert-revision:<row id>`, version
+    /// = [`crate::records::Derived::revision`]): records of earlier runs leave its texts.
+    AlertRevision => "alert_revision",
 }
 
 /// A stored document.
@@ -248,6 +254,11 @@ impl DocStore {
             shards: shards.clamp(1, MAX_SHARDS),
             retention,
         }
+    }
+
+    /// Expiry of a write of `kind`.
+    pub fn ttl(&self, kind: DocKind) -> Option<Duration> {
+        self.retention.ttl(kind)
     }
 
     /// Namespaces per kind.

@@ -61,7 +61,7 @@ pub use indicator::{
     SourceClass,
 };
 pub use policy::{AllowCategory, AllowEntry, AllowMatcher, FeedPolicy, FeedPurpose};
-pub use psl::{PublicSuffixList, PublicSuffixPolicy};
+pub use psl::{PublicSuffixFile, PublicSuffixList, PublicSuffixPolicy};
 pub use secret::{SecretRef, SecretResolver, SecretString};
 pub use sink::{Batch, DeliveryError, DeliveryItem, Receipt, Sink};
 pub use timestamp::Timestamp;

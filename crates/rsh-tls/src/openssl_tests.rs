@@ -1000,6 +1000,7 @@ fn compiled(series: Series, suites: Vec<CipherSuite>, server_preference: bool) -
         on_no_common_ffdhe: NoCommonFfdhe::SkipDhe,
         pad_public_value: true,
         exponent_bits: 0,
+        anonymous: Vec::new(),
     });
     // The order OpenSSL writes them in; `s_server` without `-servername` does not
     // acknowledge the name.

@@ -171,6 +171,7 @@ impl TextTemplates {
             honeytokens: &[],
             honeytoken_source: None,
             limits: &self.limits,
+            pin_reference: false,
         };
         let mut ctx = RenderCtx::new(re, &ids);
         ctx.conn = input.conn;

@@ -17,6 +17,7 @@
 //! | [`ucs2`] | UTF-16LE text helpers |
 
 pub mod bulk;
+pub(crate) mod cp1252;
 mod cursor;
 pub mod login7;
 pub mod packet;

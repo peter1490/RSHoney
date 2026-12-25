@@ -43,13 +43,18 @@ function Finding({ finding, index }: { finding: S.DiffFinding; index: number }) 
       <div className={styles.grid2}>
         <div>
           <p className={styles.muted}>Reference bytes (escaped, as the lab reports them)</p>
-          <pre className={styles.pre} aria-label="Reference bytes (escaped)">
+          <pre
+            className={styles.pre}
+            tabIndex={0}
+            role="region"
+            aria-label="Reference bytes (escaped)"
+          >
             {finding.expected ?? '—'}
           </pre>
         </div>
         <div>
           <p className={styles.muted}>Decoy bytes (escaped, as the lab reports them)</p>
-          <pre className={styles.pre} aria-label="Decoy bytes (escaped)">
+          <pre className={styles.pre} tabIndex={0} role="region" aria-label="Decoy bytes (escaped)">
             {finding.actual ?? '—'}
           </pre>
         </div>

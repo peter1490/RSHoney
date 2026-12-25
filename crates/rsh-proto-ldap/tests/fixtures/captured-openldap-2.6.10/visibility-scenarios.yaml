@@ -1,0 +1,134 @@
+# Writes by one session, seen by others, recorded from the lab reference openldap-2.6.10: an
+# entry added by the administrator and read, bound as, renamed and deleted through other
+# connections (anonymous, another account, the entry itself), and changed passwords. The
+# scenarios run in order against one server; the last ones restore the directory. Replayed in
+# order by tests/openldap_replays.rs.
+scenarios:
+  - id: vis-01-add
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "add", "dn": "uid=vis,ou=people,dc=northwind-trading,dc=example", "attrs": {"objectClass": ["inetOrgPerson"], "uid": ["vis"], "cn": ["Vis Ible"], "sn": ["Ible"], "userPassword": ["Vis-Pass-1"]}}
+      - recv: {}
+  - id: vis-02-anonymous-reads
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=vis,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "entryDN"]}
+      - recv: {}
+  - id: vis-03-other-reads
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "password": "Northwind2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "uid=vis,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "entryDN"]}
+      - recv: {}
+      - send: {"id": 3, "op": "compare", "dn": "uid=vis,ou=people,dc=northwind-trading,dc=example", "attr": "sn", "value": "Ible"}
+      - recv: {}
+  - id: vis-04-the-new-account-binds
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=vis,ou=people,dc=northwind-trading,dc=example", "password": "Vis-Pass-1"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid=vis,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "entryDN"]}
+      - recv: {}
+  - id: vis-05-people
+    steps:
+      - send: {"id": 1, "op": "search", "base": "ou=people,dc=northwind-trading,dc=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(objectClass=inetOrgPerson)", "attrs": ["cn"]}
+      - recv: {}
+  - id: vis-06-modify
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "changes": [{"op": "replace", "attr": "title", "values": ["Owned"]}]}
+      - recv: {}
+  - id: vis-07-anonymous-reads-change
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["title", "cn"]}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(title=Owned)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: vis-08-password
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "passmod", "user": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "new": "Changed-Pass-7"}
+      - recv: {}
+  - id: vis-09-new-password
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "Changed-Pass-7"}
+      - recv: {}
+      - send: {"id": 2, "op": "extended", "oid": "1.3.6.1.4.1.4203.1.11.3"}
+      - recv: {}
+  - id: vis-10-old-password
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "Welcome123"}
+      - recv: {}
+  - id: vis-11-rename
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "mod_dn", "dn": "uid=vis,ou=people,dc=northwind-trading,dc=example", "new_rdn": "uid=vis2", "delete_old": true}
+      - recv: {}
+  - id: vis-12-after-rename
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=vis,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "entryDN"]}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "uid=vis2,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "entryDN"]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "ou=people,dc=northwind-trading,dc=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+      - send: {"id": 4, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(uid=vis*)", "attrs": ["uid"]}
+      - recv: {}
+  - id: vis-13-renamed-binds
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=vis2,ou=people,dc=northwind-trading,dc=example", "password": "Vis-Pass-1"}
+      - recv: {}
+  - id: vis-14-old-name-binds
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=vis,ou=people,dc=northwind-trading,dc=example", "password": "Vis-Pass-1"}
+      - recv: {}
+  - id: vis-15-own-change
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "password": "Northwind2026!"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "changes": [{"op": "replace", "attr": "userPassword", "values": ["Jsmith-New-9"]}]}
+      - recv: {}
+  - id: vis-16-own-new-password
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "password": "Jsmith-New-9"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "uid=vis2,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["cn"]}
+      - recv: {}
+  - id: vis-17-delete
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "delete", "dn": "uid=vis2,ou=people,dc=northwind-trading,dc=example"}
+      - recv: {}
+  - id: vis-18-after-delete
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=vis2,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["*", "entryDN"]}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "ou=people,dc=northwind-trading,dc=example", "scope": 1, "filter": "(objectClass=*)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: vis-19-deleted-binds
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=vis2,ou=people,dc=northwind-trading,dc=example", "password": "Vis-Pass-1"}
+      - recv: {}
+  - id: vis-20-restore
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "cn=admin,dc=northwind-trading,dc=example", "password": "LabAdmin-2026"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "changes": [{"op": "replace", "attr": "title", "values": ["Sales Executive"]}]}
+      - recv: {}
+      - send: {"id": 3, "op": "passmod", "user": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "new": "Welcome123"}
+      - recv: {}
+      - send: {"id": 4, "op": "passmod", "user": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "new": "Northwind2026!"}
+      - recv: {}
+  - id: vis-21-anonymous-after-restore
+    steps:
+      - send: {"id": 1, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["title"]}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(objectClass=inetOrgPerson)", "attrs": ["cn"]}
+      - recv: {}

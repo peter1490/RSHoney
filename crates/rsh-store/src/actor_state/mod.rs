@@ -51,6 +51,17 @@ pub struct StateEntry {
     pub expires_at: Option<Timestamp>,
 }
 
+/// A live entry of the whole store, as [`CasActorStateStore::scan_after`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedEntry {
+    /// Namespace.
+    pub namespace: String,
+    /// Key.
+    pub key: String,
+    /// The entry.
+    pub entry: StateEntry,
+}
+
 /// Result of a conditional write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -115,6 +126,20 @@ pub trait CasActorStateStore: ActorStateStore {
         after: Option<&'a str>,
         limit: usize,
     ) -> BoxFuture<'a, StoreResult<Vec<String>>>;
+
+    /// The unexpired entries of every namespace in one fixed order of the store over
+    /// namespace and key, those after `after` (`None`: from the first), at most `limit`. A
+    /// page shorter than `limit` is the last. An entry that is there for the whole walk is
+    /// read exactly once. An erasure walks the store with it. The default refuses: a store
+    /// that cannot be walked cannot be searched.
+    fn scan_after<'a>(
+        &'a self,
+        after: Option<(&'a str, &'a str)>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<ScannedEntry>>> {
+        let _ = (after, limit);
+        Box::pin(async { Err(StoreError::invalid("this store cannot be walked")) })
+    }
 
     /// Removes up to `limit` expired entries; returns how many.
     fn purge_expired(&self, limit: usize) -> BoxFuture<'_, StoreResult<u64>>;

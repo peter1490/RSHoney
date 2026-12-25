@@ -1,0 +1,22 @@
+# Checksums and dumps, used to verify a dropped file.
+group: encodings
+cases:
+  - md5sum /etc/hostname /etc/issue
+  - sha1sum /etc/hostname
+  - sha256sum /etc/hostname | awk '{print $1}'
+  - "echo -n x > /tmp/x && md5sum /tmp/x | cut -c1-8"
+  - "md5sum /etc/hostname > /tmp/s && md5sum -c /tmp/s"
+  - cksum /etc/hostname
+  - od -An -tx1 -N8 /etc/passwd
+  - od -x /etc/hostname
+  - od -c -N16 /etc/passwd
+  - hexdump -C /etc/hostname
+  - hexdump /etc/hostname
+  - 'hexdump -v -e ''/1 "%02x"'' /etc/hostname; echo'
+  - xxd -p /etc/hostname
+  - base32 /etc/hostname
+  - strings /etc/hostname
+  - 'echo abc | openssl md5'
+  - 'echo abc | openssl sha256'
+  - 'echo abc | openssl base64'
+  - 'openssl version'

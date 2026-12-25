@@ -73,7 +73,9 @@ export function StatTile({
                 {change === null && value === 0 ? '—' : formatDelta(change)}
               </span>
             )}
-            {hint ?? (change !== undefined ? 'vs previous period' : '')}
+            <span className={styles.hint} title={hint}>
+              {hint ?? (change !== undefined ? 'vs previous' : '')}
+            </span>
           </>
         )}
       </span>

@@ -1,0 +1,112 @@
+{
+  "timeouts": {
+    "initial_idle": {
+      "after_ms": 60000
+    },
+    "keepalive_idle": {
+      "after_ms": 65000
+    },
+    "header": {
+      "after_ms": 60000
+    },
+    "header_start": "accept"
+  },
+  "non_http": {
+    "request_line_rules": {
+      "method": {
+        "classes": [
+          "upper"
+        ],
+        "bytes": "_-"
+      },
+      "separator": {
+        "bytes": " "
+      },
+      "target": {
+        "classes": [
+          "vchar",
+          "obs_text"
+        ]
+      },
+      "target_first": {
+        "classes": [
+          "alpha"
+        ],
+        "bytes": "/"
+      },
+      "version_prefix": "HTTP/",
+      "version_pattern": [
+        {
+          "set": {
+            "ranges": [
+              [
+                49,
+                57
+              ]
+            ]
+          },
+          "min": 1,
+          "max": 1
+        },
+        {
+          "set": {
+            "classes": [
+              "digit"
+            ]
+          },
+          "min": 0
+        },
+        {
+          "set": {
+            "bytes": "."
+          },
+          "min": 1,
+          "max": 1
+        },
+        {
+          "set": {
+            "classes": [
+              "digit"
+            ]
+          },
+          "min": 1,
+          "max_value": 999
+        }
+      ],
+      "after_version": {
+        "bytes": " "
+      },
+      "allow_missing_target": false,
+      "cr_requires_lf": true
+    }
+  },
+  "parse": {
+    "version": {
+      "max_digits": 3,
+      "leading_zeros": false,
+      "minor_leading_zeros": true,
+      "minor_max": 999,
+      "major_decides_above": 1,
+      "answer_on_deciding_byte": true
+    }
+  },
+  "interim": {
+    "expect_continue": [
+      {
+        "payload": {
+          "type": "raw",
+          "segments": [
+            {
+              "bytes": "HTTP/1.1 100 Continue\r\n\r\n"
+            }
+          ]
+        }
+      }
+    ],
+    "only_with_body": false,
+    "min_version": {
+      "major": 1,
+      "minor": 1
+    }
+  }
+}

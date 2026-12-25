@@ -25,7 +25,7 @@ fn image_present() -> bool {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        eprintln!("skipping: Docker or image {IMAGE} not available");
+        eprintln!("SKIPPED: Docker or image {IMAGE} not available");
     }
     ok
 }

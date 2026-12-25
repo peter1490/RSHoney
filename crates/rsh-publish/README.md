@@ -26,10 +26,10 @@ Two rules drive the design:
 | `indicator`, `net`, `timestamp` | Typed indicators (address, network, URL, domain, file hash, client fingerprint), canonicalisation, protected ranges, millisecond timestamps |
 | `policy`, `compiler`, `diff` | `FeedPolicy` (serde), `FeedCompiler` (guard rails, merge, aggregation, caps), deterministic `CompiledFeed`, `diff` |
 | `format::{plain, csv, jsonl, stix, misp}` | Pure renderers driven by descriptors |
-| `taxii` | TAXII 2.1 server as pure functions: read-only `handle(cfg, store, request)`, and `handle_request(cfg, write_cfg, store, auth, request, now)` with POST of objects, status resources and a `TaxiiAuth` hook (`TokenAuth`: Bearer or Basic, SHA-256 token digests, per-collection grants); in-memory store |
-| `psl` | Public-suffix list read from an operator-supplied file (`FeedPolicy::public_suffix`); no list is embedded |
+| `taxii` | TAXII 2.1 server as pure functions: read-only `handle(cfg, store, request)` (objects, manifest, versions), and `handle_request(cfg, write_cfg, store, auth, request, now)` with POST of objects, DELETE, status resources and a `TaxiiAuth` hook (`TokenAuth`: Bearer or Basic, SHA-256 token digests, per-collection grants); in-memory store |
+| `psl` | Public-suffix list read from an operator-supplied file (`FeedPolicy::public_suffix`) and read again when it changes; no list is embedded, `scripts/fetch-public-suffix-list.sh` fetches one |
 | `escape`, `template` | Per-format escapers; a small safe template language (`{{ path \| filter }}`) |
-| `sink::{webhook, intake, syslog, chat, paging, file}` | One `Sink` trait. HTTP goes through reqwest with rustls only; syslog uses RFC 5424 with octet counting over TCP or TLS, and optional CEF |
+| `sink::{webhook, intake, syslog, chat, paging, file}` | One `Sink` trait. HTTP goes through reqwest with rustls only; syslog uses RFC 5424 with octet counting over TCP or TLS, or RELP (plain or TLS), and optional CEF |
 | `delivery` | Sans-IO `Lane` per destination (bounded queue, batching, backoff with jitter, `Retry-After`, circuit breaker, token bucket) plus the `DeliveryEngine` tokio driver: dead letters, audit log, drain. `delivery::durable`: file-backed `FileDeadLetters` (journal, replay, compaction) and `FileDeliveryLog` (rotated JSON lines) |
 | `delivery::outbox` | A durable queue for destinations created at run time: entries in an `OutboxStore` the caller provides, claims with an expiry (at least once, shared by several processes), retry, dead letters with `retry`, one entry per destination in flight, a bound on what waits for one destination, events that are sent first and given up last |
 | `egress` | `EgressPolicy` and `GuardedHttps` for user-named URLs: HTTPS only, every resolved address checked (an IPv4 address carried in an IPv6 one included), the connection pinned to them, no redirect or proxy |
@@ -60,7 +60,10 @@ let auth = TokenAuth::new(&TokenAuthConfig { realm, principals })?;  // or impl 
 taxii::handle_request(&taxii_cfg, &TaxiiWriteConfig::default(), &mut store, &auth,
     &TaxiiHttpRequest { method, path, query, accept, content_type, authorization, body }, now);
 // Public suffixes: FeedPolicy { public_suffix: Some(PublicSuffixPolicy { file, sha256, .. }), .. }
-FeedCompiler::new(policy)?.with_public_suffix_list(Arc::new(PublicSuffixList::load(&p)?));
+// `FeedCompiler::new` follows the file; `compiler.public_suffix_file()` gives the handle
+// (`current()`, `last_error()`), which can be shared with another compiler:
+FeedCompiler::new(policy)?.with_public_suffix_file(Arc::new(PublicSuffixFile::open(p)?));
+FeedCompiler::new(policy)?.with_public_suffix_list(Arc::new(PublicSuffixList::load(&p)?)); // fixed
 
 // Delivery
 let engine = DeliveryEngine::start(vec![DestinationSpec { sink, opsec, policy, min_severity, kinds }],
@@ -92,7 +95,10 @@ let policy = OutboxPolicy { max_waiting: 500, urgent_events, ..OutboxPolicy::def
 let outbox = Outbox::new(store, transport, env, policy);             // store: impl OutboxStore
 
 // Protected values in free text
-for reading in spellings::Reading::all(text) {
+let read = spellings::Reading::read(text);       // read.unread: what is past a bound
+let (read, took) = spellings::Reading::read_bounded(text, share);  // one document, one budget
+spans.extend(read.unread);                       // treat it as protected
+for reading in read.readings {                   // or Reading::all(text), the readings only
     let found = spellings::needle_spans(reading.text(), &needles)    // names, lower case, longest first
         .into_iter()
         .chain(spellings::address_spans(reading.text(), &|addr, prefix, form| holds(addr, prefix, form)));
@@ -220,30 +226,109 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
 - **Spellings** (`spellings`). Names are found whatever their case, and addresses also in these
   forms: escaped (`%2E`, `%u002E`, `\x2e`, `\u002e`, `&#46;`, `&period;`, a backslash before
   punctuation), as UTF-16LE text whose NULs are kept or escaped, defanged (`[.]`, `(.)`, `{.}`,
-  `[dot]`, `[:]`, `hxxp[://]`), in full-width characters or with ideographic dots, with
-  characters of no width in between, as `inet_aton` reads them (octal, hexadecimal, one
-  integer, fewer parts), with `-` or `_` between the octets in either order, with commas as FTP
+  `[dot]`, `[:]`, `hxxp[://]`), in full-width characters or with ideographic dots, with soft
+  hyphens, zero-width spaces or joiners in between, as `inet_aton` reads them (octal,
+  hexadecimal, one integer, fewer parts), with `-` or `_` between the octets in either order,
+  with commas as FTP
   writes address and port, as `in-addr.arpa`, `ip6.arpa` or `.ipv6-literal.net` names, and
   every spelling of an IPv6 address, with a port after it or not. An escape right before an
   address does not hide it. A network written with its length (`/24` to `/31`, `/64` to `/127`)
-  is replaced when it holds a protected address. Escaping is undone at most
-  `MAX_DECODE_PASSES` (3) times.
+  is replaced when it holds a protected address, and so is a range (`a.b.c.1-20`, address
+  to address, the octet ranges and wildcards of `nmap`, IPv6 ranges). Escaping is undone at
+  most `MAX_DECODE_PASSES` (3) times. Names are also found as punycode (`xn--`) and with the
+  capitals of other alphabets, and a value cut by a line break, or by blanks next to a
+  separator, is read joined.
 - **Encoded text.** Base64 (the NTLM and SPNEGO messages and Basic credentials of HTTP headers
-  and mail logins, padded or not) and hexadecimal text (digits together, or bytes a blank or a
-  colon apart) are decoded once and read the same way, UTF-16LE included. A finding replaces
-  the whole encoded run. A run of either with nothing protected inside is left as it is.
+  and mail logins; standard or URL alphabet, padded or not, broken into lines or not),
+  hexadecimal text (digits together, or bytes a blank or a colon apart) and gzip bodies are
+  decoded, up to `MAX_ENCODING_DEPTH` (3) of these one inside another, and read the same way.
+  A gzip body is read where its bytes stand as characters, percent-encoded, or in backslash
+  escapes (`\x1f`, `\u001f`, `\u{1f}` to start with; after that also `\n`, `\r`, `\t`, `\b`,
+  `\f`, `\v`, `\a`, `\e`, `\0`, quotes, `\/` and `\\`), in any mix with characters that are
+  themselves. Tested with what Python 3.13.18 wrote (`repr` of bytes, `json.dumps` with and
+  without `ensure_ascii`, `urllib.parse.quote` and `quote_plus`; captured, see
+  `tests/fixtures/captured-python-3.13.18/`) and with Rust's `escape_ascii`, `{:?}` of a text
+  and `serde_json`. Octal escapes (`\037`), arrays of numbers (`[31, 139, 8]`) and character
+  references are not read as gzip.
+  Every such place a gzip member starts is tried, also after bytes that only look like a start and
+  inside other decoded bytes (a member after other text, members one after another or one
+  inside another), and the bytes around a member are read as well. They are read with
+  UTF-16 in either byte order included (text in the Latin, Greek, Cyrillic, Armenian, Hebrew
+  and Arabic scripts). A finding replaces the whole encoded run, or, in a run where an NTLM
+  message starts later on, the part from the message on. A run of either with nothing protected inside is left as it is.
   Decoded bytes are read stretch by stretch, so a name with accents keeps them whatever bytes
   that are no text stand around it.
   An NTLM message is also read from where its marker stands inside a run, once for each of the
   four alignments, so the work grows with the length of the text and not with the number of
   markers in it.
+- **Bounds of the reader.** One text gives at most `MAX_DERIVED_BYTES` (8 MiB) of further
+  readings, what its gzip members expand to included, and a gzip body at most `MAX_INFLATED`
+  (1 MiB). A member written among characters is read for that many compressed bytes and 1 KiB
+  more; one that goes on past them is unread. Trying a member costs 1 KiB of the budget and
+  what it reads of the text, so a text made of false starts runs out of it. What is past a
+  bound is reported as unread
+  (`Readings::unread`), and the opsec filter replaces it rather than let it pass, as it does
+  when the budget is used up with work left. `Reading::all`, for a caller that cannot be told
+  what was left out, has 64 more bytes of budget for each byte of the text. A punycode label
+  longer than 63 bytes is not decoded.
+- **Bounds of a document** (`OpsecFilter::apply`), so that its time stays in proportion to its
+  size whatever its values expand to. Each string and key has 4 KiB and 32 bytes of further
+  readings for each of its bytes of its own, and may take more from
+  `MAX_DOCUMENT_DERIVED_BYTES` (32 MiB) for the whole document, up to the 8 MiB of one text.
+  Each joined text has 4 KiB and 16 bytes for each of its bytes, takes more from
+  `MAX_JOINED_DERIVED_BYTES` (8 MiB), and no more than 64 KiB in all. A string that needs
+  more than is left is replaced; values read before it, and later values that stay within
+  their own share, are kept. `Reading::read_bounded` gives the same accounting to a caller
+  with a document of its own.
+- **Values cut between fields.** The filter also joins the strings and numbers of one object
+  or array, with nothing or a dot between, and replaces the parts of a protected value:
+  - addresses of sensor hosts and of networks of `/24` (IPv6 `/64`) or longer, written as
+    addresses usually are, from any two values (up to 24; beyond, neighbours) or a run of up
+    to 8 neighbouring values;
+  - names of at least `MIN_JOINED_NAME` (8) bytes, from neighbouring text values only, never
+    from numbers or dates;
+  - an encoded value cut in two, when the run across the cut looks like base64 (10
+    characters, both cases) or hexadecimal text (14 digits).
+
+  Two values that are each a number with one dot are read as the halves of an address only
+  when both are texts and the address is a sensor host itself: `10.0` beside `0.94` is a
+  score beside a ratio far more often than an address of `10.0.0.0/24`. So `"198.51"` beside
+  `"100.10"` is found for a sensor host `198.51.100.10`, and not for a protected `/24`.
+
+  A joined text is read in every way only where something in it can write a value otherwise:
+  an escape, a defanged or non-ASCII character, punycode, a line break, or a blank beside a
+  separator. Else only a run of base64 or hexadecimal text standing across a cut is read in
+  every way, and else the text is only looked at as it is written.
+
+  What a bound leaves unread of a join is replaced. The text is first read with no gzip
+  member expanded; if that reading is not complete, every piece of the join is replaced.
+  Then it is read with the members; if one cannot be read to its end, the value it starts in
+  is replaced (without its start a member is nothing), and one that starts in the last value
+  is left to that value's own reading. So a short value that expands past 64 KiB can be
+  replaced for standing before others, although it was read to its end by itself.
+
+  Each object or array may join 512 bytes for each byte of its values whatever the rest of
+  the document has used, which covers a few values however they are written, and takes more
+  from `MAX_JOINED_BYTES` (32 MiB) for the document; a joined text that is read in every way
+  counts eight times its length. Past that, an object or array whose values were not all
+  looked at has them all replaced. The trade-off: a shorter name (`web1`, `db1`), a name cut
+  between values that are not neighbours or with a number or date, and an address of a wide
+  sensor network cut into values are not found, and only the 96 bytes on either side of a cut
+  are looked at, so a gzip body whose start lies further back is not put together again. A
+  short name is made by chance of a word and a number or time (`web` and `1433`), and a wide
+  network holds what any few small numbers spell.
 - **Wide networks.** An address with fewer than four numbers, one integer, 32 hexadecimal
   digits and octets in reverse order are also how versions, sizes, digests and other hosts are
   written. They count for a protected host and for a network of `/24` or longer (`/64` in
   IPv6); with `10.0.0.0/8` protected, `Windows NT 10.0` stays as it is. Declare decoys as hosts
   or narrow networks to have those forms replaced too.
-- Tests of both: the unit tests in `opsec`, and the property tests of the API's
-  `modules::sharing::opsec`, which spell protected values these ways at random.
+- Tests of both: the unit tests in `opsec`, `tests/written_gzip.rs` (gzip bodies as real
+  writers escape them), `tests/spelling_bounds.rs` and `tests/opsec_joins.rs`, and the property
+  tests of the API's `modules::sharing::opsec`, which spell protected values these ways at
+  random. The property `a_small_budget_passes_nothing_a_full_one_replaces` (in `opsec`) sets
+  the bounds of a string and of a document anywhere from nothing to their own, on values made
+  of protected ones cut across fields, gzip members and ordinary text, and requires every
+  value the full bounds change to be changed under the smaller ones too.
 
 ## Delivery semantics
 
@@ -286,10 +371,28 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
 Verified against a local mock only:
 
 - HTTP: axum on port 0;
-- syslog: a TCP listener, and a TLS listener with an rcgen certificate;
+- syslog: a TCP listener, a TLS listener with an rcgen certificate, and a fake RELP
+  collector that stops answering, refuses or drops the connection;
 - file sink: a temporary directory.
 
-Nothing has been checked against a real product. In particular, these are **assumptions**:
+Checked against real software:
+
+- RELP against rsyslog 8.2504.0 with `imrelp` (Debian trixie, `tests/relp/Dockerfile`),
+  plain and over TLS with client and server certificates, through a restart between two
+  batches and one in the middle of a batch of 20000 messages (`tests/relp_rsyslog.rs`,
+  `SKIPPED` without the image);
+- **TAXII, against the OASIS client and reference server.** `tests/taxii_conformance.rs`
+  drives this server and medallion 3.0.0 with taxii2-client 2.3.0 through the same
+  additions, version filters, pages, manifests, versions, deletions and permission cases,
+  and compares what the client saw. The image is built by `tests/taxii/build.sh`; without it
+  the test prints `SKIPPED`. The differences are listed in the test, each with the clause of
+  TAXII 2.1 it follows: an exact duplicate is not a failure (§5.4); the versions resource is
+  in the order versions were added (§3.5); a deleted version or object answers 404, as does a
+  version the object never had, and a `DELETE` without `match[version]` removes every version
+  (§5.7).
+
+Nothing else has been checked against a real product. In particular, these are
+**assumptions**:
 
 - **MISP.** The default attribute map (address/network → `ip-src`, fingerprint → `text` with
   `to_ids=false`, hashes → `Payload delivery`) and the event layout are written from general
@@ -299,8 +402,6 @@ Nothing has been checked against a real product. In particular, these are **assu
   RSHoney's own convention.
 - **Package signatures.** `manifest.sig` (Ed25519 over a domain-separated manifest) is
   RSHoney's own convention, not a standard signature container.
-- **TAXII writes.** The POST envelope, the `202` status resource and the status endpoint
-  follow the TAXII 2.1 specification as read, not a capture from a TAXII client or server.
 - **Public-suffix matching** follows the publisher's documented algorithm (exceptions,
   wildcards, implicit `*`); it has not been run against the published list.
 - **STIX.**
@@ -318,29 +419,76 @@ Nothing has been checked against a real product. In particular, these are **assu
 
 ## Known gaps
 
-- **Syslog over TCP/TLS has no application acknowledgement.** Bytes accepted by the kernel just
-  before the peer drops the connection can be lost, so syslog is not strictly at-least-once.
+- **Syslog over TCP/TLS has no application acknowledgement.** A connection the collector
+  closed between two batches is noticed before writing, but bytes in flight when a connection
+  breaks can still be lost: these transports are not strictly at-least-once. Use the `relp` or
+  `relp_tls` transport where every alert has to arrive. RELP is at least once: a message
+  whose answer was lost is sent again. `relp_tls` presents a client certificate when
+  `identity: { certificate_file, key_file }` is set, which rsyslog's `imrelp` asks for unless
+  it is set up not to; `tls` has no client certificate. RELP compression is not offered.
 - **TLS provider.** rustls uses the `ring` provider, which has no post-quantum key exchange
   (its constructor is deprecated in rustls 0.23.48; used with `#[allow(deprecated)]`, as in
   sibling crates). Switching to `aws-lc-rs` would bring hybrid key exchange.
 - **Domain policy.** No public-suffix list is embedded: without an operator file
   (`public_suffix`), `min_domain_labels` (default 2) is the only guard against publishing a
-  registry-level domain. The list is read when the compiler is built, not watched.
-- **TAXII.** Writes are processed synchronously (statuses are always `complete`); no object
-  deletion, no versions other than STIX 2.1. `TokenAuth` covers Bearer and Basic only; rate
-  limiting of writers belongs to the HTTP layer. Pagination uses an opaque keyset cursor
-  (`next`).
+  registry-level domain. A followed file is looked at (time, size, identity) at each
+  compilation; a change that keeps all three would be missed. The list is fetched by the
+  operator (cron, a timer): nothing here opens a connection for it.
+- **TAXII.** Writes are processed synchronously (statuses are always `complete`), and STIX
+  2.1 is the only version stored. Deletion needs a store that implements
+  `TaxiiWriteStore::delete_objects` (the in-memory one does) and an HTTP layer that routes
+  `DELETE` and the `versions/` path. `TokenAuth` covers Bearer and Basic only; rate limiting
+  of writers belongs to the HTTP layer. Pagination uses an opaque keyset cursor (`next`).
 - **Packages.** Signing key management (rotation, revocation, distribution of trusted public
   keys) is the caller's; there is no trusted timestamp on signatures.
 - **Persistence.** `FileDeadLetters` and `FileDeliveryLog` write synchronously on the delivery
   path (small appends, optional sync per record; without `sync`, a power loss can lose or
-  reorder the last writes). Crash behaviour is tested by leaving the files as a killed process
-  would, not by killing one. The engine's queues are in memory: queued and re-queued items do
-  not survive a crash (use `delivery::outbox` for that). A database-backed store for many nodes
-  belongs to the integration crate.
-- **The spelling reader** does not undo base64 broken into lines (MIME bodies) or in the URL
-  alphabet, base64 or hexadecimal encoded twice, UTF-16BE or compressed bodies, does not know a range of addresses (`10.0.0.1-20`), does not join a value split over several
-  fields or across blanks, and does not know a name's other forms (punycode, an abbreviation,
-  a part of it).
+  reorder the last writes). `tests/crash.rs` kills a process that is writing both (SIGKILL,
+  five times at different points, with rotation and compaction going on) and reads the files
+  back; power loss is not simulated. The engine's queues are in memory: queued and re-queued
+  items do not survive a crash (use `delivery::outbox` for that). A database-backed store for
+  many nodes belongs to the integration crate.
+- **The spelling reader** does not undo compression other than gzip, an encoding nested more
+  than three deep, or encodings not listed above (base32, quoted-printable, octal escapes,
+  ROT13, encryption), nor UTF-16 text of other scripts (CJK among them) that the encoded bytes
+  hold.
+  It does not join a value cut between different objects, or at a blank with no separator
+  beside it, and does not know an abbreviation of a name or a part of it (see "Values cut
+  between fields" for what the filter leaves to stay out of ordinary documents).
+- **Also not read by the filter.** Object keys are not joined with values or with each other;
+  a run of three or more values is joined up to 256 bytes together; base64 shorter than 8
+  characters and hexadecimal text shorter than 6 are not decoded; a number longer than 128
+  characters and a character reference longer than 10 are not read as such; a continued line
+  is joined over at most 8 characters of indent; names and sensitive strings shorter than 3
+  bytes are ignored. `Reading::all` cannot say what it left out (the filter does not use it).
+- **Lists and ranges not read**: hexadecimal text wrapped in lines (`xxd -p`, `hexdump -C`),
+  "`A` to `B`" and ranges with an en dash, the comma lists of `nmap`, an address with its
+  netmask.
+- **Accented names escaped** (`b%C3%BCcher-shop.example`, `b\u00fccher-shop.example`) are not
+  found.
+- **A protected private `/24` and ordinary numbers.** Small numbers and versions side by side
+  can be taken for its addresses: with `10.0.0.0/24` protected,
+  `{"cvss": 10.0, "kev": 0, "sessions": 14}` and `{"version": "10.0.0", "severity": 7}` lose
+  their values.
+- **Gzip bodies escaped twice** (JSON inside JSON) are not all found: of 400 bodies of 5 to
+  80 words, 55 passed as `json.dumps(json.dumps(x, ensure_ascii=False), ensure_ascii=False)`
+  writes them, 1 with `ensure_ascii` and 1 as `json.dumps(repr(bytes))`.
+- **Long encoded text** with nothing protected in it is replaced whole once reading it passes
+  the bounds of one string: base64 of prose was kept at 700 kB and replaced at 1 MB,
+  hexadecimal text of it kept at 400 kB and replaced at 700 kB; of binary content both were
+  kept at 150 kB and replaced at 250 kB.
+- **Cost of the filter on ordinary documents** is far above that of plain string matching. On
+  a loaded 4-core machine, optimised, one event with 16 browser headers took 8 ms of CPU and
+  100 such requests (83 kB) 0.8 s, some 10 ms for each kB (`cargo test --release --test
+  opsec_joins ordinary_requests_cost -- --nocapture` prints the figures). A document made to be
+  costly takes about ten times as long, up to some 0.15 s of CPU for each kB (seen in review);
+  the cost stays about linear in its size. `submit()` filters on the calling task, once for
+  each destination: call it from a blocking thread for large documents.
+- **Disclosure packages**: the reference and the actor are written to `manifest.json` and
+  `custody.json` without the filter, so they must not hold a protected name or address.
+- **Two more spellings not found**: an IPv6 address broken by a line, behind a digit, a full
+  stop and a blank; and a name with a raw control character or a direction mark (U+0001,
+  U+007F, U+202E) inside it.
+- **Tests**: no fixed test covers a join of three or more values that gives out.
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
   `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.

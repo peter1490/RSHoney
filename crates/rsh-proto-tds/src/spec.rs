@@ -10,9 +10,9 @@
 use rsh_base::Env;
 use serde::{Deserialize, Serialize};
 
-use crate::codec::token::{MessageToken, TokenWriter, tok};
+use crate::codec::token::{MessageToken, TokenWriter, is_wide, tok};
 use crate::codec::types::{ColumnDef, RawValue, TypeInfo, code};
-use crate::codec::{CodecError, parse_hex, ucs2};
+use crate::codec::{CodecError, cp1252, parse_hex, ucs2};
 use crate::template::{Template, Vars};
 
 /// Bytes written as hexadecimal in YAML or JSON.
@@ -86,8 +86,71 @@ pub enum TokenSpec {
     Row(Vec<ValueSpec>),
     /// `RETURNSTATUS`.
     ReturnStatus(i32),
+    /// `RETURNVALUE` of an output parameter.
+    ReturnValue(ReturnValueSpec),
     /// Bytes replayed as they are, with fixed-width substitutions.
     Raw(RawSpec),
+    /// Tokens sent only when the login record asked for something (no `when` inside).
+    When(WhenSpec),
+}
+
+/// An output parameter handed back by a procedure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnValueSpec {
+    /// Parameter ordinal.
+    #[serde(default)]
+    pub ordinal: u16,
+    /// Parameter name.
+    #[serde(default)]
+    pub name: Template,
+    /// Status (1: an output parameter).
+    pub status: u8,
+    /// Flags of its type description.
+    pub flags: u16,
+    /// Type.
+    pub sql_type: SqlType,
+    /// Value.
+    pub value: ValueSpec,
+}
+
+/// Tokens under a condition on what the client asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhenSpec {
+    /// The condition (`if` in YAML).
+    #[serde(rename = "if")]
+    pub condition: Condition,
+    /// The tokens sent when it holds.
+    pub tokens: Vec<TokenSpec>,
+}
+
+/// What a `when` token asks about the login record and what was negotiated from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Condition {
+    /// It names a language.
+    LanguageRequested,
+    /// The packet size it asks for is not this one.
+    RequestedPacketSizeNot(u32),
+    /// The negotiated protocol version is below TDS 7.2.
+    BeforeTds72,
+    /// The negotiated protocol version is TDS 7.2 or later.
+    Tds72,
+}
+
+impl Condition {
+    fn holds(self, vars: &Vars, tds_version: u32) -> bool {
+        match self {
+            Condition::BeforeTds72 => !is_wide(tds_version),
+            Condition::Tds72 => is_wide(tds_version),
+            Condition::LanguageRequested => !vars.requested_language.is_empty(),
+            Condition::RequestedPacketSizeNot(n) => {
+                !vars.requested_packet_size.is_empty()
+                    && vars.requested_packet_size != n.to_string()
+            }
+        }
+    }
 }
 
 /// Text-valued environment change.
@@ -665,12 +728,6 @@ fn int_bytes(v: i64, width: usize) -> Option<Vec<u8>> {
     fits.then(|| b[..width].to_vec())
 }
 
-fn text_to_single_byte(s: &str) -> Vec<u8> {
-    s.chars()
-        .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
-        .collect()
-}
-
 fn encode_value_spec(
     t: &TypeInfo,
     v: &ValueSpec,
@@ -698,7 +755,7 @@ fn encode_value_spec(
             match t.code() {
                 code::NVARCHAR | code::NCHAR | code::NTEXT => Ok(RawValue::new(ucs2::encode(&s))),
                 code::BIGVARCHAR | code::BIGCHAR | code::TEXT => {
-                    Ok(RawValue::new(text_to_single_byte(&s)))
+                    Ok(RawValue::new(cp1252::encode(&s)))
                 }
                 code::BIGVARBINARY | code::BIGBINARY | code::IMAGE => {
                     Ok(RawValue::new(s.into_bytes()))
@@ -839,7 +896,16 @@ fn substitute(raw: &RawSpec, vars: &Vars, env: &dyn Env) -> Result<Vec<u8>, Stri
 pub fn render(specs: &[TokenSpec], ctx: &RenderCtx<'_>) -> Result<Vec<u8>, RenderError> {
     let mut w = TokenWriter::new(ctx.tds_version);
     let mut cols: Option<Vec<ColumnDef>> = None;
-    for (index, spec) in specs.iter().enumerate() {
+    // A `when` whose condition holds contributes its tokens at its place.
+    let chosen = specs.iter().enumerate().flat_map(|(index, spec)| {
+        let inner: &[TokenSpec] = match spec {
+            TokenSpec::When(w) if w.condition.holds(ctx.vars, ctx.tds_version) => &w.tokens,
+            TokenSpec::When(_) => &[],
+            other => std::slice::from_ref(other),
+        };
+        inner.iter().map(move |s| (index, s))
+    });
+    for (index, spec) in chosen {
         let fail = |reason: String| RenderError { index, reason };
         let codec = |e: CodecError| RenderError {
             index,
@@ -912,7 +978,22 @@ pub fn render(specs: &[TokenSpec], ctx: &RenderCtx<'_>) -> Result<Vec<u8>, Rende
                 w.row(defs, &raw).map_err(codec)?;
             }
             TokenSpec::ReturnStatus(v) => w.return_status(*v),
+            TokenSpec::ReturnValue(r) => {
+                let type_info = r.sql_type.type_info().map_err(codec)?;
+                let value =
+                    encode_value_spec(&type_info, &r.value, ctx.vars, ctx.env).map_err(fail)?;
+                w.return_value(
+                    r.ordinal,
+                    &r.name.render(ctx.vars, ctx.env),
+                    r.status,
+                    r.flags,
+                    &type_info,
+                    &value,
+                )
+                .map_err(codec)?;
+            }
             TokenSpec::Raw(r) => w.raw(&substitute(r, ctx.vars, ctx.env).map_err(fail)?),
+            TokenSpec::When(_) => return Err(fail("`when` inside `when`".into())),
         }
     }
     Ok(w.into_bytes())
@@ -946,6 +1027,11 @@ pub fn check(specs: &[TokenSpec]) -> Result<(), String> {
                 Some(n) => return Err(format!("token {i}: {} values for {n} columns", v.len())),
                 None => return Err(format!("token {i}: row without col_metadata")),
             },
+            TokenSpec::ReturnValue(r) => {
+                r.sql_type
+                    .type_info()
+                    .map_err(|e| format!("token {i}: {e}"))?;
+            }
             TokenSpec::Raw(r) => {
                 for sub in &r.substitutions {
                     let end = sub.offset.saturating_add(sub.encoding.width());
@@ -956,6 +1042,13 @@ pub fn check(specs: &[TokenSpec]) -> Result<(), String> {
                         ));
                     }
                 }
+            }
+            TokenSpec::When(w) => {
+                if w.tokens.iter().any(|t| matches!(t, TokenSpec::When(_))) {
+                    return Err(format!("token {i}: `when` inside `when`"));
+                }
+                // Each of its lists stands alone: it cannot rely on metadata outside it.
+                check(&w.tokens).map_err(|e| format!("token {i}: when: {e}"))?;
             }
             _ => {}
         }
@@ -968,6 +1061,35 @@ mod tests {
     use super::*;
     use crate::codec::token::{Token, decode_stream};
     use rsh_base::TestEnv;
+
+    /// A single-byte column carries code page 1252, not Latin-1 and not UTF-8.
+    #[test]
+    fn single_byte_text_is_windows_1252() {
+        let yaml = r#"
+- col_metadata:
+    columns:
+      - { name: "c", flags: 0, sql_type: { varchar: { len: 8, collation: "0904d00034" } } }
+- row: [ "\u20ac\u0153\u00e9\u0142" ]
+"#;
+        let specs: Vec<TokenSpec> = crate::yaml::from_str(yaml).expect("parses");
+        let vars = Vars::default();
+        let env = TestEnv::default();
+        let ctx = RenderCtx {
+            vars: &vars,
+            env: &env,
+            tds_version: 0x7400_0004,
+            login_ack: None,
+            feature_acks: &[],
+            fed_auth_info: None,
+            transaction: None,
+        };
+        let bytes = render(&specs, &ctx).expect("renders");
+        // ROW, the length of the value, then one byte for each character.
+        assert_eq!(
+            &bytes[bytes.len() - 7..],
+            &[0xD1, 4, 0, 0x80, 0x9C, 0xE9, b'?']
+        );
+    }
 
     #[test]
     fn renders_structured_and_raw() {

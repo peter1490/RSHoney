@@ -8,7 +8,8 @@
 mod memory;
 mod seed;
 
-use std::ops::Range;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -19,7 +20,7 @@ use crate::events::FlagOp;
 use crate::search::SearchKey;
 
 pub use memory::{MemoryStore, StoreLimits};
-pub use seed::{FolderSeed, MailboxSeed, MessageSeed, StoreSeed};
+pub use seed::{AccountHistory, FolderHistory, FolderSeed, MailboxSeed, MessageSeed, StoreSeed};
 
 /// A message's internal date: seconds since the epoch and the zone it is shown in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,7 +97,7 @@ pub struct MessageMeta {
     pub uid: u32,
     /// Flags (system flags spelled `\Seen`, `\Answered`, `\Flagged`, `\Deleted`, `\Draft`)
     /// and keywords. `\Recent` is never stored here.
-    pub flags: Vec<String>,
+    pub flags: Flags,
     /// Internal date.
     pub internal_date: MailDate,
     /// Size in octets.
@@ -107,6 +108,56 @@ pub struct MessageMeta {
     /// does not keep modification sequences.
     #[serde(default)]
     pub modseq: u64,
+    /// When the message was put into the folder, if the store saw it happen (RFC 8514).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<MailDate>,
+}
+
+/// The flags of one message. Copies of a message, and the views sessions hold of a mailbox,
+/// share one list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Flags(Arc<[String]>);
+
+impl Flags {
+    /// Whether both are one list in memory.
+    pub(crate) fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for Flags {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl From<Vec<String>> for Flags {
+    fn from(flags: Vec<String>) -> Self {
+        Self(flags.into())
+    }
+}
+
+impl<'a> IntoIterator for &'a Flags {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Serialize for Flags {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Flags {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::deserialize(d).map(Self::from)
+    }
 }
 
 impl MessageMeta {
@@ -150,10 +201,16 @@ pub struct AppendResult {
 pub struct SearchLimits {
     /// Message bytes text keys may scan in total.
     pub scan_bytes: u64,
+    /// Work the whole search may do, in units of about one octet looked at: keys taken up
+    /// per message, flags compared, octets parsed and decoded.
+    pub work: u64,
     /// MIME depth parsed per message.
     pub mime_depth: usize,
     /// MIME parts parsed per message.
     pub mime_parts: usize,
+    /// A message without a usable `Date` field counts as sent at the epoch for the SENT
+    /// keys; else none of them matches it.
+    pub dateless_sent_at_epoch: bool,
 }
 
 /// Result of a search.
@@ -161,7 +218,7 @@ pub struct SearchLimits {
 pub struct SearchOutcome {
     /// Matching UIDs in ascending order.
     pub uids: Vec<u32>,
-    /// The scan budget ran out; text keys stopped matching.
+    /// The scan budget or the work budget ran out; the search stopped where it was.
     pub budget_exhausted: bool,
 }
 
@@ -204,7 +261,7 @@ pub enum StoreError {
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// New flag lists after a flag change, by UID.
-pub type FlagUpdates = Vec<(u32, Vec<String>)>;
+pub type FlagUpdates = Vec<(u32, Flags)>;
 
 /// One message of [`MailStore::append_all`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,6 +462,19 @@ pub trait MailStore: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
+    /// The flags and mod-sequence a message had when it was removed, where the store
+    /// remembers them: a session which has not been told of the removal may still be shown
+    /// them.
+    fn expunged_state<'a>(
+        &'a self,
+        principal: &'a str,
+        folder: &'a str,
+        uid: u32,
+    ) -> BoxFuture<'a, Option<(Flags, u64)>> {
+        let _ = (principal, folder, uid);
+        Box::pin(async { None })
+    }
+
     /// Storage used by the principal and the limit, in octets (QUOTA, RFC 9208). `None`
     /// when the store has no limit to report.
     fn storage_quota<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Option<(u64, u64)>> {
@@ -456,6 +526,31 @@ pub trait MailStore: Send + Sync + 'static {
         Box::pin(async { Err(StoreError::LimitReached("annotations".into())) })
     }
 
+    /// A receiver which sees a new value whenever the mailboxes of `principal` may have
+    /// changed, so that a session which waits (IDLE, NOTIFY) can look at once. `None`, the
+    /// default: the store cannot tell, and waiting sessions look every so often.
+    fn changes(&self, principal: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
+        let _ = principal;
+        None
+    }
+
+    /// Names which are subscribed although no mailbox has them, each with the special use
+    /// its mailbox had: a store which keeps subscriptions by name. None by default.
+    fn absent_subscriptions<'a>(
+        &'a self,
+        principal: &'a str,
+    ) -> BoxFuture<'a, Vec<(String, Option<String>)>> {
+        let _ = principal;
+        Box::pin(async { Vec::new() })
+    }
+
+    /// Mailboxes deleted while they had children and not made since. A parent without a
+    /// mailbox which is not named here was never one. None by default.
+    fn emptied_parents<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Vec<String>> {
+        let _ = principal;
+        Box::pin(async { Vec::new() })
+    }
+
     /// Takes the exclusive maildrop lock of `principal` for `holder` (POP3, RFC 1939 §8).
     /// Returns `false` when another holder has it. Stores without locking always grant it.
     fn lock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, bool> {
@@ -467,6 +562,29 @@ pub trait MailStore: Send + Sync + 'static {
     fn unlock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, ()> {
         let _ = (principal, holder);
         Box::pin(async {})
+    }
+
+    /// The failed-login penalty table of this decoy, shared by every connection and protocol
+    /// served from the store. Stores without one never delay a login.
+    fn login_penalties(&self) -> Option<&crate::LoginPenalties> {
+        None
+    }
+
+    /// The subscribed mailboxes of `principal` in the order LSUB lists them. Empty: the order
+    /// of [`MailStore::folders`].
+    fn subscription_order<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Vec<String>> {
+        let _ = principal;
+        Box::pin(async { Vec::new() })
+    }
+
+    /// Deletes a mailbox that has children, keeping them. The default refuses.
+    fn delete_keeping_children<'a>(
+        &'a self,
+        principal: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let _ = (principal, name);
+        Box::pin(async { Err(StoreError::HasChildren) })
     }
 }
 

@@ -9,18 +9,23 @@
 //! compiler takes the lower end, the largest size the reference was seen to accept, and the
 //! report gives the bracket.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::time::Duration;
 
 use rsh_http::{
-    ByteClass, ByteSet, ConnPolicy, HalfClosePolicy, HeaderTimerStart, LingerOnClose, LingerPolicy,
-    OnHalfClose, OnTimeout, Parsed, RequestLineRules, ResponseContext, ResponseLimits,
-    ResponseParse, SignatureAction, TimeoutRule, VersionSyntax, parse_request, parse_response,
+    ByteClass, ByteSet, ConnPolicy, ContinueWhenBodyArrived, HalfClosePolicy, HeaderTimerStart,
+    LingerOnClose, LingerPolicy, MinRate, OnHalfClose, OnTimeout, Parsed, Phase, ReadVerdict,
+    RequestLineRules, ResponseContext, ResponseLimits, ResponseParse, SignatureAction, TimeoutRule,
+    VersionSyntax, parse_request, parse_response, read_verdict,
 };
 use serde::Serialize;
 
 use crate::capture::model::{Dir, OutcomeKind, Party};
 use crate::capture::view::RunView;
-use crate::compiler::request::{ExchangeView, Tail, send_bounds, split_exchanges};
+use crate::compiler::plan::{self, expects_continue};
+use crate::compiler::request::{ExchangeView, MAX_EXCHANGES, Tail, send_bounds, split_exchanges};
 use crate::compiler::{FlowReport, Source};
 use crate::corpus::TransportKind;
 
@@ -29,8 +34,9 @@ pub const DERIVED: &str = "connection-policy";
 /// Kind of the reports of values the captures do not determine.
 pub const NOT_DERIVED: &str = "connection-policy-unknown";
 
-/// Most responses read from one run.
-const MAX_RESPONSES: usize = 512;
+/// Most responses read from one run: above any per-connection request maximum a product is
+/// likely to have (nginx's is 1000), so that a probe can reach it.
+const MAX_RESPONSES: usize = 16_384;
 
 /// The policy and how each value was obtained.
 #[derive(Clone, Debug)]
@@ -211,25 +217,29 @@ fn facts<'a>(sources: &'a [Source], policy: &ConnPolicy) -> Vec<RunFacts<'a>> {
                 continue;
             }
             for r in s.captures.runs_of(&m.probe) {
-                let (ex, tail) = split_exchanges(&r.tx, &send_bounds(&r.run), policy);
-                let server_closed =
-                    matches!(r.run.outcome.kind, OutcomeKind::Fin | OutcomeKind::Rst)
-                        && r.run.outcome.by == Party::Server;
-                let resp = responses(&r.rx, &ex, server_closed);
-                out.push(RunFacts {
-                    label: format!("{}/{}", s.analysis.corpus.set, m.probe),
-                    run: r,
-                    ex,
-                    tail,
-                    resp,
-                    server_closed,
-                    fin: r.run.outcome.kind == OutcomeKind::Fin
-                        && r.run.outcome.by == Party::Server,
-                });
+                let label = format!("{}/{}", s.analysis.corpus.set, m.probe);
+                out.push(run_facts(label, r, policy));
             }
         }
     }
     out
+}
+
+/// What one run of the reference shows, its requests read with `policy`.
+fn run_facts<'a>(label: String, r: &'a RunView, policy: &ConnPolicy) -> RunFacts<'a> {
+    let (ex, tail) = split_exchanges(&r.tx, &send_bounds(&r.run), policy);
+    let server_closed = matches!(r.run.outcome.kind, OutcomeKind::Fin | OutcomeKind::Rst)
+        && r.run.outcome.by == Party::Server;
+    let resp = responses(&r.rx, &ex, server_closed);
+    RunFacts {
+        label,
+        run: r,
+        ex,
+        tail,
+        resp,
+        server_closed,
+        fin: r.run.outcome.kind == OutcomeKind::Fin && r.run.outcome.by == Party::Server,
+    }
 }
 
 /// Head sizes as the engine measures them (line limits count the terminator).
@@ -544,7 +554,14 @@ fn derive_limits(runs: &[RunFacts<'_>], limits: &mut rsh_http::Limits, out: &mut
 fn early_answers(runs: &[RunFacts<'_>]) -> Vec<(usize, usize)> {
     runs.iter()
         .enumerate()
-        .filter(|(_, f)| f.tail.as_ref().is_some_and(|t| t.incomplete) && f.resp.len() > f.ex.len())
+        .filter(|(_, f)| {
+            // A 408 before the head ended is a timer's answer, not a refusal of its bytes.
+            f.tail.as_ref().is_some_and(|t| t.incomplete)
+                && f.resp.len() > f.ex.len()
+                && f.resp
+                    .get(f.ex.len())
+                    .is_some_and(|r| r.status != Some(408))
+        })
         .map(|(i, f)| (i, f.ex.len()))
         .collect()
 }
@@ -576,13 +593,10 @@ fn refusals_rejected(
     refused: &[(usize, usize)],
     base: &ConnPolicy,
     rules: &[Rule],
+    at_line_end: bool,
 ) -> Vec<String> {
     let mut p = base.clone();
-    let mut r = RequestLineRules::default();
-    for x in rules {
-        x.apply(&mut r);
-    }
-    p.non_http.request_line_rules = Some(r);
+    p.non_http.request_line_rules = Some(grammar(rules, at_line_end));
     let mut out = Vec::new();
     for &(i, k) in refused {
         let Some(f) = runs.get(i) else { continue };
@@ -610,7 +624,15 @@ enum Rule {
     MethodTcharUpper,
     /// Only SP separates the tokens (HTAB is an ordinary byte of the part it is in).
     SeparatorSp,
+    /// One separator byte only between two tokens.
+    SingleSeparator,
+    /// Nothing between the version and the line end.
+    NoTrailingSeparator,
+    /// The target and the version hold no control byte (HTAB included).
+    NoCtlInTokens,
     CrRequiresLf,
+    /// The request line ends with CRLF: LF alone is refused.
+    NoBareLf,
     NoMissingTarget,
     NoMissingVersion,
     NoLeadingEmptyLines,
@@ -638,7 +660,15 @@ impl Rule {
                 });
             }
             Rule::SeparatorSp => r.separator = Some(ByteSet::of(&b" "[..])),
+            Rule::SingleSeparator => r.repeated_separators = false,
+            Rule::NoTrailingSeparator => r.after_version = Some(ByteSet::default()),
+            Rule::NoCtlInTokens => {
+                let visible = ByteSet::classes(&[ByteClass::Vchar, ByteClass::ObsText]);
+                r.target = Some(visible.clone());
+                r.version = Some(visible);
+            }
             Rule::CrRequiresLf => r.cr_requires_lf = true,
+            Rule::NoBareLf => r.bare_lf = false,
             Rule::NoMissingTarget => r.allow_missing_target = false,
             Rule::NoMissingVersion => r.allow_missing_version = false,
             Rule::NoLeadingEmptyLines => r.leading_empty_lines = false,
@@ -651,12 +681,34 @@ impl Rule {
             Rule::MethodTchar => "method bytes: tchar",
             Rule::MethodTcharUpper => "method bytes: tchar without lower-case letters",
             Rule::SeparatorSp => "only SP separates the request-line tokens",
+            Rule::SingleSeparator => "one SP only between two tokens",
+            Rule::NoTrailingSeparator => "no separator after the version",
+            Rule::NoCtlInTokens => "no control byte in the target or the version",
             Rule::CrRequiresLf => "a CR must be followed by LF",
+            Rule::NoBareLf => "the request line ends with CRLF, not LF alone",
             Rule::NoMissingTarget => "a line ending after the method is refused",
             Rule::NoMissingVersion => "a line ending after the target is refused",
             Rule::NoLeadingEmptyLines => "no empty line before the request line",
         }
     }
+}
+
+/// The grammar made of `rules`, refusing at the byte or when the line ends.
+fn grammar(rules: &[Rule], at_line_end: bool) -> RequestLineRules {
+    let mut r = RequestLineRules::default();
+    for x in rules {
+        x.apply(&mut r);
+    }
+    r.reject_at_line_end = at_line_end;
+    r
+}
+
+/// Whether the request line of these bytes had not ended (empty lines before it aside).
+fn line_unfinished(mut b: &[u8]) -> bool {
+    while let Some(rest) = b.strip_prefix(b"\r\n").or_else(|| b.strip_prefix(b"\n")) {
+        b = rest;
+    }
+    !b.is_empty() && !b.contains(&b'\n')
 }
 
 /// Evaluates a request-line grammar: early answers it explains, and requests the reference
@@ -666,13 +718,10 @@ fn eval_rules(
     early: &[(usize, usize)],
     base: &ConnPolicy,
     rules: &[Rule],
+    at_line_end: bool,
 ) -> (Vec<usize>, Vec<String>) {
     let mut p = base.clone();
-    let mut r = RequestLineRules::default();
-    for x in rules {
-        x.apply(&mut r);
-    }
-    p.non_http.request_line_rules = Some(r);
+    p.non_http.request_line_rules = Some(grammar(rules, at_line_end));
     let mut explained = Vec::new();
     for (n, &(i, k)) in early.iter().enumerate() {
         let Some(f) = runs.get(i) else { continue };
@@ -705,20 +754,69 @@ fn eval_rules(
     (explained, broken)
 }
 
-/// The request-line grammar: the smallest set of components that explains the early answers
-/// without refusing a request the reference accepted (greedy; broader method sets first).
-fn derive_rules(
-    runs: &[RunFacts<'_>],
-    base: &ConnPolicy,
-    out: &mut Vec<FlowReport>,
-) -> Option<RequestLineRules> {
-    let early = early_answers(runs);
-    if early.is_empty() {
-        out.push(report(
-            NOT_DERIVED,
-            "non_http.request_line_rules: no request answered before its head ended".into(),
-        ));
+/// The method byte sets, broadest first.
+const METHOD_SETS: [Rule; 3] = [Rule::MethodNoCtl, Rule::MethodTchar, Rule::MethodTcharUpper];
+
+/// The components chosen for one moment of refusal, the early answers they explain and the
+/// refusals only they tell from accepted requests.
+struct Selection {
+    chosen: Vec<Rule>,
+    explained: Vec<usize>,
+    by_refusal: Vec<String>,
+}
+
+/// What one trial of a component set shows.
+struct Trial {
+    explained: Vec<usize>,
+    /// The refused requests (`refusals`) it rejects.
+    hit: Vec<String>,
+}
+
+/// What a component set is tried against.
+struct Evidence<'r, 'a> {
+    runs: &'r [RunFacts<'a>],
+    early: &'r [(usize, usize)],
+    base: &'r ConnPolicy,
+    at_line_end: bool,
+    /// Requests the engine reads as requests but the reference refused (a closing 400).
+    refused: Vec<(usize, usize)>,
+    /// Requests the reference neither answered nor gave up on: a grammar must not reject
+    /// them.
+    waiting: Vec<(usize, usize)>,
+}
+
+impl Evidence<'_, '_> {
+    /// `rules` tried: `None` when they refuse a request the reference accepted, explain fewer
+    /// early answers than `explained`, or (with `cuts`: the components already chosen) cut a
+    /// request the reference went on waiting for.
+    fn trial(&self, rules: &[Rule], explained: usize, cuts: Option<&[Rule]>) -> Option<Trial> {
+        let (ex, broken) = eval_rules(self.runs, self.early, self.base, rules, self.at_line_end);
+        if !broken.is_empty() || ex.len() < explained {
+            return None;
+        }
+        let rejected = |refused: &[(usize, usize)], rules: &[Rule]| {
+            refusals_rejected(self.runs, refused, self.base, rules, self.at_line_end)
+        };
+        if cuts.is_some_and(|before| {
+            rejected(&self.waiting, rules).len() > rejected(&self.waiting, before).len()
+        }) {
+            return None;
+        }
+        Some(Trial {
+            explained: ex,
+            hit: rejected(&self.refused, rules),
+        })
     }
+}
+
+/// The smallest set of components that explains the early answers without refusing a request
+/// the reference accepted (greedy; broader method sets first).
+fn select_rules(
+    runs: &[RunFacts<'_>],
+    early: &[(usize, usize)],
+    base: &ConnPolicy,
+    at_line_end: bool,
+) -> Selection {
     let all = [
         Rule::MethodNoCtl,
         Rule::MethodTchar,
@@ -738,7 +836,7 @@ fn derive_rules(
             }
             let mut trial = chosen.clone();
             trial.push(c);
-            let (ex, broken) = eval_rules(runs, &early, base, &trial);
+            let (ex, broken) = eval_rules(runs, early, base, &trial, at_line_end);
             if !broken.is_empty() || ex.len() <= explained.len() {
                 continue;
             }
@@ -759,28 +857,174 @@ fn derive_rules(
     }
     // Requests the engine reads as requests but the reference refused (a closing 400), told
     // from the requests it accepted by a grammar component that no early answer shows.
-    let refused = refusals(runs);
+    // `waiting`: the requests the reference went on waiting for.
+    let waiting: Vec<(usize, usize)> = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.run.rx.is_empty()
+                && !f.run.tx.is_empty()
+                && !f.client_ended_first()
+                && !(f.server_closed
+                    && f.run
+                        .run
+                        .outcome
+                        .t_us
+                        .saturating_sub(f.first_tx_us().unwrap_or(0))
+                        < AT_ONCE_US)
+        })
+        .map(|(i, _)| (i, 0))
+        .collect();
+    let evidence = Evidence {
+        runs,
+        early,
+        base,
+        at_line_end,
+        refused: refusals(runs),
+        waiting,
+    };
     let mut by_refusal: Vec<String> = Vec::new();
-    for c in [Rule::SeparatorSp] {
-        if refused.is_empty() || chosen.contains(&c) {
+    for c in [
+        Rule::SeparatorSp,
+        Rule::NoCtlInTokens,
+        Rule::SingleSeparator,
+        Rule::NoTrailingSeparator,
+        Rule::NoBareLf,
+    ] {
+        if evidence.refused.is_empty() || chosen.contains(&c) {
             continue;
         }
         let mut trial = chosen.clone();
         trial.push(c);
-        let (ex, broken) = eval_rules(runs, &early, base, &trial);
-        if !broken.is_empty() || ex.len() < explained.len() {
+        // A rule that would cut a request the reference went on waiting for is not its
+        // grammar. (Refusing at the byte, the separator byte is judged as before.)
+        let cuts = (c != Rule::SeparatorSp).then_some(chosen.as_slice());
+        let Some(mut found) = evidence.trial(&trial, explained.len(), cuts) else {
+            continue;
+        };
+        if c == Rule::SeparatorSp {
+            // A tab that does not separate is a byte of the token it is in, where the
+            // engine's parser would still split the line: no token holds a control byte,
+            // unless a captured request says otherwise.
+            let bounds = [
+                (!trial.iter().any(|x| x.is_method())).then_some(Rule::MethodNoCtl),
+                (!trial.contains(&Rule::NoCtlInTokens)).then_some(Rule::NoCtlInTokens),
+            ];
+            for b in bounds.into_iter().flatten() {
+                let mut more = trial.clone();
+                more.push(b);
+                if let Some(t) = evidence.trial(&more, explained.len(), Some(&trial)) {
+                    (trial, found) = (more, t);
+                }
+            }
+        }
+        if found.hit.is_empty() {
             continue;
         }
-        let hit = refusals_rejected(runs, &refused, base, &trial);
-        if hit.is_empty() {
+        chosen = trial;
+        explained = found.explained;
+        by_refusal.extend(found.hit);
+    }
+    // The method bytes: a set narrower than the one chosen that rejects more of the refused
+    // requests, the broadest of equals.
+    let narrowest = chosen.iter().filter_map(|c| method_rank(*c)).max();
+    let others: Vec<Rule> = chosen.iter().copied().filter(|c| !c.is_method()).collect();
+    let mut hits = if evidence.refused.is_empty() {
+        usize::MAX
+    } else {
+        refusals_rejected(runs, &evidence.refused, base, &chosen, at_line_end).len()
+    };
+    let mut narrower: Option<(Vec<Rule>, Trial)> = None;
+    for (rank, &c) in METHOD_SETS.iter().enumerate() {
+        if narrowest.is_some_and(|n| rank <= n) || hits == usize::MAX {
             continue;
         }
-        chosen.push(c);
-        explained = ex;
-        by_refusal.extend(hit);
+        let mut trial = others.clone();
+        trial.push(c);
+        let found = evidence.trial(&trial, explained.len(), Some(&chosen));
+        if let Some(found) = found.filter(|t| t.hit.len() > hits) {
+            hits = found.hit.len();
+            narrower = Some((trial, found));
+        }
+    }
+    if let Some((rules, found)) = narrower {
+        chosen = rules;
+        explained = found.explained;
+        by_refusal.extend(found.hit);
     }
     by_refusal.sort();
     by_refusal.dedup();
+    Selection {
+        chosen,
+        explained,
+        by_refusal,
+    }
+}
+
+/// Where a method set stands in `METHOD_SETS` (a higher rank is narrower).
+fn method_rank(r: Rule) -> Option<usize> {
+    METHOD_SETS.iter().position(|&m| m == r)
+}
+
+/// The components of `chosen` that no captured answer shows: without one, the grammar
+/// explains the same early answers and rejects the same refused requests.
+fn not_shown(
+    runs: &[RunFacts<'_>],
+    early: &[(usize, usize)],
+    base: &ConnPolicy,
+    chosen: &[Rule],
+    at_line_end: bool,
+) -> Vec<&'static str> {
+    let refused = refusals(runs);
+    let shows = |rules: &[Rule]| {
+        (
+            eval_rules(runs, early, base, rules, at_line_end).0.len(),
+            refusals_rejected(runs, &refused, base, rules, at_line_end).len(),
+        )
+    };
+    let whole = shows(chosen);
+    chosen
+        .iter()
+        .filter(|&&c| {
+            let rest: Vec<Rule> = chosen.iter().copied().filter(|&x| x != c).collect();
+            shows(&rest) == whole
+        })
+        .map(|c| c.text())
+        .collect()
+}
+
+/// The request-line grammar, and the moment at which it refuses: at the byte only if the
+/// reference is seen to have answered a line whose end it had not received, else when the line
+/// ends (the grammar then never cuts a line the reference might still be waiting on).
+fn derive_rules(
+    runs: &[RunFacts<'_>],
+    base: &ConnPolicy,
+    out: &mut Vec<FlowReport>,
+) -> Option<RequestLineRules> {
+    let early = early_answers(runs);
+    if early.is_empty() {
+        out.push(report(
+            NOT_DERIVED,
+            "non_http.request_line_rules: no request answered before its head ended".into(),
+        ));
+    }
+    let unfinished = |n: &usize| {
+        early.get(*n).is_some_and(|&(i, k)| {
+            runs.get(i)
+                .is_some_and(|f| !f.client_ended_first() && line_unfinished(f.request_bytes(k)))
+        })
+    };
+    let at_byte = select_rules(runs, &early, base, false);
+    let at_line_end = !at_byte.explained.iter().any(unfinished);
+    let Selection {
+        chosen,
+        explained,
+        by_refusal,
+    } = if at_line_end {
+        select_rules(runs, &early, base, true)
+    } else {
+        at_byte
+    };
     let label = |n: &usize| {
         early
             .get(*n)
@@ -817,19 +1061,39 @@ fn derive_rules(
             names(&by_refusal)
         )
     };
+    let implied = not_shown(runs, &early, base, &chosen, at_line_end);
+    let implied_note = if implied.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; assumed, no captured answer depends on: {}",
+            implied.join("; ")
+        )
+    };
+    let moment = if at_line_end {
+        "judged when the request line ends: no refusal was captured before that".to_owned()
+    } else {
+        let mut at: Vec<String> = explained
+            .iter()
+            .filter(|n| unfinished(n))
+            .map(label)
+            .collect();
+        at.sort();
+        at.dedup();
+        format!(
+            "judged at the refused byte: the reference answered an unfinished line in {}",
+            names(&at)
+        )
+    };
     out.push(report(
         DERIVED,
         format!(
-            "non_http.request_line_rules: {} (the reference answers before the head ends: {}{refusal_note}; no request it accepted breaks them)",
+            "non_http.request_line_rules: {} ({moment}; the reference answers before the head ends: {}{refusal_note}; no request it accepted breaks them{implied_note})",
             chosen.iter().map(|r| r.text()).collect::<Vec<_>>().join("; "),
             names(&by)
         ),
     ));
-    let mut r = RequestLineRules::default();
-    for x in &chosen {
-        x.apply(&mut r);
-    }
-    Some(r)
+    Some(grammar(&chosen, at_line_end))
 }
 
 /// `HTTP/` DIGIT `.` DIGIT.
@@ -885,20 +1149,33 @@ fn derive_version(
             .collect()
     };
     let mut best = (default, disagree(default));
-    for case in [false, true] {
-        for digits in 1..=3u8 {
-            for lz in [true, false] {
-                if digits == 1 && !lz {
-                    continue;
-                }
-                let syn = VersionSyntax {
-                    case_insensitive_name: case,
-                    max_digits: digits,
-                    leading_zeros: lz,
-                };
-                let d = disagree(syn);
-                if d.len() < best.1.len() {
-                    best = (syn, d);
+    // Without a deciding major first: it is taken only when it explains more.
+    for above in [None, Some(1u8), Some(2)] {
+        for case in [false, true] {
+            for digits in 1..=3u8 {
+                for lz in [true, false] {
+                    if digits == 1 && !lz {
+                        continue;
+                    }
+                    // The minor number as the major one first; its own rule only when
+                    // that explains more.
+                    for minor in [None, Some(!lz)] {
+                        if digits == 1 && minor.is_some() {
+                            continue;
+                        }
+                        let syn = VersionSyntax {
+                            case_insensitive_name: case,
+                            max_digits: digits,
+                            leading_zeros: lz,
+                            minor_leading_zeros: minor,
+                            major_decides_above: above,
+                            ..VersionSyntax::default()
+                        };
+                        let d = disagree(syn);
+                        if d.len() < best.1.len() {
+                            best = (syn, d);
+                        }
+                    }
                 }
             }
         }
@@ -930,10 +1207,15 @@ fn derive_version(
         out.push(report(
             DERIVED,
             format!(
-                "parse.version = case-insensitive name {}, {} digit(s), leading zeros {} (from {})",
+                "parse.version = case-insensitive name {}, {} digit(s), leading zeros {}{}{} (from {})",
                 syn.case_insensitive_name,
                 syn.max_digits,
                 syn.leading_zeros,
+                syn.minor_leading_zeros
+                    .map_or_else(String::new, |z| format!(", in the minor number {z}")),
+                syn.major_decides_above.map_or_else(String::new, |n| format!(
+                    ", a major number above {n} read whatever follows it"
+                )),
                 tokens.join(", ")
             ),
         ));
@@ -948,6 +1230,69 @@ fn derive_version(
         ));
     }
     syn
+}
+
+/// Whether the reference answers as soon as the major number of a version has decided it,
+/// before the head ends (`parse.version.answer_on_deciding_byte`): from unfinished heads with
+/// such a version, answered or waited on. `runs` are read without that setting, so they end
+/// in an incomplete tail.
+fn derive_version_moment(
+    runs: &[RunFacts<'_>],
+    policy: &mut ConnPolicy,
+    out: &mut Vec<FlowReport>,
+) {
+    let Some(above) = policy.parse.version.major_decides_above else {
+        return;
+    };
+    let mut at_once = policy.clone();
+    at_once.parse.version.answer_on_deciding_byte = true;
+    let (mut answered, mut waited) = (Vec::new(), Vec::new());
+    for f in runs {
+        if f.client_ended_first() || !f.tail.as_ref().is_some_and(|t| t.incomplete) {
+            continue;
+        }
+        let decided = matches!(
+            parse_request(f.request_bytes(f.ex.len()), &at_once),
+            Parsed::Request { request, .. }
+                if request.head.parsed_version.is_some_and(|v| v.major > above)
+        );
+        if !decided {
+            continue;
+        }
+        match f.resp.get(f.ex.len()) {
+            Some(r) if r.status != Some(408) => answered.push(f.label.clone()),
+            _ => waited.push(f.label.clone()),
+        }
+    }
+    for v in [&mut answered, &mut waited] {
+        v.sort();
+        v.dedup();
+    }
+    let field = "parse.version.answer_on_deciding_byte";
+    match (answered.is_empty(), waited.is_empty()) {
+        (false, true) => {
+            policy.parse.version.answer_on_deciding_byte = true;
+            out.push(report(
+                DERIVED,
+                format!(
+                    "{field} = true (the reference answered on the version of a head that had not ended: {})",
+                    names(&answered)
+                ),
+            ));
+        }
+        (false, false) => out.push(report(
+            NOT_DERIVED,
+            format!(
+                "{field}: a head that had not ended was answered on its version in {} and waited on in {}",
+                names(&answered),
+                names(&waited)
+            ),
+        )),
+        (true, _) => out.push(report(
+            NOT_DERIVED,
+            format!("{field}: no unfinished head with a deciding version was answered"),
+        )),
+    }
 }
 
 /// Empty lines (CRLF or bare LF) at the start of a request.
@@ -1017,6 +1362,359 @@ fn derive_leading_lines(
     ));
 }
 
+/// How far a timer may fire from when a model says it does and still be explained by it: the
+/// rig's and the network's delays.
+const TIMER_SLACK_US: u64 = 300_000;
+
+/// Where and when the reference gave up on a request it had not received whole.
+#[derive(Clone, Copy, Debug)]
+struct GaveUp {
+    /// Answered 408 (Request Timeout, RFC 9110), else closed without a byte.
+    answered: bool,
+    /// When (µs since the run began): the answer's first byte, or the close.
+    at_us: u64,
+    /// Bytes of its stream the client had written by then.
+    sent: usize,
+}
+
+impl RunFacts<'_> {
+    /// The client's writes, in time order: when, and which bytes of its stream.
+    fn writes(&self) -> impl Iterator<Item = (u64, Range<usize>)> + '_ {
+        self.run
+            .run
+            .events
+            .iter()
+            .filter(|e| e.dir == Dir::Tx)
+            .map(|e| {
+                let len = self.run.tx.len();
+                let a = usize::try_from(e.off).unwrap_or(usize::MAX).min(len);
+                let b = a
+                    .saturating_add(usize::try_from(e.len).unwrap_or(usize::MAX))
+                    .min(len);
+                (e.t_us, a..b)
+            })
+    }
+
+    /// When the byte at `pos` of the client's stream was written.
+    fn written_us(&self, pos: usize) -> Option<u64> {
+        self.writes()
+            .find(|(_, r)| r.contains(&pos))
+            .map(|(t, _)| t)
+    }
+
+    /// When the byte at `pos` of the server's stream was read.
+    fn read_us(&self, pos: usize) -> Option<u64> {
+        let pos = u64::try_from(pos).unwrap_or(u64::MAX);
+        self.run
+            .run
+            .events
+            .iter()
+            .find(|e| e.dir == Dir::Rx && e.off.saturating_add(e.len) > pos)
+            .map(|e| e.t_us)
+    }
+
+    /// The reference's giving up on this run: a 408 as its last answer, or a close without
+    /// any answer. Not when the client ended first.
+    fn gave_up(&self) -> Option<GaveUp> {
+        if self.client_ended_first() || self.run.tx.is_empty() {
+            return None;
+        }
+        let last = self.resp.last();
+        let answered = self.server_closed && last.is_some_and(|r| r.status == Some(408));
+        let at_us = if answered {
+            let line = &last?.status_line;
+            let pos = self
+                .run
+                .rx
+                .windows(line.len().max(1))
+                .rposition(|w| w == line.as_slice())?;
+            self.read_us(pos)?
+        } else if self.resp.is_empty() && self.fin && self.run.rx.is_empty() {
+            self.run.run.outcome.t_us
+        } else {
+            return None;
+        };
+        let sent = self
+            .writes()
+            .filter(|(t, _)| *t <= at_us)
+            .map(|(_, r)| r.end)
+            .max()
+            .unwrap_or(0);
+        Some(GaveUp {
+            answered,
+            at_us,
+            sent,
+        })
+    }
+
+    /// The writes that carried `part` of the client's stream, clipped to it, each with its
+    /// time from `start_us`.
+    fn arrivals(&self, part: Range<usize>, start_us: u64) -> Vec<(Duration, Vec<u8>)> {
+        self.writes()
+            .filter_map(|(t, r)| {
+                let a = r.start.max(part.start);
+                let b = r.end.min(part.end);
+                let bytes = self.run.tx.get(a..b).filter(|x| !x.is_empty())?;
+                Some((
+                    Duration::from_micros(t.saturating_sub(start_us)),
+                    bytes.to_vec(),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// What one connection shows of a head or body timer.
+#[derive(Clone, Debug)]
+struct Timed {
+    label: String,
+    /// What was sent of the phase, each write with its time from the start of the phase.
+    arrivals: Vec<(Duration, Vec<u8>)>,
+    /// Bytes of `arrivals` that complete the head or body (`None`: they never do).
+    complete_after: Option<usize>,
+    /// The reference gave up this long after the start (`None`: it took the head or body).
+    cut: Option<Duration>,
+}
+
+impl Timed {
+    /// Whether the engine, under this rule, would do what the reference did.
+    fn explained(&self, after_ms: u64, rate: Option<&MinRate>, phase: Phase) -> bool {
+        let arrivals: Vec<(Duration, &[u8])> = self
+            .arrivals
+            .iter()
+            .map(|(t, b)| (*t, b.as_slice()))
+            .collect();
+        match (
+            read_verdict(after_ms, rate, phase, &arrivals, self.complete_after),
+            self.cut,
+        ) {
+            (ReadVerdict::Complete(_), None) => true,
+            (ReadVerdict::TimedOut(at), Some(cut)) => {
+                at.as_micros().abs_diff(cut.as_micros()) <= u128::from(TIMER_SLACK_US)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `v` rounded to `digits` significant digits.
+fn rounded(v: u64, digits: u32) -> u64 {
+    let len = v.checked_ilog10().map_or(1, |l| l.saturating_add(1));
+    if len <= digits {
+        return v;
+    }
+    let unit = 10u64.saturating_pow(len - digits);
+    v.saturating_add(unit / 2) / unit * unit
+}
+
+fn push_new<T: PartialEq>(v: &mut Vec<T>, x: T) {
+    if v.len() < 24 && !v.contains(&x) {
+        v.push(x);
+    }
+}
+
+/// The data rate rule found, and the other values of each bound that fit as well.
+struct Fit {
+    rule: MinRate,
+    also: Vec<String>,
+}
+
+/// The data rate rule under which every timed connection behaves as the reference did, when
+/// a flat timer of `after_ms` does not explain them. Of the rules that do, the one that claims
+/// least: no maximum per read before a long one, the smallest wait per read (none first), no
+/// limit of the whole phase before a late one, and the roundest rate. Rates and limits are
+/// those the connections given up later than the timer suggest.
+fn fit_rate(after_ms: u64, phase: Phase, timed: &[Timed]) -> Option<Fit> {
+    let slack_ms = TIMER_SLACK_US / 1000;
+    let mut rates: Vec<u64> = Vec::new();
+    let mut caps: Vec<u64> = Vec::new();
+    let mut waits: Vec<u64> = Vec::new();
+    // Every half second up to 10 s: a floor the captures only bound from one side is found at
+    // the bound, not at whichever give-up happened to suggest a value.
+    let floors: Vec<u64> = (0..=20).map(|n| n * 500).collect();
+    // The latest give-ups first: they say most, and rule candidates out soonest.
+    let mut order: Vec<&Timed> = timed.iter().collect();
+    order.sort_by_key(|t| std::cmp::Reverse(t.cut));
+    for t in &order {
+        let Some(cut) = t.cut.map(millis) else {
+            continue;
+        };
+        let before: Vec<&(Duration, Vec<u8>)> = t
+            .arrivals
+            .iter()
+            .filter(|(at, _)| millis(*at) <= cut)
+            .collect();
+        for (at, _) in before.iter().rev().take(2) {
+            let gap = cut.saturating_sub(millis(*at));
+            if gap >= 5_000 {
+                push_new(&mut waits, gap.saturating_add(500) / 1000 * 1000);
+            }
+        }
+        if cut <= after_ms.saturating_add(slack_ms) {
+            continue;
+        }
+        push_new(&mut caps, cut.saturating_add(500) / 1000 * 1000);
+        let all: usize = before.iter().map(|(_, b)| b.len()).sum();
+        let joined: Vec<u8> = before.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+        let lines = joined
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i.saturating_add(1));
+        for n in [all, lines] {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            let rate = n.saturating_mul(1000) / (cut - after_ms);
+            for digits in [1, 2] {
+                let r = rounded(rate, digits);
+                if r > 0 {
+                    push_new(&mut rates, r);
+                }
+            }
+        }
+    }
+    let holds: &[bool] = if phase == Phase::Head {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    // Roundest first.
+    rates.sort_by_key(|&r| {
+        let mut v = r;
+        while v % 10 == 0 && v > 0 {
+            v /= 10;
+        }
+        (v.checked_ilog10().unwrap_or(0), r)
+    });
+    // The least restrictive first: none, then the longest.
+    let weakest_first = |mut v: Vec<u64>| {
+        v.sort_by_key(|&x| std::cmp::Reverse(x));
+        std::iter::once(None)
+            .chain(v.into_iter().map(Some))
+            .collect::<Vec<Option<u64>>>()
+    };
+    let (waits, caps) = (weakest_first(waits), weakest_first(caps));
+    let explains = |rule: &MinRate| {
+        order
+            .iter()
+            .all(|t| t.explained(after_ms, Some(rule), phase))
+    };
+    let found = waits.iter().find_map(|&max_read_wait_ms| {
+        floors.iter().find_map(|&min_read_wait_ms| {
+            holds.iter().find_map(|&hold_back_unterminated_line| {
+                caps.iter().find_map(|&max_ms| {
+                    rates.iter().find_map(|&bytes_per_sec| {
+                        let rule = MinRate {
+                            min_read_wait_ms,
+                            max_read_wait_ms,
+                            hold_back_unterminated_line,
+                            ..MinRate::new(bytes_per_sec, max_ms)
+                        };
+                        explains(&rule).then_some(rule)
+                    })
+                })
+            })
+        })
+    })?;
+    // What else each bound could be, the others as found.
+    let mut also = Vec::new();
+    let mut note = |what: &str, values: Vec<String>| {
+        if let (Some(a), Some(b)) = (values.first(), values.last()) {
+            also.push(if values.len() == 1 {
+                format!("{what} {a}")
+            } else {
+                format!("{what} {a} to {b}")
+            });
+        }
+    };
+    let shown = |v: Option<u64>| v.map_or_else(|| "none".to_owned(), |v| format!("{v} ms"));
+    note(
+        "a wait per read of at least",
+        floors
+            .iter()
+            .filter(|&&v| {
+                v != found.min_read_wait_ms
+                    && explains(&MinRate {
+                        min_read_wait_ms: v,
+                        ..found
+                    })
+            })
+            .map(|v| format!("{v} ms"))
+            .collect(),
+    );
+    note(
+        "a longest wait per read of",
+        waits
+            .iter()
+            .filter(|&&v| {
+                v != found.max_read_wait_ms
+                    && explains(&MinRate {
+                        max_read_wait_ms: v,
+                        ..found
+                    })
+            })
+            .map(|&v| shown(v))
+            .collect(),
+    );
+    note(
+        "a limit of the whole phase of",
+        caps.iter()
+            .filter(|&&v| v != found.max_ms && explains(&MinRate { max_ms: v, ..found }))
+            .map(|&v| shown(v))
+            .collect(),
+    );
+    note(
+        "a rate of",
+        rates
+            .iter()
+            .filter(|&&v| {
+                v != found.bytes_per_sec
+                    && explains(&MinRate {
+                        bytes_per_sec: v,
+                        ..found
+                    })
+            })
+            .map(|v| format!("{v} B/s"))
+            .collect(),
+    );
+    Some(Fit { rule: found, also })
+}
+
+/// [`rate_text`] with the values that fit as well.
+fn fit_text(fit: &Fit) -> String {
+    let mut s = rate_text(&fit.rule);
+    if !fit.also.is_empty() {
+        s.push_str(&format!(
+            " (the captures are also explained by {})",
+            fit.also.join(", ")
+        ));
+    }
+    s
+}
+
+fn rate_text(r: &MinRate) -> String {
+    let mut s = format!("{} B/s extend it", r.bytes_per_sec);
+    match r.max_ms {
+        Some(max) => s.push_str(&format!(", up to {max} ms")),
+        None => s.push_str(", without a shown limit"),
+    }
+    if r.min_read_wait_ms > 0 {
+        s.push_str(&format!(
+            "; each read waits at least {} ms",
+            r.min_read_wait_ms
+        ));
+    }
+    if let Some(max) = r.max_read_wait_ms {
+        s.push_str(&format!("; no read waits longer than {max} ms"));
+    }
+    if r.hold_back_unterminated_line {
+        s.push_str("; an unfinished line counts once more has arrived");
+    }
+    s
+}
+
 /// A connection the reference ended on an incomplete head.
 struct HeadCut {
     /// From the first byte sent, and from the accept, to the answer or the close (µs).
@@ -1028,6 +1726,98 @@ struct HeadCut {
     answered: bool,
     /// The request line had ended (leading empty lines do not count).
     line_ended: bool,
+}
+
+/// The head cut of a run: the reference gave up while the first request's head had not ended
+/// (whatever the client sent afterwards).
+fn head_cut(f: &RunFacts<'_>, policy: &ConnPolicy) -> Option<HeadCut> {
+    let gave = f.gave_up()?;
+    if f.resp.len() > 1 {
+        return None;
+    }
+    let sent = f.run.tx.get(..gave.sent).filter(|s| !s.is_empty())?;
+    if !matches!(parse_request(sent, policy), Parsed::Incomplete) {
+        return None;
+    }
+    let first = f.first_tx_us()?;
+    let start = sent
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count();
+    Some(HeadCut {
+        from_first_us: gave.at_us.saturating_sub(first),
+        from_accept_us: gave.at_us.saturating_sub(f.connect_us()),
+        wait_us: first.saturating_sub(f.connect_us()),
+        answered: gave.answered,
+        line_ended: sent.get(start..).is_some_and(|b| b.contains(&b'\n')),
+    })
+}
+
+/// When the reference answered 408 to a first request whose head, ending at `head_end` of
+/// the stream, the client had just completed (µs since the run began).
+fn late_head_cut(f: &RunFacts<'_>, head_end: usize) -> Option<u64> {
+    let gave = f.gave_up().filter(|g| g.answered && f.resp.len() == 1)?;
+    let written = f.written_us(head_end.checked_sub(1)?)?;
+    (gave.at_us.saturating_sub(written) < AT_ONCE_US).then_some(gave.at_us)
+}
+
+/// Every connection that says how long a head may take, counted from `start`.
+fn timed_heads(runs: &[RunFacts<'_>], policy: &ConnPolicy, start: HeaderTimerStart) -> Vec<Timed> {
+    let mut out = Vec::new();
+    for f in runs {
+        let began = |first_byte: usize| match start {
+            HeaderTimerStart::Accept if first_byte == 0 => Some(f.connect_us()),
+            _ => f.written_us(first_byte),
+        };
+        if let Some(cut) = head_cut(f, policy) {
+            let Some(t0) = began(0) else { continue };
+            let whole = head_size(&f.run.tx).head;
+            let ends = matches!(
+                f.run.tx.get(..whole).map(|h| parse_request(h, policy)),
+                Some(Parsed::Request { .. })
+            );
+            let cut_us = match start {
+                HeaderTimerStart::Accept => cut.from_accept_us,
+                _ => cut.from_first_us,
+            };
+            out.push(Timed {
+                label: f.label.clone(),
+                arrivals: f.arrivals(0..f.run.tx.len(), t0),
+                complete_after: ends.then_some(whole),
+                cut: Some(Duration::from_micros(cut_us)),
+            });
+            continue;
+        }
+        for (k, e) in f.ex.iter().enumerate() {
+            let Some(status) = f.resp.get(k).map(|r| r.status) else {
+                continue;
+            };
+            if !e.parsed {
+                continue;
+            }
+            let head = head_size(f.request_bytes(k)).head;
+            let Some(t0) = began(e.tx.start) else {
+                continue;
+            };
+            // A 408 that came with the end of the head: the head was too late. A later one
+            // says the body was.
+            let cut = if status == Some(408) {
+                match late_head_cut(f, e.tx.start.saturating_add(head)) {
+                    Some(at) if k == 0 => Some(Duration::from_micros(at.saturating_sub(t0))),
+                    _ => continue,
+                }
+            } else {
+                None
+            };
+            out.push(Timed {
+                label: f.label.clone(),
+                arrivals: f.arrivals(e.tx.start..e.tx.start.saturating_add(head), t0),
+                complete_after: Some(head),
+                cut,
+            });
+        }
+    }
+    out
 }
 
 /// Initial-idle and header timeouts from runs that sent no complete request.
@@ -1078,47 +1868,8 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
                 .into(),
         ));
     }
-    // Runs that sent an incomplete head the reference closed: without a byte, or after a
-    // 408 (Request Timeout, RFC 9110).
-    let closing: Vec<HeadCut> = runs
-        .iter()
-        .filter(|f| {
-            !f.run.tx.is_empty()
-                && f.ex.is_empty()
-                && f.tail.as_ref().is_some_and(|t| t.incomplete)
-                && !f.client_ended_first()
-        })
-        .filter_map(|f| {
-            let answered = f.server_closed && f.resp.first().is_some_and(|r| r.status == Some(408));
-            let silent = f.resp.is_empty() && f.fin && f.run.rx.is_empty();
-            let end = if answered {
-                f.run
-                    .run
-                    .events
-                    .iter()
-                    .filter(|e| e.dir == Dir::Rx)
-                    .map(|e| e.t_us)
-                    .min()?
-            } else if silent {
-                f.run.run.outcome.t_us
-            } else {
-                return None;
-            };
-            let first = f.first_tx_us()?;
-            let bytes = f.request_bytes(0);
-            let start = bytes
-                .iter()
-                .take_while(|b| matches!(b, b'\r' | b'\n'))
-                .count();
-            Some(HeadCut {
-                from_first_us: end.saturating_sub(first),
-                from_accept_us: end.saturating_sub(f.connect_us()),
-                wait_us: first.saturating_sub(f.connect_us()),
-                answered,
-                line_ended: bytes.get(start..).is_some_and(|b| b.contains(&b'\n')),
-            })
-        })
-        .collect();
+    // Runs whose head the reference gave up on: without a byte, or after a 408.
+    let closing: Vec<HeadCut> = runs.iter().filter_map(|f| head_cut(f, policy)).collect();
     if closing.is_empty() {
         out.push(report(
             NOT_DERIVED,
@@ -1154,47 +1905,46 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
         _ => &from_first,
     };
     let ms = basis.iter().min().copied().unwrap_or(0) / 1000;
-    // Heads the reference completed and answered must have arrived within the timeout.
+    let timed = timed_heads(runs, policy, start);
+    // Heads the reference completed and answered must have arrived within the timeout, unless
+    // a data rate extends it.
     let mut slow: Vec<String> = Vec::new();
-    for f in runs {
-        let Some(first) = f.first_tx_us() else {
+    let mut later: Vec<String> = Vec::new();
+    for t in &timed {
+        if t.explained(ms, None, Phase::Head) {
             continue;
+        }
+        let into = if t.cut.is_none() {
+            &mut slow
+        } else {
+            &mut later
         };
-        for (k, e) in f.ex.iter().enumerate() {
-            if f.resp.get(k).is_none() {
-                continue;
-            }
-            let last =
-                e.tx.start
-                    .saturating_add(head_size(f.request_bytes(k)).head);
-            let sent = f.run.run.steps.iter().find_map(|s| {
-                let [a, b] = s.tx?;
-                let (a, b) = (
-                    usize::try_from(a).unwrap_or(usize::MAX),
-                    usize::try_from(b).unwrap_or(usize::MAX),
-                );
-                (a < last && last <= b).then_some(s.t_end_us)
-            });
-            let started = match start {
-                HeaderTimerStart::Accept => f.connect_us(),
-                _ => first,
-            };
-            if sent.is_some_and(|t| t.saturating_sub(started) / 1000 >= ms)
-                && !slow.contains(&f.label)
-            {
-                slow.push(f.label.clone());
-            }
+        if !into.contains(&t.label) {
+            into.push(t.label.clone());
         }
     }
-    if !slow.is_empty() {
-        out.push(report(
-            NOT_DERIVED,
-            format!(
-                "timeouts.header: incomplete heads were closed after {ms} ms, but {} completed later and were answered (a rate-dependent timeout the captures do not determine)",
-                names(&slow)
-            ),
-        ));
-        return;
+    let mut rate = None;
+    if !slow.is_empty() || !later.is_empty() {
+        rate = fit_rate(ms, Phase::Head, &timed);
+        if rate.is_none() {
+            if !slow.is_empty() {
+                out.push(report(
+                    NOT_DERIVED,
+                    format!(
+                        "timeouts.header: incomplete heads were closed after {ms} ms, but {} completed later and were answered (a rate-dependent timeout the captures do not determine)",
+                        names(&slow)
+                    ),
+                ));
+                return;
+            }
+            out.push(report(
+                NOT_DERIVED,
+                format!(
+                    "timeouts.header_min_rate: {} were given up later than {ms} ms, and no data rate rule explains every connection",
+                    names(&later)
+                ),
+            ));
+        }
     }
     // One duration for both answers: the engine has a single header timer.
     let shortest = |answered: bool| {
@@ -1205,7 +1955,8 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
             .map(|(_, t)| *t / 1000)
             .min()
     };
-    if let (Some(a), Some(b)) = (shortest(true), shortest(false))
+    if rate.is_none()
+        && let (Some(a), Some(b)) = (shortest(true), shortest(false))
         && a.abs_diff(b) > 1_000
     {
         out.push(report(
@@ -1228,6 +1979,17 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
         policy.timeouts.header_before_request_line = Some(OnTimeout::Close);
     }
     policy.timeouts.header_start = start;
+    if let Some(fit) = rate {
+        policy.timeouts.header_min_rate = Some(fit.rule);
+        out.push(report(
+            DERIVED,
+            format!(
+                "timeouts.header_min_rate: {} (explains {} timed head(s))",
+                fit_text(&fit),
+                timed.len()
+            ),
+        ));
+    }
     let start_text = if late_first {
         format!("{start:?}")
     } else {
@@ -1246,6 +2008,319 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
             "timeouts.header = {ms} ms, {consequence}, from {start_text} (shortest of {} incomplete head(s) the reference closed{})",
             closing.len(),
             initial.map_or_else(String::new, |i| format!("; initial idle {i} ms"))
+        ),
+    ));
+}
+
+/// The body timeout, from requests whose body never (or too slowly) arrived.
+fn derive_body_timeout(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec<FlowReport>) {
+    let mut timed: Vec<Timed> = Vec::new();
+    // Of the connections given up on: how long after the head ended, and whether with a 408.
+    let mut cuts: Vec<(u64, bool, String)> = Vec::new();
+    for f in runs {
+        if let Some(gave) = f.gave_up() {
+            let sent = f.run.tx.get(..gave.sent).unwrap_or(&[]);
+            let (ex, tail) = split_exchanges(sent, &[], policy);
+            let Some(cut) = ex.last().filter(|e| {
+                tail.is_none()
+                    && e.parsed
+                    && !e.body_complete
+                    && f.resp.len() <= ex.len()
+                    && f.resp.len() + 1 >= ex.len()
+            }) else {
+                continue;
+            };
+            let k = cut.index;
+            // A 408 answers this request; a silent close leaves it without an answer.
+            if (gave.answered && f.resp.len() != k + 1) || (!gave.answered && k != 0) {
+                continue;
+            }
+            let head = head_size(f.run.tx.get(cut.tx.start..).unwrap_or(&[])).head;
+            let body = cut.tx.start.saturating_add(head);
+            let Some(t0) = body.checked_sub(1).and_then(|p| f.written_us(p)) else {
+                continue;
+            };
+            let after = gave.at_us.saturating_sub(t0);
+            // Given up at once: a refusal, not a timer.
+            if after < AT_ONCE_US {
+                continue;
+            }
+            let complete_after =
+                f.ex.get(k)
+                    .filter(|e| e.body_complete)
+                    .map(|e| e.tx.end.saturating_sub(body));
+            timed.push(Timed {
+                label: f.label.clone(),
+                arrivals: f.arrivals(body..f.run.tx.len(), t0),
+                complete_after,
+                cut: Some(Duration::from_micros(after)),
+            });
+            cuts.push((after / 1000, gave.answered, f.label.clone()));
+            continue;
+        }
+        // Bodies the reference waited for and took.
+        for (k, e) in f.ex.iter().enumerate() {
+            let Some(r) = f.resp.get(k) else { continue };
+            if !e.parsed || !e.body_complete || r.status == Some(408) {
+                continue;
+            }
+            let head = head_size(f.request_bytes(k)).head;
+            let body = e.tx.start.saturating_add(head);
+            if body >= e.tx.end {
+                continue;
+            }
+            let Some(t0) = body.checked_sub(1).and_then(|p| f.written_us(p)) else {
+                continue;
+            };
+            // Answered before the body had been sent: it was not waited for.
+            let answered = f
+                .run
+                .run
+                .events
+                .iter()
+                .filter(|x| x.dir == Dir::Rx && x.t_us >= t0)
+                .map(|x| x.t_us)
+                .min();
+            let sent = f.written_us(e.tx.end - 1);
+            if !answered.zip(sent).is_some_and(|(a, s)| a >= s) {
+                continue;
+            }
+            timed.push(Timed {
+                label: f.label.clone(),
+                arrivals: f.arrivals(body..e.tx.end, t0),
+                complete_after: Some(e.tx.end - body),
+                cut: None,
+            });
+        }
+    }
+    let Some(ms) = cuts.iter().map(|c| c.0).min() else {
+        out.push(report(
+            NOT_DERIVED,
+            "timeouts.body: the reference gave up on no unfinished body".into(),
+        ));
+        return;
+    };
+    let answered = cuts.iter().filter(|c| c.1).count();
+    if answered > 0 && answered < cuts.len() {
+        out.push(report(
+            NOT_DERIVED,
+            "timeouts.body: some unfinished bodies were answered 408 and others closed silently"
+                .into(),
+        ));
+        return;
+    }
+    let unexplained: Vec<String> = timed
+        .iter()
+        .filter(|t| !t.explained(ms, None, Phase::Body))
+        .map(|t| t.label.clone())
+        .collect();
+    let mut rate = None;
+    if !unexplained.is_empty() {
+        rate = fit_rate(ms, Phase::Body, &timed);
+        if rate.is_none() {
+            out.push(report(
+                NOT_DERIVED,
+                format!(
+                    "timeouts.body: {} did not behave as after a flat {ms} ms, and no data rate rule explains every connection",
+                    names(&unexplained)
+                ),
+            ));
+            if timed
+                .iter()
+                .any(|t| t.cut.is_none() && !t.explained(ms, None, Phase::Body))
+            {
+                return;
+            }
+        }
+    }
+    let on_fire = if answered > 0 {
+        OnTimeout::Delegate
+    } else {
+        OnTimeout::Close
+    };
+    policy.timeouts.body = Some(TimeoutRule {
+        after_ms: ms,
+        on_fire,
+    });
+    if let Some(fit) = rate {
+        policy.timeouts.body_min_rate = Some(fit.rule);
+        out.push(report(
+            DERIVED,
+            format!(
+                "timeouts.body_min_rate: {} (explains {} timed bodies)",
+                fit_text(&fit),
+                timed.len()
+            ),
+        ));
+    }
+    let labels: Vec<String> = cuts.iter().map(|c| c.2.clone()).collect();
+    out.push(report(
+        DERIVED,
+        format!(
+            "timeouts.body = {ms} ms after the head, {} (shortest of {} unfinished bodies: {})",
+            if answered > 0 {
+                "answered by the route of the timeout anomaly (408)"
+            } else {
+                "close without an answer"
+            },
+            cuts.len(),
+            names(&labels)
+        ),
+    ));
+}
+
+/// A delegated body timeout is answered by a route of the bundle. Where the compiler has no
+/// form for that answer, delegating would let the route of the completed request answer, which
+/// the reference never did: the engine then closes when the timer fires instead.
+fn keep_body_timeout_answerable(
+    sources: &[Source],
+    runs: &[RunFacts<'_>],
+    idle_close_us: u64,
+    policy: &mut ConnPolicy,
+    out: &mut Vec<FlowReport>,
+) {
+    let delegated = policy
+        .timeouts
+        .body
+        .as_ref()
+        .is_some_and(|r| r.on_fire == OnTimeout::Delegate);
+    // A connection whose unfinished body the reference answered.
+    let Some(label) = runs
+        .iter()
+        .find(|f| {
+            delegated
+                && f.gave_up().is_some_and(|g| g.answered)
+                && f.ex.first().is_some_and(|e| e.parsed)
+                && head_cut(f, policy).is_none()
+        })
+        .map(|f| &f.label)
+    else {
+        return;
+    };
+    let refused = sources.iter().enumerate().any(|(i, s)| {
+        s.analysis
+            .probes
+            .iter()
+            .filter(|m| format!("{}/{}", s.analysis.corpus.set, m.probe) == *label)
+            .any(|m| {
+                plan::prepare(i, &s.analysis, &s.captures, m, idle_close_us, policy)
+                    .err()
+                    .is_some_and(|errors| {
+                        errors
+                            .iter()
+                            .any(|e| e.message.contains("timer of its own"))
+                    })
+            })
+    });
+    if refused && let Some(rule) = policy.timeouts.body.as_mut() {
+        rule.on_fire = OnTimeout::Close;
+        out.push(report(
+            NOT_DERIVED,
+            format!(
+                "timeouts.body: the reference answers when the body timer fires ({label}), which has no compiled form; the connection is closed then instead"
+            ),
+        ));
+    }
+}
+
+/// The bytes of request `e`'s body, as sent.
+fn body_len(run: &RunView, e: &ExchangeView) -> usize {
+    let head = head_size(run.tx.get(e.tx.clone()).unwrap_or(&[])).head;
+    e.tx.len().saturating_sub(head)
+}
+
+/// How many bytes of request `e`'s body the client wrote in the burst that ended its head.
+pub(crate) fn body_with_head(run: &RunView, e: &ExchangeView) -> usize {
+    let head = head_size(run.tx.get(e.tx.clone()).unwrap_or(&[])).head;
+    let body = e.tx.start.saturating_add(head);
+    let burst = send_bounds(&run.run)
+        .into_iter()
+        .find(|&b| b >= body)
+        .unwrap_or(run.tx.len());
+    burst.min(e.tx.end).saturating_sub(body)
+}
+
+/// Whether `100 Continue` is left out when the body came with the head, from requests with
+/// the expectation whose body did and did not.
+fn derive_continue(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec<FlowReport>) {
+    #[derive(Default)]
+    struct Seen {
+        /// A body sent after the head got `100 Continue`.
+        later_got: bool,
+        /// Runs whose whole body, or part of it, came with the head: (got 100, label).
+        whole: Vec<(bool, String)>,
+        part: Vec<(bool, String)>,
+    }
+    let mut by_target: BTreeMap<(Vec<u8>, Vec<u8>), Seen> = BTreeMap::new();
+    for f in runs {
+        let Some(e) = f.ex.first() else { continue };
+        if !e.parsed
+            || !expects_continue(&e.view)
+            || e.view.version.as_ref() != b"HTTP/1.1"
+            || !declares_body(&e.view.headers)
+        {
+            continue;
+        }
+        let with_head = body_with_head(f.run, e);
+        let got = f.run.rx.starts_with(b"HTTP/1.1 100");
+        let seen = by_target
+            .entry((e.view.method.to_vec(), e.view.target.to_vec()))
+            .or_default();
+        if with_head == 0 {
+            seen.later_got |= got;
+        } else if e.body_complete && with_head >= body_len(f.run, e) {
+            seen.whole.push((got, f.label.clone()));
+        } else {
+            seen.part.push((got, f.label.clone()));
+        }
+    }
+    // A server that answers on the head (no interim for anyone) says nothing.
+    let all = |whole: bool| -> Vec<(bool, String)> {
+        by_target
+            .values()
+            .filter(|s| s.later_got)
+            .flat_map(|s| if whole { &s.whole } else { &s.part }.iter().cloned())
+            .collect()
+    };
+    let (whole, part) = (all(true), all(false));
+    let sent_anyway: Vec<String> = by_target
+        .values()
+        .flat_map(|s| s.whole.iter().chain(&s.part))
+        .filter(|(got, _)| *got)
+        .map(|(_, l)| l.clone())
+        .collect();
+    let skipped = |v: &[(bool, String)]| !v.is_empty() && v.iter().all(|(got, _)| !got);
+    let chosen = if skipped(&part) && !whole.iter().any(|(got, _)| *got) {
+        ContinueWhenBodyArrived::SkipIfAny
+    } else if skipped(&whole) {
+        ContinueWhenBodyArrived::SkipIfComplete
+    } else {
+        ContinueWhenBodyArrived::Send
+    };
+    if chosen.is_send() {
+        if !sent_anyway.is_empty() {
+            out.push(report(
+                DERIVED,
+                format!(
+                    "continue_when_body_arrived = send (the default): 100 Continue came although body bytes had come with the head ({})",
+                    names(&sent_anyway)
+                ),
+            ));
+        }
+        return;
+    }
+    policy.continue_when_body_arrived = chosen;
+    let labels: Vec<String> = whole.iter().chain(&part).map(|(_, l)| l.clone()).collect();
+    out.push(report(
+        DERIVED,
+        format!(
+            "continue_when_body_arrived = {}: no 100 Continue when the body came with the head, one when it came after ({})",
+            if chosen == ContinueWhenBodyArrived::SkipIfAny {
+                "skip_if_any"
+            } else {
+                "skip_if_complete"
+            },
+            names(&labels)
         ),
     ));
 }
@@ -1442,6 +2517,26 @@ fn asks_close(e: &ExchangeView) -> bool {
     })
 }
 
+/// Every request a run sent, past the [`MAX_EXCHANGES`] the run's facts hold: a probe that
+/// reaches a per-connection maximum may send more.
+fn all_requests<'f>(f: &'f RunFacts<'_>, policy: &ConnPolicy) -> Cow<'f, [ExchangeView]> {
+    if f.ex.len() < MAX_EXCHANGES || f.tail.is_none() {
+        return Cow::Borrowed(&f.ex);
+    }
+    let mut all = f.ex.clone();
+    let mut at = all.last().map_or(0, |e| e.tx.end);
+    while all.len() < MAX_RESPONSES {
+        let rest = f.run.tx.get(at..).unwrap_or(&[]);
+        let (more, _) = split_exchanges(rest, &[], policy);
+        let Some(end) = more.last().map(|e| e.tx.end) else {
+            break;
+        };
+        all.extend(more);
+        at = at.saturating_add(end);
+    }
+    Cow::Owned(all)
+}
+
 /// The most exchanges per connection: runs whose complete requests the reference answered only
 /// in part, closing after an ordinary answer.
 fn derive_max_requests(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec<FlowReport>) {
@@ -1450,10 +2545,13 @@ fn derive_max_requests(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut
     for f in runs {
         most = most.max(f.resp.len());
         let n = f.resp.len();
-        if n == 0 || !f.fin || f.tail.is_some() || f.ex.len() <= n {
+        if n == 0 || !f.fin {
             continue;
         }
-        if !f.ex.iter().all(|e| e.parsed && e.body_complete) {
+        let ex = all_requests(f, policy);
+        // Unread bytes after the last request the facts hold are more requests.
+        let whole = f.tail.is_none() || ex.len() > f.ex.len();
+        if !whole || ex.len() <= n || !ex.iter().all(|e| e.parsed && e.body_complete) {
             continue;
         }
         let ordinary = f
@@ -1461,7 +2559,7 @@ fn derive_max_requests(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut
             .get(n - 1)
             .and_then(|r| r.status)
             .is_some_and(|s| s < 400);
-        if ordinary && f.ex.get(n - 1).is_some_and(|e| !asks_close(e)) {
+        if ordinary && ex.get(n - 1).is_some_and(|e| !asks_close(e)) {
             cut.entry(n).or_default().push(f.label.clone());
         }
     }
@@ -1669,8 +2767,13 @@ pub fn derive(sources: &[Source], idle_close_us: u64) -> Derived {
     }
     let ruled = facts(sources, &policy);
     policy.parse.version = derive_version(&ruled, &policy, &mut reports);
+    let versioned = facts(sources, &policy);
+    derive_version_moment(&versioned, &mut policy, &mut reports);
     let parsed = facts(sources, &policy);
     derive_timeouts(&parsed, &mut policy, &mut reports);
+    derive_body_timeout(&parsed, &mut policy, &mut reports);
+    keep_body_timeout_answerable(sources, &parsed, idle_close_us, &mut policy, &mut reports);
+    derive_continue(&parsed, &mut policy, &mut reports);
     derive_linger(&parsed, idle_close_us, &mut policy, &mut reports);
     derive_max_requests(&parsed, &mut policy, &mut reports);
     derive_half_close(&parsed, &mut policy, &mut reports);
@@ -1738,6 +2841,11 @@ pub fn derive(sources: &[Source], idle_close_us: u64) -> Derived {
     if let Some(n) = policy.max_requests {
         json.insert("max_requests".into(), serde_json::Value::from(n));
     }
+    if !policy.continue_when_body_arrived.is_send()
+        && let Ok(v) = serde_json::to_value(policy.continue_when_body_arrived)
+    {
+        json.insert("continue_when_body_arrived".into(), v);
+    }
     Derived {
         policy,
         json,
@@ -1795,5 +2903,630 @@ mod tests {
         );
         assert_eq!(junk_evidence(b"\r\n", true, false, 8_000_000), None);
         assert_eq!(junk_evidence(b"", true, false, 0), None);
+    }
+
+    // The runs below are made up (illustrative, UNVERIFIED — not captured from a reference
+    // system); they exercise the derivations.
+
+    /// A run from what each side sent and when (µs from the accept), and when and how the
+    /// server ended it (`None`: the client did, last).
+    fn view(events: &[(u64, Dir, &[u8])], server_fin_us: Option<u64>) -> RunView {
+        let (mut tx, mut rx) = (Vec::new(), Vec::new());
+        let (mut chunks, mut steps) = (Vec::new(), Vec::new());
+        let mut last = 0;
+        for &(t, dir, bytes) in events {
+            let side = if dir == Dir::Tx { &mut tx } else { &mut rx };
+            let off = side.len();
+            side.extend_from_slice(bytes);
+            chunks.push(serde_json::json!({
+                "t_us": t, "dir": dir, "off": off, "len": bytes.len()
+            }));
+            // A recv step before each send keeps the sends apart.
+            steps.push(serde_json::json!({
+                "index": steps.len(), "kind": "recv", "t_start_us": t, "t_end_us": t
+            }));
+            if dir == Dir::Tx {
+                steps.push(serde_json::json!({
+                    "index": steps.len(), "kind": "send", "t_start_us": t, "t_end_us": t,
+                    "tx": [off, off + bytes.len()]
+                }));
+            }
+            last = t;
+        }
+        let outcome = match server_fin_us {
+            Some(t) => serde_json::json!({"kind": "fin", "by": "server", "t_us": t}),
+            None => serde_json::json!({"kind": "timeout", "by": "none", "t_us": last}),
+        };
+        let run = serde_json::from_value(serde_json::json!({
+            "v": 1, "run": "c/0", "seq": 0, "set": "s", "probe": "p", "rep": 0,
+            "transport": "tcp",
+            "target": {"service": "http", "host": "h", "port": 80, "vhost": "h"},
+            "started_at": "2026-01-01T00:00:00Z", "started_unix_ms": 0,
+            "steps": steps,
+            "tx": {"sha256": "", "len": tx.len()}, "rx": {"sha256": "", "len": rx.len()},
+            "events": chunks, "expansions": [], "outcome": outcome,
+            "timing": {"connect_us": 0, "total_us": last}
+        }))
+        .expect("a run");
+        RunView {
+            capture: 0,
+            run,
+            tx,
+            rx,
+        }
+    }
+
+    const TIMEOUT: &[u8] =
+        b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+    fn facts_of<'a>(runs: &'a [RunView], policy: &ConnPolicy) -> Vec<RunFacts<'a>> {
+        runs.iter()
+            .enumerate()
+            .map(|(i, r)| run_facts(format!("s/{i}"), r, policy))
+            .collect()
+    }
+
+    /// The head or body runs a server with this rule would produce: `sends` are (ms, bytes)
+    /// of the phase's bytes, `before` what preceded them at 0 (the head of a body run).
+    fn served(
+        after_ms: u64,
+        rule: Option<&MinRate>,
+        phase: Phase,
+        before: &[u8],
+        sends: &[(u64, Vec<u8>)],
+        complete_after: Option<usize>,
+    ) -> RunView {
+        let arrivals: Vec<(Duration, &[u8])> = sends
+            .iter()
+            .map(|(t, b)| (Duration::from_millis(*t), b.as_slice()))
+            .collect();
+        let verdict = read_verdict(after_ms, rule, phase, &arrivals, complete_after);
+        let (at, answer) = match verdict {
+            ReadVerdict::TimedOut(at) => (at, TIMEOUT),
+            ReadVerdict::Complete(at) => (at, OK),
+        };
+        // The clock of the phase starts at 1 ms.
+        let at_us = 1_000 + u64::try_from(at.as_micros()).expect("small");
+        let mut events: Vec<(u64, Dir, &[u8])> = Vec::new();
+        if !before.is_empty() {
+            events.push((1_000, Dir::Tx, before));
+        }
+        let mut sent_answer = false;
+        for (t, b) in sends {
+            let t = 1_000 + t * 1_000;
+            if !sent_answer && t > at_us {
+                events.push((at_us, Dir::Rx, answer));
+                sent_answer = true;
+            }
+            events.push((t, Dir::Tx, b));
+        }
+        if !sent_answer {
+            events.push((at_us, Dir::Rx, answer));
+        }
+        view(&events, Some(at_us.max(events.last().map_or(0, |e| e.0))))
+    }
+
+    fn rule() -> MinRate {
+        MinRate {
+            min_read_wait_ms: 1_000,
+            hold_back_unterminated_line: true,
+            ..MinRate::new(500, Some(40_000))
+        }
+    }
+
+    #[test]
+    fn a_header_rate_is_recovered_from_heads_given_up_later() {
+        let head = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
+        let lines = |n: usize, len: usize| {
+            format!("X-A: {}\r\n", "a".repeat(len - 7))
+                .repeat(n)
+                .into_bytes()
+        };
+        let mut cases: Vec<Vec<(u64, Vec<u8>)>> = vec![
+            vec![(0, head.clone())],
+            vec![(0, head.clone()), (1_000, lines(1, 5_000))],
+            vec![(0, head.clone()), (1_000, lines(8, 5_000))],
+            vec![(0, b"GET / HT".to_vec())],
+            vec![
+                (0, head.clone()),
+                (19_900, b"X".to_vec()),
+                (20_400, b"-A: 1\r\n\r\n".to_vec()),
+            ],
+            vec![(0, head.clone()), (25_000, b"\r\n".to_vec())],
+            // Says whether an unfinished line counts.
+            vec![(0, [&head[..], b"X-Long: ", &[b'a'; 5_000]].concat())],
+        ];
+        cases.push(
+            std::iter::once((0, head.clone()))
+                .chain((1..30).map(|s| (s * 1_000, b"X".to_vec())))
+                .collect(),
+        );
+        let runs: Vec<RunView> = cases
+            .iter()
+            .map(|sends| {
+                let whole: Vec<u8> = sends.iter().flat_map(|(_, b)| b.clone()).collect();
+                let ends = whole
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4);
+                let mut run = served(20_000, Some(&rule()), Phase::Head, b"", sends, ends);
+                // A request line that never ended is closed without an answer.
+                if !run.tx.contains(&b'\n') {
+                    run.rx.clear();
+                    run.run.events.retain(|e| e.dir == Dir::Tx);
+                }
+                run
+            })
+            .collect();
+        let policy = ConnPolicy::default();
+        let facts = facts_of(&runs, &policy);
+        let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+        derive_timeouts(&facts, &mut got, &mut out);
+        assert_eq!(
+            got.timeouts.header,
+            Some(TimeoutRule {
+                after_ms: 20_000,
+                on_fire: OnTimeout::Delegate
+            }),
+            "{out:?}"
+        );
+        assert_eq!(
+            got.timeouts.header_before_request_line,
+            Some(OnTimeout::Close)
+        );
+        assert_eq!(got.timeouts.header_min_rate, Some(rule()), "{out:?}");
+    }
+
+    #[test]
+    fn a_head_given_up_before_the_client_finished_it_is_a_timeout() {
+        // No rate: the flat timer explains everything, the late end of the head included.
+        let head = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
+        let sends = vec![(0, head), (25_000, b"\r\n".to_vec())];
+        let n = sends.iter().map(|(_, b)| b.len()).sum();
+        let runs = [served(20_000, None, Phase::Head, b"", &sends, Some(n))];
+        let policy = ConnPolicy::default();
+        let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+        derive_timeouts(&facts_of(&runs, &policy), &mut got, &mut out);
+        assert_eq!(
+            got.timeouts.header,
+            Some(TimeoutRule {
+                after_ms: 20_000,
+                on_fire: OnTimeout::Delegate
+            }),
+            "{out:?}"
+        );
+        assert_eq!(got.timeouts.header_min_rate, None);
+    }
+
+    #[test]
+    fn a_body_timer_and_its_rate_are_derived() {
+        let head: &[u8] = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\n";
+        let rate = MinRate {
+            min_read_wait_ms: 1_000,
+            max_read_wait_ms: Some(60_000),
+            ..MinRate::new(500, None)
+        };
+        let body = |sends: &[(u64, usize)]| {
+            let sends: Vec<(u64, Vec<u8>)> =
+                sends.iter().map(|&(t, n)| (t, vec![b'a'; n])).collect();
+            served(20_000, Some(&rate), Phase::Body, head, &sends, None)
+        };
+        let runs = [
+            body(&[(0, 1)]),
+            body(&[(0, 5_000)]),
+            body(&[(1_000, 750)]),
+            body(&[(1_000, 50_000)]),
+            body(&[(19_900, 2_000)]),
+            // Tells a per-read wait from a limit of the whole body.
+            body(&[(1_000, 25_000), (30_000, 25_000)]),
+        ];
+        let policy = ConnPolicy::default();
+        let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+        derive_body_timeout(&facts_of(&runs, &policy), &mut got, &mut out);
+        assert_eq!(
+            got.timeouts.body,
+            Some(TimeoutRule {
+                after_ms: 20_002,
+                on_fire: OnTimeout::Delegate
+            }),
+            "{out:?}"
+        );
+        let found = got.timeouts.body_min_rate.expect("a rate");
+        assert_eq!(
+            (found.bytes_per_sec, found.max_ms, found.max_read_wait_ms),
+            (500, None, Some(60_000)),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_reference_that_keeps_quiet_about_bodies_gives_no_body_timer() {
+        let runs = [view(
+            &[
+                (1_000, Dir::Tx, b"GET / HTTP/1.1\r\n\r\n"),
+                (2_000, Dir::Rx, OK),
+            ],
+            None,
+        )];
+        let policy = ConnPolicy::default();
+        let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+        derive_body_timeout(&facts_of(&runs, &policy), &mut got, &mut out);
+        assert_eq!(got.timeouts, ConnPolicy::default().timeouts);
+        assert!(out.iter().all(|r| r.kind == NOT_DERIVED), "{out:?}");
+    }
+
+    #[test]
+    fn continue_is_skipped_only_on_evidence() {
+        let head: &[u8] =
+            b"POST /u HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n";
+        let whole = [head, &b"abcd"[..]].concat();
+        let part = [head, &b"ab"[..]].concat();
+        let go: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let later = view(
+            &[
+                (1_000, Dir::Tx, head),
+                (2_000, Dir::Rx, go),
+                (9_000, Dir::Tx, b"abcd"),
+                (9_500, Dir::Rx, OK),
+            ],
+            None,
+        );
+        let together = |answers: &[&[u8]]| {
+            let mut events: Vec<(u64, Dir, &[u8])> = vec![(1_000, Dir::Tx, &whole)];
+            events.extend(
+                answers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (2_000 + i as u64, Dir::Rx, *a)),
+            );
+            view(&events, None)
+        };
+        let partial = |answers: &[&[u8]]| {
+            let mut events: Vec<(u64, Dir, &[u8])> = vec![(1_000, Dir::Tx, &part)];
+            events.extend(
+                answers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (2_000 + i as u64, Dir::Rx, *a)),
+            );
+            events.push((9_000, Dir::Tx, b"cd"));
+            view(&events, None)
+        };
+        let derived = |runs: &[RunView]| {
+            let policy = ConnPolicy::default();
+            let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+            derive_continue(&facts_of(runs, &policy), &mut got, &mut out);
+            got.continue_when_body_arrived
+        };
+        use ContinueWhenBodyArrived::{Send, SkipIfAny, SkipIfComplete};
+        assert_eq!(derived(&[later.clone(), together(&[go, OK])]), Send);
+        assert_eq!(derived(&[later.clone(), together(&[OK])]), SkipIfComplete);
+        assert_eq!(
+            derived(&[later.clone(), together(&[OK]), partial(&[go])]),
+            SkipIfComplete
+        );
+        assert_eq!(
+            derived(&[later.clone(), together(&[OK]), partial(&[])]),
+            SkipIfAny
+        );
+        // Without a delayed body that got one, its absence says nothing.
+        assert_eq!(derived(&[together(&[OK])]), Send);
+    }
+
+    #[test]
+    fn a_maximum_beyond_the_exchanges_held_is_found() {
+        let get = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n".repeat(MAX_EXCHANGES + 40);
+        let n = MAX_EXCHANGES + 20;
+        let answers = OK.repeat(n);
+        let runs = [view(
+            &[(1_000, Dir::Tx, &get), (2_000, Dir::Rx, &answers)],
+            Some(3_000),
+        )];
+        let policy = ConnPolicy::default();
+        let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+        derive_max_requests(&facts_of(&runs, &policy), &mut got, &mut out);
+        assert_eq!(got.max_requests, Some(n as u64), "{out:?}");
+    }
+
+    #[test]
+    fn a_grammar_rule_does_not_cut_a_request_the_reference_waited_for() {
+        let refused: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let spaces = view(
+            &[
+                (1_000, Dir::Tx, b"GET  / HTTP/1.1\r\nHost: h\r\n\r\n"),
+                (2_000, Dir::Rx, refused),
+            ],
+            Some(3_000),
+        );
+        // Two spaces and no line end: the reference goes on waiting.
+        let part = view(&[(1_000, Dir::Tx, b"GET  /")], None);
+        let derived = |runs: &[RunView]| {
+            let policy = ConnPolicy::default();
+            let mut out = Vec::new();
+            derive_rules(&facts_of(runs, &policy), &policy, &mut out).expect("rules")
+        };
+        let reads = |rules: &RequestLineRules, bytes: &[u8]| {
+            let mut p = ConnPolicy::default();
+            p.non_http.request_line_rules = Some(rules.clone());
+            parse_request(bytes, &p)
+        };
+        // No refusal was seen before a line had ended: the grammar is one that judges there,
+        // so it cannot cut the line the reference waited for.
+        for runs in [vec![spaces.clone()], vec![spaces.clone(), part.clone()]] {
+            let rules = derived(&runs);
+            assert!(!rules.repeated_separators && rules.reject_at_line_end);
+            assert_eq!(reads(&rules, b"GET  /"), Parsed::Incomplete);
+            assert!(matches!(
+                reads(&rules, b"GET  / HTTP/1.1\r\n"),
+                Parsed::Unparseable(_)
+            ));
+        }
+        // A reference seen to answer an unfinished line judges at the byte, and then a rule
+        // that would cut the waiting line is not its grammar.
+        let early = view(
+            &[(1_000, Dir::Tx, b"G\x01"), (2_000, Dir::Rx, refused)],
+            Some(3_000),
+        );
+        let rules = derived(&[early, spaces, part]);
+        assert!(rules.method.is_some() && !rules.reject_at_line_end);
+        assert!(rules.repeated_separators);
+        assert_eq!(reads(&rules, b"GET  /"), Parsed::Incomplete);
+    }
+
+    /// The grammar derived from requests the reference answered 200 (`accepted`) and 400
+    /// with a close (`refused`), and what the engine makes of a line under it.
+    fn grammar_of(accepted: &[&[u8]], refused: &[&[u8]]) -> (RequestLineRules, String) {
+        let no: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let case = |line: &[u8], answer: &'static [u8], closed: Option<u64>| {
+            let sent = [line, b"\r\nHost: h\r\n\r\n"].concat();
+            view(&[(1_000, Dir::Tx, &sent), (2_000, Dir::Rx, answer)], closed)
+        };
+        let runs: Vec<RunView> = accepted
+            .iter()
+            .map(|l| case(l, OK, None))
+            .chain(refused.iter().map(|l| case(l, no, Some(3_000))))
+            .collect();
+        let policy = ConnPolicy::default();
+        let mut out = Vec::new();
+        let rules = derive_rules(&facts_of(&runs, &policy), &policy, &mut out).expect("rules");
+        let report = out.iter().map(|r| r.detail.clone()).collect::<Vec<_>>();
+        (rules, report.join("\n"))
+    }
+
+    fn refuses(rules: &RequestLineRules, line: &[u8]) -> bool {
+        let mut p = ConnPolicy::default();
+        p.non_http.request_line_rules = Some(rules.clone());
+        let sent = [line, b"\r\nHost: h\r\n\r\n"].concat();
+        match parse_request(&sent, &p) {
+            Parsed::Unparseable(_) => true,
+            Parsed::Request { .. } => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tab_that_does_not_separate_is_not_read_as_a_separator_anywhere() {
+        // Refused: tabs between all tokens. Not captured: a tab after the method alone.
+        let (rules, report) = grammar_of(
+            &[b"GET / HTTP/1.1"],
+            &[b"GET\t/\tHTTP/1.1", b"GET  /  HTTP/1.1"],
+        );
+        for line in [
+            &b"GET\t/ HTTP/1.1"[..],
+            b"GET\t\t/ HTTP/1.1",
+            b"GET\t / HTTP/1.1",
+            b"GET \t/ HTTP/1.1",
+            b"GET /\tHTTP/1.1",
+            b"POST\t/ HTTP/1.1",
+            b"G\x01T / HTTP/1.1",
+        ] {
+            assert!(refuses(&rules, line), "{line:?} {rules:?}");
+        }
+        assert!(!refuses(&rules, b"GET / HTTP/1.1"));
+        assert!(report.contains("method bytes"), "{report}");
+    }
+
+    #[test]
+    fn a_tab_after_the_method_alone_shows_that_only_sp_separates() {
+        let (rules, _) = grammar_of(&[b"GET / HTTP/1.1"], &[b"GET\t/ HTTP/1.1"]);
+        assert_eq!(rules.separator, Some(ByteSet::of(&b" "[..])), "{rules:?}");
+        assert!(refuses(&rules, b"GET\t/ HTTP/1.1"));
+        assert!(refuses(&rules, b"GET\t/robots.txt HTTP/1.1"));
+        // A reference seen to read a tab between tokens keeps both separators.
+        let (rules, _) = grammar_of(
+            &[b"GET / HTTP/1.1", b"GET\t/ HTTP/1.1"],
+            &[b"GET  / HTTP/1.1"],
+        );
+        assert_eq!(rules.separator, None, "{rules:?}");
+        assert_eq!(rules.method, None, "{rules:?}");
+    }
+
+    #[test]
+    fn method_bytes_are_learnt_from_refusals_of_whole_heads() {
+        // A slash and a NUL are refused, a lower-case method is read: `tchar`.
+        let (rules, report) = grammar_of(
+            &[b"GET / HTTP/1.1", b"get / HTTP/1.1"],
+            &[b"GE/T / HTTP/1.1", b"G\x00ET / HTTP/1.1"],
+        );
+        assert_eq!(
+            rules.method,
+            Some(ByteSet::classes(&[ByteClass::Tchar])),
+            "{report}"
+        );
+        assert!(rules.reject_at_line_end);
+        assert!(refuses(&rules, b"G@T / HTTP/1.1"));
+        assert!(!refuses(&rules, b"get / HTTP/1.1"));
+        assert!(!refuses(&rules, b"G.T / HTTP/1.1"));
+        // A NUL alone says no more than that a control is not a method byte.
+        let (rules, _) = grammar_of(&[b"GET / HTTP/1.1"], &[b"G\x00ET / HTTP/1.1"]);
+        assert_eq!(
+            rules.method,
+            Some(ByteSet::classes(&[ByteClass::Vchar, ByteClass::ObsText])),
+        );
+    }
+
+    #[test]
+    fn a_line_ended_by_lf_alone_is_refused_when_one_was() {
+        let no: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let runs = [
+            view(
+                &[
+                    (1_000, Dir::Tx, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"),
+                    (2_000, Dir::Rx, OK),
+                ],
+                None,
+            ),
+            view(
+                &[
+                    (1_000, Dir::Tx, b"GET / HTTP/1.1\nHost: h\n\n"),
+                    (2_000, Dir::Rx, no),
+                ],
+                Some(3_000),
+            ),
+        ];
+        let policy = ConnPolicy::default();
+        let mut out = Vec::new();
+        let rules = derive_rules(&facts_of(&runs, &policy), &policy, &mut out).expect("rules");
+        assert!(!rules.bare_lf, "{rules:?}");
+    }
+
+    #[test]
+    fn a_floor_the_captures_bound_from_below_is_taken_at_the_bound() {
+        let head = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
+        let truth = MinRate {
+            min_read_wait_ms: 1_000,
+            ..MinRate::new(500, None)
+        };
+        let long = format!("X-A: {}\r\n", "a".repeat(4_993)).into_bytes();
+        // What is sent, and whether that completes the head.
+        type Case = (Vec<(u64, Vec<u8>)>, bool);
+        let cases: [Case; 5] = [
+            (vec![(0, head.clone())], false),
+            (vec![(0, head.clone()), (1_000, long.clone())], false),
+            // Given up 2 s after a line: says the floor is not much above 2 s.
+            (
+                vec![(0, head.clone()), (18_000, b"X-B: 1\r\n".to_vec())],
+                false,
+            ),
+            // Read a second after the last byte before the deadline: says it is at least 1 s.
+            (
+                vec![
+                    (0, head.clone()),
+                    (19_900, b"X".to_vec()),
+                    (20_900, b"-C: 1\r\n\r\n".to_vec()),
+                ],
+                true,
+            ),
+            // The latest give-up of all comes 2 s after its last line.
+            (
+                vec![
+                    (0, head.clone()),
+                    (1_000, long),
+                    (28_000, b"X-D: 1\r\n".to_vec()),
+                ],
+                false,
+            ),
+        ];
+        let runs: Vec<RunView> = cases
+            .iter()
+            .map(|(sends, ends)| {
+                let len: usize = sends.iter().map(|(_, b)| b.len()).sum();
+                served(
+                    20_000,
+                    Some(&truth),
+                    Phase::Head,
+                    b"",
+                    sends,
+                    ends.then_some(len),
+                )
+            })
+            .collect();
+        let policy = ConnPolicy::default();
+        let (mut got, mut out) = (ConnPolicy::default(), Vec::new());
+        derive_timeouts(&facts_of(&runs, &policy), &mut got, &mut out);
+        let found = got.timeouts.header_min_rate.expect("a rate");
+        assert_eq!(found.min_read_wait_ms, 1_000, "{out:?}");
+        assert_eq!(found.max_read_wait_ms, None, "{out:?}");
+        let detail = out
+            .iter()
+            .find(|r| r.detail.starts_with("timeouts.header_min_rate"))
+            .map(|r| r.detail.clone())
+            .unwrap_or_default();
+        assert!(
+            detail.contains("a wait per read of at least 1500 ms to 2000 ms"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_version_answered_before_the_head_ends_is_derived_from_unfinished_heads() {
+        let refused: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let unsupported: &[u8] =
+            b"HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\n\r\n";
+        let case = |sent: &str, answer: Option<&'static [u8]>| match answer {
+            Some(answer) => view(
+                &[(1_000, Dir::Tx, sent.as_bytes()), (2_000, Dir::Rx, answer)],
+                Some(3_000),
+            ),
+            None => view(&[(1_000, Dir::Tx, sent.as_bytes())], None),
+        };
+        let whole = |version: &str| format!("GET / {version}\r\nHost: h\r\n\r\n");
+        let samples = || {
+            vec![
+                case(&whole("HTTP/3"), Some(unsupported)),
+                case(&whole("HTTP/1"), Some(refused)),
+                case(&whole("HTTP/01.1"), Some(refused)),
+                case(&whole("HTTP/1.01"), Some(OK)),
+            ]
+        };
+        let derived = |more: Vec<RunView>| {
+            let mut runs = samples();
+            runs.extend(more);
+            let (mut p, mut out) = (ConnPolicy::default(), Vec::new());
+            p.parse.version = derive_version(&facts_of(&runs, &p), &p, &mut out);
+            derive_version_moment(&facts_of(&runs, &p), &mut p, &mut out);
+            p.parse.version
+        };
+        let answered = derived(vec![case("GET / HTTP/3", Some(unsupported))]);
+        assert_eq!(answered.major_decides_above, Some(1));
+        assert!(answered.answer_on_deciding_byte);
+        // The minor number may be written as the major one may not.
+        assert!(!answered.leading_zeros);
+        assert_eq!(answered.minor_leading_zeros, Some(true));
+        assert!(!derived(Vec::new()).answer_on_deciding_byte);
+        // A reference that waited on such a head does not answer at the digit.
+        assert!(
+            !derived(vec![
+                case("GET / HTTP/3", Some(unsupported)),
+                case("GET / HTTP/2", None),
+            ])
+            .answer_on_deciding_byte
+        );
+    }
+
+    #[test]
+    fn a_deciding_major_number_is_derived() {
+        let refused: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let unsupported: &[u8] =
+            b"HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\n\r\n";
+        let case = |version: &str, answer: &'static [u8]| {
+            let line = format!("GET / {version}\r\nHost: h\r\n\r\n");
+            view(
+                &[(1_000, Dir::Tx, line.as_bytes()), (2_000, Dir::Rx, answer)],
+                Some(3_000),
+            )
+        };
+        let runs = [
+            case("HTTP/3", unsupported),
+            case("HTTP/2.0x", unsupported),
+            case("HTTP/1", refused),
+            case("HTTP/1.10", OK),
+            case("HTTP/01.1", refused),
+        ];
+        let policy = ConnPolicy::default();
+        let mut out = Vec::new();
+        let syntax = derive_version(&facts_of(&runs, &policy), &policy, &mut out);
+        assert_eq!(syntax.major_decides_above, Some(1), "{out:?}");
     }
 }

@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 mod conn;
+mod date;
 pub mod frame;
 pub mod hpack;
 pub mod http1;
@@ -45,13 +46,13 @@ pub use conn::serve_connection;
 pub use frame::{ErrorCode, PrioritySpec, SettingEntry, SettingId};
 pub use hpack::{DecodedField, FieldRepresentation, HpackEncoderPolicy};
 pub use persona::{
-    CleartextPolicy, ClientGoawayReaction, ConnectPolicy, DataPolicy, EmptyBodyPolicy,
-    EndStreamPlacement, ErrorPolicy, FlowControlPolicy, FlushPolicy, GoawayPolicy, H2Persona,
-    H2cUpgradePolicy, Http1Reaction, LastStreamPolicy, Limits, NameCase, PingPolicy, PrefaceFrame,
-    PrefacePolicy, PrefaceTiming, PriorityMode, PriorityShare, PseudoPlacement, PushField,
-    PushPlacement, PushPolicy, PushPromiseSpec, PushRule, RateLimit, Reaction,
-    ResponseHeaderPolicy, RfcDefault, Scheduling, SettingsAckPolicy, Timeouts, Violation,
-    WindowUpdatePolicy,
+    ByteSet, CleartextPolicy, ClientGoawayReaction, ConnectPolicy, DataPolicy, DecoderPolicy,
+    EmptyBodyPolicy, EndStreamPlacement, ErrorPolicy, FlowControlPolicy, FlushPolicy, GoawayPolicy,
+    H2Persona, H2cUpgradePolicy, Http1Reaction, LastStreamPolicy, Limits, NameCase, PingPolicy,
+    PrefaceFrame, PrefacePolicy, PrefaceTiming, PriorityMode, PriorityShare, PseudoPlacement,
+    PushField, PushPlacement, PushPolicy, PushPromiseSpec, PushRule, RateLimit, Reaction,
+    ReactionOverride, ReadBuffers, RequestChecks, ResponseHeaderPolicy, RfcDefault, Scheduling,
+    SettingsAckPolicy, Timeouts, Violation, WindowUpdatePolicy,
 };
 pub use stream::{
     BodyChunk, CollectedBody, RequestBodyStream, ResponseWriter, StreamingRequest, WriterClosed,

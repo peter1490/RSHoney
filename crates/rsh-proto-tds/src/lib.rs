@@ -28,6 +28,8 @@ pub mod codec;
 mod events;
 mod handler;
 mod persona;
+pub mod procedures;
+mod reframe;
 mod responder;
 mod session;
 pub mod spec;
@@ -52,10 +54,11 @@ pub use handler::{
     RelayRequest, TdsHandler, TdsObserver, TdsServices,
 };
 pub use persona::*;
+pub use procedures::{LiteralTypes, ParameterType, Procedures};
 pub use responder::{
     Answer, BatchResponder, DescriptorError, Exchange, ExchangeDescriptor, ExchangeMatch,
-    NoResponder, RecordedResponder, Request, RequestContext, RpcMatch, SessionView, TextMatch,
-    statement_of,
+    NoResponder, ParamMatch, RecordedResponder, Request, RequestContext, RpcMatch, SessionView,
+    TextMatch, statement_of,
 };
 pub use spec::{RenderError, TokenSpec};
 pub use sql::classify::{Category, ClassifierRules, Fact, RulesError};

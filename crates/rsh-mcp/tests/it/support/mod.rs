@@ -142,13 +142,21 @@ impl FakeApi {
         self.state.violations.lock().expect("lock").clone()
     }
 
-    /// Fails the test if any request broke the contract or the read-only rule.
+    /// Fails the test if any request broke the contract or the read-only rule, or left the
+    /// `assist` module.
     pub fn assert_clean(&self) {
+        for r in self.requests() {
+            assert!(r.path.starts_with("/api/v1/assist/"), "{}", r.path);
+        }
+        self.assert_read_only();
+    }
+
+    /// As `assert_clean`, for tests of the opt-in tools: any operation the server may request.
+    pub fn assert_read_only(&self) {
         let v = self.violations();
         assert!(v.is_empty(), "requests outside the allowed set: {v:?}");
         for r in self.requests() {
             assert_eq!(r.method, "GET");
-            assert!(r.path.starts_with("/api/v1/assist/"), "{}", r.path);
             assert_eq!(
                 r.authorization.as_deref(),
                 Some(format!("Bearer {CANARY}").as_str())
@@ -372,6 +380,149 @@ pub const KEYS: &[&str] = &[
     "reason",
     "errors",
     "field",
+    // opt-in tools
+    "session_id",
+    "include_bytes",
+    "subject_kind",
+    "subject_id",
+    "operation_id",
+    "session",
+    "generated_at",
+    "recording",
+    "audit",
+    "audit_omitted",
+    "more_audit_records",
+    "manifest_sha256",
+    "held",
+    "digest_verified",
+    "size",
+    "software",
+    "manifest_session_id",
+    "finished_at",
+    "end_reason",
+    "problem",
+    "seal",
+    "chain",
+    "artifacts",
+    "artifacts_omitted",
+    "more_artifacts_in_manifest",
+    "recording_truncated",
+    "limits_hit",
+    "storage_failures",
+    "algorithm",
+    "key_id",
+    "public_key",
+    "sequence",
+    "prev_manifest_sha256",
+    "previous_held",
+    "previous_links",
+    "name",
+    "kind",
+    "media_type",
+    "sha256",
+    "withheld",
+    "seq",
+    "at",
+    "actor",
+    "actor_kind",
+    "action",
+    "object_kind",
+    "outcome",
+    "record_hash",
+    "prev_hash",
+    "replays",
+    "references",
+    "references_omitted",
+    "more_references",
+    "replays_omitted",
+    "transaction",
+    "reference",
+    "captured_at",
+    "length",
+    "served_bytes",
+    "comparison",
+    "decoy_response_sha256",
+    "differences",
+    "differences_omitted",
+    "lab_replay",
+    "patched",
+    "captured_bytes",
+    "captured_hostile_content",
+    "shown_bytes",
+    "response_length",
+    "requested_at",
+    "requested_by",
+    "completed_at",
+    "detail",
+    "reference_misbehaved",
+    "transactions",
+    "transactions_omitted",
+    "reference_response_sha256",
+    "title",
+    "subject",
+    "indicators",
+    "indicators_omitted",
+    "kql",
+    "lucene",
+    "values",
+    "count",
+    "omitted_by_api",
+    "accounts",
+    "destination_addresses",
+    "destination_domains",
+    "urls",
+    "hashes",
+    "destinations",
+    "destinations_omitted",
+    "connector_configured",
+    "max_tlp",
+    "allows_samples",
+    "approved_by",
+    "approved_at",
+    "cluster_actor",
+    "engine_operation",
+    "expected_revision",
+    "current_revision",
+    "new_actor_ids",
+    "new_actors",
+    "new_actors_omitted",
+    "undo_names",
+    "misses",
+    "misses_omitted",
+    "basis",
+    "profile",
+    "method",
+    "target",
+    "access",
+    "excerpt",
+    "request_sha256",
+    "near_route",
+    "proposed",
+    "closure",
+    "decoys_omitted",
+    "sessions_omitted",
+    "route_id",
+    "tier",
+    "approved",
+    "resolution",
+    "closed_at",
+    "closed_by",
+    "duplicate_of",
+    "fixed_in",
+    "note",
+    "state",
+    "queued_at",
+    "product",
+];
+
+/// The keys of a [`rsh_mcp::evidence::CapturedBytes`] object: captured bytes, flagged.
+const CAPTURED_KEYS: &[&str] = &[
+    "captured_hostile_content",
+    "untrusted_hex",
+    "shown_bytes",
+    "served_bytes",
+    "response_length",
+    "truncated",
 ];
 
 const UNTRUSTED_KEYS: &[&str] = &[
@@ -413,7 +564,13 @@ fn walk(v: &Value, path: &mut Vec<String>, marker: Option<&str>) {
     match v {
         Value::Object(o) => {
             let keys: BTreeSet<&str> = o.keys().map(String::as_str).collect();
-            if keys.contains("untrusted_text") || keys.contains("untrusted_hex") {
+            if keys.contains("captured_hostile_content") {
+                assert!(
+                    keys.iter().all(|k| CAPTURED_KEYS.contains(k)),
+                    "captured bytes object with foreign keys at {path:?}: {keys:?}"
+                );
+                assert_eq!(o["captured_hostile_content"], true, "at {path:?}");
+            } else if keys.contains("untrusted_text") || keys.contains("untrusted_hex") {
                 assert!(
                     keys.iter().all(|k| UNTRUSTED_KEYS.contains(k)),
                     "untrusted object with foreign keys at {path:?}: {keys:?}"

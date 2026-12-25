@@ -1122,8 +1122,8 @@ const STALLED: &str = r#"  - id: get-root
 "#;
 
 /// An answer that comes only when the reference's own body timer expires is not a response
-/// time and is not an answer on the head: the probe has no runtime form, and its second of
-/// waiting is in no latency class.
+/// time and is not an answer on the head: the replica's own body timer brings it out, and
+/// its second of waiting is in no latency class.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_on_a_server_timer_is_no_latency_sample() {
     let tmp = tmp();
@@ -1152,7 +1152,7 @@ async fn an_answer_on_a_server_timer_is_no_latency_sample() {
     let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
     let mut cfg = config();
     cfg.partial = true;
-    let c = compile(std::slice::from_ref(&src), &cfg, sys)
+    let c = compile(std::slice::from_ref(&src), &cfg, sys.clone())
         .await
         .unwrap();
     let stalled = c
@@ -1161,14 +1161,7 @@ async fn an_answer_on_a_server_timer_is_no_latency_sample() {
         .iter()
         .find(|p| p.probe == "post-stalled")
         .unwrap();
-    assert_eq!(stalled.tier, "failed", "{stalled:?}");
-    assert!(
-        stalled
-            .errors
-            .iter()
-            .any(|e| e.contains("timer of its own")),
-        "{stalled:?}"
-    );
+    assert_ne!(stalled.tier, "failed", "{stalled:?}");
     assert!(
         c.routes.iter().all(|r| r.before_body.is_none()),
         "no route answers on the head"
@@ -1184,6 +1177,42 @@ async fn an_answer_on_a_server_timer_is_no_latency_sample() {
             _ => None,
         };
         assert!(slowest.is_some_and(|v| v < limit), "{name}: {model:?}");
+    }
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let b = build(
+        &out,
+        std::slice::from_ref(&src),
+        &build_opts(&corpus, &root.join("replica")),
+        sys.clone(),
+    )
+    .await
+    .unwrap();
+    assert_bytes_gate(&b);
+    // The timer answers what it cuts, whatever was asked: a request nobody captured stalls to
+    // the same answer, not to the answer its method and target would get.
+    let replica = rsh_lab::compiler::build::serve(&out, &[], None, None, sys)
+        .await
+        .unwrap();
+    for request in [
+        "POST /never-captured HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nab",
+        "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n",
+    ] {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(replica.addr())
+            .await
+            .unwrap();
+        c.write_all(request.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(common::BODY_TIMEOUT * 4, c.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            got.starts_with(b"HTTP/1.1 408 "),
+            "{request:?}: {:?}",
+            String::from_utf8_lossy(&got)
+        );
     }
 }
 

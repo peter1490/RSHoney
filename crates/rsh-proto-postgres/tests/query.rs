@@ -463,7 +463,8 @@ async fn binary_results_and_unconvertible_types() {
         ms[2].row(),
         [Some(vec![0, 2, 0, 0, 0, 0, 0, 2, 0, 12, 0x13, 0x88])]
     );
-    // tsvector has no binary form in the engine: anomaly + miss error.
+    // aclitem has no binary form (PostgreSQL has no output function for it either):
+    // anomaly + miss error.
     let mut b = parse("", "select addr from peers", &[]);
     b.extend(bind("", "", &[], &[1]));
     b.extend(execute("", 0));
@@ -481,7 +482,7 @@ async fn binary_results_and_unconvertible_types() {
             _ => None,
         })
         .collect();
-    assert_eq!(unavailable, [3614]);
+    assert_eq!(unavailable, [1033]);
 }
 
 #[tokio::test]

@@ -126,6 +126,28 @@ describe('DataTable', () => {
     expect(grid.getAttribute('aria-activedescendant')).toBeTruthy();
   });
 
+  it('does not open a row for a click inside a dialog one of its cells opened', async () => {
+    const open = vi.fn();
+    const columns: ColumnDef<Row>[] = [
+      ...COLUMNS,
+      {
+        id: 'more',
+        header: 'More',
+        value: (r) => r.id,
+        cell: (r) => (
+          <dialog open={r.id === 'r1'}>
+            <p>What row {r.id} says</p>
+          </dialog>
+        ),
+      },
+    ];
+    renderTable(makeRows(3), { onRowActivate: open, columns });
+    await userEvent.click(screen.getByText('What row r1 says'));
+    expect(open).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByText('192.0.2.1'));
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ id: 'r1' }));
+  });
+
   it('exports CSV of visible columns with formula injection neutralised', async () => {
     const spy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:test');
     renderTable(makeRows(3), {}, '/?cols=id,note');

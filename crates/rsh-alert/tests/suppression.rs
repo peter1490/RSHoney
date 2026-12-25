@@ -315,7 +315,10 @@ fn per_rule_mute_with_condition_hides_and_reports_then_expires() {
     );
     m.when = Some(json!({"field": "source.ip", "cidr": "198.51.100.0/24"}));
     e.add_mute(m).unwrap();
-    let x = |ip: &str| json!({"source": {"ip": ip}, "rshoney": {"attribution": {"vuln": ["CVE-2020-1"]}}});
+    let x = |ip: &str| {
+        json!({"source": {"ip": ip}, "rshoney": {"attribution": {"vuln": ["CVE-2020-1"]},
+                                                 "estate": {"product_run": false}}})
+    };
 
     let a = e.process(&ev(&env, x("198.51.100.4")));
     assert!(opened(&a).is_empty());
@@ -355,7 +358,8 @@ fn global_mute_with_severity_cap() {
     let mut m = mute("quiet-low", MuteScope::Global, 600, &env);
     m.max_severity = Some(Severity::Low);
     e.add_mute(m).unwrap();
-    let low = json!({"source": {"ip": "192.0.2.1"}, "rshoney": {"attribution": {"vuln": ["CVE-2020-1"]}}});
+    let low = json!({"source": {"ip": "192.0.2.1"}, "rshoney": {"attribution": {"vuln": ["CVE-2020-1"]},
+                                                               "estate": {"product_run": false}}});
     assert!(opened(&e.process(&ev(&env, low))).is_empty());
     let internal = json!({"event": {"dataset": "rshoney.smb"}, "source": {"ip": "10.0.0.9"},
                           "rshoney": {"decoy": {"id": "dcy_i", "exposure": "internal"}}});

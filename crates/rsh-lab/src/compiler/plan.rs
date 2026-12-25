@@ -10,7 +10,7 @@ use rsh_profile::TemplateSource;
 use rsh_profile::spec::{
     BodyFate, BytesMatchSpec, ClassMatchSpec, ConditionSpec, ConnectionSpec, ExactMatchSpec,
     ExactRenderedMatchSpec, FieldCondSpec, FieldFromSpec, MatchSpec, ParametricMatchSpec,
-    VariableSpec,
+    ReflectSpec, VariableSpec,
 };
 
 use crate::analysis::model::{Analysis, FieldClass, IssueKind, ProbeModel, StateSource};
@@ -21,8 +21,11 @@ use crate::compiler::generate::{
     CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, form_values,
     generate, is_form,
 };
+use crate::compiler::hosts::Hosts;
+use crate::compiler::instances::Instances;
 use crate::compiler::ir::{MsgIr, instantiate};
 use crate::compiler::policy::AT_ONCE_US;
+use crate::compiler::repeats::Echoed;
 use crate::compiler::request::{ExchangeView, Tail, header_rule, split_exchanges, split_run};
 use crate::corpus::TransportKind;
 use crate::util::form_fields;
@@ -38,6 +41,15 @@ pub const POLICY_ONLY: &str = "reproduced by the connection policy: ";
 /// because a head size limit was broken.
 pub const LIMIT_VALIDATION: &str =
     "captured exactly: requests beyond a head size limit, answered alike in every run";
+
+/// `validation` of the class routes that answer a request the engine delivers because a timer on
+/// its head or body expired: every such request gets the reference's one answer, whatever it
+/// asks for.
+pub const TIMEOUT_VALIDATION: &str =
+    "captured exactly: requests cut by a timer of the reference, answered alike in every run";
+
+/// The anomaly (kebab case) of a request cut by a timeout.
+pub const TIMEOUT_ANOMALY: &str = "incomplete-at-timeout";
 
 /// Head size limit anomalies (kebab case, as in request views).
 pub const LIMIT_ANOMALIES: [&str; 5] = [
@@ -132,6 +144,12 @@ pub enum KeyPlan {
         method: Option<Vec<u8>>,
         anomaly: String,
     },
+    /// The engine delivers the request because a timer on its head (unparseable) or its body
+    /// expired: a class route on that anomaly alone, one per phase. The reference answers such
+    /// a request on its timer, so no other route may take it.
+    Timeout {
+        body: bool,
+    },
     /// A request-target that is not origin-form (`rtsp://addr/`, `sip:user@addr`) held
     /// placeholders: a class route on the method and a pattern of the whole target (no route
     /// path pattern can start there).
@@ -153,6 +171,9 @@ impl KeyPlan {
             ),
             KeyPlan::Exact { method, target } => {
                 format!("exact {} {}", hex::encode(method), hex::encode(target))
+            }
+            KeyPlan::Timeout { body } => {
+                format!("timeout {}", if *body { "body" } else { "head" })
             }
             KeyPlan::AnyQuery { method, path } => {
                 format!("anyquery {} {path}", hex::encode(method))
@@ -189,7 +210,10 @@ impl KeyPlan {
     /// `exact` or `parametric`.
     pub fn tier(&self) -> &'static str {
         match self {
-            KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } | KeyPlan::Limit { .. } => "exact",
+            KeyPlan::Exact { .. }
+            | KeyPlan::Rendered { .. }
+            | KeyPlan::Limit { .. }
+            | KeyPlan::Timeout { .. } => "exact",
             KeyPlan::Param { .. } | KeyPlan::AnyQuery { .. } | KeyPlan::TargetPattern { .. } => {
                 "parametric"
             }
@@ -211,6 +235,23 @@ impl KeyPlan {
     /// Match key and the conditions the parameters impose.
     pub fn matcher(&self) -> (MatchSpec, Vec<ConditionSpec>) {
         match self {
+            KeyPlan::Timeout { body } => {
+                let unparseable = ConditionSpec::Anomaly("unparseable".into());
+                (
+                    MatchSpec::Class(ClassMatchSpec {
+                        validated: true,
+                        validation: Some(TIMEOUT_VALIDATION.into()),
+                    }),
+                    vec![
+                        if *body {
+                            ConditionSpec::Not(Box::new(unparseable))
+                        } else {
+                            unparseable
+                        },
+                        ConditionSpec::Anomaly(TIMEOUT_ANOMALY.into()),
+                    ],
+                )
+            }
             KeyPlan::Limit { method, anomaly } => {
                 let mut conds = vec![
                     ConditionSpec::Anomaly("unparseable".into()),
@@ -619,6 +660,27 @@ fn limit_key(
     })
 }
 
+/// The key of a request cut by a timer of the reference, which every run must show.
+fn timeout_key(
+    runs: &[&RunView],
+    exchanges: &[Vec<ExchangeView>],
+    k: usize,
+    body: bool,
+) -> Result<KeyPlan, String> {
+    for (r, ex) in runs.iter().zip(exchanges) {
+        let cut = ex
+            .get(k)
+            .is_some_and(|e| e.view.anomalies.iter().any(|a| a == TIMEOUT_ANOMALY));
+        if !cut {
+            return Err(format!(
+                "request {k} is cut by a timer in some runs only (run {})",
+                r.run.run
+            ));
+        }
+    }
+    Ok(KeyPlan::Timeout { body })
+}
+
 /// The key of a non-origin-form target holding placeholders: the whole target as a pattern
 /// (literal bytes, and each placeholder's alphabet), checked against every run.
 fn target_pattern_key(
@@ -672,6 +734,9 @@ fn build_key(
     };
     if e0.is_limit() {
         return limit_key(runs, exchanges, k);
+    }
+    if e0.view.anomalies.iter().any(|a| a == TIMEOUT_ANOMALY) {
+        return timeout_key(runs, exchanges, k, e0.parsed);
     }
     let exps0 = target_expansions(r0, e0)?;
     let method = e0.view.method.to_vec();
@@ -1145,7 +1210,14 @@ pub fn prepare<'a>(
             let Some(e) = ex.get(k) else { continue };
             // The engine has a header timer to delegate from (such a request is unparseable);
             // nothing answers when a timer on the body fires.
-            if e.parsed && on_a_timer(r, m.step, policy) {
+            if e.parsed
+                && !e
+                    .view
+                    .anomalies
+                    .iter()
+                    .any(|a| a == "incomplete-at-timeout")
+                && on_a_timer(r, m.step, policy)
+            {
                 errs.push(err(
                     None,
                     format!(
@@ -1666,6 +1738,9 @@ pub struct Cand {
     pub exprs: HashMap<String, FieldExpr>,
     /// The reference answered on the head, before the body arrived (`before_body`).
     pub before_body: Option<BodyFate>,
+    /// The message the response was emitted from: the captured one, with the places its values
+    /// were found in made fields. A class rule is built from it.
+    pub message: Option<MsgIr>,
 }
 
 fn place_of(segment: &str) -> Place {
@@ -1722,11 +1797,15 @@ pub struct Globals {
 }
 
 /// Generates and emits the candidates of one probe.
-pub async fn cands_of(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cands_of(
     pi: usize,
     p: &ProbeIr<'_>,
     an: &Analysis,
     echo_src: &HashSet<String>,
+    echoed: &[Echoed],
+    instances: &Instances,
+    hosts: &Hosts,
     inline_max: usize,
     g: &mut Globals,
 ) -> Result<Vec<Cand>, Vec<ProbeError>> {
@@ -1764,6 +1843,7 @@ pub async fn cands_of(
                 | KeyPlan::Rendered { .. }
                 | KeyPlan::AnyQuery { .. }
                 | KeyPlan::Limit { .. }
+                | KeyPlan::Timeout { .. }
                 | KeyPlan::TargetPattern { .. } => Vec::new(),
             })
             .collect();
@@ -1788,6 +1868,9 @@ pub async fn cands_of(
         let mut profile_vars = Vec::new();
         let mut facts = key.facts();
         let mut ok = true;
+        // Fields that are a piece of a value the client sent: what surrounds them is part of
+        // the echo.
+        let mut widened: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
         if let Some(m) = msg {
             for part in m.parts() {
                 let Some(id) = &part.field else { continue };
@@ -1852,6 +1935,21 @@ pub async fn cands_of(
                         shared.insert(group.clone(), e.clone());
                         exprs.insert(id.clone(), e);
                     }
+                    Ok(Generated::Within {
+                        part,
+                        before,
+                        after,
+                        note,
+                    }) => {
+                        g.exprs.insert((p.src, id.clone()), part.clone());
+                        widened.push((id.clone(), before, after));
+                        let e = FieldExpr {
+                            expr: Some(part),
+                            class: note,
+                        };
+                        shared.insert(group.clone(), e.clone());
+                        exprs.insert(id.clone(), e);
+                    }
                     Ok(Generated::ChunkLength) => {
                         exprs.insert(
                             id.clone(),
@@ -1910,8 +2008,116 @@ pub async fn cands_of(
             continue;
         }
         let fate = p.fates.get(k).cloned().unwrap_or_default();
-        match emit(msg, &r0.rx, &exprs, inline_max, fate) {
+        let widened_msg = match msg.filter(|_| !widened.is_empty()) {
+            Some(m) => match crate::compiler::ir::widen(m, &r0.rx, &widened) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    errs.push(err(None, e));
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let msg = widened_msg.as_ref().or(msg);
+        // Places another probe shows to be a form field written back.
+        let echoed_msg = match msg {
+            Some(m) => {
+                let body = match (m.body.first(), m.body.last()) {
+                    (Some(a), Some(b)) => a.range.start..b.range.end,
+                    _ => 0..0,
+                };
+                let mut places = Vec::new();
+                for e in echoed.iter().filter(|e| e.probe == pi && e.exchange == k) {
+                    for (i, at) in e.at.iter().enumerate() {
+                        let id = format!("echo:{}#{}.{k}", e.name, i);
+                        let escaped = if body.contains(&at.start) {
+                            " | html"
+                        } else {
+                            ""
+                        };
+                        exprs.insert(
+                            id.clone(),
+                            FieldExpr {
+                                expr: Some(format!("req.form.{}{escaped}", e.name)),
+                                class: format!(
+                                    "the form field {} written back, as {} shows it",
+                                    e.name, e.shown_by
+                                ),
+                            },
+                        );
+                        places.push((at.clone(), id));
+                    }
+                }
+                for (i, v) in instances.of(pi, k).enumerate() {
+                    let id = format!("instance:{}#{i}.{k}", v.var);
+                    exprs.insert(
+                        id.clone(),
+                        FieldExpr {
+                            expr: Some(v.var.clone()),
+                            class: "a value fixed once per server instance".into(),
+                        },
+                    );
+                    if let Some(spec) = instances.vars.get(&v.var)
+                        && !profile_vars.iter().any(|(n, _)| *n == v.var)
+                    {
+                        profile_vars.push((v.var.clone(), spec.clone()));
+                    }
+                    places.push((v.at.clone(), id));
+                }
+                if places.is_empty() {
+                    None
+                } else {
+                    match crate::compiler::ir::split_fields(m, &places) {
+                        Ok(w) => Some(w),
+                        Err(e) => {
+                            errs.push(err(None, e));
+                            continue;
+                        }
+                    }
+                }
+            }
+            None => None,
+        };
+        let mut msg = echoed_msg.as_ref().or(msg).cloned();
+        // An answer may name the host it was asked for.
+        let mut echoes = 0usize;
+        for (i, place) in hosts.of(pi, k).enumerate() {
+            let id = format!("host:named#{i}.{k}");
+            let Some(covered) = msg
+                .as_ref()
+                .and_then(|m| crate::compiler::ir::cover(m, &r0.rx, &place.at, &id))
+            else {
+                errs.push(err(
+                    Some(id),
+                    "a Host that the answer names is not inside one line of it".to_owned(),
+                ));
+                continue;
+            };
+            msg = Some(covered);
+            let escaped = if place.in_body { " | html" } else { "" };
+            let fallback = server_name_fact(&p.meta.target.facts);
+            let spec = echo_var(&place.shape, fallback.as_ref().map(|f| f.0.as_str()));
+            facts.extend(fallback.map(|f| f.1));
+            let var = match vars.iter().find(|(_, v)| **v == spec) {
+                Some((name, _)) => name.clone(),
+                None => {
+                    echoes = echoes.saturating_add(1);
+                    let name = format!("h{echoes}");
+                    vars.insert(name.clone(), spec);
+                    name
+                }
+            };
+            exprs.insert(
+                id,
+                FieldExpr {
+                    expr: Some(format!("{var}{escaped}")),
+                    class: "the Host the client sent, named back by the answer".into(),
+                },
+            );
+        }
+        match emit(msg.as_ref(), &r0.rx, &exprs, inline_max, fate) {
             Ok(emitted) => out.push(Cand {
+                message: msg.clone(),
                 probe: pi,
                 exchange: k,
                 key,
@@ -1936,7 +2142,103 @@ pub async fn cands_of(
             )),
         }
     }
+    for c in &mut out {
+        prune_vars(c);
+    }
     if errs.is_empty() { Ok(out) } else { Err(errs) }
+}
+
+/// The persona fact that holds the server's own name, as the read path and the fact needed.
+fn server_name_fact(
+    facts: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<(String, FactNeed)> {
+    let note = "the server's own name, written where the Host of a request is not echoed";
+    for key in ["server_names", "server_name"] {
+        let Some(values) = facts.get(key) else {
+            continue;
+        };
+        let (read, value) = match values.as_slice() {
+            [] => continue,
+            [one] => (key.to_owned(), serde_json::Value::from(one.clone())),
+            many => (format!("{key}.0"), serde_json::Value::from(many.to_vec())),
+        };
+        return Some((
+            read,
+            FactNeed {
+                path: key.to_owned(),
+                value,
+                note: note.into(),
+            },
+        ));
+    }
+    None
+}
+
+/// The variable that writes a request's `Host` back as `shape` says. Without a fact for the
+/// server's name there is nothing else to write, and every `Host` is echoed.
+fn echo_var(shape: &crate::compiler::hosts::Shape, fallback: Option<&str>) -> VariableSpec {
+    VariableSpec {
+        reflect: Some(ReflectSpec {
+            part: if shape.name_only {
+                "req.host_name"
+            } else {
+                "req.host"
+            }
+            .into(),
+            encode: if shape.lower {
+                vec!["lower".into()]
+            } else {
+                Vec::new()
+            },
+            max_len: None,
+            default: ByteLit::default(),
+            only: fallback.map(|_| shape.only.clone()),
+            otherwise: fallback.map(|f| TemplateSource::Text(format!("${{fact.{f}}}"))),
+        }),
+        ..VariableSpec::default()
+    }
+}
+
+/// Whether `text` reads the variable `name` as `${name}` or `${name | filter}`.
+fn reads_var(text: &str, name: &str) -> bool {
+    [
+        format!("${{{name}}}"),
+        format!("${{{name} |"),
+        format!("${{{name}|"),
+    ]
+    .iter()
+    .any(|r| text.contains(r.as_str()))
+}
+
+/// Drops the route variables that neither the response, a `set` action nor another kept
+/// variable reads. A value generated for a field that a later place replaced (a named `Host`,
+/// a value written back) would otherwise stay, and make two answers that render the same look
+/// different to the class rules.
+fn prune_vars(c: &mut Cand) {
+    let Ok(mut text) = serde_yaml_ng::to_string(&c.emitted.response) else {
+        return;
+    };
+    for (_, _, value) in &c.sets {
+        text.push_str(value);
+        text.push('\n');
+    }
+    let mut keep: HashSet<String> = HashSet::new();
+    loop {
+        let found: Vec<(String, String)> = c
+            .vars
+            .iter()
+            .filter(|(n, _)| !keep.contains(*n) && reads_var(&text, n))
+            .map(|(n, v)| (n.clone(), serde_yaml_ng::to_string(v).unwrap_or_default()))
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for (n, spec) in found {
+            keep.insert(n);
+            text.push_str(&spec);
+        }
+    }
+    c.vars.retain(|n, _| keep.contains(n));
 }
 
 /// A condition that holds for one request view.

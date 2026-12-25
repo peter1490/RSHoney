@@ -1174,6 +1174,12 @@ pub fn xauth_persona(default_key: &str) -> IkePersona {
         )),
         finally,
         after_rejected_phase_1: false,
+        after_rejection: None,
+        address_pool: None,
+        mode_config_for: Vec::new(),
+        repeat_mode_config: false,
+        early_quick_mode: None,
+        keep_after_finally: false,
     });
     p.validate().expect("xauth persona");
     p

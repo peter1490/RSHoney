@@ -1,0 +1,16 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative one-rule pack for the alert stage's replay test: the summary names the account
+# of the firing that wrote it, so that two orders of the same messages can be told apart.
+format: 1
+pack: illustrative-stage-alert-replay
+version: 1
+description: "Illustrative pack: one deduplicated credential rule."
+rules:
+  - id: low.decoy-credential
+    version: 1
+    severity: high
+    title: "Decoy {{rshoney.decoy.id}} touched"
+    summary: "last account tried: {{user.name}}; {{$count}} firing(s)"
+    when: { field: event.dataset, eq: rshoney.credential }
+    dedup: { by: [rshoney.decoy.id] }

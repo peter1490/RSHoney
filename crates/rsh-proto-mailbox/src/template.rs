@@ -30,6 +30,7 @@
 //! | `{guid}` | the store's GUID of the message concerned |
 //! | `{arg}` | the argument of the current command (sanitised) |
 //! | `{apop_timestamp}` | the POP3 greeting timestamp |
+//! | `{timing}` | IMAP: seconds spent on the command and waiting for the client during it, as `0.001 + 0.000`, or `0.403 + 0.402 + 0.402` when it waited |
 //! | `{modseq}` | a modification sequence (HIGHESTMODSEQ of the mailbox concerned) |
 //! | `{set}` | a UID or message set computed by the engine (MODIFIED, VANISHED) |
 //! | `{used}`, `{quota}` | storage used and allowed, in the unit of the QUOTA reply |
@@ -47,8 +48,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::persona::DateFormat;
 
-/// Longest value substituted for a placeholder fed by attacker input.
-const MAX_ECHO_CHARS: usize = 256;
+/// Longest value substituted for a placeholder fed by attacker input, where the persona
+/// sets no other.
+pub(crate) const ECHO_CHARS: usize = 256;
 /// Longest random run a placeholder may ask for.
 const MAX_RANDOM_LEN: u8 = 64;
 
@@ -105,6 +107,7 @@ enum Var {
     Guid,
     Arg,
     ApopTimestamp,
+    Timing,
     RandHex(u8),
     RandHexUpper(u8),
     RandAlnum(u8),
@@ -257,6 +260,7 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "guid" => no_arg(Var::Guid),
         "arg" => no_arg(Var::Arg),
         "apop_timestamp" => no_arg(Var::ApopTimestamp),
+        "timing" => no_arg(Var::Timing),
         "uuid" => no_arg(Var::Uuid),
         "UUID" => no_arg(Var::UuidUpper),
         "rand_hex" => Ok(Var::RandHex(len(arg)?)),
@@ -327,7 +331,10 @@ pub(crate) struct Values<'a> {
     pub uidl: Option<&'a str>,
     pub guid: Option<&'a str>,
     pub arg: Option<&'a str>,
+    /// A bare CR in `arg` is echoed (it cannot end a line by itself).
+    pub arg_keeps_cr: bool,
     pub apop_timestamp: Option<&'a str>,
+    pub timing: Option<&'a str>,
     pub modseq: Option<u64>,
     pub set: Option<&'a str>,
     pub used: Option<u64>,
@@ -340,6 +347,8 @@ pub(crate) struct RenderContext<'a> {
     pub conn: &'a ConnInfo,
     pub hostname: &'a str,
     pub date_format: Option<&'a DateFormat>,
+    /// Characters of a value from the network a placeholder repeats.
+    pub echo_max: usize,
     pub values: Values<'a>,
 }
 
@@ -380,12 +389,21 @@ impl RenderContext<'_> {
                     .unwrap_or(0);
                 let _ = write!(out, "{secs}");
             }
-            Var::Tag => push_sanitised(x.tag, out),
-            Var::Command => push_sanitised(x.command, out),
-            Var::User => push_sanitised(x.user, out),
-            Var::Mechanism => push_sanitised(x.mechanism, out),
-            Var::Mailbox => push_sanitised(x.mailbox, out),
-            Var::Arg => push_sanitised(x.arg, out),
+            Var::Tag => push_sanitised(x.tag, self.echo_max, out),
+            Var::Command => push_sanitised(x.command, self.echo_max, out),
+            Var::User => push_sanitised(x.user, self.echo_max, out),
+            Var::Mechanism => push_sanitised(x.mechanism, self.echo_max, out),
+            Var::Mailbox => push_sanitised(x.mailbox, self.echo_max, out),
+            Var::Arg if x.arg_keeps_cr => {
+                if let Some(v) = x.arg {
+                    out.extend(
+                        v.chars()
+                            .filter(|&c| c == '\r' || !c.is_control())
+                            .take(self.echo_max),
+                    );
+                }
+            }
+            Var::Arg => push_sanitised(x.arg, self.echo_max, out),
             Var::Capabilities => out.push_str(x.capabilities.unwrap_or("")),
             Var::Exists => num(out, x.exists),
             Var::Recent => num(out, x.recent),
@@ -409,6 +427,7 @@ impl RenderContext<'_> {
             Var::Quota => num(out, x.quota),
             Var::Guid => out.push_str(x.guid.unwrap_or("")),
             Var::ApopTimestamp => out.push_str(x.apop_timestamp.unwrap_or("")),
+            Var::Timing => out.push_str(x.timing.unwrap_or("")),
             Var::UidHex8(upper) => push_hex8(x.uid, upper, out),
             Var::UidValidityHex8(upper) => push_hex8(x.uid_validity, upper, out),
             Var::RandHex(n) => push_random(self.env, n, b"0123456789abcdef", out),
@@ -439,16 +458,16 @@ fn push_hex8(v: Option<u32>, upper: bool, out: &mut String) {
 
 /// Appends a value that may come from the network: control characters are dropped (so a
 /// response line can never be split) and the length is capped.
-pub(crate) fn push_sanitised(v: Option<&str>, out: &mut String) {
+pub(crate) fn push_sanitised(v: Option<&str>, max: usize, out: &mut String) {
     if let Some(v) = v {
-        out.extend(v.chars().filter(|c| !c.is_control()).take(MAX_ECHO_CHARS));
+        out.extend(v.chars().filter(|c| !c.is_control()).take(max));
     }
 }
 
 /// A sanitised copy of a value that may come from the network.
 pub(crate) fn sanitised(v: &str) -> String {
     let mut s = String::new();
-    push_sanitised(Some(v), &mut s);
+    push_sanitised(Some(v), ECHO_CHARS, &mut s);
     s
 }
 
@@ -495,6 +514,7 @@ mod tests {
             conn,
             hostname: "imap.example.test",
             date_format: None,
+            echo_max: ECHO_CHARS,
             values,
         }
     }

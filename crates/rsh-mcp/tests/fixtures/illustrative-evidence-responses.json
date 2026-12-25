@@ -1,0 +1,343 @@
+{
+  "notice": "UNVERIFIED — not captured from a reference system. Invented answers of the opt-in operations, shaped after schemas/openapi.json, one with every optional member present and one with none. Documentation addresses (RFC 5737) and reserved names (.example, .invalid) only.",
+  "full": {
+    "getSessionCustody": {
+      "session": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a",
+      "decoy_id": "dcy-vpn-edge-01",
+      "generated_at": "2026-01-01T00:05:00Z",
+      "recording": {
+        "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "held": true,
+        "digest_verified": true,
+        "size": 812,
+        "format": "rshoney.session.v1",
+        "software": "recorder 0.1",
+        "manifest_session_id": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a",
+        "started_at": "2026-01-01T00:00:00Z",
+        "finished_at": "2026-01-01T00:05:00Z",
+        "end_reason": "closed",
+        "problem": "illustrative note",
+        "seal": {
+          "status": "trusted",
+          "algorithm": "ed25519",
+          "key_id": "farm-a",
+          "public_key": "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683",
+          "problem": "illustrative note"
+        },
+        "chain": {
+          "decoy_id": "dcy-vpn-edge-01",
+          "sequence": 4,
+          "prev_manifest_sha256": "84fd9bac333ad79154348296204fa7f8c537a96e08983e5f73b3f5aca8e8edf7",
+          "previous_held": true,
+          "previous_links": true
+        },
+        "artifacts": [
+          {
+            "name": "upload.bin",
+            "kind": "upload",
+            "media_type": "application/octet-stream",
+            "sha256": "c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c",
+            "size": 12,
+            "truncated": false,
+            "held": true,
+            "withheld": "credential"
+          }
+        ],
+        "artifacts_truncated": false,
+        "recording_truncated": false,
+        "limits_hit": 0,
+        "storage_failures": 0
+      },
+      "audit": [
+        {
+          "seq": 7,
+          "at": "2026-01-01T00:05:00Z",
+          "actor": "analyst@example.invalid",
+          "actor_kind": "user",
+          "action": "getSessionTimeline",
+          "object_kind": "session",
+          "outcome": "success",
+          "record_hash": "70ce871f8a3d3fb449bc3c3ace6547cef02dfc74ffe48d912532a724bfdbe5b9",
+          "prev_hash": "6db7d803e74f1ffa7d8f5adc0bf95b3e15bf4c8373fffadf546227cc6c6742cb"
+        }
+      ],
+      "audit_truncated": false
+    },
+    "getSessionLabEvidence": {
+      "session": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a",
+      "encoding": "base64",
+      "references_truncated": false,
+      "references": [
+        {
+          "transaction": "txn_01kc2v4m5d8y7q3w9e6r2t1y0e",
+          "reference": "unpatched",
+          "captured_at": "2026-01-01T00:05:00Z",
+          "media_type": "message/http",
+          "length": 48,
+          "sha256": "3ff6c05723bb069d19953340320fa9512f0be584742703e60226ded28bb43861",
+          "truncated": false,
+          "data_b64": "SFRUUC8xLjEgMjAwIE9LDQpTZXJ2ZXI6IGV4YW1wbGUNCg0KaWxsdXN0cmF0aXZl",
+          "comparison": "different",
+          "decoy_response_sha256": "bdeb9ba22af8fa73e59fe7c4d3c48ae1165617dd76c720773cdf6cbc33a91dd7",
+          "differences": [
+            "status line"
+          ],
+          "lab_replay": "lrp_01kc2v4m5d8y7q3w9e6r2t1y0d",
+          "patched": false
+        },
+        {
+          "transaction": "txn_01kc2v4m5d8y7q3w9e6r2t1y0e",
+          "reference": "patched",
+          "captured_at": "2026-01-01T00:05:00Z",
+          "media_type": "message/http",
+          "length": 48,
+          "sha256": "3ff6c05723bb069d19953340320fa9512f0be584742703e60226ded28bb43861",
+          "truncated": false,
+          "data_b64": "",
+          "comparison": "different",
+          "decoy_response_sha256": "bdeb9ba22af8fa73e59fe7c4d3c48ae1165617dd76c720773cdf6cbc33a91dd7",
+          "differences": [
+            "status line"
+          ],
+          "lab_replay": "lrp_01kc2v4m5d8y7q3w9e6r2t1y0d",
+          "patched": false,
+          "withheld": "credential"
+        }
+      ],
+      "replays": [
+        {
+          "id": "lrp_01kc2v4m5d8y7q3w9e6r2t1y0d",
+          "status": "completed",
+          "requested_at": "2026-01-01T00:00:00Z",
+          "requested_by": "analyst@example.invalid",
+          "started_at": "2026-01-01T00:00:00Z",
+          "completed_at": "2026-01-01T00:05:00Z",
+          "detail": "illustrative",
+          "reference_misbehaved": true,
+          "references": [
+            "unpatched"
+          ],
+          "transactions": [
+            {
+              "transaction": "txn_01kc2v4m5d8y7q3w9e6r2t1y0e",
+              "reference": "unpatched",
+              "comparison": "misbehaved",
+              "reference_response_sha256": "3ff6c05723bb069d19953340320fa9512f0be584742703e60226ded28bb43861",
+              "detail": "illustrative"
+            }
+          ]
+        }
+      ]
+    },
+    "buildHuntQuery": {
+      "title": "Hunt for session",
+      "subject": {
+        "kind": "session",
+        "id": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a"
+      },
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-01T00:05:00Z",
+      "indicators": {
+        "sources": [
+          "198.51.100.23"
+        ],
+        "accounts": [
+          "admin"
+        ],
+        "destination_addresses": [
+          "203.0.113.9"
+        ],
+        "destination_domains": [
+          "collector.example"
+        ],
+        "urls": [
+          "http://collector.example/x"
+        ],
+        "hashes": [
+          "3b9c358f36f0a31b6ad3e14f309c7cf198ac9246e8316f9ce543d5b19ac02b80"
+        ]
+      },
+      "kql": "source.ip:\"198.51.100.23\"",
+      "lucene": "source.ip:198.51.100.23",
+      "values": "ip,198.51.100.23",
+      "count": 6,
+      "omitted": 0
+    },
+    "listShareDestinations": {
+      "connector_configured": true,
+      "destinations": [
+        {
+          "id": "cti-partner",
+          "name": "Partner CERT",
+          "kind": "cert",
+          "max_tlp": "amber",
+          "allows_samples": true,
+          "approved_by": "ciso@example.invalid",
+          "approved_at": "2026-01-01T00:00:00Z",
+          "reference": "AGR-1"
+        }
+      ]
+    },
+    "getClusterOperation": {
+      "id": "aop_01kc2v4m5d8y7q3w9e6r2t1y0c",
+      "status": "applied",
+      "cluster_actor": "cl-7",
+      "kind": "merge",
+      "action": {
+        "op": "merge"
+      },
+      "actor": "act_01kc2v4m5d8y7q3w9e6r2t1y0b",
+      "current_revision": 3,
+      "detail": "applied",
+      "engine_operation": "cl-op-9",
+      "expected_revision": 2,
+      "new_actor_ids": [
+        "act_01kc2v4m5d8y7q3w9e6r2t1y0b"
+      ],
+      "new_actors": [
+        "cl-8"
+      ],
+      "requested_by": "analyst@example.invalid",
+      "requested_at": "2026-01-01T00:05:00Z"
+    },
+    "listMisses": {
+      "items": [
+        {
+          "id": "mis_01kc2v4m5d8y7q3w9e6r2t1y0f",
+          "status": "replayed",
+          "basis": "twin",
+          "count": 14,
+          "first_seen": "2026-01-01T00:00:00Z",
+          "last_seen": "2026-01-01T00:05:00Z",
+          "profile": "illustrative-web@1.0",
+          "reason": "no_route",
+          "etag": "\"3\"",
+          "revision": 3,
+          "request": {
+            "protocol": "https",
+            "method": "GET",
+            "target": "/remote/logincheck?x=",
+            "access": "credential",
+            "excerpt": "GET /remote/logincheck?x= HTTP/1.1",
+            "request_sha256": "c3f7bdf537c46724392c4428e47e04c148c56966190c3c9ed92114800c9f35bb"
+          },
+          "near_route": "login",
+          "proposed": {
+            "route_id": "rte_01kc2v4m5d8y7q3w9e6r2t1y0j",
+            "tier": "static",
+            "approved": true,
+            "detail": "from lab",
+            "job": "lrp_01kc2v4m5d8y7q3w9e6r2t1y0d"
+          },
+          "closure": {
+            "resolution": "duplicate",
+            "closed_at": "2026-01-01T00:05:00Z",
+            "closed_by": "analyst@example.invalid",
+            "duplicate_of": "mis_01kc2v4m5d8y7q3w9e6r2t1y0g",
+            "fixed_in": "illustrative-web@1.1",
+            "note": "same shape"
+          },
+          "decoys": [
+            "dcy_01kc2v4m5d8y7q3w9e6r2t1y0h"
+          ],
+          "sessions": [
+            "ses_01kc2v4m5d8y7q3w9e6r2t1y0a"
+          ],
+          "replays": [
+            {
+              "id": "lrp_01kc2v4m5d8y7q3w9e6r2t1y0d",
+              "miss": "mis_01kc2v4m5d8y7q3w9e6r2t1y0f",
+              "state": "done",
+              "queued_at": "2026-01-01T00:00:00Z",
+              "queued_by": "analyst@example.invalid",
+              "profile": "illustrative-web@1.0",
+              "request_sha256": "c3f7bdf537c46724392c4428e47e04c148c56966190c3c9ed92114800c9f35bb",
+              "reference": "unpatched",
+              "detail": "done",
+              "response": {
+                "comparison": "different",
+                "length": 10,
+                "truncated": false,
+                "differences": [
+                  "status"
+                ],
+                "response_sha256": "d30db74ae503504cf0eff5cf28a7f23188e0bed27b2484fac73ebbe7e2b1b746"
+              }
+            }
+          ]
+        }
+      ],
+      "next_cursor": "bWlzXzE",
+      "total": 2
+    }
+  },
+  "minimal": {
+    "getSessionCustody": {
+      "session": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a",
+      "generated_at": "2026-01-01T00:05:00Z",
+      "audit": [],
+      "audit_truncated": false
+    },
+    "getSessionLabEvidence": {
+      "session": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a",
+      "encoding": "base64",
+      "references": [],
+      "references_truncated": false,
+      "replays": []
+    },
+    "buildHuntQuery": {
+      "title": "Hunt",
+      "subject": {
+        "kind": "session",
+        "id": "ses_01kc2v4m5d8y7q3w9e6r2t1y0a"
+      },
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-01T00:05:00Z",
+      "indicators": {
+        "sources": [],
+        "accounts": [],
+        "destination_addresses": [],
+        "destination_domains": [],
+        "urls": [],
+        "hashes": []
+      },
+      "kql": "",
+      "lucene": "",
+      "values": "",
+      "count": 0,
+      "omitted": 0
+    },
+    "listShareDestinations": {
+      "connector_configured": false,
+      "destinations": []
+    },
+    "getClusterOperation": {
+      "id": "aop_01kc2v4m5d8y7q3w9e6r2t1y0c",
+      "status": "pending",
+      "cluster_actor": "cl-7",
+      "kind": "split",
+      "action": null,
+      "requested_by": "analyst@example.invalid",
+      "requested_at": "2026-01-01T00:05:00Z"
+    },
+    "listMisses": {
+      "items": [
+        {
+          "id": "mis_01kc2v4m5d8y7q3w9e6r2t1y0g",
+          "status": "open",
+          "basis": "none",
+          "count": 1,
+          "first_seen": "2026-01-01T00:00:00Z",
+          "last_seen": "2026-01-01T00:00:00Z",
+          "profile": "illustrative-web@1.0",
+          "reason": "no_route",
+          "etag": "\"1\"",
+          "revision": 1,
+          "request": {
+            "protocol": "https"
+          }
+        }
+      ]
+    }
+  }
+}

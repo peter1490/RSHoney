@@ -34,6 +34,10 @@ pub struct KerberosDescriptor {
     pub persona: String,
     /// Principal directory (`kerberos-directory/<name>`): principals, SPNs, bait.
     pub directory: String,
+    /// Principals taken from the persona's world, added to `directory` (whose own names and
+    /// SPNs win).
+    #[serde(default)]
+    pub world: Option<crate::catalog::world::principals::WorldPrincipals>,
     /// Values of the `{{name}}` placeholders of the persona and the directory, per decoy.
     #[serde(default)]
     pub facts: BTreeMap<String, FactSource>,

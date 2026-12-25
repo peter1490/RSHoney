@@ -1,7 +1,10 @@
 import { Undo2 } from 'lucide-react';
 import { useState } from 'react';
+import { Link, useLocation } from 'react-router';
 import type { ActorOperation, AnalystAction } from '@/api/schemas';
 import { usePermission } from '@/auth';
+import { withGlobalParams } from '@/app/navigation';
+import { paths } from '@/app/paths';
 import { Badge, Button, EmptyState, ErrorState, ReasonDialog, useOperation } from '@/components';
 import { DataTable, EntityLink, type ColumnDef } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
@@ -45,6 +48,28 @@ function undoBlocked(op: ActorOperation): string {
   if (op.undone) return 'Already undone';
   if (!op.active) return 'Not in force';
   return '';
+}
+
+/**
+ * The API has no list of the requests waiting for the clustering engine: only those made in this
+ * view can be followed. Every ask is recorded in the audit log, under the actor.
+ */
+function QueuedElsewhere({ actorId }: { actorId: string }) {
+  const { search } = useLocation();
+  const audit = usePermission('audit.read');
+  return (
+    <p className={styles.muted}>
+      Requests made elsewhere that still wait for the clustering engine are not listed: the API has
+      no list of them. Once applied they appear below.{' '}
+      {audit.allowed ? (
+        <Link to={withGlobalParams(paths.auditQuery(`object_id:"${actorId}"`), search)}>
+          What was asked, in the audit log
+        </Link>
+      ) : (
+        'The audit log, which your role does not read, has what was asked.'
+      )}
+    </p>
+  );
 }
 
 /**
@@ -167,6 +192,7 @@ export function ActorOperationsTab({
   return (
     <>
       <ClusterRequests ids={requests} onFollow={onFollow} onForget={onForget} onReload={onReload} />
+      <QueuedElsewhere actorId={actorId} />
       <DataTable
         label="Operations"
         stateKey="ops"

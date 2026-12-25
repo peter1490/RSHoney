@@ -11,12 +11,15 @@ ANSIBLE_IMAGE=${RSH_DEPLOY_ANSIBLE_IMAGE:-rsh-deploy-tools/ansible:local}
 TARGET_IMAGE=${RSH_DEPLOY_TARGET_IMAGE:-rsh-deploy-target:trixie}
 
 skip() { echo "SKIP: $*"; exit 77; }
+# shellcheck source=../build-proxy.sh
+. "$HERE/../build-proxy.sh"
 { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; } || skip "Docker not available"
 
 build() { # image dockerfile
   docker image inspect "$1" >/dev/null 2>&1 && return 0
   [ "${RSH_DEPLOY_NO_PULL:-0}" = 1 ] && return 1
-  docker build -q -t "$1" -f "$2" "$(dirname "$2")" >/dev/null
+  docker build -q ${BUILD_PROXY[@]+"${BUILD_PROXY[@]}"} \
+    -t "$1" -f "$2" "$(dirname "$2")" >/dev/null
 }
 build "$ANSIBLE_IMAGE" "$DEPLOY/tools/ansible-tools.Dockerfile" || skip "cannot build $ANSIBLE_IMAGE"
 build "$TARGET_IMAGE" "$DEPLOY/ansible/tests/target.Dockerfile" || skip "cannot build $TARGET_IMAGE"
@@ -34,9 +37,16 @@ docker run --rm --name "rsh-deploy-fetch-render-$$" --network none --memory 1g \
   { cat "$OUT/render.log"; echo "FAIL rendering the fetch_proxy role"; exit 1; }
 cp "$DEPLOY/ansible/roles/fetch_proxy/files/filter" "$OUT/filter"
 
+# Where the Docker host's kernel has IPv6 off, the sysctls do not exist and
+# runc refuses the container that names them.
+ipv6=()
+if docker run --rm --network none --entrypoint test "$TARGET_IMAGE" -d /proc/sys/net/ipv6; then
+  ipv6=(--sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0)
+fi
+
 docker run --rm --name "rsh-deploy-fetch-proxy-$$" --network none --memory 512m --pids-limit 256 \
   --ulimit core=1:1 --cap-add NET_ADMIN --device /dev/net/tun \
-  --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+  ${ipv6[@]+"${ipv6[@]}"} \
   -v "$OUT:/render:ro" -v "$HERE/in-container.sh:/test.sh:ro" \
   -v "$DEPLOY/ansible/inventories/prod/zone-rules/z2_fetch_egress.nft:/zone.nft:ro" \
   --entrypoint bash "$TARGET_IMAGE" /test.sh

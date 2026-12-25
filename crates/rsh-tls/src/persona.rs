@@ -39,6 +39,26 @@ pub struct TlsPersona {
     /// Whose order decides the key-exchange group.
     #[serde(default)]
     pub group_preference: Preference,
+    /// TLS 1.3 groups of equal standing, best tuple first (OpenSSL 3.5's group tuples). A
+    /// usable `key_share` is taken from the first tuple that holds a group the client lists;
+    /// when the client sent no share for any of them, a HelloRetryRequest asks for one of that
+    /// tuple. Groups in no tuple stand alone, after the tuples, in `groups` order. Empty: every
+    /// group stands alone and `hello_retry.prefer_server_group` decides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_tuples: Vec<Vec<NamedGroup>>,
+    /// Whose order decides among groups of equal standing: within a tuple (where `client` takes
+    /// the first of the client's shares, and asks for the first of its list) and for the TLS ≤
+    /// 1.2 ECDHE curve. Unset: `group_preference`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equal_group_preference: Option<Preference>,
+    /// TLS ≤ 1.2: a certificate whose key none of the client's `signature_algorithms` fits
+    /// serves no suite, static-RSA ones included, as OpenSSL 3.5 behaves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls12_certificate_needs_signature: bool,
+    /// Leave `supported_groups` out of EncryptedExtensions when the negotiated group is the
+    /// most preferred one (the first of the list that would be sent), as OpenSSL does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_supported_groups_if_preferred: bool,
     /// Signature schemes for `ServerKeyExchange` and `CertificateVerify`, in preference order.
     pub signature_schemes: Vec<SignatureScheme>,
     /// Whose order decides the signature scheme.
@@ -58,6 +78,18 @@ pub struct TlsPersona {
     /// from the persona). TLS 1.3 `ffdhe*` groups only need to be listed in `groups`.
     #[serde(default)]
     pub dhe: Option<DheRules>,
+    /// Extension types the server reads in a ClientHello. A second copy of one is refused
+    /// also where `reactions.duplicate_unknown_extension` lets a second copy of a type the
+    /// server does not know pass.
+    #[serde(
+        default = "default_recognised_extensions",
+        skip_serializing_if = "are_default_recognised_extensions"
+    )]
+    pub recognised_extensions: Vec<ExtensionType>,
+    /// Extension types whose presence alone in a ClientHello draws
+    /// `reactions.refused_extension` (a type of another protocol, such as `use_srtp`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_extensions: Vec<ExtensionType>,
     /// ServerHello layout.
     pub server_hello: ServerHelloRules,
     /// TLS 1.3 `EncryptedExtensions`, in wire order.
@@ -190,6 +222,24 @@ pub struct DheRules {
     /// group size). Affects only timing.
     #[serde(default)]
     pub exponent_bits: u16,
+    /// Parameters of anonymous (`DH_anon`) suites, where they differ from `params`: a suite
+    /// takes the first entry whose `max_key_bits` is not below the strength of its cipher,
+    /// or which has none. No such entry: `params`. An RFC 7919 group negotiated with the
+    /// client comes first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous: Vec<AnonymousDhParams>,
+}
+
+/// One entry of [`DheRules::anonymous`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnonymousDhParams {
+    /// Strongest cipher the entry is for, in bits: 112 for 3DES, else the key length. Unset:
+    /// every strength left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_key_bits: Option<u16>,
+    /// The group of those suites.
+    pub params: DhParamsRule,
 }
 
 /// Finite-field parameters. YAML: `{ mode: named, group: ffdhe2048 }` or
@@ -259,18 +309,24 @@ pub enum When {
 /// * `session_ticket`: requires [`SessionRules::tls12_tickets`]; enables `NewSessionTicket`.
 /// * `status_request`: requires an OCSP response in the identity; enables `CertificateStatus`.
 /// * `application_layer_protocol_negotiation`: only when a protocol was selected.
-/// * `max_fragment_length`: echoes a valid client value and applies it.
+/// * `max_fragment_length`: echoes a valid client value and applies it to every record from
+///   the ServerHello on, handshake records included (see also
+///   `reactions.invalid_max_fragment_length`). Listed in `encrypted_extensions` it does the
+///   same in TLS 1.3.
 /// * `record_size_limit`: body is `data` (two bytes) or the persona fragment size.
 /// * `heartbeat`: body is `data` (default `01`).
 /// * `supported_versions`, `key_share`, `cookie`: TLS 1.3 ServerHello and HelloRetryRequest.
 /// * `supported_groups`: body is the persona group list.
+/// * `encrypt_then_mac`: acknowledged when the client offers it and the suite is a CBC suite,
+///   whose records are then protected as RFC 7366 says, in a full and in a resumed
+///   handshake. TLS ≤ 1.2 ServerHello lists only.
 /// * `signed_certificate_timestamp`: body is `data`, otherwise the certificate's SCT list
 ///   ([`crate::CertifiedKey::sct_list`]); omitted when there is neither. In
 ///   `encrypted_extensions` it means "in the leaf `CertificateEntry`" (RFC 8446 §4.4.2), like
 ///   `status_request`.
 /// * any other type: body is `data` (default empty).
 ///
-/// Types whose behaviour the engine does not implement (`encrypt_then_mac`, `early_data`,
+/// Types whose behaviour the engine does not implement (`early_data`,
 /// `next_protocol_negotiation`) are rejected by [`TlsPersona::validate`]. `pre_shared_key`
 /// is accepted only in `server_hello.tls13_extensions`, where
 /// `sessions.tls13_psk_resumption` requires it: it places the selected identity of a
@@ -441,6 +497,41 @@ fn default_hrr_extensions() -> Vec<ExtensionRule> {
     ]
 }
 
+/// The extension types [`TlsPersona::recognised_extensions`] holds unless a persona says
+/// otherwise.
+fn default_recognised_extensions() -> Vec<ExtensionType> {
+    [
+        ext::SERVER_NAME,
+        ext::MAX_FRAGMENT_LENGTH,
+        ext::STATUS_REQUEST,
+        ext::SUPPORTED_GROUPS,
+        ext::EC_POINT_FORMATS,
+        ext::SIGNATURE_ALGORITHMS,
+        ext::HEARTBEAT,
+        ext::ALPN,
+        ext::SCT,
+        21, // padding
+        ext::ENCRYPT_THEN_MAC,
+        ext::EXTENDED_MASTER_SECRET,
+        ext::RECORD_SIZE_LIMIT,
+        ext::SESSION_TICKET,
+        ext::PRE_SHARED_KEY,
+        ext::EARLY_DATA,
+        ext::SUPPORTED_VERSIONS,
+        ext::COOKIE,
+        ext::PSK_KEY_EXCHANGE_MODES,
+        ext::SIGNATURE_ALGORITHMS_CERT,
+        ext::KEY_SHARE,
+        ext::RENEGOTIATION_INFO,
+    ]
+    .map(ExtensionType)
+    .to_vec()
+}
+
+fn are_default_recognised_extensions(list: &[ExtensionType]) -> bool {
+    list == default_recognised_extensions()
+}
+
 fn yes() -> bool {
     true
 }
@@ -458,6 +549,17 @@ pub struct AlpnRules {
     /// The client offered ALPN but no protocol overlaps. `continue` omits the extension.
     #[serde(default = "continue_")]
     pub on_no_overlap: Reaction,
+    /// In TLS 1.3, `on_no_overlap` applies to the first ClientHello even when a
+    /// HelloRetryRequest is due, so no retry is sent to a client that will be refused
+    /// (OpenSSL runs its ALPN callback before it writes anything). Unset: the protocol is
+    /// chosen after the retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_hello_retry: bool,
+    /// Answered when the client offers ALPN and none of its protocols is accepted, although
+    /// the client did not offer it (Apache's mod_ssl answers `http/1.1`). `on_no_overlap`
+    /// must then be `continue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 impl Default for AlpnRules {
@@ -466,6 +568,8 @@ impl Default for AlpnRules {
             protocols: Vec::new(),
             preference: Preference::Server,
             on_no_overlap: Reaction::Continue,
+            before_hello_retry: false,
+            fallback: None,
         }
     }
 }
@@ -485,6 +589,9 @@ pub struct SniRules {
     /// When the empty `server_name` acknowledgement is sent (if listed in the extension order).
     #[serde(default)]
     pub ack: SniAck,
+    /// Also acknowledge a `server_name` whose host name is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ack_empty_name: bool,
 }
 
 impl Default for SniRules {
@@ -492,7 +599,25 @@ impl Default for SniRules {
         Self {
             on_unknown: Reaction::Continue,
             ack: SniAck::default(),
+            ack_empty_name: false,
         }
+    }
+}
+
+/// When the answer to `KeyUpdate(update_requested)` goes out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyUpdateReply {
+    /// As soon as the request is read.
+    #[default]
+    AtOnce,
+    /// Before the next data the server writes (OpenSSL).
+    WithNextWrite,
+}
+
+impl KeyUpdateReply {
+    fn is_at_once(&self) -> bool {
+        *self == Self::AtOnce
     }
 }
 
@@ -503,7 +628,8 @@ pub enum SniAck {
     /// Only when the name matched an identity entry.
     #[default]
     Matched,
-    /// Whenever the client sent a name.
+    /// Whenever the client sent a name, one with a space or bytes beyond printable ASCII
+    /// included (not one with a NUL).
     Any,
 }
 
@@ -590,6 +716,11 @@ pub struct SessionRules {
     /// issue, as OpenSSL 3.0.13's server does.
     #[serde(default)]
     pub tls13_session_lifetime: Option<u32>,
+    /// The `ticket_lifetime` of a ticket issued on a TLS 1.3 resumption is what is left of
+    /// `tls13_session_lifetime` (never more than `tls13_ticket_lifetime`), as OpenSSL 3.5
+    /// does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls13_resumption_lifetime_remaining: bool,
     /// TLS ≤ 1.2: resume a session the client offers under another server name than it was
     /// made for, or without one. RFC 6066 §3 forbids it; OpenSSL 3.0.13's `s_server` does it.
     #[serde(default)]
@@ -622,6 +753,7 @@ impl Default for SessionRules {
             tls13_ticket_age_tolerance_ms: None,
             tls13_ticket_count_on_resumption: None,
             tls13_session_lifetime: None,
+            tls13_resumption_lifetime_remaining: false,
             tls12_resume_under_other_name: false,
             tls13_resume_under_other_name: false,
         }
@@ -654,6 +786,14 @@ pub struct RecordRules {
     /// segmentation, which passive fingerprinting sees.
     #[serde(default = "yes")]
     pub single_write_flight: bool,
+    /// Record-header version of the alert that answers a `ChangeCipherSpec` sent first. Unset:
+    /// the version of that record, as OpenSSL 3.0.13 answers it (OpenSSL 3.5 states TLS 1.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_ccs_alert_version: Option<ProtocolVersion>,
+    /// Version of an alert about a first handshake message whose hello was never read (under
+    /// `initial_record_version` `client_hello`). Unset: the record's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_hello_alert_version: Option<ProtocolVersion>,
     /// Record-header version of messages sent before the version is negotiated (alerts on a
     /// malformed hello) and of the first flight.
     #[serde(default)]
@@ -673,6 +813,8 @@ impl Default for RecordRules {
             handshake_fragment: max_fragment(),
             coalesce_handshake: true,
             single_write_flight: true,
+            first_ccs_alert_version: None,
+            unread_hello_alert_version: None,
             initial_record_version: RecordVersionRule::default(),
             gcm_explicit_nonce: ExplicitNonce::default(),
             tls13_compat_ccs: CompatCcs::default(),
@@ -697,7 +839,8 @@ pub enum RecordVersionRule {
     /// A fixed value, for the first flight and what precedes it.
     Fixed(ProtocolVersion),
     /// The negotiated version; before negotiation `ClientHello.legacy_version` once a hello
-    /// was read (`0x0300`–`0x0303`), and the client's record version before that. OpenSSL
+    /// was read (up to `0x0303`, bogus values included), and the client's record version before
+    /// that. OpenSSL
     /// 3.0.13 does this: it answers a record it refuses with that record's version, and a
     /// hello it refuses with the hello's.
     ClientHello,
@@ -775,9 +918,13 @@ pub struct PostHandshakeRules {
     /// Heartbeat requests (content type 24).
     #[serde(default)]
     pub heartbeat: HeartbeatRule,
-    /// Answer the client's `close_notify` with our own.
+    /// Answer the client's `close_notify` with our own. False: a client that has ended its
+    /// side, by `close_notify` or without, is sent none, on shutdown either.
     #[serde(default = "yes")]
     pub reply_close_notify: bool,
+    /// When a `KeyUpdate` that asks for one of ours is answered (TLS 1.3).
+    #[serde(default, skip_serializing_if = "KeyUpdateReply::is_at_once")]
+    pub key_update_reply: KeyUpdateReply,
     /// Ask the client, once per connection, to renegotiate (TLS ≤ 1.2). Sent only if the
     /// handshake bound the connection (RFC 5746) or `client_renegotiation` is `any`, and
     /// within `limits.max_renegotiations`; the renegotiation it causes is performed whatever
@@ -793,6 +940,7 @@ impl Default for PostHandshakeRules {
             client_renegotiation: RenegotiationPolicy::default(),
             heartbeat: HeartbeatRule::default(),
             reply_close_notify: true,
+            key_update_reply: KeyUpdateReply::default(),
             hello_request: None,
         }
     }
@@ -803,6 +951,7 @@ fn no_renegotiation() -> Reaction {
         level: level::WARNING,
         description: AlertDescription(100),
         linger_ms: 0,
+        then_text: None,
     }
 }
 
@@ -847,6 +996,13 @@ pub enum Reaction {
         /// Keep the connection open this long after the alert before closing.
         #[serde(default)]
         linger_ms: u64,
+        /// Bytes written in the clear, outside any TLS record, after a fatal alert that ends the
+        /// handshake, at most [`MAX_RESPONSE_LEN`]: what a server does that reports its TLS
+        /// library's error on the plain connection (vsftpd's `500 OOPS:` line). `{http_date}`
+        /// is replaced as in `respond`. Ignored where the alert is a warning the handshake
+        /// survives, and after the handshake.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then_text: Option<String>,
     },
     /// Close the connection without sending anything.
     Close,
@@ -863,7 +1019,8 @@ pub enum Reaction {
     /// Write these bytes as they are, outside any TLS record, and close: what a server does
     /// that answers a plain HTTP request on its TLS port. Only for conditions met before the
     /// ClientHello (`not_tls`, `not_tls_prefixed`, `first_record_unknown_type`,
-    /// `sslv2_hello`, `alert_before_hello`). Exactly one of `data` and `text`, at most
+    /// `sslv2_hello`, `alert_before_hello`), for `timeout` and for `peer_alert`, where no
+    /// alert of the server's own is due. Exactly one of `data` and `text`, at most
     /// [`MAX_RESPONSE_LEN`] bytes. Every `{http_date}` in them is replaced by the current
     /// time as an HTTP `Date` value (RFC 9110 §5.6.7, always 29 bytes).
     Respond {
@@ -911,7 +1068,85 @@ impl Reaction {
             level: level::FATAL,
             description: AlertDescription(description),
             linger_ms: 0,
+            then_text: None,
         }
+    }
+}
+
+/// Which first bytes a server reads as TLS; a connection that begins with any other byte is a
+/// plain one, record header or not (nginx looks at this byte before it hands a connection to
+/// its TLS library).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstByteRule {
+    /// First bytes read as TLS (22, the handshake content type).
+    pub tls: Vec<u8>,
+    /// Bytes with the top bit set are read as TLS too (the SSL 2.0 framing).
+    #[serde(default)]
+    pub tls_high_bit: bool,
+    /// Bytes that begin like TLS and are no record: what the server then does.
+    pub not_a_record: Reaction,
+    /// The same for a first byte with the top bit set, where it differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_bit: Option<Reaction>,
+}
+
+impl FirstByteRule {
+    pub(crate) fn reads_as_tls(&self, first: u8) -> bool {
+        self.tls.contains(&first) || (self.tls_high_bit && first & 0x80 != 0)
+    }
+}
+
+/// HTTP methods on a connection that does not speak TLS, tried after `not_tls_prefixed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpMethodRules {
+    /// Rules by the whole method name and the space after it (`"TRACE"`), tried first: a
+    /// longer word that begins the same way is not that method. First match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<NamedMethodReaction>,
+    /// Rules by the beginning of the request (`"PUT "`, `"TRACE"`), first match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefixed: Vec<PrefixedReaction>,
+    /// Any other method: upper-case letters, `_` and `-`, a space, then a path beginning with
+    /// `/`; `CONNECT` with any target (the server reads up to [`MAX_METHOD_LEN`] bytes of the
+    /// method). Unset: `not_tls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any: Option<Reaction>,
+}
+
+/// A reaction to requests of some methods.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedMethodReaction {
+    /// Method names, 1 to [`MAX_METHOD_LEN`] upper-case letters, `_` and `-` each.
+    pub methods: Vec<String>,
+    /// What the server then does.
+    pub reaction: Reaction,
+}
+
+/// Longest HTTP method [`HttpMethodRules`] recognises.
+pub const MAX_METHOD_LEN: usize = 32;
+
+/// What the server does after an alert of the client that ends the handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerAlertReaction {
+    /// Alert descriptions that select this rule (`close_notify` is one).
+    pub descriptions: Vec<AlertDescription>,
+    /// What the server then does. `continue` closes without an answer, as no rule does.
+    pub reaction: Reaction,
+}
+
+fn check_then_text(name: &str, reaction: &Reaction, problems: &mut Vec<String>) {
+    if let Reaction::Alert {
+        then_text: Some(t), ..
+    } = reaction
+        && !(1..=MAX_RESPONSE_LEN).contains(&t.len())
+    {
+        problems.push(format!(
+            "{name}: then_text must be 1..={MAX_RESPONSE_LEN} bytes"
+        ));
     }
 }
 
@@ -991,6 +1226,9 @@ pub struct Reactions {
     /// `malformed_hello`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_cipher_list: Option<Reaction>,
+    /// A ClientHello of fewer than the two bytes of its version. Unset: `malformed_hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_hello: Option<Reaction>,
     /// First bytes that are no TLS record and begin with one of the rule's prefixes get that
     /// rule's reaction instead of `not_tls`; the first matching rule wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1046,6 +1284,106 @@ pub struct Reactions {
     /// A `Finished` whose `verify_data` has the wrong length. Unset: `bad_finished`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_length: Option<Reaction>,
+    /// A hello offering SSL 3.0 and nothing newer (OpenSSL answers it with `handshake_failure`, other
+    /// refused versions with `protocol_version`). Unset: `unsupported_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl3_hello: Option<Reaction>,
+    /// A hello of a version below SSL 3.0 (`legacy_version` under `0x0300`, no
+    /// `supported_versions`). Unset: `unsupported_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_ssl3_hello: Option<Reaction>,
+    /// TLS 1.3: a `key_share` entry for a group the ClientHello does not list in
+    /// `supported_groups`, whether or not another entry can be used (as OpenSSL 3.5 does, so
+    /// that the GREASE probes of JARM fail). Unset or `continue`: such an entry is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlisted_key_share: Option<Reaction>,
+    /// An alert of the client that ends the handshake, by its description; the first matching
+    /// rule wins. No matching rule: the connection is closed without an answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_alert: Vec<PeerAlertReaction>,
+    /// A `max_fragment_length` code outside RFC 6066's 1 to 4. Unset or `continue`: ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_max_fragment_length: Option<Reaction>,
+    /// Decides by the first byte who reads a connection. Unset: the bytes are TLS when they
+    /// begin with a record header or an SSL 2.0 hello.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte: Option<FirstByteRule>,
+    /// Plain requests by their method, after `not_tls_prefixed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_methods: Option<HttpMethodRules>,
+    /// The same known extension twice. Unset: `malformed_hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_extension: Option<Reaction>,
+    /// An extension type the engine does not read, sent twice. `continue` accepts it (OpenSSL
+    /// only checks the types it knows). Unset: as `duplicate_extension`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_unknown_extension: Option<Reaction>,
+    /// A ClientHello carrying one of `refused_extensions`. Unset or `continue`: ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_extension: Option<Reaction>,
+    /// A `server_name` extension with no body in a ClientHello. Unset or `continue`: read as
+    /// no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_server_name: Option<Reaction>,
+    /// A `status_request` that does not parse. Unset or `continue`: ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed_status_request: Option<Reaction>,
+    /// `pre_shared_key` in a hello negotiating TLS 1.2 or below. Unset or `continue`:
+    /// ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls12_pre_shared_key: Option<Reaction>,
+    /// A static-RSA `ClientKeyExchange` whose encrypted premaster secret is empty or longer
+    /// than the modulus: its length alone shows it wrong, so refusing it tells nothing about
+    /// decryption. Unset or `continue`: treated as one that does not decrypt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsa_premaster_length: Option<Reaction>,
+    /// TLS 1.3: the ClientHello after a HelloRetryRequest carries `early_data`, or other than
+    /// one key share (RFC 8446 §4.1.2). Unset or `continue`: accepted if the requested share
+    /// is among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_hello_violation: Option<Reaction>,
+    /// TLS 1.3: the ClientHello after a HelloRetryRequest no longer offers TLS 1.3 in
+    /// `supported_versions`. Unset: `bad_key_exchange`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_hello_without_versions: Option<Reaction>,
+    /// Bytes after the extensions block inside the ClientHello. Unset or `continue`: ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_hello_bytes: Option<Reaction>,
+    /// An empty `supported_groups` or `signature_algorithms` list. Unset or `continue`: read as
+    /// no list at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_extension_list: Option<Reaction>,
+    /// A `server_name` list whose entry is no host name, or has two entries. Unset or
+    /// `continue`: the first host name counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name_list: Option<Reaction>,
+    /// A host name with a NUL byte, or longer than 255 bytes. Unset or `continue`: served as
+    /// an unknown name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name_value: Option<Reaction>,
+    /// A handshake message header declaring more than `limits.max_handshake_message`. Unset:
+    /// `bad_record`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized_message: Option<Reaction>,
+    /// An alert record that is not two bytes long, the empty one included. Unset:
+    /// `bad_record` (an empty one is skipped like any empty record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed_alert: Option<Reaction>,
+    /// An alert whose level is neither 1 nor 2. Unset: read as a fatal alert of the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_alert_level: Option<Reaction>,
+    /// TLS ≤ 1.2: a record whose version differs from the negotiated one, once the server has
+    /// chosen it. Unset or `continue`: accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_version_change: Option<Reaction>,
+    /// The same for a protected record after a TLS ≤ 1.2 handshake. Unset or `continue`: the
+    /// version is not compared, and the record is opened with the one its header names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established_record_version: Option<Reaction>,
+    /// TLS ≤ 1.2: a warning-level `no_renegotiation` alert after the handshake when no
+    /// renegotiation was asked for. Unset or `continue`: ignored, as other warnings are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_no_renegotiation: Option<Reaction>,
 }
 
 impl Reactions {
@@ -1084,6 +1422,7 @@ impl Default for Reactions {
             timeout: r_close(),
             renegotiation_info_mismatch: r_handshake_failure(),
             empty_cipher_list: None,
+            short_hello: None,
             not_tls_prefixed: Vec::new(),
             first_record_unknown_type: None,
             unknown_record_type: None,
@@ -1098,6 +1437,32 @@ impl Default for Reactions {
             tls13_empty_handshake_record: None,
             tls13_user_canceled: None,
             finished_length: None,
+            unlisted_key_share: None,
+            peer_alert: Vec::new(),
+            ssl3_hello: None,
+            pre_ssl3_hello: None,
+            invalid_max_fragment_length: None,
+            first_byte: None,
+            http_methods: None,
+            duplicate_extension: None,
+            duplicate_unknown_extension: None,
+            refused_extension: None,
+            empty_server_name: None,
+            malformed_status_request: None,
+            tls12_pre_shared_key: None,
+            rsa_premaster_length: None,
+            second_hello_violation: None,
+            second_hello_without_versions: None,
+            trailing_hello_bytes: None,
+            empty_extension_list: None,
+            server_name_list: None,
+            server_name_value: None,
+            oversized_message: None,
+            malformed_alert: None,
+            unknown_alert_level: None,
+            record_version_change: None,
+            established_record_version: None,
+            warning_no_renegotiation: None,
         }
     }
 }
@@ -1146,6 +1511,15 @@ pub struct Limits {
     /// The whole handshake must complete within this time.
     #[serde(default = "d_handshake_timeout")]
     pub handshake_timeout_ms: u64,
+    /// Longest silence before the client's first byte, within `handshake_timeout_ms`. Unset:
+    /// `handshake_idle_timeout_ms`, if that is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_timeout_ms: Option<u64>,
+    /// Longest silence between two arrivals of the client's handshake bytes, within
+    /// `handshake_timeout_ms`: what a server has whose timeout restarts with every read.
+    /// Unset: no bound of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_idle_timeout_ms: Option<u64>,
     /// Largest record body accepted (ciphertext), at most 18432.
     #[serde(default = "d_max_record")]
     pub max_record_len: u16,
@@ -1185,6 +1559,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             handshake_timeout_ms: d_handshake_timeout(),
+            first_byte_timeout_ms: None,
+            handshake_idle_timeout_ms: None,
             max_record_len: d_max_record(),
             max_handshake_message: d_max_hs(),
             max_handshake_records: d_max_records(),
@@ -1266,15 +1642,21 @@ pub enum PersonaWarning {
     },
 }
 
+/// Most types `recognised_extensions` or `refused_extensions` can list.
+const MAX_EXTENSION_TYPES: usize = 256;
+
+/// Most entries of `dhe.anonymous`: one per cipher strength is at most this many.
+const MAX_ANONYMOUS_DH: usize = 8;
+
 const UNIMPLEMENTED_EXTENSIONS: &[u16] = &[
-    ext::ENCRYPT_THEN_MAC,
     ext::EARLY_DATA,
     ext::PRE_SHARED_KEY,
     13172, // next_protocol_negotiation
 ];
 
 const IMPLEMENTED_SCHEMES: &[u16] = &[
-    0x0201, 0x0203, 0x0401, 0x0403, 0x0501, 0x0503, 0x0601, 0x0603, 0x0804, 0x0805, 0x0806,
+    0x0201, 0x0203, 0x0301, 0x0303, 0x0401, 0x0403, 0x0501, 0x0503, 0x0601, 0x0603, 0x0804, 0x0805,
+    0x0806,
 ];
 
 impl TlsPersona {
@@ -1316,9 +1698,29 @@ impl TlsPersona {
             if let Err(e) = dhe.params.resolve() {
                 problems.push(format!("dhe.params: {e}"));
             }
+            if dhe.anonymous.len() > MAX_ANONYMOUS_DH {
+                problems.push(format!(
+                    "dhe.anonymous: more than {MAX_ANONYMOUS_DH} entries"
+                ));
+            }
+            for (i, a) in dhe.anonymous.iter().enumerate() {
+                if let Err(e) = a.params.resolve() {
+                    problems.push(format!("dhe.anonymous[{i}].params: {e}"));
+                }
+            }
             if dhe.exponent_bits != 0 && !(160..=8192).contains(&dhe.exponent_bits) {
                 problems.push("dhe.exponent_bits must be 0 or within 160..=8192".to_owned());
             }
+        }
+        if self.recognised_extensions.len() > MAX_EXTENSION_TYPES
+            || self.refused_extensions.len() > MAX_EXTENSION_TYPES
+        {
+            problems.push(format!(
+                "recognised_extensions, refused_extensions: at most {MAX_EXTENSION_TYPES} types"
+            ));
+        }
+        if !self.refused_extensions.is_empty() && self.reactions.refused_extension.is_none() {
+            problems.push("refused_extensions needs reactions.refused_extension".to_owned());
         }
         if tls13 && !has13 {
             problems.push("TLS 1.3 enabled without an implemented TLS 1.3 cipher suite".to_owned());
@@ -1376,6 +1778,17 @@ impl TlsPersona {
                         "{name}: extension {} is not implemented by this engine",
                         rule.ext_type
                     ));
+                }
+                if rule.ext_type.0 == ext::ENCRYPT_THEN_MAC {
+                    // A TLS 1.0–1.2 ServerHello extension, and always empty (RFC 7366 §2).
+                    if !name.starts_with("server_hello.tls12_") {
+                        problems.push(format!(
+                            "{name}: encrypt_then_mac belongs in the TLS ≤ 1.2 ServerHello"
+                        ));
+                    }
+                    if rule.data.as_ref().is_some_and(|d| !d.is_empty()) {
+                        problems.push(format!("{name}: encrypt_then_mac has no data"));
+                    }
                 }
                 if rule.ext_type.0 == ext::RECORD_SIZE_LIMIT
                     && rule.data.as_ref().is_some_and(|d| d.len() != 2)
@@ -1438,6 +1851,20 @@ impl TlsPersona {
                 problems.push(format!("{name} must be within 64..=16384"));
             }
         }
+        for (name, v) in [
+            (
+                "limits.first_byte_timeout_ms",
+                self.limits.first_byte_timeout_ms,
+            ),
+            (
+                "limits.handshake_idle_timeout_ms",
+                self.limits.handshake_idle_timeout_ms,
+            ),
+        ] {
+            if v == Some(0) {
+                problems.push(format!("{name} must be positive when set"));
+            }
+        }
         if self.limits.max_record_len < 64 || self.limits.max_record_len > 18_432 {
             problems.push("limits.max_record_len must be within 64..=18432".to_owned());
         }
@@ -1495,6 +1922,18 @@ impl TlsPersona {
         }
         self.check_tickets(&mut problems);
         self.check_reactions(&mut problems);
+        self.check_group_tuples(&mut problems);
+        if let Some(fallback) = &self.alpn.fallback {
+            if fallback.is_empty() || fallback.len() > 255 {
+                problems.push("alpn.fallback must be 1..=255 bytes".into());
+            }
+            if self.alpn.protocols.is_empty() {
+                problems.push("alpn.fallback needs alpn.protocols".into());
+            }
+            if self.alpn.on_no_overlap != Reaction::Continue {
+                problems.push("alpn.fallback needs alpn.on_no_overlap to be continue".into());
+            }
+        }
         for p in &self.alpn.protocols {
             if p.is_empty() || p.len() > 255 {
                 problems.push(format!("alpn protocol {p:?} must be 1..=255 bytes"));
@@ -1543,12 +1982,38 @@ impl TlsPersona {
         }
     }
 
+    fn check_group_tuples(&self, problems: &mut Vec<String>) {
+        let mut seen = Vec::new();
+        for tuple in &self.group_tuples {
+            if tuple.is_empty() {
+                problems.push("group_tuples: an empty tuple".to_owned());
+            }
+            for g in tuple {
+                if !self.groups.contains(g) {
+                    problems.push(format!("group_tuples: {g} is not in groups"));
+                }
+                if seen.contains(g) {
+                    problems.push(format!("group_tuples: {g} appears twice"));
+                }
+                seen.push(*g);
+            }
+        }
+    }
+
     fn check_reactions(&self, problems: &mut Vec<String>) {
         let r = &self.reactions;
+        // Where `respond` may stand: no alert of the server's own is due there.
         let mut before_hello: Vec<(&str, &Reaction)> = vec![
             ("reactions.not_tls", &r.not_tls),
             ("reactions.sslv2_hello", &r.sslv2_hello),
+            ("reactions.timeout", &r.timeout),
         ];
+        for rule in &r.peer_alert {
+            before_hello.push(("reactions.peer_alert", &rule.reaction));
+            if rule.descriptions.is_empty() {
+                problems.push("reactions.peer_alert: a rule names no alert".to_owned());
+            }
+        }
         before_hello.extend(
             [
                 (
@@ -1573,7 +2038,53 @@ impl TlsPersona {
                 ));
             }
         }
-        for (name, reaction) in before_hello {
+        if let Some(rule) = &r.first_byte {
+            before_hello.push(("reactions.first_byte.not_a_record", &rule.not_a_record));
+            before_hello.extend(
+                rule.high_bit
+                    .as_ref()
+                    .map(|r| ("reactions.first_byte.high_bit", r)),
+            );
+            if rule.tls.is_empty() {
+                problems.push("reactions.first_byte: no byte is read as TLS".to_owned());
+            }
+        }
+        if let Some(methods) = &r.http_methods {
+            before_hello.extend(
+                methods
+                    .any
+                    .as_ref()
+                    .map(|r| ("reactions.http_methods.any", r)),
+            );
+            for rule in &methods.named {
+                before_hello.push(("reactions.http_methods.named", &rule.reaction));
+                let method = |m: &String| {
+                    (1..=MAX_METHOD_LEN).contains(&m.len())
+                        && m.bytes()
+                            .all(|b| b.is_ascii_uppercase() || b == b'_' || b == b'-')
+                };
+                if rule.methods.is_empty() || !rule.methods.iter().all(method) {
+                    problems.push(
+                        "reactions.http_methods.named: methods must be upper-case names".to_owned(),
+                    );
+                }
+            }
+            for rule in &methods.prefixed {
+                before_hello.push(("reactions.http_methods.prefixed", &rule.reaction));
+                if rule.prefixes.is_empty()
+                    || rule
+                        .prefixes
+                        .iter()
+                        .any(|p| p.is_empty() || p.len() > MAX_PREFIX_LEN)
+                {
+                    problems.push(format!(
+                        "reactions.http_methods.prefixed: prefixes must be 1..={MAX_PREFIX_LEN} bytes"
+                    ));
+                }
+            }
+        }
+        for (name, reaction) in &before_hello {
+            check_then_text(name, reaction, problems);
             if let Reaction::Respond { data, text, .. } = reaction {
                 let len = match (data, text) {
                     (Some(d), None) => d.len(),
@@ -1611,7 +2122,6 @@ impl TlsPersona {
             ("reactions.bad_psk", &r.bad_psk),
             ("reactions.bad_psk_binder", &r.bad_psk_binder),
             ("reactions.unimplemented", &r.unimplemented),
-            ("reactions.timeout", &r.timeout),
             (
                 "reactions.renegotiation_info_mismatch",
                 &r.renegotiation_info_mismatch,
@@ -1628,6 +2138,22 @@ impl TlsPersona {
             [
                 ("reactions.unknown_record_type", &r.unknown_record_type),
                 ("reactions.unanswered_heartbeat", &r.unanswered_heartbeat),
+                ("reactions.refused_extension", &r.refused_extension),
+                (
+                    "reactions.malformed_status_request",
+                    &r.malformed_status_request,
+                ),
+                ("reactions.tls12_pre_shared_key", &r.tls12_pre_shared_key),
+                ("reactions.empty_server_name", &r.empty_server_name),
+                ("reactions.rsa_premaster_length", &r.rsa_premaster_length),
+                (
+                    "reactions.second_hello_violation",
+                    &r.second_hello_violation,
+                ),
+                (
+                    "reactions.second_hello_without_versions",
+                    &r.second_hello_without_versions,
+                ),
                 (
                     "reactions.hello_without_extensions",
                     &r.hello_without_extensions,
@@ -1649,12 +2175,42 @@ impl TlsPersona {
                 ),
                 ("reactions.tls13_user_canceled", &r.tls13_user_canceled),
                 ("reactions.finished_length", &r.finished_length),
+                ("reactions.short_hello", &r.short_hello),
                 ("reactions.empty_cipher_list", &r.empty_cipher_list),
+                ("reactions.unlisted_key_share", &r.unlisted_key_share),
+                ("reactions.ssl3_hello", &r.ssl3_hello),
+                ("reactions.pre_ssl3_hello", &r.pre_ssl3_hello),
+                (
+                    "reactions.invalid_max_fragment_length",
+                    &r.invalid_max_fragment_length,
+                ),
+                ("reactions.duplicate_extension", &r.duplicate_extension),
+                (
+                    "reactions.duplicate_unknown_extension",
+                    &r.duplicate_unknown_extension,
+                ),
+                ("reactions.trailing_hello_bytes", &r.trailing_hello_bytes),
+                ("reactions.empty_extension_list", &r.empty_extension_list),
+                ("reactions.server_name_list", &r.server_name_list),
+                ("reactions.server_name_value", &r.server_name_value),
+                ("reactions.oversized_message", &r.oversized_message),
+                ("reactions.malformed_alert", &r.malformed_alert),
+                ("reactions.unknown_alert_level", &r.unknown_alert_level),
+                ("reactions.record_version_change", &r.record_version_change),
+                (
+                    "reactions.established_record_version",
+                    &r.established_record_version,
+                ),
+                (
+                    "reactions.warning_no_renegotiation",
+                    &r.warning_no_renegotiation,
+                ),
             ]
             .into_iter()
             .filter_map(|(n, r)| Some((n, r.as_ref()?))),
         );
         for (name, reaction) in later {
+            check_then_text(name, reaction, problems);
             if matches!(reaction, Reaction::Respond { .. }) {
                 problems.push(format!(
                     "{name}: respond writes outside TLS records and is only for conditions met \
@@ -1676,12 +2232,18 @@ impl TlsPersona {
             tls13_without_common_suite: Tls13WithoutSuite::default(),
             groups: Vec::new(),
             group_preference: Preference::Server,
+            group_tuples: Vec::new(),
+            equal_group_preference: None,
+            tls12_certificate_needs_signature: false,
+            omit_supported_groups_if_preferred: false,
             signature_schemes: Vec::new(),
             signature_preference: Preference::Server,
             tls12_missing_signature_algorithms: MissingSignatureAlgorithms::default(),
             tls12_missing_supported_groups: MissingSupportedGroups::default(),
             tls12_unoffered_ecdsa_curve: UnofferedCurve::default(),
             dhe: None,
+            recognised_extensions: default_recognised_extensions(),
+            refused_extensions: Vec::new(),
             server_hello: ServerHelloRules::default(),
             encrypted_extensions: Vec::new(),
             encrypted_extensions_resumption: None,

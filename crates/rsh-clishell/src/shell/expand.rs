@@ -319,6 +319,10 @@ impl ShellEngine {
                         result.extend(matches);
                         continue;
                     }
+                    // `shopt -s nullglob`: a pattern that matches nothing is no word.
+                    if self.shopts.get("nullglob") == Some(&true) {
+                        continue;
+                    }
                 }
                 result.push(f.bytes);
             }
@@ -596,7 +600,12 @@ impl ShellEngine {
         extra: BTreeMap<&'static str, Value>,
         out: &mut Response,
     ) {
-        let shell = self.d.dialect.shell_name.clone();
+        // A dialect may word what goes wrong in `let` on its own.
+        let shell = if self.in_let && self.d.dialect.texts.contains_key(&format!("let.{key}")) {
+            "let".to_owned()
+        } else {
+            self.d.dialect.shell_name.clone()
+        };
         let mut o = Outcome::default();
         self.fail(&mut o, &shell, key, extra, 1);
         if let Some(reason) = o.missing.take() {
@@ -614,7 +623,7 @@ impl ShellEngine {
         out.push(Stream::Stdout, &o.stdout, 0, max);
         self.status = o.status;
         self.expand_failed = true;
-        if !(self.interactive && self.depth == 0) {
+        if !self.in_let && !(self.interactive && self.depth == 0) {
             self.logout = true;
         }
     }
@@ -636,7 +645,18 @@ impl ShellEngine {
     /// Evaluates an expanded arithmetic expression; `None` after an error (reported).
     pub(super) async fn arith_eval(&mut self, src: &str, out: &mut Response) -> Option<i64> {
         let depth = self.ctx.limits.max_syntax_depth;
-        let r = arith::eval(src, &mut ArithVars(self), depth);
+        // `**` is no operator of every shell (option `arith.power`).
+        let power = self
+            .d
+            .option("arith", "power")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false);
+        let r = match src.find("**") {
+            Some(at) if !power => Err(ArithError::Syntax {
+                token: src.get(at..).unwrap_or_default().to_owned(),
+            }),
+            _ => arith::eval(src, &mut ArithVars(self), depth),
+        };
         match r {
             Ok(v) => Some(v),
             Err(e) => {
@@ -656,7 +676,9 @@ impl ShellEngine {
             return;
         }
         let mut x = BTreeMap::new();
-        x.insert("expr", Value::from(src.trim().to_owned()));
+        let builtin = if self.in_let { "let: " } else { "" };
+        x.insert("expr", Value::from(format!("{builtin}{}", src.trim())));
+        x.insert("raw", Value::from(src.to_owned()));
         x.insert("token", Value::from(e.token().to_owned()));
         let key = format!("arith_{}", e.key());
         self.expansion_error(&key, x, out).await;
@@ -1068,6 +1090,11 @@ impl ShellEngine {
                     if let Some(v) = self.lookup(&target) {
                         Self::emit(f, &octets::encode(&v), quoted, split);
                     }
+                }
+                ParamOp::Invalid => {
+                    let mut x = BTreeMap::new();
+                    x.insert("name", Value::from(name.to_owned()));
+                    self.expansion_error("bad_substitution", x, out).await;
                 }
                 ParamOp::Default { .. } | ParamOp::Alternate { .. } => {}
             }

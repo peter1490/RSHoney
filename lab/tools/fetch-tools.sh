@@ -6,16 +6,19 @@
 #   lab/tools/fetch-tools.sh                 # everything except the wpscan database
 #   lab/tools/fetch-tools.sh --wpscan-db     # also download the wpscan database (internet,
 #                                            # contacts wpscan.org only, never a lab target)
+#   lab/tools/fetch-tools.sh --no-wpscan     # without the wpscan image (non-WordPress work)
 set -euo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 lab_require_docker
 
 WPDB=0
+WPSCAN=1
 for a in "$@"; do
   case "$a" in
     --wpscan-db) WPDB=1 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    --no-wpscan) WPSCAN=0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) lab_die "unknown option $a" ;;
   esac
 done
@@ -51,7 +54,21 @@ if [[ ! -f "$NUCLEI_TEMPLATES/.rshlab-extracted" ]]; then
   touch "$NUCLEI_TEMPLATES/.rshlab-extracted"
 fi
 
-for img in "$NMAP_IMAGE" "$WPSCAN_IMAGE"; do
+tgz="$(tool_fetch honeypots-detection-b2a194f8.tar.gz)"
+if [[ ! -f "$HONEYPOT_TEMPLATES/.rshlab-extracted" ]]; then
+  lab_log "extracting honeypot templates into ${HONEYPOT_TEMPLATES#"$LAB_DIR/"}"
+  rm -rf "$HONEYPOT_TEMPLATES" "$HONEYPOT_TEMPLATES.part"
+  mkdir -p "$HONEYPOT_TEMPLATES.part"
+  tar -xzf "$tgz" -C "$HONEYPOT_TEMPLATES.part" --strip-components 1
+  mv "$HONEYPOT_TEMPLATES.part/templates" "$HONEYPOT_TEMPLATES"
+  cp "$HONEYPOT_TEMPLATES.part/LICENSE" "$HONEYPOT_TEMPLATES/LICENSE"
+  rm -rf "$HONEYPOT_TEMPLATES.part"
+  touch "$HONEYPOT_TEMPLATES/.rshlab-extracted"
+fi
+
+images=("$NMAP_IMAGE")
+[[ "$WPSCAN" == 1 || "$WPDB" == 1 ]] && images+=("$WPSCAN_IMAGE")
+for img in "${images[@]}"; do
   docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null
 done
 

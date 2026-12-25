@@ -139,8 +139,9 @@ pub enum FindingDetail {
         real_accounts_targeted: bool,
         /// Whether privileged or executive accounts were among them.
         privileged_targeted: bool,
-        /// `public_key` when the pattern is one of offered keys; absent for passwords
-        /// and for the attempt-count detector.
+        /// `public_key` when the pattern is one of offered keys; `challenge_response` or
+        /// `hash` for spraying found by account count, where the secrets were not compared;
+        /// absent for passwords and for attempt-count brute force.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_kind: Option<SecretKind>,
     },
@@ -234,14 +235,17 @@ pub(crate) fn finding_id(env: &dyn rsh_base::Env) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeverityPolicy {
-    /// Base severity per kind.
+    /// Base severity per kind. An override gives the kinds it changes; the others keep
+    /// their default.
+    #[serde(deserialize_with = "over_default_base")]
     pub base: BTreeMap<FindingKind, Severity>,
     /// Pattern findings that targeted real accounts are raised at least to this.
     pub real_accounts_floor: Severity,
     /// Pattern findings that targeted privileged or executive accounts are raised at least
     /// to this.
     pub privileged_floor: Severity,
-    /// Directory matches per class.
+    /// Directory matches per class. An override gives the classes it changes.
+    #[serde(deserialize_with = "over_default_directory")]
     pub directory: BTreeMap<MatchClass, Severity>,
     /// Confusable directory matches are lowered to at most this.
     pub confusable_cap: Severity,
@@ -290,6 +294,24 @@ impl Default for SeverityPolicy {
             internal_decoy_floor: S::Critical,
         }
     }
+}
+
+/// An override of the base severities, over the default ones.
+fn over_default_base<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<FindingKind, Severity>, D::Error> {
+    let mut all = SeverityPolicy::default().base;
+    all.extend(BTreeMap::<FindingKind, Severity>::deserialize(d)?);
+    Ok(all)
+}
+
+/// An override of the directory severities, over the default ones.
+fn over_default_directory<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<MatchClass, Severity>, D::Error> {
+    let mut all = SeverityPolicy::default().directory;
+    all.extend(BTreeMap::<MatchClass, Severity>::deserialize(d)?);
+    Ok(all)
 }
 
 impl SeverityPolicy {

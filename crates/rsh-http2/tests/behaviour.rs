@@ -189,6 +189,7 @@ async fn protocol_errors_get_rfc_or_persona_reactions() {
         Reaction::Goaway {
             code: ErrorCode(0x1234),
             debug: "custom".into(),
+            followed_by: None,
         },
     );
     let (mut c, task) = start(p, TestHandler::hello());
@@ -640,6 +641,7 @@ async fn idle_timeout_reaction_is_persona_driven() {
         Reaction::Goaway {
             code: ErrorCode::NO_ERROR,
             debug: "idle".into(),
+            followed_by: None,
         },
     );
     let (mut c, task) = start(p, TestHandler::hello());
@@ -830,4 +832,78 @@ async fn rfc9113_message_examples() {
         Some(&b"image/jpeg"[..])
     );
     assert_eq!(got[1].meta.header_frames, 2);
+}
+
+/// A request the persona answers itself does not reach the handler, and is still recorded:
+/// its fields as sent, the credential in them, and the anomaly.
+#[tokio::test(start_paused = true)]
+async fn a_request_refused_by_the_persona_is_recorded() {
+    let mut p = alpha();
+    p.request_checks.path_origin_form = true;
+    p.errors.reactions.insert(
+        Violation::InvalidPath,
+        Reaction::Respond {
+            status: 400,
+            headers: vec![
+                ("server".into(), "x".into()),
+                ("date".into(), "{date}".into()),
+            ],
+            body: "bad".into(),
+            goaway_on_later_literal_names: None,
+        },
+    );
+    let handler = TestHandler::hello();
+    let (mut c, task) = start(p, handler.clone());
+    c.handshake().await;
+    let block = c.block(&[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", "decoy.test"),
+        (":path", "admin"),
+        ("authorization", "Basic cm9vdDp0b29y"),
+    ]);
+    let mut b = BytesMut::new();
+    frame::encode_header_block(&mut b, 1, &block, true, 16_384);
+    c.send(&b).await;
+    let frames = c
+        .frames_until(|f| f.header.kind == kind::DATA && f.header.flags & flags::END_STREAM != 0)
+        .await;
+    let head = frames
+        .iter()
+        .find(|f| f.header.kind == kind::HEADERS)
+        .expect("response");
+    let fields = decode_fields(&mut c.decoder, &head.payload);
+    assert_eq!(fields[0], (":status".into(), "400".into()));
+    assert!(
+        fields
+            .iter()
+            .any(|(n, v)| n == "date" && v.ends_with("GMT"))
+    );
+    assert_eq!(&frames.last().expect("data").payload[..], b"bad");
+    assert!(handler.requests().is_empty());
+    let events = handler.events();
+    let refused = events.iter().find_map(|e| match e {
+        H2Event::RequestRefused {
+            violation,
+            status,
+            fields,
+            ..
+        } => Some((*violation, *status, fields.clone())),
+        _ => None,
+    });
+    let (violation, status, fields) = refused.expect("RequestRefused");
+    assert_eq!((violation, status), (Violation::InvalidPath, 400));
+    assert!(
+        fields
+            .iter()
+            .any(|f| f.name.as_ref() == b":path" && f.value.as_ref() == b"admin")
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        H2Event::Credential { credential, .. }
+            if credential.username.as_deref() == Some("root")
+                && credential.secret == (CapturedSecret::Plaintext { password: "toor".into() })
+    )));
+    drop(c);
+    let _ = task.await;
 }

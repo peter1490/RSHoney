@@ -1,0 +1,22 @@
+[
+  {
+    "field": "range-multi: event 8",
+    "reference": "{\"event\":\"frame\",\"record\":1,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":38}",
+    "candidate": "{\"event\":\"frame\",\"record\":0,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":38}"
+  },
+  {
+    "field": "cancel-paced: event 11",
+    "reference": "{\"event\":\"closed\",\"how\":\"fin\",\"close_notify\":false}",
+    "candidate": "{\"event\":\"closed\",\"how\":\"fin\",\"close_notify\":true}"
+  },
+  {
+    "field": "goaway-mid-download: event 18",
+    "reference": "{\"event\":\"frame\",\"record\":1,\"type\":\"DATA\",\"flags\":0,\"stream\":1,\"length\":8192}",
+    "candidate": "{\"event\":\"frame\",\"record\":0,\"type\":\"DATA\",\"flags\":0,\"stream\":1,\"length\":8192}"
+  },
+  {
+    "field": "goaway-with-ping-request: event 8",
+    "reference": "{\"event\":\"frame\",\"record\":1,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":95}",
+    "candidate": "{\"event\":\"frame\",\"record\":0,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":95}"
+  }
+]

@@ -1,0 +1,426 @@
+{
+ "product": "httpd",
+ "captured_utc": "2026-12-23T19:22:35Z",
+ "cases": [
+  {
+   "id": "space",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 9,
+   "first_rx_ms": 9,
+   "rx": "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nETag: \"564-64cf896087140\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1380\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "tab-after-method",
+   "send": [
+    [
+     0,
+     [
+      "GET\t/ HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 9,
+   "first_rx_ms": 7,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "tab-before-version",
+   "send": [
+    [
+     0,
+     [
+      "GET /\tHTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 8,
+   "first_rx_ms": 7,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "tabs",
+   "send": [
+    [
+     0,
+     [
+      "GET\t/\tHTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 8,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "space-tab",
+   "send": [
+    [
+     0,
+     [
+      "GET \t/ HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "trailing-tab",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\t\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 5,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "trailing-space",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1 \r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5,
+   "first_rx_ms": 5,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "leading-space",
+   "send": [
+    [
+     0,
+     [
+      " GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 8,
+   "first_rx_ms": 8,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "double-space",
+   "send": [
+    [
+     0,
+     [
+      "GET  /  HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "tab-in-target",
+   "send": [
+    [
+     0,
+     [
+      "GET /a\tb HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-2",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 8,
+   "first_rx_ms": 8,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-3",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-3x",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3x\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-9",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/9\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-10",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/10\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-2-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2.0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 7,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nETag: \"564-64cf896087140\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1380\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "http-2-0x",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2.0x\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-10-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/10.0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 7,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-300-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/300.0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-03",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/03\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-01-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/01.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-1-1-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-dot-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "http-9-9",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/9.9\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nETag: \"564-64cf896087140\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1380\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "http-1-10",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.10\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 9,
+   "first_rx_ms": 9,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "lower-http-3",
+   "send": [
+    [
+     0,
+     [
+      "GET / http/3\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nDate: Wed, 23 Dec 2026 19:22:35 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 374\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  }
+ ]
+}

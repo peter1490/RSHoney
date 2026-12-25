@@ -1,0 +1,18 @@
+# Errors of scripts that do not run or do not parse.
+group: script-errors
+cases:
+  - "printf 'if\\n' > /tmp/s.sh; bash /tmp/s.sh; echo $?"
+  - "printf 'if\\n' > /tmp/s.sh; sh /tmp/s.sh; echo $?"
+  - "printf 'echo a\\nfi\\necho b\\n' > /tmp/s.sh; bash /tmp/s.sh; echo $?"
+  - "printf 'echo a\\nfi\\necho b\\n' > /tmp/s.sh; sh /tmp/s.sh; echo $?"
+  - "printf 'echo \"abc\\n' > /tmp/s.sh; bash /tmp/s.sh; echo $?"
+  - "printf 'echo \"abc\\n' > /tmp/s.sh; sh /tmp/s.sh; echo $?"
+  - "printf '#!/bin/sh\\nfor x in a; do\\n' > /tmp/s.sh; chmod +x /tmp/s.sh; /tmp/s.sh; echo $?"
+  - "printf '#!/bin/bash\\n)\\n' > /tmp/s.sh; chmod +x /tmp/s.sh; /tmp/s.sh; echo $?"
+  - "printf '#!/nonexist\\n' > /tmp/y; chmod +x /tmp/y; /tmp/y; echo $?"
+  - "printf '#!/usr/bin/env nosuchinterp\\n' > /tmp/y; chmod +x /tmp/y; /tmp/y; echo $?"
+  - "printf '#!/bin/nonexist -x\\necho\\n' > /tmp/y; chmod +x /tmp/y; /tmp/y && echo ran; echo $?"
+  - "echo 'if' | sh; echo $?"
+  - "echo 'fi' | bash; echo $?"
+  - "sh -c 'if'; echo $?"
+  - "sh -c 'echo )'; echo $?"

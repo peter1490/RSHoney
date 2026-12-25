@@ -6,9 +6,11 @@
 //! returns (self-check). [`build`] repeats that replay over TCP through the real HTTP engine.
 
 pub mod build;
+mod canonical;
 pub mod config;
 pub mod counted;
 pub mod coverage;
+pub mod derive;
 mod discriminate;
 pub mod drift;
 pub mod emit;
@@ -16,6 +18,8 @@ mod forms;
 pub mod general;
 pub mod generate;
 mod head;
+mod hosts;
+mod instances;
 mod interim;
 pub mod ir;
 pub mod learn;
@@ -28,6 +32,7 @@ mod repeats;
 pub mod request;
 mod surface;
 pub mod timefmt;
+mod validators;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -161,6 +166,9 @@ pub struct CompileReport {
     /// compile (from the errors marked [`generate::NEEDS_MARKER`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_needs: Vec<RuntimeNeed>,
+    /// Forms derived from captured changes, and what holding captures out shows about them.
+    #[serde(default)]
+    pub derivation: derive::DerivationReport,
 }
 
 /// A runtime form the compile needed and the runtime lacks.
@@ -414,7 +422,8 @@ pub fn lab_runtime(
             enabled_packs: Vec::new(),
             state_ttls: Default::default(),
         },
-        RuntimeDeps::new(env, store),
+        // A replica in the lab stands in for the captured instance.
+        RuntimeDeps::new(env, store).with_reference_values(),
     )
     .map_err(|e| CompileError::Bundle(format!("instantiation: {e}")))
 }
@@ -788,6 +797,9 @@ pub async fn compile(
     let (profile_id, product, source_spec) = identity(cfg, sources)?;
     let mut errors: Vec<ProbeError> = Vec::new();
     let mut skipped: Vec<ProbeReport> = Vec::new();
+    // Captures no analysis was made from are evidence of other instances of the reference.
+    let (own, other_instances) = instances::split(sources);
+    let sources: &[Source] = &own;
     // 0. The connection policy the captures show (limits, request-line grammar, version
     // syntax, timeouts, lingering close, request maximum, half close).
     let mut derived = policy::derive(sources, cfg.idle_close_ms.saturating_mul(1000));
@@ -835,23 +847,44 @@ pub async fn compile(
         .map(|s| plan::echo_sources(&s.analysis))
         .collect();
     let mut failed_probes: HashSet<usize> = HashSet::new();
-    for (pi, message) in repeats::repeated_literals(&probes) {
-        failed_probes.insert(pi);
-        if let Some(p) = probes.get(pi) {
+    let mut echoed: Vec<repeats::Echoed> = Vec::new();
+    for r in repeats::repeated_literals(&probes) {
+        let shown = repeats::echoed_by_a_sibling(&probes, &r).filter(|_| cfg.echo_written_values);
+        if let Some(e) = shown {
+            echoed.push(e);
+            continue;
+        }
+        if failed_probes.insert(r.probe)
+            && let Some(p) = probes.get(r.probe)
+        {
             errors.push(ProbeError {
                 set: p.set.clone(),
                 probe: p.model.probe.clone(),
                 field: None,
-                message,
+                message: r.message(),
             });
         }
     }
+    let instance_values = instances::find(&probes, &other_instances);
+    let named_hosts = hosts::find(&probes);
     for (pi, p) in probes.iter().enumerate() {
         if failed_probes.contains(&pi) {
             continue;
         }
         let an = &sources[p.src].analysis;
-        match plan::cands_of(pi, p, an, &echo[p.src], cfg.inline_body_max, &mut globals).await {
+        match plan::cands_of(
+            pi,
+            p,
+            an,
+            &echo[p.src],
+            &echoed,
+            &instance_values,
+            &named_hosts,
+            cfg.inline_body_max,
+            &mut globals,
+        )
+        .await
+        {
             Ok(c) => cands.extend(c),
             Err(e) => {
                 failed_probes.insert(pi);
@@ -908,6 +941,8 @@ pub async fn compile(
         obj.insert("interim".into(), ip);
     }
     let mut warnings = Vec::new();
+    warnings.extend(instance_values.notes.iter().cloned());
+    warnings.extend(named_hosts.notes.iter().cloned());
     let mut flow_report;
     let mut proposals;
     let mut attempt = 0;
@@ -1026,6 +1061,26 @@ pub async fn compile(
                 });
             }
         }
+        // A request cut by a timer of the reference gets the timer's answer, whatever it asks
+        // for: no route of a whole request may take it.
+        if routes.iter().any(|r| r.key.starts_with("timeout ")) {
+            for r in &mut routes {
+                if r.key.starts_with("timeout ") {
+                    continue;
+                }
+                let not = ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(
+                    plan::TIMEOUT_ANOMALY.into(),
+                )));
+                r.spec.when = Some(match r.spec.when.take() {
+                    Some(ConditionSpec::All(mut v)) => {
+                        v.push(not);
+                        ConditionSpec::All(v)
+                    }
+                    Some(c) => ConditionSpec::All(vec![c, not]),
+                    None => not,
+                });
+            }
+        }
         // Unique identifiers.
         let mut seen: HashSet<String> = HashSet::new();
         for r in &mut routes {
@@ -1037,10 +1092,10 @@ pub async fn compile(
             }
             r.spec.id = id;
         }
-        // The request forms each route was captured with. Routes of size limits answer what the
-        // engine refused, whatever its form.
+        // The request forms each route was captured with. Routes of size limits and timers answer
+        // what the engine refused or cut, whatever its form.
         for r in &mut routes {
-            if !r.key.starts_with("limit ") {
+            if !r.key.starts_with("limit ") && !r.key.starts_with("timeout ") {
                 r.spec.forms = forms::forms_of(&r.members, &probes, &cfg.forms);
             }
         }
@@ -1056,6 +1111,8 @@ pub async fn compile(
             &mut flow_states,
             &mut fr,
         );
+        validators::narrow(&mut routes, &probes);
+        validators::hold_partial(&mut routes, &probes);
         // Routes that differ only by latency and that no request feature separates are one
         // route after all: compile again with those two latency classes merged.
         let mut merged = false;
@@ -1364,6 +1421,7 @@ pub async fn compile(
             // A `HEAD` is answered by the routes captured with `HEAD`: taking a `GET`'s answer
             // for one would answer a form nobody captured.
             head_as_get: head.as_get && !cfg.forms.enabled,
+            canonical: Default::default(),
         };
         let persona_json = facts.to_json().map_err(CompileError::Invalid)?;
         let layouts: Vec<Layout> = (0..sources.len())
@@ -1464,6 +1522,61 @@ pub async fn compile(
                 tiers.insert(*m, tier.clone());
             }
         }
+        // Forms nobody captured, from the changes captured pairs show.
+        let derived = {
+            let latency: HashMap<(usize, usize), Option<String>> = route_members
+                .iter()
+                .flat_map(|(rid, members, _)| {
+                    let class = asm
+                        .routes
+                        .iter()
+                        .find(|r| &r.id == rid)
+                        .and_then(|r| r.latency.clone());
+                    members.iter().map(move |m| (*m, class.clone()))
+                })
+                .collect();
+            let classes: Vec<(String, usize, emit::Emitted)> = proposals
+                .iter()
+                .filter(|g| g.accepted)
+                .filter_map(|g| Some((g.route.clone(), g.exemplar_cand?, g.emitted.clone()?)))
+                .collect();
+            let live: Vec<usize> = (0..cands.len())
+                .filter(|&i| !failed_probes.contains(&cands[i].probe))
+                .collect();
+            derive::derive(&derive::Input {
+                probes: &probes,
+                cands: &cands,
+                live: &live,
+                routes: &asm.routes,
+                latency: &latency,
+                classes: &classes,
+                cfg,
+            })
+        };
+        asm.profile.canonical = derived.canonical.clone();
+        let mut derived_provenance = Vec::new();
+        for d in derived.routes {
+            if per_route_interim {
+                match interim::route_interim(&d.spec.id, &d.interim_from, &probes) {
+                    Ok(Some(spec)) => {
+                        asm.interim.insert(d.spec.id.clone(), spec);
+                    }
+                    Ok(None) => {}
+                    // What precedes the answer is not known: the form stays unanswered.
+                    Err(_) => continue,
+                }
+            }
+            for (ci, b) in &d.blobs {
+                asm.blobs
+                    .entry(b.sha256.clone())
+                    .or_insert_with(|| b.bytes.clone());
+                blob_src
+                    .entry(b.sha256.clone())
+                    .or_insert_with(|| (*ci, b.clone()));
+            }
+            asm.routes.push(d.spec);
+            derived_provenance.push(d.provenance);
+        }
         let diffs = replay_all(&asm, &persona_json, sources, &layouts, None, env.clone()).await?;
         let mut check_errs = Vec::new();
         let mut newly_failed = Vec::new();
@@ -1544,6 +1657,7 @@ pub async fn compile(
                 &c.emitted,
             ));
         }
+        prov.routes.append(&mut derived_provenance);
         for (sha, (ci, b)) in &blob_src {
             if !asm.blobs.contains_key(sha) {
                 continue;
@@ -1664,23 +1778,44 @@ pub async fn compile(
             "tiers": probe_reports.iter().map(|p| (format!("{}/{}", p.set, p.probe), p.tier.clone())).collect::<BTreeMap<_, _>>(),
         }));
         if let Some(answer) = &cfg.miss.answer {
-            let route = probes
+            let first_route = |pi: usize| {
+                route_members
+                    .iter()
+                    .find(|(_, members, _)| members.contains(&(pi, 0)))
+                    .map(|(rid, _, _)| rid.clone())
+            };
+            let probe = probes
                 .iter()
                 .position(|p| answer.split_once('/') == Some((&p.set, &p.model.probe)))
-                .filter(|pi| !failed_probes.contains(pi))
-                .and_then(|pi| {
-                    route_members
-                        .iter()
-                        .find(|(_, members, _)| members.contains(&(pi, 0)))
-                });
-            match route {
-                Some((rid, _, _)) => asm.profile.miss.fallback = Some(rid.clone()),
-                None => {
-                    return Err(CompileError::Invalid(format!(
-                        "miss.answer: probe {answer} has no compiled route"
-                    )));
+                .filter(|pi| !failed_probes.contains(pi));
+            let Some((pi, rid)) = probe.and_then(|pi| Some((pi, first_route(pi)?))) else {
+                return Err(CompileError::Invalid(format!(
+                    "miss.answer: probe {answer} has no compiled route"
+                )));
+            };
+            // The same request over TLS may get another page (one that names its port).
+            let over_tls = surface::over_tls(&probes, pi, |i| {
+                !failed_probes.contains(&i) && first_route(i).is_some()
+            });
+            match over_tls.and_then(first_route) {
+                Some(tls) => {
+                    asm.profile.miss.tls_fallback = Some(tls).filter(|t| *t != rid);
                 }
+                None if probes
+                    .iter()
+                    .any(|p| p.runs.first().is_some_and(|r| !r.run.tls.is_empty())) =>
+                {
+                    flow_report.push(FlowReport {
+                        kind: "miss".into(),
+                        detail: format!(
+                            "the request of {answer} was not captured over TLS: a miss there \
+                             is answered with the page captured in clear"
+                        ),
+                    });
+                }
+                None => {}
             }
+            asm.profile.miss.fallback = Some(rid);
         }
         let files = asm.files()?;
         Bundle::from_files(files.clone(), &LoadOptions::default())
@@ -1717,6 +1852,7 @@ pub async fn compile(
             warnings: warnings.clone(),
             errors: errors.clone(),
             runtime_needs: runtime_needs(&errors),
+            derivation: derived.report.clone(),
         };
         let mut sidecar = BTreeMap::new();
         sidecar.insert(
@@ -1778,6 +1914,7 @@ fn route_prov(
             len: s.rx.len(),
             rx: [s.rx.start, s.rx.end],
             kind: s.kind.clone(),
+            from: None,
         });
         off += s.rx.len();
     }
@@ -1791,6 +1928,7 @@ fn route_prov(
         exemplar,
         wire,
         generators,
+        derived: None,
     }
 }
 
@@ -1892,5 +2030,7 @@ pub fn route_key(r: &RouteSpec) -> String {
     }
 }
 
+#[cfg(test)]
+mod derive_tests;
 #[cfg(test)]
 mod tests;

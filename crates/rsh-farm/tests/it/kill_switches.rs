@@ -569,6 +569,79 @@ async fn a_kill_that_could_not_be_stored_is_written_later_and_survives_a_restart
     node.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_in_the_middle_of_an_engaged_switch_keeps_it() {
+    let feed = Arc::new(Feed::default());
+    let mut farm = Farm::start(FarmOpts {
+        kill_source: Some(feed.clone()),
+        ..FarmOpts::default()
+    })
+    .await;
+    apply_list(&farm, &feed, Vec::new()).await;
+    let decoy = farm.fleet.decoy.to_string();
+    // A session is open when the switches are engaged, and they name, with the decoy, a
+    // sensor and a group this node has never heard of.
+    let mut open = http_session(farm.http_addr()).await;
+    let engaged = vec![
+        entry(KillScope::Decoy, Some(&decoy)),
+        entry(KillScope::Sensor, Some("wg-elsewhere")),
+        entry(KillScope::SensorGroup, Some("elsewhere")),
+    ];
+    apply_list(&farm, &feed, engaged).await;
+    let _ = open.write_all(&get_request("/favicon.ico")).await;
+    assert!(
+        read_response(&mut open).await.is_empty(),
+        "the open session was kept"
+    );
+    assert!(
+        farm.node()
+            .metrics_text()
+            .contains("rsh_farm_kill_switch_unknown_targets 2"),
+        "{}",
+        farm.node().metrics_text()
+    );
+    farm.stop().await;
+
+    // The control plane is away when the node starts again: what it stored holds from the
+    // first connection, before and after a poll.
+    feed.down.store(true, Ordering::SeqCst);
+    let node = again(&farm, feed.clone(), |_| {}).await;
+    assert!(!serves(&node).await, "served before the first poll");
+    assert_eq!(
+        node.kill_report().map(|r| r.generation),
+        Some(2),
+        "the stored list is the one applied"
+    );
+    node.poll_kills_now().await;
+    assert!(!serves(&node).await, "served after a failed poll");
+    assert_eq!(
+        node.kill_report().map(|r| r.status),
+        Some(KillStatus::Unreachable)
+    );
+    assert!(
+        node.metrics_text()
+            .contains("rsh_farm_kill_switch_unknown_targets 2")
+    );
+    // Restarted once more, with the control plane back and the switch still engaged.
+    node.shutdown().await;
+    feed.down.store(false, Ordering::SeqCst);
+    let node = again(&farm, feed.clone(), |_| {}).await;
+    node.poll_kills_now().await;
+    assert!(
+        !serves(&node).await,
+        "an engaged switch was released by a restart"
+    );
+    // Only a newer list that says so releases.
+    feed.publish(&farm.fleet, Vec::new());
+    node.poll_kills_now().await;
+    assert!(serves(&node).await, "{:?}", node.readiness());
+    assert!(
+        node.metrics_text()
+            .contains("rsh_farm_kill_switch_unknown_targets 0")
+    );
+    node.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Versions and races
 // ---------------------------------------------------------------------------------------------

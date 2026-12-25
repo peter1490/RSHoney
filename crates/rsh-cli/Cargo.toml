@@ -45,12 +45,30 @@ url = "2.5"
 zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
-# Effective user id (owner check on secret files) without unsafe code.
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# Effective user id (owner check on secret files) and the terminal echo of secret prompts,
+# without unsafe code.
+rustix = { version = "1.1", default-features = false, features = ["std", "process", "termios"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Certificates of the TLS server behind the proxy stand-in (tests/it/proxy.rs).
+rcgen = { workspace = true }
+# The real API on its in-memory backends (tests/it/realapi.rs). One direction only: nothing
+# depends on rsh-cli, so this cannot form a cycle. `ring` signs the test identity provider's
+# tokens (it is already in the tree through rustls).
+bytes = { workspace = true }
+ring = "0.17.14"
+rsh-api = { path = "../rsh-api" }
+rsh-base = { workspace = true }
+# The stores and the clustering engine the API runs on: the actor test seeds rows, and applies
+# the request the API queued to the engine.
+rsh-cluster = { workspace = true }
+rsh-store = { workspace = true }
 tempfile = { workspace = true }
+
+# A pseudo-terminal for the password prompt's test (tests/it/tty.rs).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "pty", "termios"] }
 
 [lints]
 workspace = true

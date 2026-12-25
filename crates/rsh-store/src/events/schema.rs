@@ -22,7 +22,9 @@ use std::fmt::Write as _;
 use rsh_core::event::ColumnType;
 use sha2::{Digest, Sha256};
 
-use crate::events::columns::{ColumnInfo, ColumnOrigin, ColumnRef, KEY_COLUMN, TEXT_COLUMN};
+use crate::events::columns::{
+    ColumnInfo, ColumnOrigin, ColumnRef, KEY_COLUMN, TEXT_COLUMN, derived_default,
+};
 use crate::events::rollup::{
     Bucket, DimSource, DimType, MetricKind, Rollup, RollupSpec, RowFilter,
 };
@@ -133,6 +135,9 @@ fn codec(c: &ColumnInfo) -> &'static str {
 fn column_def(c: &ColumnInfo) -> String {
     let codec = codec(c);
     let mut s = format!("{} {}", ident(c.name), column_type(c));
+    if let Some(default) = derived_default(c) {
+        let _ = write!(s, " DEFAULT {default}");
+    }
     if !codec.is_empty() {
         s.push(' ');
         s.push_str(codec);
@@ -629,6 +634,33 @@ pub(crate) fn references_table(events_table: &str) -> DdlStatement {
              `generation` UInt64 DEFAULT toUnixTimestamp64Micro(now64(6))\n)\n\
              ENGINE = MergeTree\nORDER BY (`scope`, `kind`, `value`)",
             ident(&references_table_name(events_table))
+        ),
+    }
+}
+
+/// Drops the stored values of `columns` (a background mutation), so that every row reads them
+/// through the default again. A merge may have written null where a part had no such column.
+pub(crate) fn derived_clear(table: &str, columns: &[&ColumnInfo]) -> DdlStatement {
+    let clears: Vec<String> = columns
+        .iter()
+        .map(|c| format!("CLEAR COLUMN IF EXISTS {}", ident(c.name)))
+        .collect();
+    DdlStatement {
+        label: "events.default.clear".into(),
+        sql: format!("ALTER TABLE {} {}", ident(table), clears.join(", ")),
+    }
+}
+
+/// Gives a derived column of an existing table the default it was added without (an earlier
+/// build added these columns bare): rows of parts written before the column then read their
+/// value from the document. Changes metadata only.
+pub(crate) fn derived_default_alter(table: &str, c: &ColumnInfo) -> DdlStatement {
+    DdlStatement {
+        label: format!("events.default.{}", c.name),
+        sql: format!(
+            "ALTER TABLE {} MODIFY COLUMN IF EXISTS {}",
+            ident(table),
+            column_def(c)
         ),
     }
 }

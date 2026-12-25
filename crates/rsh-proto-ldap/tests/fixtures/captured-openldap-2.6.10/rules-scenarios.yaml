@@ -1,0 +1,1117 @@
+scenarios:
+  - id: "ap-01"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryUUID~=\\2a)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-01"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryUUID~=\\2a))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-02"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryUUID~=abc)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-02"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryUUID~=abc))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-03"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryUUID~=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-03"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryUUID~=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-05"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(createTimestamp~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-05"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(createTimestamp~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-06"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(createTimestamp~=2019)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-06"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(createTimestamp~=2019))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-07"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(createTimestamp~=20190312082000Z)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-07"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(createTimestamp~=20190312082000Z))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-08"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(gidNumber~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-08"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(gidNumber~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-09"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(gidNumber~=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-09"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(gidNumber~=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-10"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(gidNumber~=10001)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-10"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(gidNumber~=10001))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-11"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(uidNumber~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-11"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(uidNumber~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-12"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(member~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-12"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(member~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-13"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(member~=uid=jsmith,ou=people,dc=northwind-trading,dc=example)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-13"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(member~=uid=jsmith,ou=people,dc=northwind-trading,dc=example))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-14"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(memberOf~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-14"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(memberOf~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-15"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(telephoneNumber~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-15"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(telephoneNumber~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-16"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(telephoneNumber~=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-16"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(telephoneNumber~=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-17"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(telephoneNumber~=+44 20 7946 0321)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-17"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(telephoneNumber~=+44 20 7946 0321))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-18"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(mail~=john smith@northwind-trading.example)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-18"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(mail~=john smith@northwind-trading.example))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-19"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(mail~=jon.smyth@northwind-trading.example)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-19"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(mail~=jon.smyth@northwind-trading.example))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-20"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(mail~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-20"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(mail~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-21"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(objectClass~=person)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-21"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(objectClass~=person))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-22"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(objectClass~=persun)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-22"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(objectClass~=persun))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-23"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(objectClass~=inetOrgPerson)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-23"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(objectClass~=inetOrgPerson))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-24"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryDN~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-24"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryDN~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-25"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(modifiersName~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-25"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(modifiersName~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-26"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(creatorsName~=cn=admin,dc=northwind-trading,dc=example)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-26"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(creatorsName~=cn=admin,dc=northwind-trading,dc=example))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-27"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(creatorsName~=cn=admyn,dc=northwind-trading,dc=example)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-27"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(creatorsName~=cn=admyn,dc=northwind-trading,dc=example))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-28"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(structuralObjectClass~=inetorgpursun)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-28"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(structuralObjectClass~=inetorgpursun))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-29"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(subschemaSubentry~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-29"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(subschemaSubentry~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-30"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(hasSubordinates~=TRUE)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-30"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(hasSubordinates~=TRUE))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-31"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(hasSubordinates~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-31"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(hasSubordinates~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-32"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryCSN~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-32"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryCSN~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-33"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryCSN~=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-33"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryCSN~=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-34"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(dc~=northwind-trading)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-34"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(dc~=northwind-trading))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-35"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(dc~=northwynd-trading)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-35"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(dc~=northwynd-trading))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-36"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(ou~=peeple)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-36"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(ou~=peeple))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-37"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(ou~=people)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-37"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(ou~=people))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-38"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(o~=northwynd trading)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-38"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(o~=northwynd trading))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-39"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(title~=manager)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-39"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(title~=manager))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-40"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(userPassword~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-40"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(userPassword~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-41"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(homeDirectory~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-41"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(homeDirectory~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-42"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(loginShell~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-42"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(loginShell~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-43"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(seeAlso~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-43"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(seeAlso~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-44"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description~=servis)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-44"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(description~=servis))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-45"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(givenName~=jon)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-45"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(givenName~=jon))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-46"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(uid~=jsmith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-46"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(uid~=jsmith))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-47"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(uid~=jsmyth)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-47"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(uid~=jsmyth))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-48"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(cn;lang-en~=jon smith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-48"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(cn;lang-en~=jon smith))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-49"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(name~=jon smith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-49"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(name~=jon smith))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-50"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(nosuch~=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-50"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(nosuch~=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "ap-51"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(supportedLDAPVersion~=3)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "an-51"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(supportedLDAPVersion~=3))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-00>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(cn>=jsmith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-00>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(cn>=jsmith))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-00<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(cn<=jsmith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-00<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(cn<=jsmith))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-01>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(cn;lang-en>=jsmith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-01>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(cn;lang-en>=jsmith))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-01<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(cn;lang-en<=jsmith)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-01<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(cn;lang-en<=jsmith))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-02>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(sn>=a)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-02>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(sn>=a))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-02<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(sn<=a)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-02<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(sn<=a))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-03>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(uid>=k)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-03>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(uid>=k))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-03<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(uid<=k)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-03<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(uid<=k))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-04>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(mail>=k)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-04>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(mail>=k))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-04<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(mail<=k)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-04<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(mail<=k))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-05>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(gidNumber>=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-05>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(gidNumber>=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-05<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(gidNumber<=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-05<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(gidNumber<=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-06>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(gidNumber;x-a>=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-06>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(gidNumber;x-a>=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-06<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(gidNumber;x-a<=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-06<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(gidNumber;x-a<=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-07>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(createTimestamp>=20200101000000Z)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-07>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(createTimestamp>=20200101000000Z))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-07<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(createTimestamp<=20200101000000Z)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-07<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(createTimestamp<=20200101000000Z))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-08>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(createTimestamp;lang-en>=2)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-08>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(createTimestamp;lang-en>=2))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-08<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(createTimestamp;lang-en<=2)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-08<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(createTimestamp;lang-en<=2))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-09>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(objectClass>=person)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-09>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(objectClass>=person))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-09<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(objectClass<=person)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-09<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(objectClass<=person))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-10>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(member>=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-10>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(member>=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-10<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(member<=x)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-10<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(member<=x))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-11>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryUUID>=0)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-11>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryUUID>=0))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-11<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(entryUUID<=0)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-11<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(entryUUID<=0))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-12>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(telephoneNumber>=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-12>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(telephoneNumber>=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-12<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(telephoneNumber<=1)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-12<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(telephoneNumber<=1))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-13>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description>=a)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-13>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(description>=a))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-13<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(description<=a)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-13<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(description<=a))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-14>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(userPassword>=a)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-14>"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(userPassword>=a))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "or-14<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(userPassword<=a)", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "on-14<"
+    steps:
+      - send: {"id": 2, "op": "search", "base": "dc=northwind-trading,dc=example", "scope": 2, "filter": "(!(userPassword<=a))", "attrs": ["1.1"]}
+      - recv: {}
+  - id: "cm-01"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "cn", "value": "John Smith"}
+      - recv: {}
+  - id: "cm-02"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "gidNumber", "value": ""}
+      - recv: {}
+  - id: "cm-03"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "gidNumber", "value": "x"}
+      - recv: {}
+  - id: "cm-04"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "nosuch", "value": "x"}
+      - recv: {}
+  - id: "cm-05"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "c n", "value": "x"}
+      - recv: {}
+  - id: "cm-06"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "", "value": ""}
+      - recv: {}
+  - id: "cm-07"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "seeAlso", "value": ""}
+      - recv: {}
+  - id: "cm-08"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "memberUid", "value": ""}
+      - recv: {}
+  - id: "cm-09"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "seeAlso", "value": "garbage"}
+      - recv: {}
+  - id: "cm-10"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "entryUUID", "value": "x"}
+      - recv: {}
+  - id: "cm-11"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "mail", "value": "\u00e9"}
+      - recv: {}
+  - id: "cm-12"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "cn", "value": ""}
+      - recv: {}
+  - id: "cm-13"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "userPassword", "value": "x"}
+      - recv: {}
+  - id: "cm-14"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "createTimestamp", "value": "x"}
+      - recv: {}
+  - id: "cm-15"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "hasSubordinates", "value": "x"}
+      - recv: {}
+  - id: "cm-16"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "objectClass", "value": "nosuchclass"}
+      - recv: {}
+  - id: "cm-17"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "objectClass", "value": "person"}
+      - recv: {}
+  - id: "cm-18"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "cn;lang-en", "value": "x"}
+      - recv: {}
+  - id: "cm-19"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "cn;binary", "value": "x"}
+      - recv: {}
+  - id: "cm-20"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=jsmith,ou=people,dc=northwind-trading,dc=example", "attr": "member", "value": ""}
+      - recv: {}
+  - id: "cm-21"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "cn", "value": "John Smith"}
+      - recv: {}
+  - id: "cm-22"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "gidNumber", "value": ""}
+      - recv: {}
+  - id: "cm-23"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "gidNumber", "value": "x"}
+      - recv: {}
+  - id: "cm-24"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "nosuch", "value": "x"}
+      - recv: {}
+  - id: "cm-25"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "c n", "value": "x"}
+      - recv: {}
+  - id: "cm-26"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "", "value": ""}
+      - recv: {}
+  - id: "cm-27"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "seeAlso", "value": ""}
+      - recv: {}
+  - id: "cm-28"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "memberUid", "value": ""}
+      - recv: {}
+  - id: "cm-29"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "seeAlso", "value": "garbage"}
+      - recv: {}
+  - id: "cm-30"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "entryUUID", "value": "x"}
+      - recv: {}
+  - id: "cm-31"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "mail", "value": "\u00e9"}
+      - recv: {}
+  - id: "cm-32"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "cn", "value": ""}
+      - recv: {}
+  - id: "cm-33"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "userPassword", "value": "x"}
+      - recv: {}
+  - id: "cm-34"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "createTimestamp", "value": "x"}
+      - recv: {}
+  - id: "cm-35"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "hasSubordinates", "value": "x"}
+      - recv: {}
+  - id: "cm-36"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "objectClass", "value": "nosuchclass"}
+      - recv: {}
+  - id: "cm-37"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "objectClass", "value": "person"}
+      - recv: {}
+  - id: "cm-38"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "cn;lang-en", "value": "x"}
+      - recv: {}
+  - id: "cm-39"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "cn;binary", "value": "x"}
+      - recv: {}
+  - id: "cm-40"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "uid=none,ou=people,dc=northwind-trading,dc=example", "attr": "member", "value": ""}
+      - recv: {}
+  - id: "cm-41"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "cn", "value": "John Smith"}
+      - recv: {}
+  - id: "cm-42"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "gidNumber", "value": ""}
+      - recv: {}
+  - id: "cm-43"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "gidNumber", "value": "x"}
+      - recv: {}
+  - id: "cm-44"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "nosuch", "value": "x"}
+      - recv: {}
+  - id: "cm-45"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "c n", "value": "x"}
+      - recv: {}
+  - id: "cm-46"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "", "value": ""}
+      - recv: {}
+  - id: "cm-47"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "seeAlso", "value": ""}
+      - recv: {}
+  - id: "cm-48"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "memberUid", "value": ""}
+      - recv: {}
+  - id: "cm-49"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "seeAlso", "value": "garbage"}
+      - recv: {}
+  - id: "cm-50"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "entryUUID", "value": "x"}
+      - recv: {}
+  - id: "cm-51"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "mail", "value": "\u00e9"}
+      - recv: {}
+  - id: "cm-52"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "cn", "value": ""}
+      - recv: {}
+  - id: "cm-53"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "userPassword", "value": "x"}
+      - recv: {}
+  - id: "cm-54"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "createTimestamp", "value": "x"}
+      - recv: {}
+  - id: "cm-55"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "hasSubordinates", "value": "x"}
+      - recv: {}
+  - id: "cm-56"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "objectClass", "value": "nosuchclass"}
+      - recv: {}
+  - id: "cm-57"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "objectClass", "value": "person"}
+      - recv: {}
+  - id: "cm-58"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "cn;lang-en", "value": "x"}
+      - recv: {}
+  - id: "cm-59"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "cn;binary", "value": "x"}
+      - recv: {}
+  - id: "cm-60"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "garbage", "attr": "member", "value": ""}
+      - recv: {}
+  - id: "cm-61"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "cn", "value": "John Smith"}
+      - recv: {}
+  - id: "cm-62"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "gidNumber", "value": ""}
+      - recv: {}
+  - id: "cm-63"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "gidNumber", "value": "x"}
+      - recv: {}
+  - id: "cm-64"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "nosuch", "value": "x"}
+      - recv: {}
+  - id: "cm-65"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "c n", "value": "x"}
+      - recv: {}
+  - id: "cm-66"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "", "value": ""}
+      - recv: {}
+  - id: "cm-67"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "seeAlso", "value": ""}
+      - recv: {}
+  - id: "cm-68"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "memberUid", "value": ""}
+      - recv: {}
+  - id: "cm-69"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "seeAlso", "value": "garbage"}
+      - recv: {}
+  - id: "cm-70"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "entryUUID", "value": "x"}
+      - recv: {}
+  - id: "cm-71"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "mail", "value": "\u00e9"}
+      - recv: {}
+  - id: "cm-72"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "cn", "value": ""}
+      - recv: {}
+  - id: "cm-73"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "userPassword", "value": "x"}
+      - recv: {}
+  - id: "cm-74"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "createTimestamp", "value": "x"}
+      - recv: {}
+  - id: "cm-75"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "hasSubordinates", "value": "x"}
+      - recv: {}
+  - id: "cm-76"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "objectClass", "value": "nosuchclass"}
+      - recv: {}
+  - id: "cm-77"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "objectClass", "value": "person"}
+      - recv: {}
+  - id: "cm-78"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "cn;lang-en", "value": "x"}
+      - recv: {}
+  - id: "cm-79"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "cn;binary", "value": "x"}
+      - recv: {}
+  - id: "cm-80"
+    steps:
+      - send: {"id": 2, "op": "compare", "dn": "", "attr": "member", "value": ""}
+      - recv: {}
+  - id: "bd-00"
+    steps:
+      - send_hex: "305e020102635904347569643db4736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-01"
+    steps:
+      - send_hex: "3051020102634c04277569643d6aff732c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-02"
+    steps:
+      - send_hex: "302b02010263260401ff0a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-03"
+    steps:
+      - send_hex: "3050020102634b04267569643d1d782c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-04"
+    steps:
+      - send_hex: "3050020102634b04267569643d78002c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-05"
+    steps:
+      - send_hex: "3051020102634c04277569643d5c66662c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-06"
+    steps:
+      - send_hex: "3051020102634c04277569643d5c7a7a2c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-07"
+    steps:
+      - send_hex: "3054020102634f042a7569643d612b636e3d622c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-08"
+    steps:
+      - send_hex: "305e020102635904345549443d4a534d4954482c4f553d50656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-09"
+    steps:
+      - send_hex: "305e020102635904347569643d6a736d6974683b6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-10"
+    steps:
+      - send_hex: "3053020102634e04297569643d23303430312c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-11"
+    steps:
+      - send_hex: "3053020102634e0429322e352e342e333d782c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-12"
+    steps:
+      - send_hex: "3052020102634d04286e6f737563683d782c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "bd-13"
+    steps:
+      - send_hex: "3060020102635b04367569643d206a736d697468202c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c61737330050403312e31"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-00"
+    steps:
+      - send_hex: "308199020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea031302f0417312e322e3832362e302e312e333334343831302e322e330101ff0411300fa30d040375696404066a736d697468"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-01"
+    steps:
+      - send_hex: "30818e020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea02630240417312e322e3832362e302e312e333334343831302e322e330101ff040630048702636e"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-02"
+    steps:
+      - send_hex: "3081ad020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea04530430417312e322e3832362e302e312e333334343831302e322e330101ff04253023a921810f6361736549676e6f72654d617463688202636e830a6a6f686e20736d697468"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-03"
+    steps:
+      - send_hex: "30819c020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea03430320417312e322e3832362e302e312e333334343831302e322e330101ff04143012a9108202636e830a6a6f686e20736d697468"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-04"
+    steps:
+      - send_hex: "3081a9020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea041303f0417312e322e3832362e302e312e333334343831302e322e330101ff0421301fa91d810f6361736549676e6f72654d61746368830a6a6f686e20736d697468"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-05"
+    steps:
+      - send_hex: "30819f020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea03730350417312e322e3832362e302e312e333334343831302e322e330101ff04173015a9138202636e830a6a6f686e20736d6974688401ff"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-06"
+    steps:
+      - send_hex: "308190020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea02830260417312e322e3832362e302e312e333334343831302e322e330101ff04083006a0048702636e"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-07"
+    steps:
+      - send_hex: "308190020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea02830260417312e322e3832362e302e312e333334343831302e322e330101ff04083006a2048702636e"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-08"
+    steps:
+      - send_hex: "308195020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea02d302b0417312e322e3832362e302e312e333334343831302e322e330101ff040d300ba8090402636e04036a6f6e"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-09"
+    steps:
+      - send_hex: "308193020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea02b30290417312e322e3832362e302e312e333334343831302e322e330101ff040b3009a5070402636e040161"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-10"
+    steps:
+      - send_hex: "30819a020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea03230300417312e322e3832362e302e312e333334343831302e322e330101ff04123010a80e0409656e74727955554944040178"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-11"
+    steps:
+      - send_hex: "30819a020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea03230300417312e322e3832362e302e312e333334343831302e322e330101ff04123010a30e04096769644e756d626572040178"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-12"
+    steps:
+      - send_hex: "308195020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea02d302b0417312e322e3832362e302e312e333334343831302e322e330101ff040d300ba4090402636e300380014a"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "mv-13"
+    steps:
+      - send_hex: "30818a020102636104347569643d6a736d6974682c6f753d70656f706c652c64633d6e6f72746877696e642d74726164696e672c64633d6578616d706c650a01000a0100020100020100010100870b6f626a656374436c617373300d0402636e04037569640402736ea02230200417312e322e3832362e302e312e333334343831302e322e330101ff04023000"
+      - recv: {"until": "idle", "idle_ms": 200}
+  - id: "pw-1"
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["userPassword", "entryCSN", "modifiersName"]}
+      - recv: {}
+  - id: "pw-2"
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "passmod", "old": "Welcome123", "new": "N-1"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["userPassword", "entryCSN", "modifiersName"]}
+      - recv: {}
+  - id: "pw-3"
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "N-1"}
+      - recv: {}
+      - send: {"id": 2, "op": "compare", "dn": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "attr": "userPassword", "value": "N-1"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["userPassword", "entryCSN", "modifiersName"]}
+      - recv: {}
+  - id: "pw-4"
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "N-1"}
+      - recv: {}
+      - send: {"id": 2, "op": "modify", "dn": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "changes": [{"op": "replace", "attr": "userPassword", "values": ["N-2"]}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["userPassword", "entryCSN", "modifiersName"]}
+      - recv: {}
+  - id: "pw-5"
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "N-2"}
+      - recv: {}
+      - send: {"id": 2, "op": "passmod", "new": "Welcome123"}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["userPassword", "entryCSN", "modifiersName"]}
+      - recv: {}
+  - id: "pw-6"
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "uid=mlopez,ou=people,dc=northwind-trading,dc=example", "scope": 0, "filter": "(objectClass=*)", "attrs": ["userPassword", "entryCSN", "modifiersName"]}
+      - recv: {}

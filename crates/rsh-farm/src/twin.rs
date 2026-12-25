@@ -16,11 +16,21 @@
 //! **Quotas**: `twins.pool.quotas` (per actor and per source) apply to
 //! [`TwinManager::acquire_for`], which hands the pool the session's actor key and source
 //! address.
+//!
+//! **Desired pools** (`twin_pools`) size the kinds, and their `hypervisor`, `image`,
+//! `image_sha256`, `profile` and `dressed` fields are applied or refused ([`pool_conflicts`]):
+//! a pool the node's kind cannot honour gives no twin, is logged as an error, counted
+//! (`twin_pools_refused`) and fails `--check`.
+//!
+//! **Twin-first memory**: what earlier sessions of an actor showed ([`QualifiedActor`]) is
+//! kept in the process and in the node's state store. The store is read and written by tasks
+//! of their own: publishing an event never waits for it, and only the places that take a twin
+//! decision wait for a read ([`TwinManager::recall_actor`]), for a bounded time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -29,16 +39,17 @@ use rsh_core::AttackStage;
 use rsh_core::fleet::{
     ApprovalScope, Decoy, DesiredState, EgressMode, FetchProxyPolicy, TwinPoolSpec,
 };
+use rsh_profile::{ScopeKey, StateKey, StateStore};
 use rsh_recorder::{ObjectSink, ObjectWriter, RecorderEvent, RecorderObserver};
 use rsh_twin::{
     Condition, ContainmentProbe, Decision, DestroyReason, ExploitStage, MemoryDriver, PoolMetrics,
     ProbeStatus, QualificationPolicy, Requester, Rule, SessionFacts, TwinDriver, TwinError,
     TwinEventRecord, TwinKind, TwinLease, TwinNetworkIdentity, TwinObserver, TwinPool,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{FakeNetSection, TwinDriverConfig, TwinsSection};
+use crate::config::{FakeNetSection, KindIdentity, TwinDriverConfig, TwinsSection};
 use crate::error::FarmError;
 use crate::metrics::Metrics;
 use rsh_fakenet::{FetchPolicy, FetchProxy, Selector, SessionDirectory, SessionTag};
@@ -298,6 +309,8 @@ pub enum Refusal {
     PoolSize(String),
     /// A kill switch stopped the session.
     Killed,
+    /// The node's kind cannot honour the desired pool (see [`pool_conflicts`]).
+    PoolRefused(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -309,6 +322,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Egress(r) => write!(f, "egress policy: {r}"),
             Refusal::PoolSize(p) => write!(f, "twin pool {p} is at its desired maximum size"),
             Refusal::Killed => write!(f, "a kill switch stopped the session"),
+            Refusal::PoolRefused(r) => write!(f, "twin pool refused: {r}"),
         }
     }
 }
@@ -376,9 +390,12 @@ pub struct TwinManager {
     fakenet: tokio::sync::Mutex<Option<rsh_fakenet::FakeNetHandle>>,
     cancel: CancellationToken,
     env: Arc<dyn Env>,
-    qualified: Mutex<QualifiedActors>,
+    /// What earlier sessions of actors showed, and the state store's copy.
+    memory: Arc<ActorMemory>,
     /// Desired-state sizing by pool name ([`TwinManager::set_desired`]).
     sizing: Mutex<BTreeMap<String, PoolSizing>>,
+    /// Desired pools this node's kinds cannot honour, and why: they give no twin.
+    refused: Mutex<BTreeMap<String, String>>,
     /// Decoys with twin settings ([`TwinManager::decoy_twin`]): the only ones whose actors'
     /// facts are remembered.
     twin_decoys: parking_lot::RwLock<HashSet<String>>,
@@ -463,12 +480,208 @@ fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// An image reference in parts: name, tag and digest (`sha256` hex). `sha256:<hex>` alone
+/// (an image id) has no name.
+fn image_ref(reference: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
+    if let Some(hex) = reference.strip_prefix("sha256:") {
+        return (None, None, Some(hex));
+    }
+    let (rest, digest) = match reference.split_once('@') {
+        Some((rest, digest)) => (rest, Some(digest.strip_prefix("sha256:").unwrap_or(digest))),
+        None => (reference, None),
+    };
+    // A tag is after a `:` in the last path component (a registry port is before one).
+    let (path, last) = match rest.rsplit_once('/') {
+        Some((path, last)) => (path.len() + 1, last),
+        None => (0, rest),
+    };
+    match last.split_once(':') {
+        Some((name, tag)) => (rest.get(..path + name.len()), Some(tag), digest),
+        None => (Some(rest), None, digest),
+    }
+}
+
+/// Whether two references name the same image, digests aside. A tag only one of them has
+/// says nothing against the other: the digest decides.
+fn same_name(a: &str, b: &str) -> bool {
+    let ((an, at, _), (bn, bt, _)) = (image_ref(a), image_ref(b));
+    let names = match (an, bn) {
+        (Some(a), Some(b)) => a == b,
+        // An image id names no repository: its digest is compared.
+        _ => true,
+    };
+    names
+        && match (at, bt) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+}
+
+/// Whether the desired pool's `hypervisor`, `image`, `image_sha256`, `profile` and `dressed`
+/// can be checked for kind `k`: the in-memory driver (development and tests) runs no image,
+/// so a kind without a declared identity (`twins.identities`) has nothing to compare.
+fn checkable(cfg: &TwinsSection, k: &rsh_twin::KindConfig) -> bool {
+    !matches!(cfg.driver, TwinDriverConfig::Memory { .. })
+        || cfg.identities.contains_key(k.spec.kind.as_str())
+}
+
+/// What of the desired pool `spec` the node's kind `k` cannot honour, one line per field.
+/// Empty: the pool is served. A container kind stands in for a virtual machine only when
+/// `twins.identities.<kind>.stands_in_for` says so; its image must have the pool's name and
+/// be pinned by the pool's digest ([`apply_pool_sizing`] pins an unpinned one at start). A
+/// virtual-machine kind states its image and digest in `twins.identities`.
+pub fn pool_conflicts(
+    cfg: &TwinsSection,
+    spec: &TwinPoolSpec,
+    k: &rsh_twin::KindConfig,
+) -> Vec<String> {
+    if !checkable(cfg, k) {
+        return Vec::new();
+    }
+    let kind = k.spec.kind.as_str();
+    let none = KindIdentity::default();
+    let identity = cfg.identities.get(kind).unwrap_or(&none);
+    let wanted = spec.image_sha256.to_hex();
+    let mut conflicts = Vec::new();
+    let (_, _, pool_digest) = image_ref(&spec.image);
+    if pool_digest.is_some_and(|d| d != wanted) {
+        conflicts.push("image: the pool's reference and its image_sha256 disagree".to_owned());
+    }
+    match &k.spec.backend {
+        rsh_twin::BackendSpec::Docker(d) => {
+            if identity.stands_in_for != Some(spec.hypervisor) {
+                conflicts.push(format!(
+                    "hypervisor: the pool wants {}, kind {kind} is a container \
+                     (twins.identities.{kind}.stands_in_for: {} accepts that, for development)",
+                    spec.hypervisor.as_str(),
+                    spec.hypervisor.as_str()
+                ));
+            }
+            if !same_name(&d.image, &spec.image) {
+                conflicts.push(format!(
+                    "image: the pool wants {}, kind {kind} runs {}",
+                    spec.image, d.image
+                ));
+            }
+            match image_ref(&d.image).2 {
+                Some(digest) if digest == wanted => {}
+                Some(_) => conflicts.push(format!(
+                    "image_sha256: kind {kind} is pinned to another digest than {wanted}"
+                )),
+                None => conflicts.push(format!(
+                    "image_sha256: the image of kind {kind} is not pinned by digest (write \
+                     {}@sha256:{wanted} in twins.pool.kinds, or restart the node so that it \
+                     pins it)",
+                    d.image
+                )),
+            }
+        }
+        backend => {
+            let monitor = backend.driver_name();
+            if monitor != spec.hypervisor.as_str() {
+                conflicts.push(format!(
+                    "hypervisor: the pool wants {}, kind {kind} runs on {monitor}",
+                    spec.hypervisor.as_str()
+                ));
+            }
+            match &identity.image {
+                Some(image) if *image == spec.image => {}
+                Some(image) => conflicts.push(format!(
+                    "image: the pool wants {}, kind {kind} declares {image}",
+                    spec.image
+                )),
+                None => conflicts.push(format!(
+                    "image: kind {kind} declares none (twins.identities.{kind}.image)"
+                )),
+            }
+            match identity.image_sha256 {
+                Some(digest) if digest == spec.image_sha256 => {}
+                Some(_) => conflicts.push(format!(
+                    "image_sha256: kind {kind} declares another digest than {wanted}"
+                )),
+                None => conflicts.push(format!(
+                    "image_sha256: kind {kind} declares none (twins.identities.{kind}.image_sha256)"
+                )),
+            }
+        }
+    }
+    if let Some(profile) = &spec.profile
+        && identity.profile.as_ref() != Some(profile)
+    {
+        conflicts.push(format!(
+            "profile: the pool backs {profile}, kind {kind} declares {}",
+            identity
+                .profile
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), ToString::to_string)
+        ));
+    }
+    if spec.dressed != identity.dressed {
+        conflicts.push(format!(
+            "dressed: the pool wants {}, kind {kind} declares {}",
+            spec.dressed, identity.dressed
+        ));
+    }
+    conflicts
+}
+
+/// The image of a container kind, pinned to the pool's digest when it has the pool's name
+/// and no digest of its own: the container engine then refuses any other content.
+fn pin_image(spec: &TwinPoolSpec, k: &mut rsh_twin::KindConfig) {
+    if let rsh_twin::BackendSpec::Docker(d) = &mut k.spec.backend
+        && image_ref(&d.image).2.is_none()
+        && same_name(&d.image, &spec.image)
+        && image_ref(&spec.image)
+            .2
+            .is_none_or(|x| x == spec.image_sha256.to_hex())
+    {
+        d.image = format!("{}@sha256:{}", d.image, spec.image_sha256.to_hex());
+    }
+}
+
+/// Every desired pool this node's configuration cannot serve as stated, one line per field:
+/// for `--check`. Pools with no kind here are not conflicts (another node serves them).
+pub fn desired_conflicts(cfg: &TwinsSection, pools: &[TwinPoolSpec]) -> Vec<String> {
+    let mut cfg = cfg.clone();
+    let mut out = Vec::new();
+    for spec in pools {
+        let Some(kind) = pool_kind(&cfg, &spec.name) else {
+            continue;
+        };
+        let Some(at) = cfg.pool.kinds.iter().position(|k| k.spec.kind == kind) else {
+            continue;
+        };
+        // As the start pins it: the first pool of a kind decides.
+        if checkable(&cfg, &cfg.pool.kinds[at])
+            && let Some(k) = cfg.pool.kinds.get_mut(at)
+        {
+            pin_image(spec, k);
+        }
+        let conflicts = cfg
+            .pool
+            .kinds
+            .get(at)
+            .map(|k| pool_conflicts(&cfg, spec, k))
+            .unwrap_or_default();
+        out.extend(
+            conflicts
+                .into_iter()
+                .map(|c| format!("twin pool {}: {c}", spec.name)),
+        );
+    }
+    out
+}
+
 /// Sizes the pool's kinds from the desired state's `twin_pools` before the pool is built
 /// (the node's configuration stays the upper bound): warm twins `min(min_warm, max_twins)`,
 /// twins of the kind `min(max_twins, max_size)`, session and idle limits and per-twin
-/// resource limits the smaller of the two. Returns what could not be applied.
+/// resource limits the smaller of the two. A container kind's unpinned image is pinned to
+/// its pool's digest; a pool the kind cannot honour ([`pool_conflicts`]) sizes nothing, and
+/// a kind whose every pool is refused keeps no warm twin. Returns what could not be applied.
 pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<String> {
     let mut notes = Vec::new();
+    let mut refused: BTreeSet<TwinKind> = BTreeSet::new();
+    let mut served: BTreeSet<TwinKind> = BTreeSet::new();
     for spec in pools {
         let Some(kind) = pool_kind(cfg, &spec.name) else {
             notes.push(format!(
@@ -477,11 +690,43 @@ pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<
             ));
             continue;
         };
-        let Some(k) = cfg.pool.kinds.iter_mut().find(|k| k.spec.kind == kind) else {
+        let Some(at) = cfg.pool.kinds.iter().position(|k| k.spec.kind == kind) else {
             notes.push(format!(
                 "twin pool {}: no twin kind {kind} on this node (twins.pool.kinds)",
                 spec.name
             ));
+            continue;
+        };
+        if let Some(k) = cfg
+            .pool
+            .kinds
+            .get(at)
+            .filter(|k| checkable(cfg, k))
+            .cloned()
+        {
+            let mut pinned = k;
+            pin_image(spec, &mut pinned);
+            if let Some(slot) = cfg.pool.kinds.get_mut(at) {
+                *slot = pinned;
+            }
+        }
+        let conflicts = cfg
+            .pool
+            .kinds
+            .get(at)
+            .map(|k| pool_conflicts(cfg, spec, k))
+            .unwrap_or_default();
+        if !conflicts.is_empty() {
+            notes.extend(
+                conflicts
+                    .iter()
+                    .map(|c| format!("twin pool {} refused: {c}", spec.name)),
+            );
+            refused.insert(kind);
+            continue;
+        }
+        served.insert(kind.clone());
+        let Some(k) = cfg.pool.kinds.get_mut(at) else {
             continue;
         };
         let size = PoolSizing::of(spec, kind);
@@ -509,14 +754,10 @@ pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<
         if l.bandwidth_kbps > 0 {
             r.bandwidth_kbit = r.bandwidth_kbit.min(l.bandwidth_kbps);
         }
-        let backend = k.spec.backend.driver_name();
-        if backend != spec.hypervisor.as_str() && backend != "docker" {
-            notes.push(format!(
-                "twin pool {}: the desired state names hypervisor {} but kind {} runs on {backend}",
-                spec.name,
-                spec.hypervisor.as_str(),
-                k.spec.kind
-            ));
+    }
+    for k in &mut cfg.pool.kinds {
+        if refused.contains(&k.spec.kind) && !served.contains(&k.spec.kind) {
+            k.warm = 0;
         }
     }
     notes
@@ -679,11 +920,42 @@ pub(crate) fn check_start(
     Ok(())
 }
 
+/// Why a gateway listener's `trusted_peers` cannot be what the operator meant: no gateway
+/// could connect from them, or nearly anyone could (a header from a trusted peer names the
+/// twin its traffic is attributed to). Docker twin networks are IPv4.
+fn trusted_peers_mistake(peers: &[rsh_fakenet::Cidr]) -> Option<String> {
+    if peers.is_empty() {
+        return Some("is empty: it must name the gateways' addresses".to_owned());
+    }
+    if let Some(c) = peers.iter().find(|c| c.network.is_ipv4() && c.prefix < 8) {
+        return Some(format!(
+            "holds {c}, which trusts a large part of the Internet"
+        ));
+    }
+    if let Some(c) = peers.iter().find(|c| c.network.is_ipv6() && c.prefix == 0) {
+        return Some(format!("holds {c}, which trusts every peer"));
+    }
+    let usable = |c: &rsh_fakenet::Cidr| match c.network {
+        IpAddr::V4(a) => {
+            // A block inside loopback, "this network", link-local or multicast holds no
+            // address a gateway container has.
+            !((a.is_loopback() && c.prefix >= 8)
+                || (a.octets()[0] == 0 && c.prefix >= 8)
+                || (a.is_link_local() && c.prefix >= 16)
+                || (a.is_multicast() && c.prefix >= 4))
+        }
+        IpAddr::V6(_) => false,
+    };
+    (!peers.iter().any(usable))
+        .then(|| "names no IPv4 address a gateway can have: every header would be refused".into())
+}
+
 /// Checks that a Docker gateway (`twins.driver.config.gateway`) has its fake-internet side:
-/// a `fakenet.config.listen.gateway` listener on the gateway's `upstream` port (an error
-/// otherwise: twins would have a default route to nowhere, or to a listener that does not
-/// take PROXY headers), and a DNS listener on its `dns_upstream` port (a warning otherwise).
-/// Returns the warnings.
+/// a stream `fakenet.config.listen.gateway` listener on its `upstream`, a datagram one on its
+/// `udp_upstream`, each with `trusted_peers` a gateway can connect from and not nearly
+/// everyone, and `dns_udp` and `dns_tcp` listeners on its `dns_upstream`. Each mistake is an
+/// error (twins would have a default route to nowhere, resolve nothing, or be attributed to
+/// whoever says so). Returns warnings (none at present).
 pub fn gateway_wiring(
     cfg: &TwinsSection,
     fakenet: Option<&FakeNetSection>,
@@ -701,24 +973,43 @@ pub fn gateway_wiring(
         bind.port() == want.port() && (bind.ip().is_unspecified() || bind.ip() == want.ip())
     };
     let listen = &f.config.listen;
-    if !listen
-        .gateway
-        .iter()
-        .any(|l| matches(&l.address, &g.upstream))
-    {
-        return Err(format!(
-            "twins.driver.config.gateway.upstream {} has no fakenet.config.listen.gateway listener (PROXY protocol, with trusted_peers naming the gateways)",
-            g.upstream
-        ));
+    let mut mistakes = Vec::new();
+    let udp = g.udp_upstream.map(|a| ("udp_upstream", a, true));
+    for (what, address, datagrams) in [("upstream", g.upstream, false)].into_iter().chain(udp) {
+        let listener = listen
+            .gateway
+            .iter()
+            .find(|l| l.datagrams == datagrams && matches(&l.address, &address));
+        match listener {
+            None => mistakes.push(format!(
+                "twins.driver.config.gateway.{what} {address} has no fakenet.config.listen.gateway \
+                 listener (PROXY protocol, datagrams: {datagrams}, with trusted_peers naming the \
+                 gateways)"
+            )),
+            Some(l) => {
+                if let Some(why) = trusted_peers_mistake(&l.trusted_peers) {
+                    mistakes.push(format!(
+                        "fakenet.config.listen.gateway {}: trusted_peers {why}",
+                        l.address
+                    ));
+                }
+            }
+        }
     }
-    let mut warnings = Vec::new();
-    if !listen.dns_udp.iter().any(|a| matches(a, &g.dns_upstream)) {
-        warnings.push(format!(
-            "twins.driver.config.gateway.dns_upstream {} matches no fakenet.config.listen.dns_udp listener: twins will not resolve names",
-            g.dns_upstream
-        ));
+    for (transport, listeners) in [("dns_udp", &listen.dns_udp), ("dns_tcp", &listen.dns_tcp)] {
+        if !listeners.iter().any(|a| matches(a, &g.dns_upstream)) {
+            mistakes.push(format!(
+                "twins.driver.config.gateway.dns_upstream {} matches no fakenet.config.listen.{transport} \
+                 listener: twins would not resolve names",
+                g.dns_upstream
+            ));
+        }
     }
-    Ok(warnings)
+    if mistakes.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(mistakes.join("; "))
+    }
 }
 
 /// Most sessions registered under one twin address.
@@ -775,15 +1066,332 @@ pub const MAX_QUALIFIED_ACTORS: usize = 4096;
 /// What earlier sessions of an actor showed on a decoy with twin settings (a honey login, a
 /// command, an exploit stage; a MySQL statement the persona cannot answer after a honey
 /// login), so that its next connection qualifies at the first byte; per decoy, oldest
-/// forgotten first.
+/// forgotten first. Kept in memory and, once [`TwinManager::remember_actors_in`] is called,
+/// in the node's state store.
 #[derive(Debug, Default)]
 struct QualifiedActors {
     next: u64,
-    map: HashMap<(String, String), (u64, QualifiedActor)>,
+    map: HashMap<(String, String), Remembered>,
+}
+
+impl QualifiedActors {
+    /// Adds an actor not remembered yet, forgetting the one seen longest ago when full.
+    fn insert(&mut self, id: (String, String), actor: QualifiedActor, saved: Option<Duration>) {
+        let order = self.next;
+        self.next = order.wrapping_add(1);
+        self.map.insert(
+            id,
+            Remembered {
+                order,
+                actor,
+                saved,
+                writing: false,
+            },
+        );
+        if self.map.len() > MAX_QUALIFIED_ACTORS
+            && let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, r)| r.order)
+                .map(|(k, _)| k.clone())
+        {
+            self.map.remove(&oldest);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Remembered {
+    order: u64,
+    actor: QualifiedActor,
+    /// When the state store last took it (monotonic). `None`: it has not, and the actor's
+    /// next fact writes it.
+    saved: Option<Duration>,
+    /// A write is running; what changes meanwhile goes with it.
+    writing: bool,
+}
+
+/// Where the memory of qualified actors is kept across restarts, and for how long.
+struct ActorStore {
+    store: Arc<dyn StateStore>,
+    ttl: Duration,
+}
+
+/// An unchanged memory is written again after this long, so that an active actor is not
+/// forgotten.
+const SAVE_AGAIN_AFTER: Duration = Duration::from_secs(3600);
+/// The store is asked about one actor of one decoy at most this often.
+const RECALL_AFTER: Duration = Duration::from_secs(30);
+/// Longest wait for one operation of the store, and for a decision that waits for a read.
+const STORE_TIMEOUT: Duration = Duration::from_secs(2);
+/// After a read that failed or was not answered in time, the store is not read for this long:
+/// no decision waits for it meanwhile.
+const STORE_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Most reads of the store in flight; beyond it an actor is not read, and its connection is
+/// not qualified by what the store holds.
+const MAX_READS: usize = 256;
+/// Most writes to the store in flight; beyond it a memory is written at the actor's next fact.
+const MAX_WRITES: u32 = 64;
+/// Longest a node that stops waits for the writes in flight.
+const WRITE_FLUSH: Duration = Duration::from_secs(5);
+/// Writes of one memory tried against concurrent ones.
+const SAVE_ATTEMPTS: usize = 4;
+
+/// The state-store key of what `actor` showed on `decoy`.
+fn actor_key_of(decoy: &str, actor: &str) -> StateKey {
+    StateKey {
+        decoy: decoy.to_owned(),
+        profile: String::new(),
+        scope: ScopeKey::Actor(actor.to_owned()),
+        name: "farm/twin-first".to_owned(),
+    }
+}
+
+/// Merges `why` into what the store holds for `key`; whether the store has it.
+async fn save_actor(
+    store: &dyn StateStore,
+    key: &StateKey,
+    why: &QualifiedActor,
+    ttl: Duration,
+) -> bool {
+    for _ in 0..SAVE_ATTEMPTS {
+        let current = match tokio::time::timeout(STORE_TIMEOUT, store.get(key)).await {
+            Ok(Ok(current)) => current,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "twin-first memory not saved");
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!("twin-first memory not saved: the state store does not answer");
+                return false;
+            }
+        };
+        let mut next: QualifiedActor = current
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        next.merge(why.clone());
+        let Ok(value) = serde_json::to_value(&next) else {
+            return false;
+        };
+        let swap = store.compare_and_swap(key, current.as_ref(), value, Some(ttl));
+        match tokio::time::timeout(STORE_TIMEOUT, swap).await {
+            Ok(Ok(true)) => return true,
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "twin-first memory not saved");
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!("twin-first memory not saved: the state store does not answer");
+                return false;
+            }
+        }
+    }
+    tracing::warn!("twin-first memory not saved: concurrent changes");
+    false
+}
+
+/// What the node remembers of actors: in this process and, once a store is set, there too.
+struct ActorMemory {
+    env: Arc<dyn Env>,
+    qualified: Mutex<QualifiedActors>,
+    /// Where `qualified` is kept across restarts.
+    kept: OnceLock<ActorStore>,
+    reads: Mutex<Reads>,
+    /// One permit per write in flight.
+    writes: Arc<Semaphore>,
+}
+
+/// Reads of the store, running and done.
+#[derive(Default)]
+struct Reads {
+    by_actor: HashMap<(String, String), Read>,
+    in_flight: usize,
+    /// Until when the store is left alone after a failed read (monotonic).
+    left_alone_until: Option<Duration>,
+}
+
+struct Read {
+    /// `true` once the store has answered, failed or been given up on.
+    done: watch::Receiver<bool>,
+    /// When the store may be asked about this actor again, once `done`.
+    again_at: Duration,
+}
+
+impl ActorMemory {
+    fn new(env: Arc<dyn Env>) -> Self {
+        Self {
+            env,
+            qualified: Mutex::new(QualifiedActors::default()),
+            kept: OnceLock::new(),
+            reads: Mutex::new(Reads::default()),
+            writes: Arc::new(Semaphore::new(MAX_WRITES as usize)),
+        }
+    }
+
+    /// Starts reading what the store holds of `actor` on `decoy` into memory, when that is
+    /// due, and returns what tells when it is in. Never waits.
+    fn start_read(self: &Arc<Self>, decoy: &str, actor: &str) -> Option<watch::Receiver<bool>> {
+        let kept = self.kept.get()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let id = (decoy.to_owned(), actor.to_owned());
+        let now = self.env.monotonic();
+        let (answered, done) = watch::channel(false);
+        {
+            let mut reads = self.reads.lock();
+            // One read at a time for an actor: whoever asks meanwhile waits for it.
+            if let Some(read) = reads.by_actor.get(&id)
+                && (!*read.done.borrow() || now < read.again_at)
+            {
+                return Some(read.done.clone());
+            }
+            if reads.left_alone_until.is_some_and(|until| now < until)
+                || reads.in_flight >= MAX_READS
+            {
+                return None;
+            }
+            if reads.by_actor.len() >= MAX_QUALIFIED_ACTORS {
+                reads.by_actor.clear();
+            }
+            reads.in_flight = reads.in_flight.saturating_add(1);
+            let read = Read {
+                done: done.clone(),
+                again_at: now.saturating_add(RECALL_AFTER),
+            };
+            reads.by_actor.insert(id.clone(), read);
+        }
+        let memory = self.clone();
+        let store = kept.store.clone();
+        runtime.spawn(async move {
+            let key = actor_key_of(&id.0, &id.1);
+            let failure = match tokio::time::timeout(STORE_TIMEOUT, store.get(&key)).await {
+                Ok(Ok(value)) => {
+                    if let Some(known) = value.and_then(|v| serde_json::from_value(v).ok()) {
+                        memory.recalled(&id, known);
+                    }
+                    None
+                }
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("the state store does not answer".to_owned()),
+            };
+            memory.read_done(&id, failure);
+            let _ = answered.send(true);
+        });
+        Some(done)
+    }
+
+    fn read_done(&self, id: &(String, String), failure: Option<String>) {
+        let now = self.env.monotonic();
+        let mut reads = self.reads.lock();
+        reads.in_flight = reads.in_flight.saturating_sub(1);
+        let Some(why) = failure else {
+            return;
+        };
+        let said = reads.left_alone_until.is_some_and(|until| now < until);
+        let until = now.saturating_add(STORE_RETRY_AFTER);
+        reads.left_alone_until = Some(until);
+        if let Some(read) = reads.by_actor.get_mut(id) {
+            read.again_at = until;
+        }
+        drop(reads);
+        if !said {
+            tracing::warn!(error = %why, "twin-first memory not read; the store is left alone for a while");
+        }
+    }
+
+    /// Merges what the store holds into memory; what this process saw since stays.
+    fn recalled(&self, id: &(String, String), mut known: QualifiedActor) {
+        let now = self.env.monotonic();
+        let mut q = self.qualified.lock();
+        if let Some(here) = q.map.get_mut(id) {
+            known.merge(here.actor.clone());
+            here.actor = known;
+        } else {
+            q.insert(id.clone(), known, Some(now));
+        }
+    }
+
+    /// Merges `why` into the memory in this process; whether it is to be written to the store:
+    /// a fact changed, the store does not have it, or it is old.
+    fn remember(&self, id: &(String, String), why: QualifiedActor) -> bool {
+        let now = self.env.monotonic();
+        let mut q = self.qualified.lock();
+        let order = q.next;
+        if let Some(here) = q.map.get_mut(id) {
+            let before = here.actor.facts();
+            here.actor.merge(why);
+            here.order = order;
+            let save = here.actor.facts() != before
+                || here
+                    .saved
+                    .is_none_or(|at| now.saturating_sub(at) >= SAVE_AGAIN_AFTER);
+            q.next = order.wrapping_add(1);
+            return save;
+        }
+        q.insert(id.clone(), why, None);
+        true
+    }
+
+    /// Writes what is remembered of `id` to the store, in a task of its own.
+    fn write(self: &Arc<Self>, id: (String, String)) {
+        let Some(kept) = self.kept.get() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // Too many in flight: the actor's next fact writes it.
+        let Ok(permit) = self.writes.clone().try_acquire_owned() else {
+            return;
+        };
+        let mut why = {
+            let mut q = self.qualified.lock();
+            let Some(here) = q.map.get_mut(&id) else {
+                return;
+            };
+            if here.writing {
+                return;
+            }
+            here.writing = true;
+            here.actor.clone()
+        };
+        let memory = self.clone();
+        let (store, ttl) = (kept.store.clone(), kept.ttl);
+        runtime.spawn(async move {
+            let key = actor_key_of(&id.0, &id.1);
+            loop {
+                let saved = save_actor(store.as_ref(), &key, &why, ttl).await;
+                let now = memory.env.monotonic();
+                let mut q = memory.qualified.lock();
+                let Some(here) = q.map.get_mut(&id) else {
+                    break;
+                };
+                // What changed while it was written goes too.
+                if saved && here.actor.facts() != why.facts() {
+                    why = here.actor.clone();
+                    continue;
+                }
+                here.writing = false;
+                here.saved = saved.then_some(now);
+                break;
+            }
+            drop(permit);
+        });
+    }
+
+    /// Waits, for at most [`WRITE_FLUSH`], until no write is in flight.
+    async fn flush(&self) {
+        let all = self.writes.acquire_many(MAX_WRITES);
+        if tokio::time::timeout(WRITE_FLUSH, all).await.is_err() {
+            tracing::warn!("twin-first memory: writes to the state store were still running");
+        }
+    }
 }
 
 /// Why an actor qualifies for a twin on its next connection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct QualifiedActor {
     /// The actor logged in with a honey credential.
     pub honey_credential_used: bool,
@@ -806,6 +1414,11 @@ impl QualifiedActor {
 
     fn worth_keeping(&self) -> bool {
         self.honey_credential_used || self.exploit_stage > ExploitStage::None
+    }
+
+    /// What qualifies (the reason only says why).
+    fn facts(&self) -> (bool, ExploitStage) {
+        (self.honey_credential_used, self.exploit_stage)
     }
 }
 
@@ -835,12 +1448,7 @@ impl ActorFactsSink {
         let Some(decoy) = r.decoy.as_ref().and_then(|d| d.id.as_deref()) else {
             return;
         };
-        let Some(actor) = r
-            .actor
-            .as_ref()
-            .and_then(|a| a.extra.get("key"))
-            .and_then(serde_json::Value::as_str)
-        else {
+        let Some(actor) = event_actor(event) else {
             return;
         };
         let fact = match event.dataset() {
@@ -869,9 +1477,26 @@ impl rsh_core::ports::EventSink for ActorFactsSink {
         &'a self,
         event: &'a rsh_core::event::Event,
     ) -> BoxFuture<'a, Result<(), rsh_core::ports::PortError>> {
+        // Nothing here waits: an event must reach the bus whatever the state store does.
+        // What the store holds of this actor is read by a task of its own, started now so
+        // that it is in when a twin decision waits for it (`TwinManager::recall_actor`).
+        let decoy = event.rshoney.decoy.as_ref().and_then(|d| d.id.as_deref());
+        if let (Some(decoy), Some(actor)) = (decoy, event_actor(event)) {
+            drop(self.twins.start_recall(decoy, actor));
+        }
         self.observe(event);
         self.inner.publish(event)
     }
+}
+
+/// The actor key an event names.
+fn event_actor(event: &rsh_core::event::Event) -> Option<&str> {
+    event
+        .rshoney
+        .actor
+        .as_ref()
+        .and_then(|a| a.extra.get("key"))
+        .and_then(serde_json::Value::as_str)
 }
 
 impl std::fmt::Debug for TwinManager {
@@ -978,9 +1603,10 @@ impl TwinManager {
             active: Mutex::new(HashMap::new()),
             fakenet: tokio::sync::Mutex::new(fakenet_handle),
             cancel: cancel.clone(),
+            memory: Arc::new(ActorMemory::new(env.clone())),
             env,
-            qualified: Mutex::new(QualifiedActors::default()),
             sizing: Mutex::new(BTreeMap::new()),
+            refused: Mutex::new(BTreeMap::new()),
             twin_decoys: parking_lot::RwLock::new(HashSet::new()),
             in_use: Mutex::new(HashMap::new()),
             directory,
@@ -1162,7 +1788,7 @@ impl TwinManager {
     ///   the decoy, or when the kind has no fixed `network.twin_address` (a fetch cannot be
     ///   tied to its session and is refused).
     /// * `controlled_callback`: never provided (the farm opens no path out of a twin
-    ///   network); noted.
+    ///   network): refused (and the decoy is refused at build).
     pub fn egress_check(
         &self,
         decoy: &Decoy,
@@ -1226,13 +1852,38 @@ impl TwinManager {
             }
         }
         if let Some(cb) = &e.controlled_callback {
-            notes.push(format!(
-                "controlled_callback to {} not provided: the farm opens no path out of a twin \
-                 network",
-                cb.destination
-            ));
+            return (
+                Err(format!(
+                    "controlled_callback to {} is not provided: the farm opens no path out of a \
+                     twin network",
+                    cb.destination
+                )),
+                notes,
+            );
         }
         (Ok(()), notes)
+    }
+
+    /// The desired pools refused at present, and why.
+    pub fn refused_pools(&self) -> BTreeMap<String, String> {
+        self.refused.lock().clone()
+    }
+
+    fn note_refused(&self, refused: BTreeMap<String, String>) {
+        let mut current = self.refused.lock();
+        for (pool, why) in &refused {
+            if current.get(pool) != Some(why) {
+                tracing::error!(
+                    %pool,
+                    reason = %why,
+                    "desired twin pool refused: it gives no twin on this node"
+                );
+            }
+        }
+        for pool in current.keys().filter(|p| !refused.contains_key(*p)) {
+            tracing::info!(%pool, "desired twin pool no longer refused");
+        }
+        *current = refused;
     }
 
     /// Applies the desired state's twin pools and egress grants: pool sizes, session and idle
@@ -1247,6 +1898,8 @@ impl TwinManager {
         let mut sizing = BTreeMap::new();
         // Warm twins wanted per kind: the largest of the desired pools backed by it.
         let mut warm: BTreeMap<TwinKind, usize> = BTreeMap::new();
+        let mut refused: BTreeMap<String, String> = BTreeMap::new();
+        let mut refused_kinds: BTreeSet<TwinKind> = BTreeSet::new();
         for spec in &state.twin_pools {
             let Some(kind) = pool_kind(&self.cfg, &spec.name) else {
                 notes.push(format!(
@@ -1262,6 +1915,17 @@ impl TwinManager {
                 ));
                 continue;
             };
+            let conflicts = pool_conflicts(&self.cfg, spec, k);
+            if !conflicts.is_empty() {
+                notes.extend(
+                    conflicts
+                        .iter()
+                        .map(|c| format!("twin pool {} refused: {c}", spec.name)),
+                );
+                refused.insert(spec.name.clone(), conflicts.join("; "));
+                refused_kinds.insert(kind);
+                continue;
+            }
             let size = PoolSizing::of(spec, kind.clone());
             let wanted = size.min_warm.min(k.max_twins).min(size.max_size);
             if wanted < size.min_warm {
@@ -1274,7 +1938,12 @@ impl TwinManager {
             *w = (*w).max(wanted);
             sizing.insert(spec.name.clone(), size);
         }
+        // No warm twin of a kind every pool of which is refused.
+        for kind in refused_kinds {
+            warm.entry(kind).or_insert(0);
+        }
         *self.sizing.lock() = sizing;
+        self.note_refused(refused);
         for k in &self.cfg.pool.kinds {
             let kind = &k.spec.kind;
             let Some(current) = self.pool.kind_size(kind) else {
@@ -1310,7 +1979,7 @@ impl TwinManager {
                 .map(|d| d.id.to_string())
                 .collect();
             self.twin_decoys.write().retain(|d| with_twin.contains(d));
-            let mut q = self.qualified.lock();
+            let mut q = self.memory.qualified.lock();
             q.map.retain(|(d, _), _| with_twin.contains(d));
         }
         for n in &notes {
@@ -1428,30 +2097,45 @@ impl TwinManager {
         self.cfg.stream.as_ref()
     }
 
+    /// Keeps the memory of qualified actors in `store` as well, for
+    /// `twins.actor_memory_secs` after its last change: it then survives a restart (with a
+    /// state store that does, `state.kind: bus_kv`) and is shared by the nodes of the store.
+    pub fn remember_actors_in(&self, store: Arc<dyn StateStore>) {
+        let ttl = Duration::from_secs(self.cfg.actor_memory_secs);
+        let _ = self.memory.kept.set(ActorStore { store, ttl });
+    }
+
+    /// Whether the memory of qualified actors is kept in a state store.
+    pub fn keeps_actors(&self) -> bool {
+        self.memory.kept.get().is_some()
+    }
+
+    /// Starts reading what the state store holds of `actor` on `decoy` into memory, without
+    /// waiting for it; returns what tells when it is in.
+    fn start_recall(&self, decoy: &str, actor: &str) -> Option<watch::Receiver<bool>> {
+        if !self.twin_decoys.read().contains(decoy) {
+            return None;
+        }
+        self.memory.start_read(decoy, actor)
+    }
+
+    /// Waits until what the state store holds of `actor` on `decoy` is in memory, before a
+    /// decision that depends on it. Bounded in time: a store that fails or does not answer
+    /// leaves the memory as it is, and is left alone for a while.
+    pub async fn recall_actor(&self, decoy: &str, actor: &str) {
+        if let Some(mut done) = self.start_recall(decoy, actor) {
+            let _ = tokio::time::timeout(STORE_TIMEOUT, done.wait_for(|done| *done)).await;
+        }
+    }
+
     /// Remembers that `actor` qualifies for a twin of `decoy` on its next connection
-    /// (bounded: the oldest actor is forgotten beyond [`MAX_QUALIFIED_ACTORS`]). The stream
-    /// hand-over (`twins.stream`) adds these facts to the session's qualification.
+    /// (bounded in memory: the oldest actor is forgotten beyond [`MAX_QUALIFIED_ACTORS`]; the
+    /// state store keeps it for its time). The stream hand-over (`twins.stream`) adds these
+    /// facts to the session's qualification.
     pub fn qualify_actor(&self, decoy: &str, actor: &str, why: QualifiedActor) {
-        let mut q = self.qualified.lock();
-        let order = q.next;
-        q.next = q.next.wrapping_add(1);
-        let key = (decoy.to_owned(), actor.to_owned());
-        let merged = match q.map.remove(&key) {
-            Some((_, mut known)) => {
-                known.merge(why);
-                known
-            }
-            None => why,
-        };
-        q.map.insert(key, (order, merged));
-        if q.map.len() > MAX_QUALIFIED_ACTORS
-            && let Some(oldest) = q
-                .map
-                .iter()
-                .min_by_key(|(_, (o, _))| *o)
-                .map(|(k, _)| k.clone())
-        {
-            q.map.remove(&oldest);
+        let id = (decoy.to_owned(), actor.to_owned());
+        if self.memory.remember(&id, why) {
+            self.memory.write(id);
         }
     }
 
@@ -1486,13 +2170,15 @@ impl TwinManager {
         }
     }
 
-    /// What [`Self::qualify_actor`] remembered of `actor` on `decoy`.
+    /// What [`Self::qualify_actor`] remembered of `actor` on `decoy`, in this process (see
+    /// [`Self::recall_actor`]).
     pub fn qualified_actor(&self, decoy: &str, actor: &str) -> Option<QualifiedActor> {
-        self.qualified
+        self.memory
+            .qualified
             .lock()
             .map
             .get(&(decoy.to_owned(), actor.to_owned()))
-            .map(|(_, q)| q.clone())
+            .map(|r| r.actor.clone())
     }
 
     /// Whether the actor or source is on the watch list.
@@ -1563,6 +2249,9 @@ impl TwinManager {
         }
         if let Err(e) = &dt.egress {
             return Err(Refusal::Egress(e.clone()));
+        }
+        if let Some(why) = self.refused.lock().get(&dt.pool) {
+            return Err(Refusal::PoolRefused(why.clone()));
         }
         let sizing = self.pool_sizing(&dt.pool);
         {
@@ -1737,19 +2426,26 @@ impl TwinManager {
         &self.env
     }
 
-    /// Stops maintenance, freezes the pool and stops the fake internet.
+    /// Stops maintenance, freezes the pool, stops the fake internet and lets the twin-first
+    /// memory reach the state store.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
         self.pool.freeze("node shutdown").await;
         if let Some(f) = self.fakenet.lock().await.take() {
             f.shutdown().await;
         }
+        self.memory.flush().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use rsh_base::TestEnv;
+    use rsh_core::Timestamp;
+    use rsh_core::event::{ActorBlock, AnomalyDetail, Event, Payload};
+    use rsh_core::ports::EventSink;
+    use rsh_core::ports::memory::MemoryEventSink;
+    use rsh_profile::StateError;
     use rsh_recorder::MemorySink;
 
     use super::*;
@@ -1829,5 +2525,603 @@ mod tests {
         );
 
         twins.shutdown().await;
+    }
+
+    /// A node's manager over `store`, with the decoy `d1` taking twins.
+    async fn memory_manager(env: Arc<TestEnv>, store: Arc<dyn StateStore>) -> Arc<TwinManager> {
+        let cfg: TwinsSection = serde_json::from_value(serde_json::json!({
+            "driver": { "kind": "memory", "targets": {} },
+            "actor_memory_secs": 1000,
+            "pool": {
+                "kinds": [], "max_total_twins": 1, "probe_max_age_ms": 30_000,
+                "probe_timeout_ms": 1_000, "allow_without_probes": false,
+                "destroy_attempts": 1,
+            },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let twins = TwinManager::start(
+            cfg,
+            None,
+            env,
+            TwinGate::new(),
+            Arc::new(MemorySink::new()),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        twins.remember_actors_in(store);
+        twins.twin_decoys.write().insert("d1".into());
+        twins
+    }
+
+    /// The memory store, which answers only while it is open and refuses writes when told.
+    struct Gated {
+        inner: rsh_profile::MemoryStateStore,
+        open: watch::Sender<bool>,
+        refuses_writes: AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Gated {
+        fn new(env: Arc<TestEnv>, open: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: rsh_profile::MemoryStateStore::new(env, 100),
+                open: watch::channel(open).0,
+                refuses_writes: AtomicBool::new(false),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        async fn answering(&self) {
+            let mut open = self.open.subscribe();
+            let _ = open.wait_for(|o| *o).await;
+        }
+
+        fn set_open(&self, open: bool) {
+            self.open.send_replace(open);
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+
+        async fn stored(&self, actor: &str) -> Option<QualifiedActor> {
+            self.inner
+                .get(&actor_key_of("d1", actor))
+                .await
+                .unwrap_or_else(|e| panic!("{e}"))
+                .and_then(|v| serde_json::from_value(v).ok())
+        }
+    }
+
+    impl StateStore for Gated {
+        fn get<'a>(
+            &'a self,
+            key: &'a StateKey,
+        ) -> BoxFuture<'a, Result<Option<serde_json::Value>, StateError>> {
+            Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.answering().await;
+                self.inner.get(key).await
+            })
+        }
+
+        fn put<'a>(
+            &'a self,
+            key: &'a StateKey,
+            value: serde_json::Value,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<(), StateError>> {
+            self.inner.put(key, value, ttl)
+        }
+
+        fn put_if_absent<'a>(
+            &'a self,
+            key: &'a StateKey,
+            value: serde_json::Value,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<serde_json::Value, StateError>> {
+            self.inner.put_if_absent(key, value, ttl)
+        }
+
+        fn increment<'a>(
+            &'a self,
+            key: &'a StateKey,
+            delta: i64,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<i64, StateError>> {
+            self.inner.increment(key, delta, ttl)
+        }
+
+        fn compare_and_swap<'a>(
+            &'a self,
+            key: &'a StateKey,
+            expected: Option<&'a serde_json::Value>,
+            value: serde_json::Value,
+            ttl: Option<Duration>,
+        ) -> BoxFuture<'a, Result<bool, StateError>> {
+            Box::pin(async move {
+                self.answering().await;
+                if self.refuses_writes.load(Ordering::SeqCst) {
+                    return Err(StateError::Unavailable("refused".into()));
+                }
+                self.inner.compare_and_swap(key, expected, value, ttl).await
+            })
+        }
+    }
+
+    fn login() -> QualifiedActor {
+        QualifiedActor {
+            honey_credential_used: true,
+            reason: "honey credential accepted".into(),
+            ..QualifiedActor::default()
+        }
+    }
+
+    fn command() -> QualifiedActor {
+        QualifiedActor {
+            exploit_stage: ExploitStage::PostExploitation,
+            reason: "command executed".into(),
+            ..QualifiedActor::default()
+        }
+    }
+
+    /// Lets every task that can run do so; no time passes.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn event_of(env: &TestEnv, decoy: &str, actor: &str) -> Event {
+        let mut e = Event::from_payload(
+            Timestamp::now(env),
+            Payload::Anomaly(AnomalyDetail::default()),
+        );
+        e.decoy_mut().id = Some(decoy.into());
+        let mut block = ActorBlock::default();
+        block.extra.insert("key".into(), actor.into());
+        e.rshoney.actor = Some(block);
+        e
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_does_not_answer_holds_up_no_event_and_a_decision_once() {
+        const A: &str = "198.51.100.7";
+        const B: &str = "203.0.113.9";
+        let slack = Duration::from_millis(10);
+        let env = Arc::new(TestEnv::default());
+        let store = Gated::new(env.clone(), false);
+        let twins = memory_manager(env.clone(), store.clone()).await;
+        let events = Arc::new(MemoryEventSink::new(100));
+        let sink = ActorFactsSink::new(events.clone(), twins.clone());
+
+        let began = tokio::time::Instant::now();
+        for _ in 0..50 {
+            sink.publish(&event_of(&env, "d1", A))
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(began.elapsed() < slack, "{:?}", began.elapsed());
+        assert_eq!(events.events().len(), 50);
+
+        // A decision waits for the read, for its time and no longer.
+        twins.recall_actor("d1", A).await;
+        let waited = began.elapsed();
+        assert!(
+            waited >= STORE_TIMEOUT && waited < STORE_TIMEOUT + slack,
+            "{waited:?}"
+        );
+        settle().await;
+        assert_eq!(store.reads(), 1);
+        // The store is left alone: nothing waits, for this actor or another.
+        let began = tokio::time::Instant::now();
+        twins.recall_actor("d1", A).await;
+        twins.recall_actor("d1", B).await;
+        assert!(began.elapsed() < slack, "{:?}", began.elapsed());
+        assert_eq!(store.reads(), 1);
+        // It is asked again later.
+        env.advance(STORE_RETRY_AFTER);
+        store.set_open(true);
+        twins.recall_actor("d1", B).await;
+        assert_eq!(store.reads(), 2);
+        twins.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn whoever_asks_while_a_read_runs_waits_for_it() {
+        const A: &str = "198.51.100.7";
+        let env = Arc::new(TestEnv::default());
+        let store = Gated::new(env.clone(), false);
+        let value = serde_json::to_value(login()).unwrap_or_else(|e| panic!("{e}"));
+        store
+            .put(&actor_key_of("d1", A), value, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let twins = memory_manager(env, store.clone()).await;
+        let ask = || {
+            let twins = twins.clone();
+            tokio::spawn(async move {
+                twins.recall_actor("d1", A).await;
+                twins.qualified_actor("d1", A)
+            })
+        };
+        let (first, second) = (ask(), ask());
+        settle().await;
+        assert!(!first.is_finished() && !second.is_finished());
+        store.set_open(true);
+        for asked in [first, second] {
+            let known = asked.await.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(known, Some(login()));
+        }
+        assert_eq!(store.reads(), 1);
+        twins.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn what_the_store_did_not_take_is_written_again() {
+        const A: &str = "198.51.100.7";
+        const B: &str = "203.0.113.9";
+        let env = Arc::new(TestEnv::default());
+        let store = Gated::new(env.clone(), true);
+        let twins = memory_manager(env, store.clone()).await;
+        store.refuses_writes.store(true, Ordering::SeqCst);
+        twins.note_actor("d1", A, login());
+        settle().await;
+        assert_eq!(store.stored(A).await, None);
+        // The same fact again: the store does not have it, so it is written.
+        store.refuses_writes.store(false, Ordering::SeqCst);
+        twins.note_actor("d1", A, login());
+        settle().await;
+        assert_eq!(store.stored(A).await, Some(login()));
+        // What changes while a write runs goes with it, and the stop waits for it.
+        store.set_open(false);
+        twins.note_actor("d1", B, login());
+        settle().await;
+        twins.note_actor("d1", B, command());
+        let stop = tokio::spawn({
+            let twins = twins.clone();
+            async move { twins.shutdown().await }
+        });
+        settle().await;
+        assert!(!stop.is_finished(), "a write is still running");
+        store.set_open(true);
+        stop.await.unwrap_or_else(|e| panic!("{e}"));
+        let kept = store
+            .stored(B)
+            .await
+            .unwrap_or_else(|| panic!("not stored"));
+        assert!(kept.honey_credential_used);
+        assert_eq!(kept.exploit_stage, ExploitStage::PostExploitation);
+    }
+
+    #[tokio::test]
+    async fn what_an_actor_showed_is_kept_in_the_state_store() {
+        let env = Arc::new(TestEnv::default());
+        let store: Arc<dyn StateStore> =
+            Arc::new(rsh_profile::MemoryStateStore::new(env.clone(), 100));
+        // A manager as a node starts it: a later one is the same node restarted.
+        let start = async || memory_manager(env.clone(), store.clone()).await;
+        let (login, command) = (login(), command());
+        let stored = || async {
+            store
+                .get(&actor_key_of("d1", "198.51.100.7"))
+                .await
+                .unwrap_or_else(|e| panic!("{e}"))
+                .and_then(|v| serde_json::from_value::<QualifiedActor>(v).ok())
+        };
+        let first = start().await;
+        assert!(first.keeps_actors());
+        first.note_actor("d1", "198.51.100.7", login.clone());
+        for _ in 0..100 {
+            if stored().await.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stored().await, Some(login.clone()));
+        first.note_actor("d1", "198.51.100.7", command);
+        for _ in 0..100 {
+            if stored()
+                .await
+                .is_some_and(|q| q.exploit_stage > ExploitStage::None)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // After the restart nothing is in memory until the store is asked.
+        let second = start().await;
+        assert_eq!(second.qualified_actor("d1", "198.51.100.7"), None);
+        // A decoy without twin settings is not asked about.
+        second.recall_actor("d2", "198.51.100.7").await;
+        assert_eq!(second.qualified_actor("d2", "198.51.100.7"), None);
+        second.recall_actor("d1", "198.51.100.7").await;
+        let known = second
+            .qualified_actor("d1", "198.51.100.7")
+            .unwrap_or_else(|| panic!("not recalled"));
+        assert!(known.honey_credential_used);
+        assert_eq!(known.exploit_stage, ExploitStage::PostExploitation);
+        let facts = second.first_byte_facts(
+            "d1",
+            Some("198.51.100.7"),
+            "198.51.100.7".parse().unwrap_or_else(|e| panic!("{e}")),
+            "s",
+            None,
+        );
+        assert!(facts.honey_credential_used);
+        // Forgotten after its time.
+        env.advance(Duration::from_secs(1001));
+        let third = start().await;
+        third.recall_actor("d1", "198.51.100.7").await;
+        assert_eq!(third.qualified_actor("d1", "198.51.100.7"), None);
+    }
+
+    fn docker_config() -> TwinDriverConfig {
+        TwinDriverConfig::Docker {
+            config: rsh_twin::driver::docker::DockerDriverConfig::new("node"),
+        }
+    }
+
+    fn section(image: &str, identity: serde_json::Value) -> TwinsSection {
+        let mut cfg: TwinsSection = serde_json::from_value(serde_json::json!({
+            "driver": { "kind": "memory", "targets": {} },
+            "pool": {
+                "kinds": [{
+                    "spec": {
+                        "kind": "gw",
+                        "services": [{ "name": "http", "port": 80 }],
+                        "limits": serde_json::to_value(rsh_twin::ResourceLimits::conservative())
+                            .unwrap_or_else(|e| panic!("{e}")),
+                        "backend": { "driver": "docker", "image": image },
+                    },
+                    "warm": 1, "max_twins": 2,
+                    "session_time_limit_ms": 300_000, "session_idle_limit_ms": 60_000,
+                }],
+                "max_total_twins": 2, "probe_max_age_ms": 30_000, "probe_timeout_ms": 1_000,
+                "allow_without_probes": false, "destroy_attempts": 1,
+            },
+            "identities": { "gw": identity },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        cfg.driver = docker_config();
+        cfg
+    }
+
+    fn desired_pool(patch: serde_json::Value) -> TwinPoolSpec {
+        let mut v = serde_json::json!({
+            "name": "gw", "hypervisor": "firecracker", "image": "registry:5000/gw-twin",
+            "image_sha256": "a".repeat(64), "min_warm": 1, "max_size": 2,
+            "idle_timeout_seconds": 60, "max_session_seconds": 600,
+            "limits": { "vcpus": 1, "memory_mib": 256, "disk_mib": 512, "bandwidth_kbps": 1000 },
+        });
+        if let (Some(v), Some(patch)) = (v.as_object_mut(), patch.as_object()) {
+            v.extend(patch.clone());
+        }
+        serde_json::from_value(v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn conflicts(cfg: &TwinsSection, spec: &TwinPoolSpec) -> Vec<String> {
+        pool_conflicts(cfg, spec, &cfg.pool.kinds[0])
+    }
+
+    /// The fields each conflict names, in order.
+    fn fields(c: &[String]) -> Vec<&str> {
+        c.iter()
+            .filter_map(|l| l.split_once(':').map(|p| p.0))
+            .collect()
+    }
+
+    #[test]
+    fn image_references_split_into_name_tag_and_digest() {
+        assert_eq!(image_ref("nginx"), (Some("nginx"), None, None));
+        assert_eq!(image_ref("a/b:v1"), (Some("a/b"), Some("v1"), None));
+        assert_eq!(image_ref("r:5000/b"), (Some("r:5000/b"), None, None));
+        assert_eq!(
+            image_ref("r:5000/b:v1@sha256:ab"),
+            (Some("r:5000/b"), Some("v1"), Some("ab"))
+        );
+        assert_eq!(image_ref("sha256:ab"), (None, None, Some("ab")));
+        assert!(same_name("a/b:v1", "a/b"));
+        assert!(!same_name("a/b:v1", "a/b:v2"));
+        assert!(!same_name("a/b", "a/c"));
+    }
+
+    #[test]
+    fn a_pool_is_served_only_when_the_kind_honours_every_field() {
+        let pinned = format!("registry:5000/gw-twin:v3@sha256:{}", "a".repeat(64));
+        let stand_in = serde_json::json!({ "stands_in_for": "firecracker" });
+        let cfg = section(&pinned, stand_in.clone());
+        assert_eq!(
+            conflicts(&cfg, &desired_pool(serde_json::json!({}))),
+            Vec::<String>::new()
+        );
+
+        // A container is no virtual machine unless the operator says it stands in for one.
+        let cfg = section(&pinned, serde_json::json!({}));
+        assert_eq!(
+            fields(&conflicts(&cfg, &desired_pool(serde_json::json!({})))),
+            ["hypervisor"]
+        );
+        let cfg = section(&pinned, stand_in.clone());
+        assert_eq!(
+            fields(&conflicts(
+                &cfg,
+                &desired_pool(serde_json::json!({ "hypervisor": "qemu" }))
+            )),
+            ["hypervisor"]
+        );
+        for (patch, field) in [
+            (
+                serde_json::json!({ "image": "registry:5000/other" }),
+                "image",
+            ),
+            (
+                serde_json::json!({ "image_sha256": "b".repeat(64) }),
+                "image_sha256",
+            ),
+            (
+                serde_json::json!({ "image": format!("registry:5000/gw-twin@sha256:{}", "b".repeat(64)) }),
+                "image",
+            ),
+            (
+                serde_json::json!({ "profile": "gw-profile@1.0.0" }),
+                "profile",
+            ),
+            (serde_json::json!({ "dressed": true }), "dressed"),
+        ] {
+            let found = conflicts(&cfg, &desired_pool(patch.clone()));
+            assert_eq!(fields(&found), [field], "{patch}: {found:?}");
+        }
+        // Declared, the profile and the dressing are honoured.
+        let cfg = section(
+            &pinned,
+            serde_json::json!({ "stands_in_for": "firecracker", "dressed": true,
+                "profile": "gw-profile@1.0.0" }),
+        );
+        let spec =
+            desired_pool(serde_json::json!({ "profile": "gw-profile@1.0.0", "dressed": true }));
+        assert_eq!(conflicts(&cfg, &spec), Vec::<String>::new());
+
+        // Unpinned: not checkable until the start pins it.
+        let cfg = section("registry:5000/gw-twin:v3", stand_in.clone());
+        assert_eq!(
+            fields(&conflicts(&cfg, &desired_pool(serde_json::json!({})))),
+            ["image_sha256"]
+        );
+
+        // The in-memory driver runs no image: without a declared identity nothing is compared.
+        let mut memory = section("other", serde_json::json!({}));
+        memory.driver = TwinDriverConfig::Memory {
+            targets: BTreeMap::new(),
+        };
+        memory.identities.clear();
+        assert_eq!(
+            conflicts(&memory, &desired_pool(serde_json::json!({}))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_start_pins_the_image_and_keeps_no_warm_twin_of_a_refused_kind() {
+        let stand_in = serde_json::json!({ "stands_in_for": "firecracker" });
+        let mut cfg = section("registry:5000/gw-twin:v3", stand_in.clone());
+        let notes = apply_pool_sizing(&mut cfg, &[desired_pool(serde_json::json!({}))]);
+        assert_eq!(notes, Vec::<String>::new());
+        let rsh_twin::BackendSpec::Docker(d) = &cfg.pool.kinds[0].spec.backend else {
+            panic!("docker");
+        };
+        assert_eq!(
+            d.image,
+            format!("registry:5000/gw-twin:v3@sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(cfg.pool.kinds[0].warm, 1);
+        cfg.pool.validate().unwrap_or_else(|e| panic!("{e}"));
+
+        let mut cfg = section("registry:5000/gw-twin", stand_in);
+        let notes = apply_pool_sizing(
+            &mut cfg,
+            &[desired_pool(
+                serde_json::json!({ "dressed": true, "max_size": 1 }),
+            )],
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("twin pool gw refused: dressed:"),
+            "{notes:?}"
+        );
+        // A refused pool sizes nothing, and its kind keeps no warm twin.
+        assert_eq!(cfg.pool.kinds[0].warm, 0);
+        assert_eq!(cfg.pool.kinds[0].max_twins, 2);
+        assert_eq!(
+            desired_conflicts(
+                &cfg,
+                &[desired_pool(serde_json::json!({ "dressed": true }))]
+            ),
+            ["twin pool gw: dressed: the pool wants true, kind gw declares false"]
+        );
+    }
+
+    #[test]
+    fn gateway_mistakes_are_refused() {
+        let cfg = |udp: bool| {
+            let mut cfg = section("gw", serde_json::json!({}));
+            let mut docker = rsh_twin::driver::docker::DockerDriverConfig::new("node");
+            let mut gateway = serde_json::json!({
+                "upstream": "172.30.0.1:8443", "dns_upstream": "172.30.0.1:53",
+            });
+            if udp {
+                gateway["udp_upstream"] = "172.30.0.1:8444".into();
+            }
+            docker.gateway =
+                Some(serde_json::from_value(gateway).unwrap_or_else(|e| panic!("{e}")));
+            cfg.driver = TwinDriverConfig::Docker { config: docker };
+            cfg
+        };
+        let fakenet = |peers: &[&str], edit: fn(&mut rsh_fakenet::ListenConfig)| {
+            let mut config = rsh_fakenet::FakeNetConfig::default();
+            config.listen.gateway = vec![
+                serde_json::from_value(serde_json::json!({
+                    "address": "0.0.0.0:8443", "trusted_peers": peers,
+                }))
+                .unwrap_or_else(|e| panic!("{e}")),
+            ];
+            config.listen.dns_udp = vec!["0.0.0.0:53".parse().unwrap_or_else(|e| panic!("{e}"))];
+            config.listen.dns_tcp = config.listen.dns_udp.clone();
+            edit(&mut config.listen);
+            FakeNetSection {
+                config,
+                probe_timeout_ms: 100,
+            }
+        };
+        let wiring = |udp, f: &FakeNetSection| gateway_wiring(&cfg(udp), Some(f));
+        let good = &["172.16.0.0/12"][..];
+        assert_eq!(wiring(false, &fakenet(good, |_| {})), Ok(Vec::new()));
+        assert_eq!(
+            wiring(false, &fakenet(&["10.0.0.0/8", "127.0.0.1/32"], |_| {})),
+            Ok(Vec::new())
+        );
+        for (peers, why) in [
+            (&[][..], "is empty"),
+            (&["0.0.0.0/0"][..], "trusts a large part"),
+            (&["172.16.0.0/12", "0.0.0.0/1"][..], "trusts a large part"),
+            (&["::/0", "172.16.0.0/12"][..], "trusts every peer"),
+            (&["127.0.0.0/8"][..], "no IPv4 address a gateway can have"),
+            (
+                &["169.254.0.0/16", "224.0.0.0/8"][..],
+                "no IPv4 address a gateway can have",
+            ),
+            (&["fd00::/8"][..], "no IPv4 address a gateway can have"),
+        ] {
+            let found = wiring(false, &fakenet(peers, |_| {})).expect_err(why);
+            assert!(
+                found.contains("trusted_peers") && found.contains(why),
+                "{peers:?}: {found}"
+            );
+        }
+        for (edit, field) in [
+            (
+                (|l: &mut rsh_fakenet::ListenConfig| l.dns_udp.clear()) as fn(&mut _),
+                "fakenet.config.listen.dns_udp",
+            ),
+            (|l| l.dns_tcp.clear(), "fakenet.config.listen.dns_tcp"),
+            (|l| l.gateway.clear(), "gateway.upstream"),
+            (|l| l.gateway[0].datagrams = true, "gateway.upstream"),
+        ] {
+            let found = wiring(false, &fakenet(good, edit)).expect_err(field);
+            assert!(found.contains(field), "{field}: {found}");
+        }
+        // The UDP relay needs a datagram listener of its own.
+        let found = wiring(true, &fakenet(good, |_| {})).expect_err("udp");
+        assert!(found.contains("gateway.udp_upstream"), "{found}");
+        let with_udp = fakenet(good, |l| {
+            let mut udp = l.gateway[0].clone();
+            udp.address.set_port(8444);
+            udp.datagrams = true;
+            l.gateway.push(udp);
+        });
+        assert_eq!(wiring(true, &with_udp), Ok(Vec::new()));
     }
 }

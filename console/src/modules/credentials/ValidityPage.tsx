@@ -25,6 +25,7 @@ const DEFAULT_SORT: SortState = { id: 'requested_at', desc: true };
 export const STATUS_LABEL: Record<ValidityStatus, string> = {
   pending: 'Waiting for a second person',
   rejected: 'Rejected',
+  cancelled: 'Withdrawn',
   expired: 'Expired',
   executing: 'Being checked',
   executed: 'Checked',
@@ -35,6 +36,7 @@ export const STATUS_LABEL: Record<ValidityStatus, string> = {
 export const STATUS_TONE = {
   pending: 'info',
   rejected: 'neutral',
+  cancelled: 'neutral',
   expired: 'neutral',
   executing: 'info',
   executed: 'success',

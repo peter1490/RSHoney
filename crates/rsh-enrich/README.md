@@ -23,10 +23,12 @@ let ctx = enricher.enrich_full_within(ip, rdns_hint, deadline).await;
 enricher.prefetch(ip, rdns_hint);                    // warm caches in the background
 enricher.provider_permission(ip)?;                   // would this address be sent to providers?
 enricher.replace_lists(ListEngine::build(lists)?);   // after a list refresh
+let lines: Vec<ListLine> = enricher.list_lines(ip, 10);  // the source lines behind the matches
 enricher.spawn_database_reloader();                  // hot reload of .mmdb files
 enricher.provider_health();                          // breaker state, quota, counters
 
-// Provider requests skipped by a rate limit or a quota are queued (provider_retry config).
+// Provider requests skipped by a rate limit, a quota or an open circuit are queued
+// (provider_retry config).
 enricher.spawn_provider_retry();                     // or retry_provider_requests().await
 enricher.provider_retry_stats();  enricher.pending_provider_retries();
 let queue: RetrySnapshot = enricher.provider_retry_snapshot();   // keep it (serde)
@@ -108,7 +110,8 @@ lists:
     class: hosting
     path: /var/lib/rshoney/lists/hosting.csv
     format: { csv: { column: 2, delimiter: ",", header: true, bare_asn: false } }
-  - { name: allow-partners, source: "SOC", class: allow, reason: "partner monitoring", path: … }
+  - { name: allow-partners, source: "SOC", class: allow, reason: "partner monitoring", path: …,
+      keep_lines_bytes: 16777216 }  # keep the text for list_lines up to this size (default); 0 keeps none
   - { name: our-scanners, source: "ASM team", class: own_tooling, path: … }
 list_limits: { max_line_len: 4096, max_entries: 20000000, max_issues: 100, max_prefixes_per_range: 256 }
 name_rules:
@@ -121,6 +124,7 @@ providers:
   send_non_public: false          # true lifts every range rule of `special`
   send_documentation: false       # documentation ranges: stand-ins in tests and demos only
   deadline_ms: 1500
+  quota_file: /var/lib/rshoney/provider-quota.json   # daily quotas used; none: in memory only
   http:
     - name: rep
       url_template: "https://rep.example/v1/ip/{ip}"
@@ -152,8 +156,9 @@ privacy:
 
 ### Provider retry queue
 
-A (provider, address) pair skipped by a rate limit or a daily quota is queued for one token
-interval, or until the next UTC day.
+A (provider, address) pair skipped by a rate limit, a daily quota or an open circuit breaker
+is queued for one token interval, until the next UTC day, or until the circuit's cooldown is
+over.
 
 * A pass takes no more pairs of a provider than it would admit then (tokens, quota left,
   circuit breaker); the others wait, and waiting is not an attempt. `max_attempts` bounds the
@@ -167,9 +172,16 @@ interval, or until the next UTC day.
   (expired, unknown or disabled provider, duplicate, no room). The document is
   `{ version: 1, pending: [{ provider, ip, attempts, first_skipped_ms, not_before_ms }] }`.
   Where it is kept, and how often it is taken, is the caller's choice.
-* The provider's own count of today's quota is **not** kept: after a restart a provider may be
-  asked up to `daily_quota` more times that day. Pairs queued for quota still wait for the
-  next day.
+
+### Provider quota across restarts
+
+With `providers.quota_file`, the requests each provider with a `daily_quota` has used on the
+current UTC day are read at start and written (temporary file, then rename) before each
+request that counts is sent, so a process that dies after sending one has counted it. A file
+that cannot be read or parsed stops the start: counting from zero could use the day's quota
+twice. One file serves one process; several processes sharing a provider key need their own
+quotas. Without the file, a restarted process may ask a provider up to `daily_quota` more
+times that day.
 
 ### CSV lists
 
@@ -224,8 +236,9 @@ resolver, mock providers and a local HTTP server.
   verifier) is constructed in every test but no TLS handshake is exercised.
 - No real reputation service mapping is shipped; mappings are configuration.
 - Multi-line CSV fields follow RFC 4180 quoting; no real feed with such fields was read.
-- The retry queue (pacing, quota day, breaker, bounds, restart) is tested with mock providers
-  and the test clock only (`tests/retry.rs`).
+- The retry queue (pacing, quota day, breaker, bounds, restart) and the quota file are tested
+  with mock providers and the test clock only (`tests/retry.rs`).
+- The kept list lines are tested with files and a test fetcher (`tests/lines.rs`).
 - The Tor exit list layout (`ExitAddress` keyword) and the RouteViews `pfx2as` layout are
   parsed as publicly documented, not from a captured file.
 
@@ -236,11 +249,14 @@ resolver, mock providers and a local HTTP server.
 - Reverse DNS sends a PTR query for the attacker's address through the configured
   resolver, which the attacker's DNS server sees. Point it at resolvers unrelated to the
   organisation (plan 07 §5.1) or disable it.
-- The daily quota a provider has used is kept in memory only (see "Provider retry queue").
-- Lookups skipped because a provider's circuit is open are not queued.
+- The quota file is not synced to disk before the request: after a power loss (not a process
+  crash) the count may be one write behind.
+- `list_lines` reads a matching list's whole text at each call (bounded by `keep_lines_bytes`
+  and `list_limits`): it is meant for an analyst looking at one address. A list larger than
+  its `keep_lines_bytes`, or put in place with `replace_lists`, has no lines.
 - `overlaps_with_asns` builds a prefix table of the listed ASNs at each call; an ASN unknown
   to the database is not reported (use `AsnPrefixes::missing`). `AsnPrefixes::from_mmdb`
   walks the whole file (blocking).
 - A list refresh rebuilds the whole list snapshot from `ListEngine::to_lists`, which
-  reports canonical, deduplicated prefixes (aggregation-equivalent to the source, not the
-  original lines).
+  reports canonical, deduplicated prefixes (aggregation-equivalent to the source). The
+  source's own lines are kept beside it and read with `list_lines`.

@@ -94,6 +94,11 @@ pub(crate) fn ticks(elapsed: Duration, hz: u32) -> u32 {
     (t & 0xffff_ffff) as u32
 }
 
+fn bucket(key: (u64, u64), parts: &[&[u8]], len: usize) -> usize {
+    let len = u64::try_from(len).unwrap_or(1).max(1);
+    usize::try_from(keyed_hash(key, parts) % len).unwrap_or(0)
+}
+
 /// State of one IP ID generator.
 pub(crate) enum IpIdGen {
     Zero,
@@ -114,6 +119,17 @@ pub(crate) enum IpIdGen {
         max: u16,
     },
     Echo,
+    PerDestinationTicks {
+        hz: u32,
+        /// Counter and the time it was last used.
+        buckets: Vec<(u16, Option<Duration>)>,
+        key: (u64, u64),
+    },
+    PerFlow {
+        step: u16,
+        buckets: Vec<u16>,
+        key: (u64, u64),
+    },
 }
 
 impl IpIdGen {
@@ -146,11 +162,35 @@ impl IpIdGen {
                 max: (*max).max(1),
             },
             IpIdMode::Echo => IpIdGen::Echo,
+            IpIdMode::PerDestinationTicks { hz, buckets } => {
+                let n = usize::from(*buckets).clamp(1, 16_384);
+                IpIdGen::PerDestinationTicks {
+                    hz: *hz,
+                    buckets: (0..n).map(|_| (rng.u16(), None)).collect(),
+                    key: rng.key(),
+                }
+            }
+            IpIdMode::PerFlow { step, buckets } => {
+                let n = usize::from(*buckets).clamp(1, 16_384);
+                IpIdGen::PerFlow {
+                    step: *step,
+                    buckets: (0..n).map(|_| rng.u16()).collect(),
+                    key: rng.key(),
+                }
+            }
         }
     }
 
-    /// Next identifier for a packet to `dst`, answering a packet whose IP ID was `request`.
-    pub(crate) fn next(&mut self, rng: &mut Rng, dst: IpAddr, request: Option<u16>) -> u16 {
+    /// Next identifier for a packet to `dst` sent at `now`, answering a packet whose IP ID
+    /// was `request`; `ports` are the first four bytes of a TCP or UDP header (else empty).
+    pub(crate) fn next(
+        &mut self,
+        rng: &mut Rng,
+        now: Duration,
+        dst: IpAddr,
+        ports: &[u8],
+        request: Option<u16>,
+    ) -> u16 {
         match self {
             IpIdGen::Zero => 0,
             IpIdGen::Constant(v) => *v,
@@ -179,6 +219,28 @@ impl IpIdGen {
                 *cur
             }
             IpIdGen::Echo => request.unwrap_or(0),
+            IpIdGen::PerDestinationTicks { hz, buckets, key } => {
+                let i = bucket(*key, &[&ip_bytes(dst)], buckets.len());
+                let Some((counter, used)) = buckets.get_mut(i) else {
+                    return 0;
+                };
+                // Bounded: a counter left alone for long may move anywhere.
+                let idle = used.map_or(u32::MAX, |t| ticks(now.saturating_sub(t), *hz));
+                let jump = rng.below(u64::from(idle.min(u32::from(u16::MAX))));
+                *used = Some(now);
+                let v = counter.wrapping_add(u16::try_from(jump).unwrap_or(0));
+                *counter = v.wrapping_add(1);
+                v
+            }
+            IpIdGen::PerFlow { step, buckets, key } => {
+                let i = bucket(*key, &[&ip_bytes(dst), ports], buckets.len());
+                let Some(slot) = buckets.get_mut(i) else {
+                    return 0;
+                };
+                let v = *slot;
+                *slot = slot.wrapping_add(*step);
+                v
+            }
         }
     }
 }
@@ -385,8 +447,8 @@ mod tests {
             },
             &mut r,
         );
-        assert_eq!(g.next(&mut r, dst, None), 10);
-        assert_eq!(g.next(&mut r, dst, None), 11);
+        assert_eq!(g.next(&mut r, Duration::ZERO, dst, &[], None), 10);
+        assert_eq!(g.next(&mut r, Duration::ZERO, dst, &[], None), 11);
         let mut g = IpIdGen::new(
             &IpIdMode::IncrementalHostOrder {
                 step: 1,
@@ -394,10 +456,10 @@ mod tests {
             },
             &mut r,
         );
-        assert_eq!(g.next(&mut r, dst, None), 0x0100);
-        assert_eq!(g.next(&mut r, dst, None), 0x0200);
+        assert_eq!(g.next(&mut r, Duration::ZERO, dst, &[], None), 0x0100);
+        assert_eq!(g.next(&mut r, Duration::ZERO, dst, &[], None), 0x0200);
         let mut g = IpIdGen::new(&IpIdMode::Echo, &mut r);
-        assert_eq!(g.next(&mut r, dst, Some(77)), 77);
+        assert_eq!(g.next(&mut r, Duration::ZERO, dst, &[], Some(77)), 77);
         let mut g = IpIdGen::new(
             &IpIdMode::PerDestination {
                 step: 1,
@@ -405,8 +467,11 @@ mod tests {
             },
             &mut r,
         );
-        let a = g.next(&mut r, dst, None);
-        assert_eq!(g.next(&mut r, dst, None), a.wrapping_add(1));
+        let a = g.next(&mut r, Duration::ZERO, dst, &[], None);
+        assert_eq!(
+            g.next(&mut r, Duration::ZERO, dst, &[], None),
+            a.wrapping_add(1)
+        );
     }
 
     #[test]

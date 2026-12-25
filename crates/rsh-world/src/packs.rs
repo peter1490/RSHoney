@@ -279,6 +279,21 @@ pub struct LanguagePack {
     pub service_descriptions: BTreeMap<String, String>,
     /// Firewall policy comments.
     pub policy_comments: Vec<String>,
+    /// Texts of the local mail a server delivers.
+    #[serde(default)]
+    pub system_mail: SystemMailPack,
+}
+
+/// Local mail on a host. Templates with `{account}`, `{host.fqdn}` and `{person.name}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemMailPack {
+    /// Subject of the message an account gets when it is created.
+    #[serde(default)]
+    pub welcome_subject: String,
+    /// Its body.
+    #[serde(default)]
+    pub welcome_body: String,
 }
 
 /// Who administers hosts of a role.
@@ -414,6 +429,51 @@ pub struct DnsNaming {
     /// Purposes of published names, in order of preference, whose address the public domain
     /// name itself gets.
     pub public_apex: Vec<String>,
+    /// Whether each inside zone names its server.
+    #[serde(default)]
+    pub name_servers: bool,
+    /// Service records of the directory and mail domains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<DnsService>,
+    /// Text records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<DnsText>,
+}
+
+/// Which domain of the organisation a record belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsDomain {
+    /// The directory domain.
+    #[default]
+    Internal,
+    /// The domain of the mail addresses.
+    Mail,
+}
+
+/// A service record, present when a server of `role` exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsService {
+    /// Name below the domain, such as `_ldap._tcp`.
+    pub name: String,
+    /// Domain it belongs to.
+    #[serde(default)]
+    pub domain: DnsDomain,
+    /// Role whose first server offers it.
+    pub role: HostRole,
+    /// Port.
+    pub port: u16,
+}
+
+/// A text record of the mail domain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsText {
+    /// Name below the mail domain; `@` for the domain itself.
+    pub name: String,
+    /// Value; `{domain}` is the mail domain.
+    pub value: String,
 }
 
 /// A file type.

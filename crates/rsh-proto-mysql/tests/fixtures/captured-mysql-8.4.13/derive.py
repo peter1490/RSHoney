@@ -181,6 +181,18 @@ ADMIN_KEYS = {
     'Access denied; you need (at least one of) the SUPER, SYSTEM_VARIABLES_ADMIN, SESSION_VARIABLES_ADMIN or REPLICATION_APPLIER privilege(s) for this operation': 'variable_admin_required_applier',
     'Access denied; you need (at least one of) the SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation': 'variable_admin_required_no_super',
 }
+# Variables SET GLOBAL refuses as session variables (error 1228, read on 2026-12-24).
+SESSION_ONLY = {"sql_log_bin", "timestamp", "insert_id", "last_insert_id", "identity",
+                "pseudo_thread_id", "rand_seed1", "rand_seed2", "gtid_next",
+                "original_commit_timestamp", "immediate_server_version",
+                "original_server_version", "pseudo_replica_mode", "use_secondary_engine"}
+# Where SET GLOBAL accepts a log file: the directories probed on 2026-12-24 that the server
+# may write (`/etc`, `/var/www/html`, `/root` and the plugin directory are refused).
+LOG_FILES = {'general_log_file', 'slow_query_log_file'}
+LOG_DIRECTORIES = '[' + ', '.join([
+    '/tmp', '/var/tmp', '/var/lib/mysql', '/var/lib/mysql/mysql', '/var/lib/mysql/northwind_erp',
+    '/var/lib/mysql/sys', '/var/lib/mysql/performance_schema', '/var/lib/mysql-files',
+    '/var/lib/mysql-keyring', '/var/run/mysqld', '/run/mysqld', '/dev/shm']) + ']'
 TRACKED = values['session_track_system_variables'].split(',')
 # Values that the server computes per connection or per statement.
 TEMPLATES = {
@@ -232,6 +244,12 @@ if sys.argv[3] == 'persona':
             parts.append(f"set_error_exempt: {anchor('admins', ADMINS)}")
         elif code in ERR_KEYS:
             parts.append(f'set_error: {ERR_KEYS[code]}')
+            if code == 1229:
+                parts.append('global_only: true')
+        if n in LOG_FILES:
+            parts.append(f"directories: {anchor('log_dirs', LOG_DIRECTORIES)}")
+            parts.append('invalid_error: wrong_value')
+            parts.append('type_error: wrong_type')
         elif code == 1230:
             parts.append('default_error: no_default_value')
         elif code is not None:
@@ -250,6 +268,7 @@ if sys.argv[3] == 'persona':
             # are refused.
             parts.append('values: { "full": "FULL", "1": "FULL", "none": "NONE", "0": "NONE" }')
             parts.append('invalid_error: wrong_value')
+        if n == 'resultset_metadata' or n in SESSION_ONLY:
             parts.append('global_error: session_variable')
         if set_warn.get(n):
             parts.append(f'set_warnings: {set_warn[n]}')

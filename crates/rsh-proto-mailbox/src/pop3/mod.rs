@@ -24,9 +24,10 @@ use crate::persona::{
     FlushPolicy, MechanismKind, Pop3Persona, Pop3Reply, StartTlsPipelined, ViolationAction,
 };
 use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
-use crate::store::MessageMeta;
-use crate::stream::{EXCERPT, Line, Stream, StreamError};
+use crate::store::{MessageMeta, StoreError};
+use crate::stream::{EXCERPT, EarlyLine, Line, Stream, StreamError};
 use crate::template::{RenderContext, Values};
+use crate::work::{self, Work};
 use crate::{MailboxSummary, Pop3Error, Pop3Summary};
 
 /// Service name handed to the authentication policy.
@@ -35,6 +36,8 @@ const SERVICE: &str = "pop3";
 const MAILDROP: &str = "INBOX";
 const PROFILE_CAP: usize = 32;
 const ANOMALY_CAP: u32 = 256;
+/// Stands for an echoed word while a reply is rendered; no persona text holds it.
+const ECHO_MARK: &str = "\u{E000}";
 /// Bytes of a message dot-stuffed per write.
 const RETR_CHUNK: usize = 32 * 1024;
 
@@ -62,6 +65,8 @@ struct Maildrop {
     msgs: Vec<MessageMeta>,
     deleted: Vec<bool>,
     uid_validity: u32,
+    /// Retrieved messages still to be marked `\Seen` at QUIT (indexes into `msgs`).
+    retrieved: Vec<bool>,
 }
 
 impl Maildrop {
@@ -113,15 +118,23 @@ struct Session {
     principal: Option<String>,
     apop_timestamp: Option<String>,
     errs: u32,
+    /// Unknown commands in a row before login (`not_authenticated.bad_limit`).
+    unknown_run: u32,
     failures: u32,
     anomalies: u32,
     pipelining_seen: bool,
+    /// Turns given to other sessions while commands work through the maildrop.
+    work: Work,
+    /// The penalty level the current login attempt started with.
+    penalty_level: usize,
     profile: ClientProfile,
     stats: Stats,
     cur: CurCmd,
     pending_end: Option<EndReason>,
     /// The last name USER gave, whatever the answer was.
     last_user: Option<String>,
+    /// Bytes that take the place of `{arg}` in the next reply.
+    echo: Option<Vec<u8>>,
     /// Identity of this session as a maildrop lock holder.
     lock_holder: u64,
     /// The maildrop lock, while this session holds it.
@@ -204,6 +217,17 @@ fn cut_secret(verb: &str, line: &[u8]) -> Vec<u8> {
     v
 }
 
+/// `text` with the first `mark` replaced by `word`.
+fn splice(text: &[u8], mark: &[u8], word: &[u8]) -> Vec<u8> {
+    let Some(at) = text.windows(mark.len()).position(|w| w == mark) else {
+        return text.to_vec();
+    };
+    let mut out = text.get(..at).unwrap_or(&[]).to_vec();
+    out.extend_from_slice(word);
+    out.extend_from_slice(text.get(at.saturating_add(mark.len())..).unwrap_or(&[]));
+    out
+}
+
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -279,14 +303,18 @@ impl Session {
             principal: None,
             apop_timestamp: None,
             errs: 0,
+            unknown_run: 0,
             failures: 0,
             anomalies: 0,
             pipelining_seen: false,
+            work: Work::default(),
+            penalty_level: 0,
             profile: ClientProfile::default(),
             stats: Stats::default(),
             cur: CurCmd::default(),
             pending_end: None,
             last_user: None,
+            echo: None,
             lock_holder: NEXT_LOCK_HOLDER.fetch_add(1, Ordering::Relaxed),
             lock: None,
             ended: None,
@@ -344,6 +372,7 @@ impl Session {
             conn: &self.conn,
             hostname: &self.p.identity.hostname,
             date_format: self.p.date_format.as_ref(),
+            echo_max: crate::template::ECHO_CHARS,
             values,
         }
     }
@@ -458,7 +487,17 @@ impl Session {
                 apop_timestamp: v.apop_timestamp.or(self.apop_timestamp.as_deref()),
                 ..v
             };
-            r.render(&self.ctx(v))
+            match self.echo.take() {
+                // The word goes out as it came: rendered as a placeholder, then put in.
+                Some(word) => {
+                    let marked = Values {
+                        arg: Some(ECHO_MARK),
+                        ..v
+                    };
+                    splice(&r.render(&self.ctx(marked)), ECHO_MARK.as_bytes(), &word)
+                }
+                None => r.render(&self.ctx(v)),
+            }
         };
         self.cur.status = Some(if r.ok { "+OK" } else { "-ERR" }.to_owned());
         if !r.ok {
@@ -473,7 +512,12 @@ impl Session {
             self.flush().await?;
             return Err(End(EndReason::PolicyClose));
         }
-        if !r.ok && count {
+        if r.ok && self.p.errors.bad_count_resets_on_success {
+            self.errs = 0;
+        }
+        // Before login some products count only unknown commands (see `unknown_reply`).
+        let counted = count && !self.counts_unknown_only();
+        if !r.ok && counted {
             self.errs = self.errs.saturating_add(1);
             let p = Arc::clone(&self.p);
             if let Some(limit) = p.errors.bad_limit
@@ -488,6 +532,49 @@ impl Session {
                 self.flush().await?;
                 return Err(End(EndReason::ErrorLimit));
             }
+        }
+        Ok(())
+    }
+
+    /// Before login, only unknown commands in a row count towards the limit.
+    fn counts_unknown_only(&self) -> bool {
+        matches!(self.state, State::Authorization { .. })
+            && self
+                .p
+                .not_authenticated
+                .as_ref()
+                .is_some_and(|n| n.bad_limit.is_some())
+    }
+
+    /// Answers a command the current state does not know (`r`: the reply in the
+    /// authenticated state).
+    async fn unknown_reply(&mut self, r: &Pop3Reply, v: Values<'_>) -> R {
+        let p = Arc::clone(&self.p);
+        let pre = p
+            .not_authenticated
+            .as_ref()
+            .filter(|_| matches!(self.state, State::Authorization { .. }));
+        let Some(n) = pre else {
+            return self.err(r, v).await;
+        };
+        let r = n.unknown_command.as_ref().unwrap_or(r);
+        self.err(r, v).await?;
+        let Some(limit) = n.bad_limit else {
+            return Ok(());
+        };
+        self.unknown_run = self.unknown_run.saturating_add(1);
+        if self.unknown_run >= limit {
+            self.event(MailboxEventKind::ErrorLimitReached {
+                errors: self.unknown_run,
+            });
+            let reply = n
+                .bad_limit_reply
+                .as_ref()
+                .unwrap_or(&p.errors.bad_limit_reply);
+            let b = reply.render(&self.ctx(Values::default()));
+            self.queue(&b).await?;
+            self.flush().await?;
+            return Err(End(EndReason::ErrorLimit));
         }
         Ok(())
     }
@@ -558,6 +645,43 @@ impl Session {
         }
     }
 
+    /// The next command line under the limits of the state, with the reply for one that is
+    /// over them.
+    async fn read_command_line(&mut self, secs: u64, state: &str) -> R<(Line, Pop3Reply)> {
+        let p = Arc::clone(&self.p);
+        let pre = p
+            .not_authenticated
+            .as_ref()
+            .filter(|_| !self.authenticated());
+        let max = pre.and_then(|n| n.line_max).unwrap_or(p.limits.line_max);
+        let sasl = pre
+            .and_then(|n| n.sasl_line_max)
+            .map_or(max, |n| n.max(max));
+        let is_auth = |line: &[u8]| {
+            line.get(..5)
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"AUTH "))
+        };
+        let early =
+            move |partial: &[u8]| partial.len() > max.saturating_add(1) && !is_auth(partial);
+        let (t, dl) = self.read_timeout(secs);
+        let mode = p.syntax.line_ending;
+        let early: EarlyLine<'_> = &early;
+        let early = p.syntax.over_long_at_once.then_some(early);
+        let mut line = match self.stream.read_line_early(sasl, t, mode, early).await {
+            Ok(l) => l,
+            Err(e) => return Err(self.read_err(e, state, dl).await),
+        };
+        if !line.too_long && line.length > max && !is_auth(&line.content) {
+            line.too_long = true;
+            line.content.truncate(max);
+        }
+        let over_long = pre
+            .and_then(|n| n.over_long_line.as_ref())
+            .unwrap_or(&p.limits.over_long_line)
+            .clone();
+        Ok((line, over_long))
+    }
+
     fn note_line(&mut self, line: &Line) {
         if line.ending == LineEndingSeen::Lf && !self.profile.bare_lf {
             self.profile.bare_lf = true;
@@ -593,7 +717,7 @@ impl Session {
                 p.timeouts.authorization_secs
             };
             let state = self.state_name();
-            let line = self.read_line_timed(p.limits.line_max, secs, state).await?;
+            let (line, over_long) = self.read_command_line(secs, state).await?;
             self.note_line(&line);
             if self.stream.lost().is_some() {
                 self.record_unserved(line).await;
@@ -615,16 +739,28 @@ impl Session {
                     format!("line of {} bytes", line.length),
                     Some(&line.content),
                 );
-                self.err(&p.limits.over_long_line, Values::default())
-                    .await?;
+                self.err(&over_long, Values::default()).await?;
                 self.emit_command(&line.content, false);
                 continue;
             }
+            // A command looks at most at every message of the maildrop once: pipelined
+            // commands over a large one give other sessions their turns.
+            let messages = match &self.state {
+                State::Transaction(m) => m.msgs.len() as u64,
+                State::Authorization { .. } => 0,
+            };
+            self.work
+                .turn(work::COMMAND + work::MESSAGE * messages)
+                .await;
             let credentials = self.stats.credentials;
-            let res = self.execute(&line.content).await;
+            let typed = match line.content.iter().position(|&b| b == 0) {
+                Some(nul) if p.syntax.nul_ends_line => line.content.get(..nul).unwrap_or(&[]),
+                _ => &line.content,
+            };
+            let res = self.execute(typed).await;
             // Hidden only when a credential event has it.
             let redact = matches!(self.cur.verb.as_str(), "PASS" | "AUTH" | "APOP")
-                && (self.stats.credentials > credentials || self.refused_credential(&line.content));
+                && (self.stats.credentials > credentials || self.refused_credential(typed));
             self.emit_command(&line.content, redact);
             res?;
         }
@@ -923,7 +1059,7 @@ impl Session {
                 .empty_line
                 .as_ref()
                 .unwrap_or(&p.errors.unknown_command);
-            return self.err(r, Values::default()).await;
+            return self.unknown_reply(r, Values::default()).await;
         }
         let (verb_raw, rest) = match line.iter().position(|&b| b == b' ') {
             Some(i) => (
@@ -943,40 +1079,61 @@ impl Session {
         let c = &p.commands;
         let in_auth = c.authorization.contains(&verb);
         let in_trans = c.transaction.contains(&verb);
+        let typed = Values {
+            arg: Some(&verb_s),
+            ..Values::default()
+        };
+        if !in_auth
+            && !in_trans
+            && matches!(self.state, State::Transaction(_))
+            && let Some(r) = p.errors.refused_commands.get(&verb)
+        {
+            return self.err(r, typed).await;
+        }
         if !in_auth && !in_trans {
-            return self
-                .err(
-                    &p.errors.unknown_command,
-                    Values {
-                        arg: Some(&verb_s),
-                        ..Values::default()
-                    },
-                )
-                .await;
+            self.echo = p.syntax.echo_bytes_unchanged.then(|| verb_raw.to_vec());
+            return self.unknown_reply(&p.errors.unknown_command, typed).await;
         }
         match (&self.state, in_auth, in_trans) {
             (State::Authorization { .. }, false, _) => {
-                return self.err(&p.errors.needs_auth, Values::default()).await;
+                self.echo = p.syntax.echo_bytes_unchanged.then(|| verb_raw.to_vec());
+                return self.unknown_reply(&p.errors.needs_auth, typed).await;
             }
             (State::Transaction(_), _, false) => {
-                return self
-                    .err(&p.errors.already_authenticated, Values::default())
-                    .await;
+                self.echo = p.syntax.echo_bytes_unchanged.then(|| verb_raw.to_vec());
+                return self.err(&p.errors.already_authenticated, typed).await;
             }
             _ => {}
         }
+        self.unknown_run = 0;
         let args: Vec<&[u8]> = rest
             .split(|&b| b == b' ')
             .filter(|a| !a.is_empty())
             .collect();
+        // What LIST, UIDL, RETR, TOP and DELE read as their argument.
+        let spaces = if p.syntax.arguments_skip_spaces {
+            rest.iter().take_while(|&&b| b == b' ').count()
+        } else {
+            0
+        };
+        let numbers = rest.get(spaces..).unwrap_or_default();
         match verb.as_str() {
             "CAPA" => self.cmd_capa().await,
             "QUIT" => self.cmd_quit().await,
             "NOOP" => self.ok(&p.replies.noop_ok, Values::default()).await,
             "STLS" => self.cmd_stls().await,
-            "USER" => self.cmd_user(&args).await,
+            "USER" => self.cmd_user(rest, &args).await,
             "PASS" => self.cmd_pass(rest).await,
             "APOP" => self.cmd_apop(&args).await,
+            "AUTH" if p.syntax.auth_splits_once => {
+                let mut parts = rest.splitn(2, |&b| b == b' ');
+                let mech = parts.next().unwrap_or_default();
+                let split: Vec<&[u8]> = std::iter::once(mech)
+                    .filter(|m| !m.is_empty())
+                    .chain(parts.next().filter(|i| !i.is_empty() && !mech.is_empty()))
+                    .collect();
+                self.cmd_auth(&split).await
+            }
             "AUTH" => self.cmd_auth(&args).await,
             "STAT" => {
                 let (count, size) = match &self.state {
@@ -993,14 +1150,38 @@ impl Session {
                 )
                 .await
             }
-            "LIST" | "UIDL" => self.cmd_list(verb == "UIDL", &args).await,
-            "RETR" => self.cmd_retr(&args, None).await,
+            "LIST" | "UIDL" => self.cmd_list(verb == "UIDL", numbers, &args).await,
+            "RETR" if p.errors.trailing_noise.is_some() => {
+                match self.strict_message(numbers, false).await? {
+                    Some((i, _)) => self.cmd_retr(i, None).await,
+                    None => Ok(()),
+                }
+            }
+            "RETR" => match self.message_arg(args.first()).await? {
+                Some(i) => self.cmd_retr(i, None).await,
+                None => Ok(()),
+            },
+            "TOP" if p.errors.trailing_noise.is_some() => {
+                let Some((i, after)) = self.strict_message(numbers, true).await? else {
+                    return Ok(());
+                };
+                match self.strict_size(after).await? {
+                    Some(k) if k == u64::MAX && p.errors.size_too_large.is_some() => {
+                        self.cmd_retr(i, None).await
+                    }
+                    Some(k) => self.cmd_retr(i, Some(k)).await,
+                    None => Ok(()),
+                }
+            }
             "TOP" => {
                 let Some(n) = args.get(1) else {
                     return self.err(&p.errors.syntax_error, Values::default()).await;
                 };
                 match lossy(n).parse::<u64>() {
-                    Ok(k) => self.cmd_retr(&args, Some(k)).await,
+                    Ok(k) => match self.message_arg(args.first()).await? {
+                        Some(i) => self.cmd_retr(i, Some(k)).await,
+                        None => Ok(()),
+                    },
                     Err(_) => {
                         let a = lossy(n);
                         self.err(
@@ -1014,11 +1195,21 @@ impl Session {
                     }
                 }
             }
-            "DELE" => self.cmd_dele(&args).await,
+            "DELE" if p.errors.trailing_noise.is_some() => {
+                match self.strict_message(numbers, false).await? {
+                    Some((i, _)) => self.cmd_dele(i).await,
+                    None => Ok(()),
+                }
+            }
+            "DELE" => match self.message_arg(args.first()).await? {
+                Some(i) => self.cmd_dele(i).await,
+                None => Ok(()),
+            },
             "RSET" => {
                 let (count, size) = match &mut self.state {
                     State::Transaction(m) => {
                         m.deleted.iter_mut().for_each(|d| *d = false);
+                        m.retrieved.iter_mut().for_each(|r| *r = false);
                         m.totals()
                     }
                     State::Authorization { .. } => (0, 0),
@@ -1033,7 +1224,7 @@ impl Session {
                 )
                 .await
             }
-            _ => self.err(&p.errors.unknown_command, Values::default()).await,
+            _ => self.err(&p.errors.unknown_command, typed).await,
         }
     }
 
@@ -1091,27 +1282,65 @@ impl Session {
                 Ok(_) => store
                     .expunge(&principal, MAILDROP, Some(&deleted))
                     .await
-                    .unwrap_or_default(),
-                Err(_) => Vec::new(),
+                    .ok(),
+                Err(_) => None,
             };
-            if gone.is_empty() {
+            // Messages which another session removed first are gone all the same.
+            let failed = gone
+                .as_ref()
+                .is_none_or(|g| g.is_empty() && p.maildrop.expunged.is_none());
+            let gone = gone.unwrap_or_default();
+            if failed {
                 self.release_lock().await;
                 self.ok(&p.errors.server_failure, Values::default()).await?;
                 self.flush().await?;
                 return Err(End(EndReason::Logout));
             }
-            self.event(MailboxEventKind::Expunged {
-                folder: MAILDROP.into(),
-                uids: uid_ranges(&gone, 64),
-            });
+            if !gone.is_empty() {
+                self.event(MailboxEventKind::Expunged {
+                    folder: MAILDROP.into(),
+                    uids: uid_ranges(&gone, 64),
+                });
+            }
+        }
+        let retrieved: Vec<u32> = match &self.state {
+            State::Transaction(m) => m
+                .msgs
+                .iter()
+                .zip(m.retrieved.iter().zip(&m.deleted))
+                .filter(|(_, (r, d))| **r && !**d)
+                .map(|(m, _)| m.uid)
+                .collect(),
+            State::Authorization { .. } => Vec::new(),
+        };
+        if !retrieved.is_empty() {
+            let handler = Arc::clone(&self.handler);
+            let principal = self.principal.clone().unwrap_or_default();
+            let _ = handler
+                .mail_store()
+                .set_flags(
+                    &principal,
+                    MAILDROP,
+                    &retrieved,
+                    FlagOp::Add,
+                    &["\\Seen".to_owned()],
+                    true,
+                )
+                .await;
         }
         self.release_lock().await;
         let (count, size) = match &self.state {
             State::Transaction(m) => m.totals(),
             State::Authorization { .. } => (0, 0),
         };
+        let bye = p
+            .replies
+            .quit_deleted_ok
+            .as_ref()
+            .filter(|_| !deleted.is_empty())
+            .unwrap_or(&p.replies.quit_update_ok);
         self.ok(
-            &p.replies.quit_update_ok,
+            bye,
             Values {
                 count: Some(count),
                 size: Some(size),
@@ -1136,6 +1365,7 @@ impl Session {
         let pending = self.stream.buffered();
         let mut discarded = 0u64;
         let mut carried = 0u64;
+        let mut alert: Option<Vec<u8>> = None;
         if pending > 0 {
             let ex = self.stream.excerpt();
             self.anomaly(
@@ -1144,6 +1374,10 @@ impl Session {
                 Some(&ex),
             );
             match &p.stls.pipelined_input {
+                StartTlsPipelined::FailHandshake { bytes_hex } => {
+                    discarded = self.stream.discard_buffer() as u64;
+                    alert = Some(hex::decode(bytes_hex).unwrap_or_default());
+                }
                 StartTlsPipelined::Discard => discarded = self.stream.discard_buffer() as u64,
                 StartTlsPipelined::Process => carried = pending as u64,
                 StartTlsPipelined::Reject { reply } => {
@@ -1154,6 +1388,15 @@ impl Session {
         }
         self.ok(&p.stls.ok, Values::default()).await?;
         self.flush().await?;
+        if let Some(alert) = alert {
+            let error = "bytes pipelined before the handshake".to_owned();
+            self.event(MailboxEventKind::StartTls(StartTlsOutcome::Failed {
+                error: error.clone(),
+            }));
+            self.queue(&alert).await?;
+            self.flush().await?;
+            return Err(End(EndReason::TlsFailed { error }));
+        }
         let Some(io) = self.stream.take_io() else {
             return Err(End(EndReason::Io {
                 error: "stream unavailable".into(),
@@ -1189,9 +1432,14 @@ impl Session {
         }
     }
 
-    async fn cmd_user(&mut self, args: &[&[u8]]) -> R {
+    async fn cmd_user(&mut self, rest: &[u8], args: &[&[u8]]) -> R {
         let p = Arc::clone(&self.p);
-        let Some(name) = args.first() else {
+        let name = if p.auth.user_takes_rest {
+            Some(rest)
+        } else {
+            args.first().copied()
+        };
+        let Some(name) = name else {
             return self.err(&p.errors.syntax_error, Values::default()).await;
         };
         let user = lossy(name);
@@ -1253,6 +1501,92 @@ impl Session {
         Ok(())
     }
 
+    /// Serves the wait of the per-address penalty before an attempt is judged.
+    async fn penalty_wait(&mut self) -> R {
+        let p = Arc::clone(&self.p);
+        let handler = Arc::clone(&self.handler);
+        let (Some(cfg), Some(table)) = (&p.auth.penalty, handler.mail_store().login_penalties())
+        else {
+            return Ok(());
+        };
+        let (level, wait) = table.lookup(self.conn.peer.ip(), self.env.monotonic(), cfg);
+        self.penalty_level = level;
+        if !wait.is_zero() {
+            self.flush().await?;
+            let until = Instant::now() + wait;
+            tokio::time::sleep_until(until.min(self.deadline)).await;
+        }
+        Ok(())
+    }
+
+    /// Records the outcome of an attempt in the penalty table.
+    fn penalty_record(&mut self, credential: &CapturedCredential, decision: &AuthDecision) {
+        let Some(cfg) = &self.p.auth.penalty else {
+            return;
+        };
+        let Some(table) = self.handler.mail_store().login_penalties() else {
+            return;
+        };
+        let ip = self.conn.peer.ip();
+        match decision {
+            AuthDecision::Accept { .. } => table.succeeded(ip, cfg),
+            AuthDecision::Reject => table.failed(
+                ip,
+                crate::penalty::fingerprint(credential),
+                self.penalty_level,
+                self.env.monotonic(),
+                cfg,
+            ),
+        }
+    }
+
+    /// Records an attempt refused before any credential could be read from it.
+    fn penalty_record_refused(&mut self) {
+        let Some(cfg) = &self.p.auth.penalty else {
+            return;
+        };
+        let Some(table) = self.handler.mail_store().login_penalties() else {
+            return;
+        };
+        let mut nonce = [0u8; 8];
+        self.env.fill_random(&mut nonce);
+        let level = self.penalty_level;
+        table.failed_anonymous(self.conn.peer.ip(), nonce, level, self.env.monotonic(), cfg);
+    }
+
+    /// Whether the persona refuses this attempt without judging the credential.
+    fn refused_early(&self, username: &str, authzid: Option<&str>) -> bool {
+        let a = &self.p.auth;
+        (a.rejected_early.is_some() && username.is_empty())
+            || (a.foreign_authzid_refused && authzid.is_some_and(|z| z != username))
+            || a.username_chars
+                .as_ref()
+                .is_some_and(|ok| username.chars().any(|c| !ok.contains(c)))
+    }
+
+    /// Sends the answer to an attempt that [`Self::refused_early`] or the SASL layer refused.
+    async fn answer_refused(&mut self, v: Values<'_>, sasl: bool) -> R {
+        let p = Arc::clone(&self.p);
+        self.state = State::Authorization { user: None };
+        let r = self.failure_reply(p.auth.rejected_early.as_ref().unwrap_or(if sasl {
+            &p.auth.auth_failed
+        } else {
+            &p.auth.failed
+        }));
+        self.reply(&r, v, false).await?;
+        self.auth_failed().await
+    }
+
+    /// A failure reply with the persona's jitter added to its delay.
+    fn failure_reply(&self, r: &Pop3Reply) -> Pop3Reply {
+        let mut r = r.clone();
+        r.delay_ms = r.delay_ms.saturating_add(crate::imap::jitter(
+            &*self.env,
+            self.p.auth.failure_jitter_ms,
+        ));
+        r
+    }
+
     /// Applies a decision: opens the maildrop or sends the failure.
     async fn finish_auth(&mut self, decision: AuthDecision, user: &str, sasl: bool) -> R {
         // Nothing is opened or locked for a client that cannot be told.
@@ -1295,14 +1629,18 @@ impl Session {
                 let mut msgs = snap.messages;
                 msgs.sort_by_key(|m| m.uid);
                 let deleted = vec![false; msgs.len()];
+                let retrieved = vec![false; msgs.len()];
                 let drop = Maildrop {
                     msgs,
                     deleted,
+                    retrieved,
                     uid_validity: snap.status.uid_validity,
                 };
                 let (count, size) = drop.totals();
                 self.principal = Some(principal);
                 self.state = State::Transaction(drop);
+                self.errs = 0;
+                self.unknown_run = 0;
                 self.ok(
                     &p.auth.ok,
                     Values {
@@ -1316,12 +1654,12 @@ impl Session {
             }
             AuthDecision::Reject => {
                 self.state = State::Authorization { user: None };
-                let r = if sasl {
+                let r = self.failure_reply(if sasl {
                     &p.auth.auth_failed
                 } else {
                     &p.auth.failed
-                };
-                self.reply(r, v, false).await?;
+                });
+                self.reply(&r, v, false).await?;
                 self.auth_failed().await
             }
         }
@@ -1348,8 +1686,22 @@ impl Session {
             workstation: None,
             secret: sasl::secret_from_bytes(rest.to_vec()),
         };
-        let decision = self.decide(&credential).await;
+        self.penalty_wait().await?;
+        let early = self.refused_early(&user, None);
+        let decision = if early {
+            AuthDecision::Reject
+        } else {
+            self.decide(&credential).await
+        };
+        self.penalty_record(&credential, &decision);
         self.record_credential(credential, None, decision.clone());
+        if early {
+            let v = Values {
+                user: Some(&user),
+                ..Values::default()
+            };
+            return self.answer_refused(v, false).await;
+        }
         self.finish_auth(decision, &user, false).await
     }
 
@@ -1376,6 +1728,7 @@ impl Session {
                 crackable: Some(format!("{digest}:{ts}")),
             },
         };
+        self.penalty_wait().await?;
         let mut decision = self.decide(&credential).await;
         if matches!(decision, AuthDecision::Accept { .. }) {
             let verified = self
@@ -1387,6 +1740,7 @@ impl Session {
                 decision = AuthDecision::Reject;
             }
         }
+        self.penalty_record(&credential, &decision);
         self.record_credential(credential, None, decision.clone());
         self.finish_auth(decision, &user, false).await
     }
@@ -1400,7 +1754,8 @@ impl Session {
             };
             self.ok(r, Values::default()).await?;
             let mut out = Vec::new();
-            let names: Vec<String> = if advertised.is_empty() {
+            // A `SASL` line, even an empty one, says what is offered.
+            let names: Vec<String> = if !self.capa_has("SASL") {
                 p.auth.mechanisms.keys().cloned().collect()
             } else {
                 advertised
@@ -1420,6 +1775,12 @@ impl Session {
             mechanism: Some(&mech),
             ..Values::default()
         };
+        if !advertised.contains(&mech)
+            && !self.capa_has("USER")
+            && p.auth.plaintext_disabled_mechanisms.contains(&mech)
+        {
+            return self.err(&p.auth.plaintext_disabled, mv).await;
+        }
         let Some(kind) = p
             .auth
             .mechanisms
@@ -1440,7 +1801,8 @@ impl Session {
                             "initial response is not base64",
                             Some(ir),
                         );
-                        return self.err(&p.auth.bad_base64, mv).await;
+                        let r = p.auth.bad_base64_initial.as_ref();
+                        return self.err(r.unwrap_or(&p.auth.bad_base64), mv).await;
                     }
                 }
             }
@@ -1482,6 +1844,7 @@ impl Session {
                 Vec::new()
             },
         };
+        self.penalty_wait().await?;
         let handler = Arc::clone(&self.handler);
         let conn = self.conn.clone();
         match sasl::run(self, handler, &conn, params).await {
@@ -1491,9 +1854,24 @@ impl Session {
                 decision,
             } => {
                 let user = credential.username.clone().unwrap_or_default();
+                let early = self.refused_early(&user, authzid.as_deref());
+                let decision = if early {
+                    AuthDecision::Reject
+                } else {
+                    decision
+                };
+                self.penalty_record(&credential, &decision);
                 self.record_credential(credential, authzid, decision.clone());
                 if let Some(r) = self.pending_end.take() {
                     return Err(End(r));
+                }
+                if early {
+                    let v = Values {
+                        user: Some(&user),
+                        mechanism: Some(&mech),
+                        ..Values::default()
+                    };
+                    return self.answer_refused(v, true).await;
                 }
                 self.finish_auth(decision, &user, true).await
             }
@@ -1506,8 +1884,10 @@ impl Session {
             }
             SaslOutcome::BadBase64 => self.err(&p.auth.bad_base64, mv).await,
             SaslOutcome::Failed => {
-                self.reply(&p.auth.auth_failed, mv, false).await?;
-                self.auth_failed().await
+                if p.auth.rejected_early.is_some() {
+                    self.penalty_record_refused();
+                }
+                self.answer_refused(mv, true).await
             }
             SaslOutcome::Unsupported => self.err(&p.auth.unsupported, mv).await,
             SaslOutcome::Stopped { username } => {
@@ -1546,6 +1926,111 @@ impl Session {
             .await?;
             return Ok(None);
         };
+        self.existing_message(n, &text).await
+    }
+
+    /// Reads a message number the way `errors.trailing_noise` describes: the digits, then
+    /// a space (when `then_space`) or the end. Returns the message and what follows the
+    /// spaces behind the number.
+    async fn strict_message<'a>(
+        &mut self,
+        rest: &'a [u8],
+        then_space: bool,
+    ) -> R<Option<(usize, &'a [u8])>> {
+        let p = Arc::clone(&self.p);
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let text = lossy(rest);
+        let number = rest
+            .get(..digits)
+            .and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|d| d.parse::<u64>().ok());
+        let after = rest.get(digits..).unwrap_or(&[]);
+        if let Some(r) = &p.errors.number_too_large
+            && digits > 0
+            && number.is_none_or(|n| n > u64::from(u32::MAX))
+        {
+            let shown = match number {
+                Some(_) => lossy(after),
+                None => text.clone(),
+            };
+            let v = Values {
+                arg: Some(&shown),
+                ..Values::default()
+            };
+            self.err(r, v).await?;
+            return Ok(None);
+        }
+        let Some(n) = number else {
+            let v = Values {
+                arg: Some(&text),
+                ..Values::default()
+            };
+            self.err(&p.errors.invalid_number, v).await?;
+            return Ok(None);
+        };
+        let expected = if then_space {
+            after.first() == Some(&b' ')
+        } else {
+            after.is_empty()
+        };
+        if !expected {
+            let shown = lossy(after);
+            let r = p
+                .errors
+                .trailing_noise
+                .as_ref()
+                .unwrap_or(&p.errors.invalid_number);
+            let v = Values {
+                arg: Some(&shown),
+                arg_keeps_cr: p.errors.noise_keeps_cr,
+                ..Values::default()
+            };
+            self.err(r, v).await?;
+            return Ok(None);
+        }
+        let skip = after.iter().take_while(|&&b| b == b' ').count();
+        let Some(i) = self.existing_message(n, &text).await? else {
+            return Ok(None);
+        };
+        Ok(Some((i, after.get(skip..).unwrap_or(&[]))))
+    }
+
+    /// The line count of TOP, read like [`Self::strict_message`].
+    async fn strict_size(&mut self, rest: &[u8]) -> R<Option<u64>> {
+        let p = Arc::clone(&self.p);
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let number = rest
+            .get(..digits)
+            .and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|d| d.parse::<u64>().ok());
+        let (reply, shown) = match number {
+            None if digits > 0 && p.errors.size_too_large.is_some() => {
+                (&p.errors.size_too_large, lossy(rest))
+            }
+            None => (&p.errors.invalid_size, lossy(rest)),
+            Some(n) if digits == rest.len() => return Ok(Some(n)),
+            Some(_) => {
+                let r = if p.errors.size_noise.is_some() {
+                    &p.errors.size_noise
+                } else {
+                    &p.errors.trailing_noise
+                };
+                (r, lossy(rest.get(digits..).unwrap_or(&[])))
+            }
+        };
+        let v = Values {
+            arg: Some(&shown),
+            arg_keeps_cr: p.errors.noise_keeps_cr,
+            ..Values::default()
+        };
+        self.err(reply.as_ref().unwrap_or(&p.errors.invalid_number), v)
+            .await?;
+        Ok(None)
+    }
+
+    /// The index of message `n`, or the error reply.
+    async fn existing_message(&mut self, n: u64, text: &str) -> R<Option<usize>> {
+        let p = Arc::clone(&self.p);
         let (exists, deleted) = match &self.state {
             State::Transaction(m) => {
                 let idx = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
@@ -1558,7 +2043,7 @@ impl Session {
         };
         let v = Values {
             msg: Some(n),
-            arg: Some(&text),
+            arg: Some(text),
             ..Values::default()
         };
         match exists {
@@ -1588,9 +2073,14 @@ impl Session {
             .collect()
     }
 
-    async fn cmd_list(&mut self, uidl: bool, args: &[&[u8]]) -> R {
+    async fn cmd_list(&mut self, uidl: bool, rest: &[u8], args: &[&[u8]]) -> R {
         let p = Arc::clone(&self.p);
-        if args.is_empty() {
+        let whole = if p.errors.trailing_noise.is_some() {
+            rest.is_empty()
+        } else {
+            args.is_empty()
+        };
+        if whole {
             let (count, size, lines) = match &self.state {
                 State::Transaction(m) => {
                     let (c, s) = m.totals();
@@ -1624,7 +2114,12 @@ impl Session {
             .await?;
             return self.queue(&lines).await;
         }
-        let Some(i) = self.message_arg(args.first()).await? else {
+        let found = if p.errors.trailing_noise.is_some() {
+            self.strict_message(rest, false).await?.map(|(i, _)| i)
+        } else {
+            self.message_arg(args.first()).await?
+        };
+        let Some(i) = found else {
             return Ok(());
         };
         let (size, uid_s) = match &self.state {
@@ -1648,11 +2143,8 @@ impl Session {
         self.ok(r, v).await
     }
 
-    async fn cmd_dele(&mut self, args: &[&[u8]]) -> R {
+    async fn cmd_dele(&mut self, i: usize) -> R {
         let p = Arc::clone(&self.p);
-        let Some(i) = self.message_arg(args.first()).await? else {
-            return Ok(());
-        };
         if let State::Transaction(m) = &mut self.state
             && let Some(d) = m.deleted.get_mut(i)
         {
@@ -1668,11 +2160,8 @@ impl Session {
         .await
     }
 
-    async fn cmd_retr(&mut self, args: &[&[u8]], top: Option<u64>) -> R {
+    async fn cmd_retr(&mut self, i: usize, top: Option<u64>) -> R {
         let p = Arc::clone(&self.p);
-        let Some(i) = self.message_arg(args.first()).await? else {
-            return Ok(());
-        };
         let meta = match &self.state {
             State::Transaction(m) => m.msgs.get(i).cloned(),
             State::Authorization { .. } => None,
@@ -1688,7 +2177,15 @@ impl Session {
             .await
         {
             Ok(b) => b,
-            Err(_) => return self.err(&p.errors.server_failure, Values::default()).await,
+            Err(e) => {
+                let v = Values {
+                    msg: Some(i as u64 + 1),
+                    ..Values::default()
+                };
+                let gone = matches!(e, StoreError::NoSuchMessage);
+                let r = p.maildrop.expunged.as_ref().filter(|_| gone);
+                return self.err(r.unwrap_or(&p.errors.server_failure), v).await;
+            }
         };
         let v = Values {
             msg: Some(i as u64 + 1),
@@ -1701,6 +2198,11 @@ impl Session {
             &p.maildrop.retr_ok
         };
         self.ok(r, v).await?;
+        if top.is_some() {
+            // The end of the header is looked for in all of the message, however little
+            // of it is then sent.
+            self.work.turn(raw.len() as u64).await;
+        }
         let data: &[u8] = match top {
             Some(k) => top_bytes(&raw, k),
             None => &raw,
@@ -1708,6 +2210,7 @@ impl Session {
         let mut at_start = true;
         let mut out = Vec::with_capacity(RETR_CHUNK + RETR_CHUNK / 8);
         for chunk in data.chunks(RETR_CHUNK) {
+            self.work.turn(chunk.len() as u64).await;
             out.clear();
             dot_stuff(chunk, &mut at_start, &mut out);
             self.queue(&out).await?;
@@ -1716,7 +2219,16 @@ impl Session {
             self.queue(b"\r\n").await?;
         }
         self.queue(b".\r\n").await?;
-        if p.maildrop.retr_marks_seen && !meta.has_flag("\\Seen") {
+        let marks = p.maildrop.retr_marks_seen && !meta.has_flag("\\Seen");
+        if marks && p.maildrop.seen_at_quit {
+            // RETR only, and only once the session ends well.
+            if top.is_none()
+                && let State::Transaction(m) = &mut self.state
+                && let Some(r) = m.retrieved.get_mut(i)
+            {
+                *r = true;
+            }
+        } else if marks {
             let _ = store
                 .set_flags(
                     &principal,

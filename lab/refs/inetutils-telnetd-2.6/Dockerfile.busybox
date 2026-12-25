@@ -1,0 +1,11 @@
+# BusyBox telnetd, what many embedded devices run, from the official BusyBox image (uclibc variant,
+# pinned by digest). The accounts of the persona are added; nothing else is configured: telnetd
+# execs /bin/login, and there is no /etc/issue.net.
+FROM busybox:1.37.0-uclibc@sha256:7aa3d3c53cc1ed823c6a5967ebaac87700a5b0766af45ff599dbca3506c8b072
+RUN set -eux; \
+    adduser -D -g 'John Smith' jsmith; \
+    adduser -D -g 'Maria Lopez' mlopez; \
+    adduser -D -g 'Deployment' deploy; \
+    printf '%s\n' 'jsmith:Northwind2026!' 'mlopez:Welcome123' 'deploy:deploy' | chpasswd
+EXPOSE 23
+CMD ["telnetd", "-F", "-l", "/bin/login"]

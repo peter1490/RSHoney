@@ -79,6 +79,8 @@ fn spec_persona(flags: u32, target_info: Vec<AvTemplate>) -> NtlmPersona {
             hint_address: None,
             supported_mech_in_first_response: true,
             non_preferred_state: rsh_proto_ntlm::NegState::AcceptIncomplete,
+            preferred_without_token_state: None,
+            repeat_supported_mech: false,
             mech_list_mic: MechListMicPolicy::IfClientSent,
             reject_token: false,
             raw_ntlm_passthrough: true,
@@ -86,6 +88,7 @@ fn spec_persona(flags: u32, target_info: Vec<AvTemplate>) -> NtlmPersona {
         limits: Limits::default(),
         oem_code_page: Default::default(),
         checks: Default::default(),
+        strictness: Default::default(),
         connectionless: None,
     }
 }

@@ -185,3 +185,11 @@
   color: var(--color-text-subtle);
   font-size: var(--text-sm);
 }
+
+/* A count alone is a small target: give it the room of one. */
+.itemMain > a {
+  display: inline-block;
+  min-width: 24px;
+  line-height: 24px;
+  text-align: center;
+}

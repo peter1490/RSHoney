@@ -252,6 +252,9 @@ async fn curl_clear_and_tls_when_installed() {
     let http = farm.http_addr();
     let (code, body, err) = curl(vec![
         "-sS".into(),
+        // The farm is on loopback: a proxy of the environment is not to be asked for it.
+        "--noproxy".into(),
+        "*".into(),
         "--max-time".into(),
         "20".into(),
         "--http1.1".into(),
@@ -268,6 +271,8 @@ async fn curl_clear_and_tls_when_installed() {
     for version in ["--http1.1", "--http2"] {
         let (code, body, err) = curl(vec![
             "-sSk".into(),
+            "--noproxy".into(),
+            "*".into(),
             "--max-time".into(),
             "20".into(),
             version.into(),

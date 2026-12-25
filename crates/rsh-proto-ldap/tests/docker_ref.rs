@@ -220,6 +220,7 @@ fn extend(p: &mut LdapPersona) {
             max_entries: 1000,
             too_many_result: 11,
             bad_key_result: 16,
+            omit_response: false,
         },
     );
     control(
@@ -232,6 +233,10 @@ fn extend(p: &mut LdapPersona) {
             // The codes of the draft version slapd implements.
             offset_range_result: 77,
             sort_missing_result: 76,
+            sort_missing_bare: false,
+            unchecked_window: false,
+            assigns_context: false,
+            paged_refusal: None,
         },
     );
     control(
@@ -260,6 +265,7 @@ fn extend(p: &mut LdapPersona) {
             other_users: None,
             with_old_password: None,
             verify_old_password: false,
+            stored: None,
         },
         anonymous: false,
         response_name: false,

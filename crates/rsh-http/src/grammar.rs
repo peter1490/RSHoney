@@ -126,6 +126,10 @@ pub struct Repeat {
     /// Most repetitions; `None`: unbounded.
     #[serde(default)]
     pub max: Option<usize>,
+    /// Largest number the digits the element takes may spell (leading zeros count for
+    /// nothing): the digit that goes past it is rejected. `None`: no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_value: Option<u64>,
 }
 
 /// A request-line grammar. Every field defaults to "accept": a rule set constrains only what
@@ -177,6 +181,12 @@ pub struct RequestLineRules {
     /// A CR must be followed by LF; otherwise the byte after the CR is rejected. When false,
     /// a CR not followed by LF is an ordinary byte of the part it is in.
     pub cr_requires_lf: bool,
+    /// Judge the request line when it ends: a rejected byte is reported (with its own offset)
+    /// once the LF of its line arrives, so a line that never ends is left to the header
+    /// timer. A size limit broken before that wins. When false, the rejection is reported at
+    /// the byte itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reject_at_line_end: bool,
 }
 
 impl Default for RequestLineRules {
@@ -201,6 +211,7 @@ impl Default for RequestLineRules {
             allow_missing_version: true,
             bare_lf: true,
             cr_requires_lf: false,
+            reject_at_line_end: false,
         }
     }
 }
@@ -248,12 +259,30 @@ pub(crate) struct LineChecker {
     st: St,
     /// Bytes of the current token (or separator run).
     run: usize,
-    /// Element of `version_pattern` being matched, and the bytes it has taken.
+    /// Element of `version_pattern` being matched, the bytes it has taken and the number
+    /// their digits spell.
     element: usize,
     repeats: usize,
+    value: u64,
+    /// A rejection waiting for the end of the line (`reject_at_line_end`).
+    held: Option<LineCheck>,
+    /// The last byte judged; what follows it on the line is read for its end only.
+    judged_to: Option<usize>,
 }
 
 impl LineChecker {
+    /// Judges nothing after the byte at `offset`: it decided the version by its major number
+    /// (`parse.version.major_decides_above`), so what follows it on the line has no meaning.
+    pub(crate) fn judge_up_to(&mut self, offset: usize) {
+        self.judged_to = Some(offset);
+    }
+
+    /// The byte whose arrival produced the rejection `step` returned for the byte at
+    /// `offset`: that byte, or the LF of its line when the rejection waited for it.
+    pub(crate) fn reported_at(&self, offset: usize) -> usize {
+        self.held.map_or(offset, |_| self.pos)
+    }
+
     /// Checks `buf` (the bytes of this request received so far; it only grows between
     /// calls).
     pub(crate) fn step(&mut self, buf: &[u8], rules: &RequestLineRules) -> LineCheck {
@@ -265,6 +294,21 @@ impl LineChecker {
                 return LineCheck::NeedMore;
             };
             let at = self.pos;
+            if let Some(refusal) = self.held {
+                if b == b'\n' {
+                    return refusal;
+                }
+                self.pos = at.saturating_add(1);
+                continue;
+            }
+            if self.judged_to.is_some_and(|last| at > last) {
+                if b == b'\n' {
+                    self.st = St::Done;
+                } else {
+                    self.pos = at.saturating_add(1);
+                }
+                continue;
+            }
             // Line ends: CRLF, or LF when bare LF is allowed.
             if b == b'\r' {
                 match buf.get(at.saturating_add(1)) {
@@ -278,11 +322,17 @@ impl LineChecker {
                     }
                     Some(&next) => {
                         if rules.cr_requires_lf {
-                            return LineCheck::Reject {
+                            let refusal = LineCheck::Reject {
                                 offset: at.saturating_add(1),
                                 byte: next,
                                 part: RequestLinePart::LineEnd,
                             };
+                            if rules.reject_at_line_end {
+                                self.held = Some(refusal);
+                                self.pos = at.saturating_add(1);
+                                continue;
+                            }
+                            return refusal;
                         }
                         // An ordinary byte of the current part.
                     }
@@ -298,7 +348,10 @@ impl LineChecker {
                 continue;
             }
             if let Some(r) = self.byte(at, b, rules) {
-                return r;
+                if !rules.reject_at_line_end {
+                    return r;
+                }
+                self.held = Some(r);
             }
             self.pos = at.saturating_add(1);
         }
@@ -458,6 +511,15 @@ impl LineChecker {
         };
         while let Some(e) = pattern.get(self.element) {
             if e.set.contains(b) && e.max.is_none_or(|max| self.repeats < max) {
+                if b.is_ascii_digit() {
+                    self.value = self
+                        .value
+                        .saturating_mul(10)
+                        .saturating_add(u64::from(b.saturating_sub(b'0')));
+                }
+                if e.max_value.is_some_and(|max| self.value > max) {
+                    return false;
+                }
                 self.repeats = self.repeats.saturating_add(1);
                 return true;
             }
@@ -466,6 +528,7 @@ impl LineChecker {
             }
             self.element = self.element.saturating_add(1);
             self.repeats = 0;
+            self.value = 0;
         }
         false
     }

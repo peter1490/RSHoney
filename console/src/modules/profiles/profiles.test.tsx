@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api/errors';
 import { HOSTILE, discoverModuleMocks } from '@/api/mock';
 import type * as S from '@/api/schemas';
+import { answerWith } from '@/test/answers';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
 import { unescapeExcerpt } from './escapes';
 import { profilesTestModules } from './testing';
@@ -202,6 +203,22 @@ describe('Profile page', () => {
     );
   });
 
+  it('says there is no median of closing times, rather than reading for ever', async () => {
+    const rt = runtimeFor(['viewer']);
+    const scorecard = (
+      await rt.transport.call('getFidelityScorecard', { path: { name: 'cisco-asa' } })
+    ).body;
+    answerWith(rt, 'getFidelityScorecard', () => ({
+      ...scorecard,
+      misses: { ...scorecard.misses, median_hours_to_close: null },
+    }));
+    renderApp({ path: '/profiles/cisco-asa', runtime: rt });
+    const tiles = await screen.findByRole('region', { name: 'Misses of this profile' });
+    const tile = within(tiles).getByText('Median hours to close').parentElement;
+    expect(tile).toHaveTextContent('—');
+    expect(tile).toHaveTextContent('No miss has been closed');
+  });
+
   it('says that a version has no comparison yet, without an error', async () => {
     const rt = runtimeFor(['viewer']);
     const real = rt.transport.call.bind(rt.transport) as unknown as (
@@ -245,7 +262,7 @@ describe('Profile page', () => {
   it('disables promotion for a role without deception.manage, with the reason', async () => {
     renderApp({ path: '/profiles/cisco-asa?tab=release', runtime: runtimeFor(['analyst']) });
     const button = await screen.findByRole('button', {
-      name: 'Promote cisco-asa@9.16.4+lab1 to canary',
+      name: /^Promote to canary.*: cisco-asa@9\.16\.4\+lab1$/,
     });
     expect(button).toBeDisabled();
     expect(button.getAttribute('title')).toMatch(/\S/);
@@ -256,7 +273,9 @@ describe('Profile page', () => {
     const rt = runtimeFor();
     renderApp({ path: '/profiles/cisco-asa?tab=release', runtime: rt });
     await user.click(
-      await screen.findByRole('button', { name: 'Promote cisco-asa@9.16.4+lab1 to canary' }),
+      await screen.findByRole('button', {
+        name: /^Promote to canary.*: cisco-asa@9\.16\.4\+lab1$/,
+      }),
     );
     const dialog = await screen.findByRole('dialog', {
       name: 'Promote cisco-asa@9.16.4+lab1 to canary?',
@@ -287,7 +306,7 @@ describe('Profile page', () => {
     const row = await screen.findByRole('listitem', { name: 'microsoft-iis@10.0+new' });
     await within(row).findByText('Signature unknown');
     await user.click(
-      within(row).getByRole('button', { name: 'Promote microsoft-iis@10.0+new to canary' }),
+      within(row).getByRole('button', { name: /^Promote to canary.*: microsoft-iis@10\.0\+new$/ }),
     );
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent(
@@ -300,7 +319,9 @@ describe('Profile page', () => {
     const user = userEvent.setup();
     renderApp({ path: '/profiles/ivanti-ics?tab=release', runtime: runtimeFor(['admin']) });
     await user.click(
-      await screen.findByRole('button', { name: 'Promote ivanti-ics@22.4R2+lab1 to canary' }),
+      await screen.findByRole('button', {
+        name: /^Promote to canary.*: ivanti-ics@22\.4R2\+lab1$/,
+      }),
     );
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/cannot be promoted/);
@@ -314,7 +335,7 @@ describe('Profile page', () => {
     const rt = runtimeFor(['deception'], 'First Person');
     const { router } = renderApp({ path: '/profiles/cisco-asa?tab=release', runtime: rt });
     await user.click(
-      await screen.findByRole('button', { name: 'Promote cisco-asa@9.16.4+r2 to fleet' }),
+      await screen.findByRole('button', { name: /^Promote to fleet.*: cisco-asa@9\.16\.4\+r2$/ }),
     );
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText(/The fidelity gate failed/)).toBeInTheDocument();

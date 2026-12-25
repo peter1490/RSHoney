@@ -74,6 +74,10 @@ pub(crate) struct Index {
     pub evictions: u64,
     /// Values that could not be listed because the index was full.
     pub refused: u64,
+    /// Populations known from elsewhere ([`crate::Clusterer::seed_populations`]), added to
+    /// what was counted here.
+    #[serde(default, with = "map_vec", skip_serializing_if = "BTreeMap::is_empty")]
+    pub seeded: BTreeMap<IndexKey, u32>,
 }
 
 impl Index {
@@ -84,6 +88,7 @@ impl Index {
             sketch: CountMinSketch::new(width, depth),
             evictions: 0,
             refused: 0,
+            seeded: BTreeMap::new(),
         }
     }
 
@@ -96,13 +101,18 @@ impl Index {
             })
     }
 
-    /// Population of a value.
+    /// Population of a value: what was counted here and what was seeded.
     pub fn df(&self, key: &IndexKey) -> u32 {
-        match self.entries.get(key) {
+        let counted = match self.entries.get(key) {
             Some(e) => e.df,
             None if self.evictions == 0 => 0,
             None => self.sketch.estimate(&key.sketch_digest()),
-        }
+        };
+        counted.saturating_add(self.seed_of(key))
+    }
+
+    fn seed_of(&self, key: &IndexKey) -> u32 {
+        self.seeded.get(key).copied().unwrap_or(0)
     }
 
     /// Sources currently listed for a value.
@@ -144,7 +154,8 @@ impl Index {
                     out.newly_saturated = std::mem::take(&mut e.postings);
                 }
             }
-            out.df = e.df;
+            let counted = e.df;
+            out.df = counted.saturating_add(self.seed_of(&key));
             return out;
         }
         let max = usize::try_from(max_entries).unwrap_or(usize::MAX);
@@ -158,7 +169,7 @@ impl Index {
                 None => {
                     self.refused = self.refused.saturating_add(1);
                     out.indexed = false;
-                    out.df = self.sketch.estimate(&sd);
+                    out.df = self.sketch.estimate(&sd).saturating_add(self.seed_of(&key));
                     return out;
                 }
             }
@@ -188,8 +199,46 @@ impl Index {
                 first_seen: at,
             },
         );
-        out.df = df;
+        out.df = df.saturating_add(self.seed_of(&key));
         out
+    }
+
+    /// Takes `source`, which is being forgotten, out of the population of a value it holds.
+    /// Returns the population before and after, when the value is listed and the source was
+    /// counted in it. A source that could not be listed (the index was full) is left where
+    /// it is: an overcount only weakens links.
+    pub fn forget(&mut self, key: &IndexKey, source: &SourceId) -> Option<(u32, u32)> {
+        let sd = key.sketch_digest();
+        let seed = self.seed_of(key);
+        let evictions = self.evictions;
+        let Some(e) = self.entries.get_mut(key) else {
+            self.sketch.decrement(&sd);
+            return None;
+        };
+        let listed = match e.postings.binary_search(source) {
+            Ok(pos) => {
+                e.postings.remove(pos);
+                true
+            }
+            Err(_) => false,
+        };
+        let others = u32::try_from(e.postings.len()).unwrap_or(u32::MAX);
+        // Counted but not listed: the value saturated, or was forgotten and listed again
+        // with the count the sketch had.
+        if !(listed || e.saturated || (evictions > 0 && e.df > others)) {
+            return None;
+        }
+        self.sketch.decrement(&sd);
+        let before = e.df;
+        e.df = e.df.saturating_sub(1).max(others);
+        let (after, first_seen) = (e.df, e.first_seen);
+        if after == 0 {
+            self.entries.remove(key);
+            self.singletons.remove(&(first_seen, *key));
+        } else if after == 1 && before > 1 {
+            self.singletons.insert((first_seen, *key));
+        }
+        Some((before.saturating_add(seed), after.saturating_add(seed)))
     }
 
     /// Removes `source` from a value's posting list (the population is historical and
@@ -254,6 +303,66 @@ mod tests {
         // Key 1 comes back: the sketch remembers one earlier carrier.
         ix.add(key(1), &src(5), Timestamp(4), 100, 3);
         assert!(ix.df(&key(1)) >= 2);
+    }
+
+    #[test]
+    fn a_forgotten_source_leaves_the_populations() {
+        let mut ix = Index::new(1024, 4);
+        let k = key(1);
+        for i in 0..3 {
+            ix.add(k, &src(i), Timestamp(7), 100, 10);
+        }
+        assert_eq!(ix.forget(&k, &src(0)), Some((3, 2)));
+        assert_eq!(ix.forget(&k, &src(1)), Some((2, 1)));
+        assert!(ix.singletons.contains(&(Timestamp(7), k)));
+        assert_eq!(ix.forget(&k, &src(2)), Some((1, 0)));
+        assert!(ix.entries.is_empty() && ix.singletons.is_empty());
+        assert_eq!(ix.df(&k), 0);
+        assert!(ix.is_consistent());
+    }
+
+    #[test]
+    fn saturated_and_relisted_values_shrink_too() {
+        let mut ix = Index::new(4096, 4);
+        let k = key(1);
+        for i in 0..5 {
+            ix.add(k, &src(i), Timestamp(0), 3, 10);
+        }
+        assert_eq!(ix.forget(&k, &src(0)), Some((5, 4)));
+        // Forgotten for room, then listed again from the sketch: the earlier carrier that is
+        // not listed still leaves.
+        let mut ix = Index::new(4096, 4);
+        ix.add(key(1), &src(1), Timestamp(0), 100, 1);
+        ix.add(key(2), &src(2), Timestamp(1), 100, 1);
+        ix.add(key(1), &src(3), Timestamp(2), 100, 1);
+        assert_eq!(ix.df(&key(1)), 2);
+        assert_eq!(ix.forget(&key(1), &src(1)), Some((2, 1)));
+        assert_eq!(ix.df(&key(1)), 1);
+        assert!(ix.is_consistent());
+    }
+
+    #[test]
+    fn a_source_that_was_never_listed_is_not_taken_back() {
+        let mut ix = Index::new(1024, 4);
+        for i in 0..2 {
+            ix.add(key(i), &src(1), Timestamp(0), 100, 2);
+            ix.add(key(i), &src(2), Timestamp(0), 100, 2);
+        }
+        // Full: source 9 is not listed.
+        ix.add(key(7), &src(9), Timestamp(0), 100, 2);
+        assert_eq!(ix.forget(&key(0), &src(9)), None);
+        assert_eq!(ix.df(&key(0)), 2);
+    }
+
+    #[test]
+    fn seeds_add_to_what_is_counted() {
+        let mut ix = Index::new(1024, 4);
+        ix.seeded.insert(key(1), 40);
+        assert_eq!(ix.df(&key(1)), 40);
+        assert_eq!(ix.add(key(1), &src(1), Timestamp(0), 100, 10).df, 41);
+        assert_eq!(ix.df(&key(1)), 41);
+        assert_eq!(ix.forget(&key(1), &src(1)), Some((41, 40)));
+        assert_eq!(ix.df(&key(1)), 40);
     }
 
     #[test]

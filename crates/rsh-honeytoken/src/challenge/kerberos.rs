@@ -1,11 +1,13 @@
 //! Kerberos encrypted-timestamp pre-authentication: the client proves a password by sending
 //! a timestamp encrypted under the key derived from it, so the integrity check of that
 //! message verifies a candidate. Supported: `aes128-cts-hmac-sha1-96` and
-//! `aes256-cts-hmac-sha1-96` (RFC 3961, RFC 3962) and `rc4-hmac` (RFC 4757).
+//! `aes256-cts-hmac-sha1-96` (RFC 3961, RFC 3962), `aes128-cts-hmac-sha256-128` and
+//! `aes256-cts-hmac-sha384-192` (RFC 8009), and `rc4-hmac` (RFC 4757).
 //!
-//! The capture holds the salt and the cipher text, not the string-to-key parameters: the AES
-//! types assume the default of 4096 iterations. FAST encrypted challenges also involve the
-//! armor key and cannot be verified from the capture.
+//! The capture holds the salt and the cipher text, not the string-to-key parameters: an AES
+//! type is computed with its default iteration count and with the counts the caller adds (a
+//! decoy KDC that announces its own). FAST encrypted challenges also involve the armor key
+//! and cannot be verified from the capture.
 
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
@@ -13,12 +15,14 @@ use hmac::{Hmac, Mac};
 use md4::Md4;
 use md5::Md5;
 use sha1::Sha1;
-use sha2::Digest;
+use sha2::{Digest, Sha256, Sha384};
 
 use super::{ct_eq, utf16le};
 
-/// Iterations of the default string-to-key.
-pub(super) const ITERATIONS: u32 = 4096;
+/// Largest iteration count computed.
+const MAX_ITERATIONS: u32 = 1_000_000;
+/// Most iteration counts added to the default one.
+const MAX_EXTRA_COUNTS: usize = 4;
 /// Longest cipher text examined: an encrypted timestamp is well under this.
 const MAX_CIPHER: usize = 4096;
 /// Key usage of the AS-REQ encrypted timestamp.
@@ -154,11 +158,94 @@ fn cts_decrypt(cipher: &Aes, data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn aes(size: usize, password: &str, salt: &[u8], cipher_text: &[u8]) -> Option<bool> {
+/// The default iteration count of an AES encryption type (RFC 3962 section 4, RFC 8009
+/// section 4).
+fn default_iterations(etype: &str) -> Option<u32> {
+    match etype {
+        "aes128-cts-hmac-sha1-96" | "aes256-cts-hmac-sha1-96" => Some(4096),
+        "aes128-cts-hmac-sha256-128" | "aes256-cts-hmac-sha384-192" => Some(32_768),
+        _ => None,
+    }
+}
+
+/// The iteration counts one candidate is derived with: the default of `etype`, then the
+/// usable ones of `extra`. Empty for a type without a derivation.
+pub(super) fn counts(etype: &str, extra: &[u32]) -> Vec<u32> {
+    let Some(default) = default_iterations(etype) else {
+        return Vec::new();
+    };
+    let mut out = vec![default];
+    for n in extra {
+        if out.len() <= MAX_EXTRA_COUNTS && (1..=MAX_ITERATIONS).contains(n) && !out.contains(n) {
+            out.push(*n);
+        }
+    }
+    out
+}
+
+/// `KDF-HMAC-SHA2(key, label, k)` of RFC 8009 section 3, without context.
+fn kdf<M: Mac + hmac::KeyInit>(key: &[u8], label: &[u8], size: usize) -> Option<Vec<u8>> {
+    let bits = u32::try_from(size.checked_mul(8)?).ok()?;
+    let mut m = <M as hmac::KeyInit>::new_from_slice(key).ok()?;
+    m.update(&1u32.to_be_bytes());
+    m.update(label);
+    m.update(&[0]);
+    m.update(&bits.to_be_bytes());
+    m.finalize().into_bytes().get(..size).map(<[u8]>::to_vec)
+}
+
+/// Whether an RFC 8009 message passes its integrity check under the key of `password`. The
+/// check covers the cipher text: nothing needs decrypting.
+fn aes_sha2(
+    etype: &str,
+    password: &str,
+    salt: &[u8],
+    iterations: u32,
+    cipher_text: &[u8],
+) -> Option<bool> {
+    let large = etype == "aes256-cts-hmac-sha384-192";
+    let (key_size, mac_size) = if large { (32, 24) } else { (16, 16) };
+    let split = cipher_text.len().checked_sub(mac_size)?;
+    let (encrypted, mac) = cipher_text.split_at_checked(split)?;
+    // The salt of the derivation names the encryption type.
+    let salted = [etype.as_bytes(), &[0], salt].concat();
+    let mut seed = vec![0u8; key_size];
+    if large {
+        pbkdf2::pbkdf2::<Hmac<Sha384>>(password.as_bytes(), &salted, iterations, &mut seed).ok()?;
+    } else {
+        pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salted, iterations, &mut seed).ok()?;
+    }
+    let mut label = USAGE.to_be_bytes().to_vec();
+    label.push(0x55);
+    let computed = if large {
+        let base = kdf::<Hmac<Sha384>>(&seed, b"kerberos", key_size)?;
+        let integrity = kdf::<Hmac<Sha384>>(&base, &label, mac_size)?;
+        let mut h = <Hmac<Sha384> as KeyInit>::new_from_slice(&integrity).ok()?;
+        h.update(&[0; BLOCK]);
+        h.update(encrypted);
+        h.finalize().into_bytes().to_vec()
+    } else {
+        let base = kdf::<Hmac<Sha256>>(&seed, b"kerberos", key_size)?;
+        let integrity = kdf::<Hmac<Sha256>>(&base, &label, mac_size)?;
+        let mut h = <Hmac<Sha256> as KeyInit>::new_from_slice(&integrity).ok()?;
+        h.update(&[0; BLOCK]);
+        h.update(encrypted);
+        h.finalize().into_bytes().to_vec()
+    };
+    Some(ct_eq(computed.get(..mac_size)?, mac))
+}
+
+fn aes(
+    size: usize,
+    password: &str,
+    salt: &[u8],
+    iterations: u32,
+    cipher_text: &[u8],
+) -> Option<bool> {
     let split = cipher_text.len().checked_sub(12)?;
     let (encrypted, mac) = cipher_text.split_at_checked(split)?;
     let mut seed = vec![0u8; size];
-    pbkdf2::pbkdf2::<Hmac<Sha1>>(password.as_bytes(), salt, ITERATIONS, &mut seed).ok()?;
+    pbkdf2::pbkdf2::<Hmac<Sha1>>(password.as_bytes(), salt, iterations, &mut seed).ok()?;
     let base = derive(&seed, b"kerberos")?;
     let usage = |kind: u8| {
         let mut c = USAGE.to_be_bytes().to_vec();
@@ -215,16 +302,29 @@ fn arcfour(password: &str, cipher_text: &[u8]) -> Option<bool> {
 }
 
 /// Whether `cipher_text` opens under the key of `password`. `etype` is the encryption type
-/// name.
-pub(super) fn verify(etype: &str, password: &str, salt: &[u8], cipher_text: &[u8]) -> bool {
+/// name; `iterations` are the counts of [`counts`] an AES type is tried with.
+pub(super) fn verify(
+    etype: &str,
+    password: &str,
+    salt: &[u8],
+    cipher_text: &[u8],
+    iterations: &[u32],
+) -> bool {
     if cipher_text.len() > MAX_CIPHER {
         return false;
     }
+    let sha1 = |size| {
+        iterations
+            .iter()
+            .any(|n| aes(size, password, salt, *n, cipher_text) == Some(true))
+    };
     match etype {
-        "aes128-cts-hmac-sha1-96" => aes(16, password, salt, cipher_text),
-        "aes256-cts-hmac-sha1-96" => aes(32, password, salt, cipher_text),
-        "rc4-hmac" => arcfour(password, cipher_text),
-        _ => None,
+        "aes128-cts-hmac-sha1-96" => sha1(16),
+        "aes256-cts-hmac-sha1-96" => sha1(32),
+        "aes128-cts-hmac-sha256-128" | "aes256-cts-hmac-sha384-192" => iterations
+            .iter()
+            .any(|n| aes_sha2(etype, password, salt, *n, cipher_text) == Some(true)),
+        "rc4-hmac" => arcfour(password, cipher_text) == Some(true),
+        _ => false,
     }
-    .unwrap_or(false)
 }

@@ -106,7 +106,12 @@ async fn main() -> std::process::ExitCode {
                         continue;
                     }
                 };
-                runs.push(normalise(t, POSTFIX_VARIABLES));
+                let t = normalise(t, POSTFIX_VARIABLES);
+                runs.push(if sc.vary_auth_delays {
+                    scenario::drop_auth_delays(t)
+                } else {
+                    t
+                });
             }
             (sc.id.clone(), runs)
         }));

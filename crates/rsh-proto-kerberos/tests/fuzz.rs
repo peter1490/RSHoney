@@ -15,7 +15,7 @@ use rsh_proto_kerberos::crypto::Etype;
 use rsh_proto_kerberos::der::{DecodeLimits, Decoder, Tolerances};
 use rsh_proto_kerberos::msg::fast as msg_fast;
 use rsh_proto_kerberos::msg::{
-    AuthDataEntry, Checksum, EncryptedData, KerberosFlags, PaData, decode_message, kpasswd,
+    AuthDataEntry, Checksum, EncryptedData, KerberosFlags, PaData, decode_message, kpasswd, padata,
 };
 use rsh_proto_kerberos::pac::{
     MAX_PAC_BUFFERS, PacSubject, build_pac, find_pac, parse_pac, verify_pac,
@@ -249,6 +249,8 @@ fn parse_all(bytes: &[u8]) {
     let _ = msg_fast::FastReq::decode(&mut dec(), bytes);
     let _ = msg_fast::FastResponse::decode(&mut dec(), bytes);
     let _ = msg_fast::decode_pk_as_req(&mut dec(), bytes);
+    let _ = padata::PaForUser::decode(&mut dec(), bytes);
+    let _ = padata::decodes_as_s4u_x509_user(&mut dec(), bytes);
     let _ = kpasswd::parse(bytes);
     if let Ok(p) = parse_pac(bytes) {
         assert!(p.buffers.len() <= MAX_PAC_BUFFERS);

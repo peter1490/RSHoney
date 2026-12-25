@@ -577,6 +577,8 @@ pub(crate) fn parse_query_info(msg: &[u8]) -> Option<QueryInfoReq> {
 pub(crate) struct SetInfoReq {
     pub(crate) info_type: u8,
     pub(crate) info_class: u8,
+    /// The parts of a security descriptor that are set.
+    pub(crate) additional: u32,
     pub(crate) file_id: FileId,
     pub(crate) data: Vec<u8>,
 }
@@ -588,11 +590,12 @@ pub(crate) fn parse_set_info(msg: &[u8]) -> Option<SetInfoReq> {
     let len = r.u32()? as usize;
     let off = usize::from(r.u16()?);
     r.skip(2)?;
-    let _additional = r.u32()?;
+    let additional = r.u32()?;
     let file_id = FileId::read(&mut r)?;
     Some(SetInfoReq {
         info_type,
         info_class,
+        additional,
         file_id,
         data: buffer(msg, off, len)?.to_vec(),
     })

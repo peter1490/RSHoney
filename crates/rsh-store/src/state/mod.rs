@@ -23,8 +23,8 @@ pub mod table;
 pub mod value;
 
 pub use api::{
-    Applied, ChangeSet, Cond, ListQuery, Op, OutboxInput, OutboxMessage, Page, RowPage,
-    SortedRecords, StateLimits, StateStore, StateStoreExt,
+    Applied, ChangeSet, Cond, ListQuery, Op, OutboxInput, OutboxMessage, OutboxRewrite, Page,
+    RowPage, SortedRecords, StateLimits, StateStore, StateStoreExt,
 };
 pub use audit::{AuditInput, AuditRecord, AuditVerification};
 pub use entity::{Entity, Versioned};

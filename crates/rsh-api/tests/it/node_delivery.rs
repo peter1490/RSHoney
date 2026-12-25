@@ -41,8 +41,12 @@ use rsh_api::modules::fleet::model::{
     FarmLeaving, LocalSigner, PendingPublication, SignError, Signer,
 };
 use rsh_api::modules::fleet::state::DESIRED_KEY;
+use rsh_api::modules::honeytokens::model::{
+    DevMinter, MintError, MintRequest, Minted, TokenDescriptor, TokenMinter,
+};
 use rsh_api::modules::shared::Stored;
-use rsh_api::modules::world::model::GeneratedWorld;
+use rsh_api::modules::world::engine::spec_of;
+use rsh_api::modules::world::model::{GeneratedWorld, WorldDefinition};
 use rsh_api::modules::world::ports::WorldPolicy;
 use rsh_api::store::{Keyed, MemoryRepository, Repository, StoreError, Versioned};
 
@@ -192,6 +196,15 @@ async fn setup_in(
     worlds: bool,
     replace: impl FnOnce(ApiBuilder) -> ApiBuilder,
 ) -> Fx {
+    setup_catalogued(channel, worlds.then(rsh_world::Catalog::default), replace).await
+}
+
+/// [`setup_in`]; with `catalogue`, on the state store with the world builder over it.
+async fn setup_catalogued(
+    channel: &str,
+    catalogue: Option<rsh_world::Catalog>,
+    replace: impl FnOnce(ApiBuilder) -> ApiBuilder,
+) -> Fx {
     let signer = Arc::new(LocalSigner::generate(&TestEnv::new(common::START, 99)));
     let mut trusted = TrustedKeys::new();
     trusted.insert(signer.key_id(), signer.verifying_key());
@@ -206,14 +219,14 @@ async fn setup_in(
         down: signing_down.clone(),
         held: signing_held.clone(),
     });
-    let h = if worlds {
+    let h = if let Some(catalogue) = catalogue {
         let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 5));
         let backend = Arc::new(StoreBackend::memory(env));
         Harness::build_on(backend.clone(), relaxed(), move |b| {
             let b = backend
                 .install_world_engine(
                     b.with_port::<dyn Signer>(signer),
-                    rsh_world::Catalog::default(),
+                    catalogue,
                     WorldPolicy::default(),
                 )
                 .expect("world engine");
@@ -3310,4 +3323,394 @@ async fn a_deletion_cut_off_while_it_is_stored_is_still_recorded() {
         1,
         "the deletion is audited"
     );
+}
+
+// --- The honeytokens of a generated world ------------------------------------------------------
+
+/// The `rsh-world` test catalogue (fictional products): its worlds have honeytoken slots in
+/// documents, shell histories, key files and device configurations.
+const SLOTTED_CATALOGUE: &str =
+    include_str!("../../../rsh-world/tests/fixtures/illustrative-catalog.yaml");
+
+fn slotted_catalogue() -> rsh_world::Catalog {
+    rsh_world::Catalog::from_yaml_str(SLOTTED_CATALOGUE).expect("catalogue")
+}
+
+fn slotted_definition() -> Value {
+    json!({
+        "slug": "northwind", "organisation_name": "Northwind Trading Ltd", "sector": "retail",
+        "country": "gb", "seed": 42, "people": 30, "sites": 2,
+        "reference_time": "2025-12-01T09:00:00Z"
+    })
+}
+
+/// The world the engine generates from [`slotted_definition`] (generation is deterministic),
+/// before anything fills its slots.
+fn unfilled_world() -> rsh_world::World {
+    let def: WorldDefinition = serde_json::from_value(slotted_definition()).expect("definition");
+    rsh_world::generate(
+        def.seed,
+        &spec_of(&def).expect("specification"),
+        &rsh_world::Packs::builtin().expect("packs"),
+        &slotted_catalogue(),
+    )
+    .expect("world")
+}
+
+/// The host with the most slots, and its FQDN.
+fn busiest_host(world: &rsh_world::World) -> (String, String) {
+    let mut n: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in &world.tokens.slots {
+        if let Some(h) = &s.context.planted_on {
+            *n.entry(h.as_str()).or_default() += 1;
+        }
+    }
+    let id = n.iter().max_by_key(|(_, n)| **n).expect("a slot host").0;
+    let host = world.hosts.iter().find(|h| h.id.as_str() == *id);
+    (
+        (*id).to_owned(),
+        host.expect("the host").fqdn.to_ascii_lowercase(),
+    )
+}
+
+/// Every honeytoken.
+async fn honeytokens(fx: &Fx) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut path = "/api/v1/honeytokens?limit=500".to_owned();
+    loop {
+        let r = fx.h.get(&path, &fx.dee).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        out.extend(r.json["items"].as_array().expect("items").clone());
+        match r.json["next_cursor"].as_str() {
+            Some(c) => path = format!("/api/v1/honeytokens?limit=500&cursor={c}"),
+            None => return out,
+        }
+    }
+}
+
+/// Has the persona of the test stand for world host `host` and take its files.
+async fn persona_on_host(fx: &Fx, host: &str) {
+    let path = format!("/api/v1/personas/{}", fx.persona);
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let mut next = persona_body(PASSWORD);
+    next["id"] = json!(fx.persona);
+    next["facts"]["world_host"] = json!(host);
+    next["content_roots"] = json!([{"name": "share", "source": "world:northwind/file_trees/*"}]);
+    let r =
+        fx.h.call_with(
+            Method::PUT,
+            &path,
+            Some(&fx.dee),
+            Some(next),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+/// The token of each slot of `host` names the decoy, and no other does; returns how many do.
+async fn assert_tied(fx: &Fx, frozen: &rsh_world::World, host: &str, decoy: &str) -> usize {
+    let tokens = honeytokens(fx).await;
+    let mut tied = 0;
+    for p in &frozen.tokens.placements {
+        let slot = frozen
+            .tokens
+            .slots
+            .iter()
+            .find(|s| s.id == p.slot)
+            .expect("slot");
+        let token = tokens
+            .iter()
+            .find(|t| t["id"] == p.token_ref.as_str())
+            .unwrap_or_else(|| panic!("token {} of {} is not in the store", p.token_ref, p.slot));
+        let here = slot
+            .context
+            .planted_on
+            .as_ref()
+            .is_some_and(|h| h.as_str() == host);
+        if here {
+            tied += 1;
+            assert_eq!(token["decoys"], json!([decoy]), "{token}");
+            let r =
+                fx.h.get(&format!("/api/v1/honeytokens/{}", p.token_ref), &fx.dee)
+                    .await;
+            let placements = r.json["placements"].as_array().expect("placements").clone();
+            assert!(
+                !placements.is_empty() && placements.iter().all(|x| x["decoy_id"] == decoy),
+                "{}",
+                r.text()
+            );
+        } else {
+            assert_eq!(token["decoys"], json!([]), "{token}");
+        }
+    }
+    tied
+}
+
+/// The frozen world the nodes are given.
+async fn delivered_world(fx: &Fx, sha: &str) -> rsh_world::World {
+    let published = catalogue(fx).await;
+    let [entry] = published.worlds.as_slice() else {
+        panic!("{published:?}");
+    };
+    assert_eq!(entry.sha256.to_hex(), sha);
+    let r = object(fx, &fx.node, &entry.sha256).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(Sha256Digest::of(&r.bytes), entry.sha256);
+    for needle in ["{{token:", "$synthetic-hash$"] {
+        assert!(
+            !r.bytes
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes()),
+            "`{needle}` reaches the nodes"
+        );
+    }
+    serde_json::from_slice(&r.bytes).expect("frozen world")
+}
+
+#[tokio::test]
+async fn the_honeytokens_of_a_world_are_filled_kept_and_tied_to_its_decoys() {
+    let unfilled = unfilled_world();
+    let slots = unfilled.tokens.slots.len();
+    assert!(slots > 3, "{slots} slots");
+    let (host, _) = busiest_host(&unfilled);
+    let fx = setup_catalogued("fleet", Some(slotted_catalogue()), |b| b).await;
+    let r = created(&fx.h, "/api/v1/worlds", &fx.dee, slotted_definition()).await;
+    let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+
+    // Generated before any decoy uses it: every slot has its token, tied to none yet.
+    let sha = generate(&fx, &world, None).await;
+    let tokens = honeytokens(&fx).await;
+    assert_eq!(tokens.len(), slots);
+    assert!(tokens.iter().all(|t| t["decoys"] == json!([])));
+    assert!(
+        fx.h.audit
+            .records()
+            .iter()
+            .any(|r| r.action == "world.honeytokens")
+    );
+
+    // Deploying a decoy of the world ties the tokens of its host to it.
+    persona_on_host(&fx, &host).await;
+    let decoy = deploy(&fx).await;
+    let frozen = delivered_world(&fx, &sha).await;
+    assert_eq!(frozen.tokens.placements.len(), slots);
+    let tied = assert_tied(&fx, &frozen, &host, &decoy).await;
+    assert!(tied > 0 && tied < slots, "{tied} of {slots}");
+
+    // `getWorld` names the frozen world, which shows every value in clear: downloading it
+    // takes the right to read clear passwords, which no role gives. The nodes got it above.
+    let r = fx.h.get(&world, &fx.dee).await;
+    assert_eq!(r.json["status"]["generated"]["frozen_sha256"], sha.as_str());
+    for role in ["analyst", "detection", "intel", "deception", "admin"] {
+        let who = fx.h.token("someone", &[role]);
+        let r = fx.h.get(&format!("/api/v1/objects/{sha}"), &who).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{role}: {}", r.text());
+    }
+
+    // What is planted is the value the store holds.
+    for p in &frozen.tokens.placements {
+        let r =
+            fx.h.post(
+                &format!("/api/v1/honeytokens/{}/reveal", p.token_ref),
+                &fx.dee,
+                json!({"reason": "compare with the world"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let value = r.json["value"].as_str().expect("value");
+        assert!(p.value.ends_with(value), "slot {}", p.slot);
+    }
+
+    // Freezing again makes the same world from the same tokens.
+    let r =
+        fx.h.post(&format!("{world}/content"), &fx.dee, json!({}))
+            .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let job = finished_job(&fx, &world, r.json["id"].as_str().expect("job")).await;
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["frozen_sha256"], sha.as_str(), "{job}");
+    assert_eq!(honeytokens(&fx).await.len(), slots);
+    assert_eq!(assert_tied(&fx, &frozen, &host, &decoy).await, tied);
+}
+
+#[tokio::test]
+async fn a_world_generated_for_a_deployed_decoy_ties_its_tokens_to_it() {
+    let unfilled = unfilled_world();
+    let (host, _) = busiest_host(&unfilled);
+    let fx = setup_catalogued("fleet", Some(slotted_catalogue()), |b| b).await;
+    let r = created(&fx.h, "/api/v1/worlds", &fx.dee, slotted_definition()).await;
+    let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+    persona_on_host(&fx, &host).await;
+    let decoy = deploy(&fx).await;
+    let sha = generate(&fx, &world, None).await;
+    // A generated world reaches the nodes at their next pull.
+    node_pulls_desired(&fx).await;
+    let frozen = delivered_world(&fx, &sha).await;
+    assert!(assert_tied(&fx, &frozen, &host, &decoy).await > 0);
+}
+
+/// The job `id` of `world`, once it ended.
+async fn finished_job(fx: &Fx, world: &str, id: &str) -> Value {
+    for _ in 0..600 {
+        let r = fx.h.get(world, &fx.dee).await;
+        let jobs = r.json["status"]["jobs"].as_array().expect("jobs").clone();
+        if let Some(job) = jobs
+            .into_iter()
+            .find(|j| j["id"] == id && !j["finished_at"].is_null())
+        {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("job {id} did not end");
+}
+
+/// A minter whose values carry the marker of `rsh-world`'s test minter.
+struct SyntheticMinter(DevMinter);
+
+impl TokenMinter for SyntheticMinter {
+    fn descriptors(&self) -> Vec<TokenDescriptor> {
+        self.0.descriptors()
+    }
+
+    fn mint<'a>(&'a self, request: &'a MintRequest) -> BoxFuture<'a, Result<Minted, MintError>> {
+        Box::pin(async move {
+            let mut minted = self.0.mint(request).await?;
+            minted.value = format!("$synthetic-hash${}", minted.value);
+            Ok(minted)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_synthetic_password_hash_fails_the_freeze_and_keeps_nothing() {
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 6));
+    let minter: Arc<dyn TokenMinter> = Arc::new(SyntheticMinter(DevMinter::new(env)));
+    let fx = setup_catalogued("fleet", Some(slotted_catalogue()), move |b| {
+        b.with_port::<dyn TokenMinter>(minter)
+    })
+    .await;
+    let r = created(&fx.h, "/api/v1/worlds", &fx.dee, slotted_definition()).await;
+    let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+    let r =
+        fx.h.post(&format!("{world}/content"), &fx.dee, json!({}))
+            .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let job = finished_job(&fx, &world, r.json["id"].as_str().expect("job")).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    let error = job["error"].as_str().expect("error");
+    assert!(error.contains("synthetic password-hash marker"), "{error}");
+    let r = fx.h.get(&world, &fx.dee).await;
+    assert!(r.json["status"]["generated"].is_null(), "{}", r.text());
+    assert_eq!(honeytokens(&fx).await.len(), 0);
+}
+
+/// A minter with `space` values per kind, as a descriptor with few placements has: two token
+/// identifiers often get the same value.
+struct FewValues {
+    inner: DevMinter,
+    space: u64,
+    calls: Arc<AtomicUsize>,
+}
+
+impl TokenMinter for FewValues {
+    fn descriptors(&self) -> Vec<TokenDescriptor> {
+        self.inner.descriptors()
+    }
+
+    fn mint<'a>(&'a self, request: &'a MintRequest) -> BoxFuture<'a, Result<Minted, MintError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut minted = self.inner.mint(request).await?;
+            let digest = Sha256Digest::of(request.token_id.to_string().as_bytes()).to_hex();
+            let n = u64::from_str_radix(&digest[..8], 16).expect("hex") % self.space;
+            minted.value = match request.kind.as_str() {
+                "url" => format!("https://canary.example.test/t/{n}"),
+                "dns_name" => format!("t{n}.canary.example.test"),
+                kind => format!("few-{kind}-{n}"),
+            };
+            Ok(minted)
+        })
+    }
+}
+
+/// The catalogued fixture with a minter of `space` values per kind, and the count of its mints.
+async fn setup_few_values(space: u64) -> (Fx, Arc<AtomicUsize>) {
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 6));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let minter: Arc<dyn TokenMinter> = Arc::new(FewValues {
+        inner: DevMinter::new(env),
+        space,
+        calls: calls.clone(),
+    });
+    let fx = setup_catalogued("fleet", Some(slotted_catalogue()), move |b| {
+        b.with_port::<dyn TokenMinter>(minter)
+    })
+    .await;
+    (fx, calls)
+}
+
+/// Generates the world at `path` and returns the job, ended.
+async fn generated_job(fx: &Fx, path: &str) -> Value {
+    let r =
+        fx.h.post(&format!("{path}/content"), &fx.dee, json!({}))
+            .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    finished_job(fx, path, r.json["id"].as_str().expect("job")).await
+}
+
+#[tokio::test]
+async fn tokens_of_worlds_never_share_a_value() {
+    let slots = unfilled_world().tokens.slots.len();
+    let space = u64::try_from(slots).expect("slots") * 3;
+    let (fx, calls) = setup_few_values(space).await;
+    let mut worlds = Vec::new();
+    for (slug, seed) in [("northwind", 42), ("southwind", 43)] {
+        let mut definition = slotted_definition();
+        definition["slug"] = json!(slug);
+        definition["seed"] = json!(seed);
+        let r = created(&fx.h, "/api/v1/worlds", &fx.dee, definition).await;
+        let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+        let job = generated_job(&fx, &world).await;
+        assert_eq!(job["state"], "succeeded", "{job}");
+        worlds.push((world, job["frozen_sha256"].clone()));
+    }
+    let tokens = honeytokens(&fx).await;
+    assert!(tokens.len() > slots, "{} tokens", tokens.len());
+    // The minter did repeat itself, and every stored value is its own.
+    assert!(calls.load(Ordering::SeqCst) > tokens.len());
+    let mut values = std::collections::BTreeSet::new();
+    for t in &tokens {
+        let id = t["id"].as_str().expect("id");
+        let r =
+            fx.h.post(
+                &format!("/api/v1/honeytokens/{id}/reveal"),
+                &fx.dee,
+                json!({"reason": "compare the values"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let value = r.json["value"].as_str().expect("value").to_owned();
+        assert!(values.insert(value.clone()), "two tokens hold {value}");
+    }
+    // Freezing again takes the same tokens: the same bytes, no token more.
+    for (world, sha) in &worlds {
+        let job = generated_job(&fx, world).await;
+        assert_eq!(job["state"], "succeeded", "{job}");
+        assert_eq!(job["frozen_sha256"], *sha, "{job}");
+    }
+    assert_eq!(honeytokens(&fx).await.len(), tokens.len());
+}
+
+#[tokio::test]
+async fn a_descriptor_with_too_few_placements_fails_the_job_and_says_so() {
+    let (fx, _) = setup_few_values(1).await;
+    let r = created(&fx.h, "/api/v1/worlds", &fx.dee, slotted_definition()).await;
+    let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+    let job = generated_job(&fx, &world).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    let error = job["error"].as_str().expect("error");
+    assert!(error.contains("has too few placements"), "{error}");
+    assert_eq!(honeytokens(&fx).await.len(), 0);
 }

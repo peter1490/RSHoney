@@ -57,10 +57,15 @@ pub fn directory_persona() -> SmbPersona {
 }
 
 fn merged(overlay: &str) -> SmbPersona {
+    merged_on(FIXTURE, overlay)
+}
+
+/// The persona `base` with `overlay` merged over it, key by key.
+pub fn merged_on(base: &str, overlay: &str) -> SmbPersona {
     let parse = |s: &str| -> serde_yaml_ng::Value {
         serde_yaml_ng::from_str(s).unwrap_or_else(|e| panic!("fixture: {e}"))
     };
-    let mut v = parse(FIXTURE);
+    let mut v = parse(base);
     merge(&mut v, parse(overlay));
     let p: SmbPersona =
         serde_yaml_ng::from_value(v).unwrap_or_else(|e| panic!("merged persona: {e}"));
@@ -340,6 +345,7 @@ pub mod cmd {
     pub const CHANGE_NOTIFY: u16 = 15;
     pub const QUERY_INFO: u16 = 16;
     pub const SET_INFO: u16 = 17;
+    pub const OPLOCK_BREAK: u16 = 18;
 }
 
 /// One response message.
@@ -800,7 +806,12 @@ impl Client {
 
     /// Negotiates 3.1.1 (or the dialects given) and returns the negotiate response.
     pub async fn negotiate(&mut self, dialects: &[u16]) -> Resp {
-        let body = Self::negotiate_body(dialects, [0x11; 16], &Self::std_contexts());
+        self.negotiate_as(dialects, [0x11; 16]).await
+    }
+
+    /// [`Client::negotiate`] under the `ClientGuid` given.
+    pub async fn negotiate_as(&mut self, dialects: &[u16], guid: [u8; 16]) -> Resp {
+        let body = Self::negotiate_body(dialects, guid, &Self::std_contexts());
         let r = self.call(cmd::NEGOTIATE, &body).await;
         self.dialect = le16(r.body(), 4);
         r

@@ -148,6 +148,12 @@ pub enum StartTlsPipelined<R> {
         /// The response sent.
         reply: R,
     },
+    /// Send the ready response, then these bytes (a TLS alert) instead of a handshake, and
+    /// close: what a product does that feeds the pipelined bytes to its TLS layer.
+    FailHandshake {
+        /// The bytes written, as hexadecimal digits.
+        bytes_hex: String,
+    },
 }
 
 /// How an advertised SASL mechanism is served.
@@ -231,6 +237,48 @@ pub enum FinalToken {
     Omit,
 }
 
+/// A failed-login penalty shared by every connection from one client address (see
+/// [`crate::LoginPenalties`]). The wait is applied before the attempt is answered; it comes on
+/// top of the delay of the failure response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginPenalty {
+    /// Wait by penalty level, level 1 first; the last entry is the highest level.
+    pub delays_ms: Vec<u64>,
+    /// The level is forgotten this long after it was last raised.
+    pub forget_secs: u64,
+    /// Trying the same user and password again does not raise the level.
+    pub repeats_free: bool,
+    /// Bits of an IPv6 address that share one penalty.
+    #[serde(default = "default_penalty_prefix")]
+    pub ipv6_prefix: u8,
+}
+
+fn default_penalty_prefix() -> u8 {
+    48
+}
+
+impl LoginPenalty {
+    pub(crate) fn check(&self, path: &str) -> Result<(), PersonaError> {
+        check_range(
+            &format!("{path}.delays_ms"),
+            self.delays_ms.len() as u64,
+            1,
+            32,
+        )?;
+        for (i, d) in self.delays_ms.iter().enumerate() {
+            check_range(&format!("{path}.delays_ms[{i}]"), *d, 0, 600_000)?;
+        }
+        check_range(&format!("{path}.forget_secs"), self.forget_secs, 1, 86_400)?;
+        check_range(
+            &format!("{path}.ipv6_prefix"),
+            u64::from(self.ipv6_prefix),
+            1,
+            128,
+        )
+    }
+}
+
 /// Operational bounds on one connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,6 +333,22 @@ impl SessionLimits {
             1,
             86_400,
         )
+    }
+}
+
+impl<R> StartTlsPipelined<R> {
+    /// Checks the bytes of `fail_handshake`.
+    pub(crate) fn check_alert(&self, path: &str) -> Result<(), PersonaError> {
+        match self {
+            Self::FailHandshake { bytes_hex } => match hex::decode(bytes_hex) {
+                Ok(b) if b.len() <= 1024 => Ok(()),
+                _ => Err(perr(
+                    path,
+                    "bytes_hex must be at most 1024 bytes of hexadecimal",
+                )),
+            },
+            _ => Ok(()),
+        }
     }
 }
 

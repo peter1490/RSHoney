@@ -111,7 +111,20 @@ pub fn start(
     args.extend(extra.iter().map(|s| s.to_string()));
     args.push(image.into());
     args.extend(cmd.iter().map(|s| s.to_string()));
-    let out = Command::new("docker").args(&args).output().ok()?;
+    let mut out = Command::new("docker").args(&args).output().ok()?;
+    if !out.status.success()
+        && String::from_utf8_lossy(&out.stderr).contains("rlimit")
+        && lower_open_files(&mut args, open_files_limit()?)
+    {
+        // The daemon may not give a container more open files than it has itself (a sandbox
+        // with a low limit): ask for no more than this process may have.
+        let _ = Command::new("docker")
+            .args(["rm", "-f", "-v", &name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        out = Command::new("docker").args(&args).output().ok()?;
+    }
     if !out.status.success() {
         eprintln!(
             "skipping: docker run failed: {}",
@@ -135,6 +148,32 @@ pub fn start(
         .find_map(|p| p.trim().parse::<u16>().ok())?;
     container.host_port = port;
     Some(container)
+}
+
+/// The most open files this process may ask for.
+fn open_files_limit() -> Option<u64> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
+    line.split_whitespace().nth(4)?.parse().ok()
+}
+
+/// Lowers every `nofile=soft:hard` of `args` to at most `most`; whether one changed.
+fn lower_open_files(args: &mut [String], most: u64) -> bool {
+    let mut changed = false;
+    for arg in args {
+        let Some(values) = arg.strip_prefix("nofile=") else {
+            continue;
+        };
+        let asked = values
+            .split(':')
+            .filter_map(|v| v.parse::<u64>().ok())
+            .max();
+        if asked.is_some_and(|a| a > most) {
+            *arg = format!("nofile={most}:{most}");
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Polls `check` until it succeeds or `timeout` passes.

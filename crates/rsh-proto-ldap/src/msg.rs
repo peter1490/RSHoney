@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::ber::{self, BerError, DecodeCtx, DecodeLimits, Deviation, LengthForm, Reader, Tag};
 use crate::filter::{self, Ava, Filter, FilterLimits};
 use crate::octets::Octets;
+use crate::positional::{ParseFault, Position, ReadFailure};
 
 /// A control attached to a message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,8 +303,12 @@ fn index_of(len: usize) -> u32 {
 pub struct Decoded {
     pub message: LdapMessage,
     pub deviations: Vec<Deviation>,
-    /// The search filter element exactly as received, for search requests.
+    /// The search filter element exactly as received, for search requests. Read positionally,
+    /// the bytes the reading of the filter consumed.
     pub filter_raw: Option<Vec<u8>>,
+    /// A search request read positionally whose filter or attribute selection stops the
+    /// server: the filter and attributes of `message` are then what was read before it.
+    pub fault: Option<ParseFault>,
 }
 
 /// A message that did not decode, with whatever could be recovered.
@@ -326,8 +331,13 @@ pub struct DecodeFailure {
 pub enum DecodePart {
     /// The controls of an otherwise decoded message.
     Controls,
+    /// What follows the operation where the controls belong, and is no element.
+    AfterOperation,
     /// The attribute selection of a search request.
     SearchAttributes,
+    /// The filter of a search request read positionally
+    /// ([`crate::ber::Tolerance::positional_search`]).
+    SearchFilter,
     /// The body of an abandon request.
     Abandon,
     /// The protocolOp element is present but its header does not parse.
@@ -350,6 +360,7 @@ pub fn decode_message(
     let mut op_tag = None;
     let mut filter_raw = None;
     let mut part = None;
+    let mut fault = None;
     let result = decode_inner(
         &ctx,
         frame,
@@ -357,12 +368,14 @@ pub fn decode_message(
         &mut op_tag,
         &mut filter_raw,
         &mut part,
+        &mut fault,
     );
     match result {
         Ok(message) => Ok(Decoded {
             message,
             deviations: ctx.deviations(),
             filter_raw,
+            fault,
         }),
         Err(error) => Err(DecodeFailure {
             error,
@@ -381,6 +394,7 @@ fn decode_inner(
     op_tag: &mut Option<Tag>,
     filter_raw: &mut Option<Vec<u8>>,
     part: &mut Option<DecodePart>,
+    fault: &mut Option<ParseFault>,
 ) -> Result<LdapMessage, BerError> {
     let mut top = Reader::new(frame, ctx);
     let env = top.read()?;
@@ -395,7 +409,10 @@ fn decode_inner(
     if !id_tlv.tag.same_slot(&Tag::INTEGER) || id_tlv.tag.constructed {
         return Err(BerError::malformed("message ID is not an INTEGER"));
     }
-    let id = r.integer(&id_tlv)?;
+    let mut id = r.integer(&id_tlv)?;
+    if ctx.tolerance.message_id_32_bits {
+        id = i64::from(id as i32);
+    }
     if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&id) {
         return Err(BerError::malformed("message ID out of range"));
     }
@@ -408,11 +425,35 @@ fn decode_inner(
     } else {
         DecodePart::OperationTag
     });
+    let op_at = r.position();
     let op_tlv = r.read()?;
     *part = None;
     *op_tag = Some(op_tlv.tag);
     let mut surplus = Vec::new();
-    let op = decode_op(&r, &op_tlv, filter_raw, part, &mut surplus)?;
+    let positional = ctx.tolerance.positional_search
+        && op_tlv.tag.class == ber::Class::Application
+        && op_tlv.tag.constructed;
+    let op = if positional && op_tlv.tag.number == 14 {
+        let body = r.child(&op_tlv)?;
+        let start = op_at.saturating_add(op_tlv.raw.len() - op_tlv.value.len());
+        let (op, end) = decode_compare(ctx, body, env.value, start)?;
+        r.seek(end);
+        op
+    } else if positional && op_tlv.tag.number == 3 {
+        let body = r.child(&op_tlv)?;
+        let start = op_at.saturating_add(op_tlv.raw.len() - op_tlv.value.len());
+        let (op, end) = decode_search(ctx, body, env.value, start, filter_raw, part, fault)?;
+        // What follows the attribute selection where the reading stopped is what the server
+        // takes for the controls.
+        r.seek(if fault.is_some() {
+            env.value.len()
+        } else {
+            end
+        });
+        op
+    } else {
+        decode_op(&r, &op_tlv, filter_raw, part, &mut surplus)?
+    };
     *part = Some(DecodePart::Controls);
     let mut controls = None;
     if let Some(t) = r.read_if(Tag::ctx(0, true))? {
@@ -449,7 +490,16 @@ fn decode_inner(
     if !r.is_empty() {
         ctx.deviate(Deviation::TrailingData)?;
         while !r.is_empty() {
-            trailing.push(Octets(r.read()?.raw.to_vec()));
+            if trailing.is_empty() {
+                *part = Some(DecodePart::AfterOperation);
+            }
+            match r.read() {
+                Ok(t) => trailing.push(Octets(t.raw.to_vec())),
+                // Only the first is looked at; the recording has the rest.
+                Err(_) if ctx.tolerance.first_trailing_only && !trailing.is_empty() => break,
+                Err(e) => return Err(e),
+            }
+            *part = None;
         }
     }
     Ok(LdapMessage {
@@ -459,6 +509,83 @@ fn decode_inner(
         trailing,
         surplus,
     })
+}
+
+/// A search request whose filter and attribute selection are read positionally. `body` is the
+/// reader of the operation's contents, which start at `start` of the message contents
+/// `buf`. Returns the request and where the reading stopped.
+fn decode_search(
+    ctx: &DecodeCtx,
+    mut body: Reader<'_, '_>,
+    buf: &[u8],
+    start: usize,
+    filter_raw: &mut Option<Vec<u8>>,
+    part: &mut Option<DecodePart>,
+    fault: &mut Option<ParseFault>,
+) -> Result<(ProtocolOp, usize), BerError> {
+    let base = octets_of(&mut body, "baseObject")?;
+    let scope = int_of(&mut body, Tag::ENUMERATED, "scope")?;
+    let deref = int_of(&mut body, Tag::ENUMERATED, "derefAliases")?;
+    let size_limit = int_of(&mut body, Tag::INTEGER, "sizeLimit")?;
+    let time_limit = int_of(&mut body, Tag::INTEGER, "timeLimit")?;
+    let types_only = bool_of(&mut body, "typesOnly")?;
+    let at = start.saturating_add(body.position());
+    let mut position = Position::new(buf, at, ctx);
+    let (filter, attributes) = match position.filter() {
+        Ok(read) => {
+            *filter_raw = Some(buf.get(at..read.end).unwrap_or_default().to_vec());
+            match position.attributes() {
+                Ok(attributes) => (read.filter, attributes),
+                Err(ReadFailure::Fault(f)) => {
+                    *fault = Some(f);
+                    (read.filter, Vec::new())
+                }
+                Err(ReadFailure::Limit(e)) => {
+                    *part = Some(DecodePart::SearchAttributes);
+                    return Err(e);
+                }
+            }
+        }
+        Err(ReadFailure::Fault(f)) => {
+            *fault = Some(f);
+            let rest = buf.get(at..).unwrap_or_default();
+            *filter_raw = Some(rest.to_vec());
+            (Filter::unread(rest), Vec::new())
+        }
+        Err(ReadFailure::Limit(e)) => return Err(e),
+    };
+    let op = ProtocolOp::SearchRequest(SearchRequest {
+        base,
+        scope,
+        deref,
+        size_limit,
+        time_limit,
+        types_only,
+        filter,
+        attributes,
+    });
+    Ok((op, position.offset()))
+}
+
+/// A compare request read positionally: the assertion is two strings in an element of any
+/// tag, and what follows them is where the controls are looked for. Returns the request and
+/// where the reading stopped.
+fn decode_compare(
+    ctx: &DecodeCtx,
+    mut body: Reader<'_, '_>,
+    buf: &[u8],
+    start: usize,
+) -> Result<(ProtocolOp, usize), BerError> {
+    let dn = octets_of(&mut body, "entry")?;
+    let mut position = Position::new(buf, start.saturating_add(body.position()), ctx);
+    let (attribute, value) = position
+        .pair()
+        .ok_or_else(|| BerError::malformed("attribute value assertion"))?;
+    let op = ProtocolOp::CompareRequest(CompareRequest {
+        dn,
+        ava: Ava { attribute, value },
+    });
+    Ok((op, position.offset()))
 }
 
 fn octets_of(r: &mut Reader<'_, '_>, what: &str) -> Result<Octets, BerError> {

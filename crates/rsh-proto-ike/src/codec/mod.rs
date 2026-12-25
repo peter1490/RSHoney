@@ -112,9 +112,9 @@ impl Default for CodecLimits {
         Self {
             max_message_len: 16_384,
             max_payloads: 64,
-            max_proposals: 64,
-            max_transforms: 128,
-            max_attributes: 32,
+            max_proposals: 255,
+            max_transforms: 255,
+            max_attributes: 128,
             max_selectors: 32,
             max_spis: 64,
         }

@@ -61,6 +61,14 @@ a:hover {
   text-decoration: underline;
 }
 
+/* A link among words is told apart by more than its colour (`linked-text` where the words are
+   not in one of these elements). */
+.linked-text a,
+:is(p, dd, th[scope='row'], [role='alert'], [role='note'], [role='status'])
+  a:not([class*='button']) {
+  text-decoration: underline;
+}
+
 button,
 input,
 select,

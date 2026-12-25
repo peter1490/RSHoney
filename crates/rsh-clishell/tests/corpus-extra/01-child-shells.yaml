@@ -1,0 +1,23 @@
+# What a shell started by the login shell answers: /bin/sh is dash on Debian.
+group: child-shells
+cases:
+  - "cd /tmp; echo nosuch > a.sh; sh a.sh; echo $?"
+  - "sh -c nosuch; echo $?"
+  - "sh -c 'cd /nonexist'; echo $?"
+  - "sh /nonexist.sh; echo $?"
+  - "cd /tmp; printf 'true\\nnosuchcmd\\n' > s.sh; sh s.sh"
+  - "cd /tmp; printf 'cd /nonexist\\ncat /nonexist\\n./nofile\\n' > s.sh; sh s.sh; echo $?"
+  - "printf '#!/bin/sh\\ncat /nonexist\\nnosuch\\n' > /tmp/x; chmod +x /tmp/x; /tmp/x; echo $?"
+  - "printf '#!/bin/sh\\necho ${BASH_VERSION:-none} $0\\n[[ 1 ]] && echo yes\\n' > /tmp/x; chmod +x /tmp/x; /tmp/x"
+  - "printf '#!/bin/bash\\necho ${BASH_VERSION%%(*}\\nnosuch\\n' > /tmp/x; chmod +x /tmp/x; /tmp/x; echo $?"
+  - "echo 'echo ${BASH_VERSION:-none}; nosuch' | sh; echo $?"
+  - "echo 'echo ${BASH_VERSION%%.*}; nosuch' | bash; echo $?"
+  - "bash -c nosuch; echo $?"
+  - "sh -c 'bash -c nosuch'; echo $?"
+  - "sh -c 'echo ${RANDOM:-none}; echo -e x'"
+  - "sh -c 'x=1; echo ${x^^}'; echo $?"
+  - "sh -c 'history; source x'; echo $?"
+  - "sh -c 'type type; type [['; echo $?"
+  - "sh -c 'export Q=1; bash -c \"echo \\$Q \\${BASH_VERSION%%.*}\"'"
+  - "cd /tmp; printf 'exit 3\\n' > e.sh; sh e.sh; echo $?; bash e.sh; echo $?"
+  - "cd /tmp; printf 'echo $0 $1 $#\\n' > p.sh; sh p.sh a b; bash p.sh c; . ./p.sh d"

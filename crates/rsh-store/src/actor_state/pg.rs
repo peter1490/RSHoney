@@ -15,10 +15,10 @@ use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 
 use super::{
-    ActorStateLimits, CasActorStateStore, CasOutcome, StateEntry, as_u64, expected_i64, expiry,
-    revisioned, swap_outcome, validate,
+    ActorStateLimits, CasActorStateStore, CasOutcome, ScannedEntry, StateEntry, as_u64,
+    expected_i64, expiry, revisioned, swap_outcome, validate,
 };
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::observer::{Backend, NoopObserver, StoreObserver};
 use crate::state::PgStateStore;
 use crate::state::pg::{from_odt, map_err, ts};
@@ -226,6 +226,61 @@ impl PgActorStateStore {
         Ok((outcome, current.is_some()))
     }
 
+    /// [`CasActorStateStore::scan_after`]: in the order of the primary key, which the index
+    /// serves.
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> StoreResult<Vec<ScannedEntry>> {
+        // A cursor is a position read from the table, whatever limits wrote it; the database
+        // takes no NUL in a text.
+        if after.is_some_and(|(n, k)| n.contains('\0') || k.contains('\0')) {
+            return Err(StoreError::invalid("NUL in the cursor"));
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let now = ts(self.now());
+        let query = match after {
+            None => sqlx::query(
+                "SELECT namespace, key, value, revision, expires_at FROM actor_state \
+                 WHERE expires_at IS NULL OR expires_at > $1 \
+                 ORDER BY namespace, key LIMIT $2",
+            )
+            .bind(now)
+            .bind(limit),
+            Some((namespace, key)) => sqlx::query(
+                "SELECT namespace, key, value, revision, expires_at FROM actor_state \
+                 WHERE (namespace, key) > ($3, $4) \
+                 AND (expires_at IS NULL OR expires_at > $1) \
+                 ORDER BY namespace, key LIMIT $2",
+            )
+            .bind(now)
+            .bind(limit)
+            .bind(namespace)
+            .bind(key),
+        };
+        let rows = query.fetch_all(&self.pool).await.map_err(map_err)?;
+        rows.into_iter()
+            .map(|row| {
+                let value: Vec<u8> = row.try_get(2).map_err(map_err)?;
+                let expires_at = row
+                    .try_get::<Option<OffsetDateTime>, _>(4)
+                    .map_err(map_err)?
+                    .map(from_odt)
+                    .transpose()?;
+                Ok(ScannedEntry {
+                    namespace: row.try_get(0).map_err(map_err)?,
+                    key: row.try_get(1).map_err(map_err)?,
+                    entry: StateEntry {
+                        value: Bytes::from(value),
+                        revision: row.try_get(3).map_err(map_err)?,
+                        expires_at,
+                    },
+                })
+            })
+            .collect()
+    }
+
     async fn key_list(
         &self,
         namespace: &str,
@@ -426,6 +481,14 @@ impl CasActorStateStore for PgActorStateStore {
         limit: usize,
     ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
         Box::pin(self.timed("actor_keys", self.key_list(namespace, after, limit)))
+    }
+
+    fn scan_after<'a>(
+        &'a self,
+        after: Option<(&'a str, &'a str)>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<ScannedEntry>>> {
+        Box::pin(self.timed("actor_scan", self.scan(after, limit)))
     }
 
     fn purge_expired(&self, limit: usize) -> BoxFuture<'_, StoreResult<u64>> {

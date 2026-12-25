@@ -1,7 +1,8 @@
-//! IPv4 path MTUs learned from ICMP "fragmentation needed" (RFC 1191), per peer.
+//! Path MTUs learned from ICMP "fragmentation needed" (RFC 1191) and ICMPv6 "packet too
+//! big" (RFC 8201), per peer.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::persona::PathMtuSpec;
@@ -18,13 +19,13 @@ pub(crate) struct Learned {
 /// A bounded cache; the oldest peer makes room for a new one.
 #[derive(Default)]
 pub(crate) struct PathMtus {
-    map: HashMap<Ipv4Addr, Learned>,
+    map: HashMap<IpAddr, Learned>,
     /// The keys of `map`, oldest first.
-    order: VecDeque<Ipv4Addr>,
+    order: VecDeque<IpAddr>,
 }
 
 impl PathMtus {
-    pub(crate) fn get(&self, peer: Ipv4Addr, now: Duration) -> Option<Learned> {
+    pub(crate) fn get(&self, peer: IpAddr, now: Duration) -> Option<Learned> {
         self.map.get(&peer).copied().filter(|l| l.expires > now)
     }
 
@@ -33,7 +34,7 @@ impl PathMtus {
     /// below the floor is also remembered when the floor leaves the MTU as it is.
     pub(crate) fn learn(
         &mut self,
-        peer: Ipv4Addr,
+        peer: IpAddr,
         reported: u16,
         link: u16,
         spec: &PathMtuSpec,
@@ -50,7 +51,11 @@ impl PathMtus {
         };
         let lowered = mtu < current;
         let newly_below = below_floor && !known.is_some_and(|l| l.below_floor);
-        if !(lowered || newly_below) || max_entries == 0 {
+        // The same report late in the entry's life starts it again, if the persona says so.
+        let half = Duration::from_millis(u64::from(spec.lifetime_ms) / 2);
+        let renewed = spec.renew_after_half
+            && known.is_some_and(|l| l.mtu == mtu && l.expires.saturating_sub(now) < half);
+        if !(lowered || newly_below || renewed) || max_entries == 0 {
             return None;
         }
         let entry = Learned {
@@ -85,10 +90,14 @@ mod tests {
         lifetime_ms: 1000,
         clear_df_below_min: true,
         udp_any_port: false,
+        quote_next_byte: false,
+        renew_after_half: false,
+        advertise_learned: false,
+        keep_df_on_syn_ack: false,
     };
 
-    fn peer(n: u32) -> Ipv4Addr {
-        Ipv4Addr::from(n)
+    fn peer(n: u32) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::from(n))
     }
 
     #[test]
@@ -111,6 +120,23 @@ mod tests {
             c.get(peer(2), t(1))
                 .is_some_and(|l| l.mtu == 500 && l.below_floor)
         );
+    }
+
+    #[test]
+    fn a_repeated_report_can_renew_the_entry() {
+        let mut c = PathMtus::default();
+        let ms = Duration::from_millis;
+        let spec = PathMtuSpec {
+            renew_after_half: true,
+            ..SPEC
+        };
+        assert_eq!(c.learn(peer(1), 1000, 1500, &spec, ms(0), 8), Some(1000));
+        // Early in its life the repeat changes nothing; late, it starts it again.
+        assert_eq!(c.learn(peer(1), 1000, 1500, &spec, ms(400), 8), None);
+        assert!(c.get(peer(1), ms(1000)).is_none());
+        assert_eq!(c.learn(peer(1), 1000, 1500, &spec, ms(600), 8), None);
+        assert!(c.get(peer(1), ms(1500)).is_some());
+        assert!(c.get(peer(1), ms(1600)).is_none());
     }
 
     #[test]

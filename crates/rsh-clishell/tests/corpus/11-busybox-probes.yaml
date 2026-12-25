@@ -1,0 +1,35 @@
+# The probes of the Mirai family: a busybox applet that must not exist, and reading the
+# shell binary to learn its machine type.
+group: busybox_probes
+cases:
+  - /bin/busybox MIRAI
+  - /bin/busybox ECCHI
+  - /bin/busybox ZRKTA; echo $?
+  - busybox XXXX
+  - /bin/busybox
+  - busybox --help | head -n 3
+  - busybox --list | head -n 5
+  - /bin/busybox cat /proc/mounts
+  - cat /proc/mounts; /bin/busybox PEPSI
+  - /bin/busybox ps
+  - /bin/busybox echo -e '\x45\x43\x48\x4f'
+  - (/bin/busybox echo -e "\\x44\\x49\\x52"||echo -e "\\x44\\x49\\x52")
+  - /bin/busybox wget; /bin/busybox tftp; /bin/busybox ftpget
+  - enable
+  - system
+  - shell
+  - sh
+  - linuxshell
+  - "enable\nsystem\nshell\nsh\n/bin/busybox MASUTA"
+  - cat /proc/self/exe | head -c 4 | od -c
+  - dd if=/proc/self/exe bs=52 count=1 2>/dev/null | od -An -tx1 | head -n 1
+  - busybox dd if=$SHELL bs=22 count=1 2>/dev/null | head -c 4 | od -c
+  - cd /dev/shm; cat .s || cp /bin/echo .s; /bin/busybox ZRKTA
+  - dd bs=52 count=1 if=.s || cat .s || while read i; do echo $i; done < .s
+  - cp /bin/echo /tmp/.e; >/tmp/.e; ls -l /tmp/.e
+  - cat /bin/echo | head -c 20 | od -An -tx1
+  - "while read i; do echo $i; done < /etc/hostname"
+  - /ip cloud print
+  - cat /etc/openwrt_release
+  - nvram get model
+  - ls /bin /sbin | head -n 5

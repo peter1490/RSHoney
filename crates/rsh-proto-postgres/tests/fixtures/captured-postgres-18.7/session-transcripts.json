@@ -1,0 +1,4938 @@
+[
+  {
+    "scenario": "session-show-tail",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P15\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P10\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P10\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \",\"\\x00P17\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P15\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P16\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P11\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P11\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P16\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P34\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P28\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P17\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P29\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P35\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01work_mem\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x034MB"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01work_mem\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x034MB"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P5\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 36,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P6\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 38,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"1\"\\x00P6\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 40,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"'work_mem'\"\\x00P7\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-fetch-tail",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P11\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P13\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P10\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P10\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P9\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P6\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P5\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P6\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P9\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P16\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P9\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DECLARE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"x\"\\x00P16\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P19\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 36,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 38,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P10\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 40,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P16\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-set-list",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET a.b takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Munrecognized configuration parameter \"a.b\"\\x00Fguc.c\\x00L1276\\x00Rfind_option\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET a.b takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET work_mem takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET application_name takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET statement_timeout takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "SET\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00a, b\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01search_path\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x04a, b"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "SET\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, DMY\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \",\"\\x00P18\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET timezone takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET a.b takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "N",
+            "body": "SWARNING\\x00VWARNING\\x00C25P01\\x00MSET LOCAL can only be used in transaction blocks\\x00Fxact.c\\x00L3764\\x00RCheckTransactionBlock\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET a.b takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET client_min_messages takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET nosuchsetting takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MSET server_version takes only one argument\\x00Fguc_funcs.c\\x00L216\\x00Rflatten_set_variable_args\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-chain-failed",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "START TRANSACTION\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22012\\x00Mdivision by zero\\x00Fint.c\\x00L870\\x00Rint4div\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_isolation\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0eread committed"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22012\\x00Mdivision by zero\\x00Fint.c\\x00L870\\x00Rint4div\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_read_only\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x03off"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22012\\x00Mdivision by zero\\x00Fint.c\\x00L870\\x00Rint4div\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_isolation\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0eread committed"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_read_only\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x03off"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_deferrable\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x03off"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22012\\x00Mdivision by zero\\x00Fint.c\\x00L870\\x00Rint4div\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 36,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 38,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_isolation\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0eread committed"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 40,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 42,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 44,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "COMMIT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 46,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_isolation\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0cserializable"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 48,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 50,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_isolation\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0eread committed"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-tx-reset",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_isolation\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_read_only\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_deferrable\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_isolation\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_read_only\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_deferrable\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_isolation\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_isolation\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Mparameter \"transaction_read_only\" cannot be reset\\x00Fguc.c\\x00L3658\\x00Rset_config_with_handle\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "RESET\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01transaction_read_only\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x02on"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-current-of",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42P01\\x00Mrelation \"nosuch\" does not exist\\x00P8\\x00Fparse_relation.c\\x00L1498\\x00RparserOpenTable\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42703\\x00Mcolumn \"nosuch\" of relation \"shipments\" does not exist\\x00P22\\x00Fanalyze.c\\x00L2595\\x00RtransformUpdateTargetList\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42P01\\x00Mrelation \"nosuch\" does not exist\\x00P13\\x00Fparse_relation.c\\x00L1498\\x00RparserOpenTable\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42P01\\x00Mrelation \"public.nosuch\" does not exist\\x00P8\\x00Fparse_relation.c\\x00L1477\\x00RparserOpenTable\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C34000\\x00Mcursor \"c\" does not exist\\x00FexecCurrent.c\\x00L68\\x00RexecCurrentOf\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DECLARE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04id\\x00\\x00\\x00@\\x03\\x00\\x01\\x00\\x00\\x00\\x17\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00reference\\x00\\x00\\x00@\\x03\\x00\\x02\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00carrier\\x00\\x00\\x00@\\x03\\x00\\x03\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00shipped_at\\x00\\x00\\x00@\\x03\\x00\\x04\\x00\\x00\\x04\\xa0\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x011\\x00\\x00\\x00\\x0eNWT-2026-00141\\x00\\x00\\x00\\x03DPD\\x00\\x00\\x00\\x162026-01-06 15:02:00+00"
+          },
+          {
+            "tag": "C",
+            "body": "FETCH 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42P01\\x00Mrelation \"nosuch\" does not exist\\x00P8\\x00Fparse_relation.c\\x00L1498\\x00RparserOpenTable\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-current-of-held",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DECLARE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04id\\x00\\x00\\x00@\\x03\\x00\\x01\\x00\\x00\\x00\\x17\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00reference\\x00\\x00\\x00@\\x03\\x00\\x02\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00carrier\\x00\\x00\\x00@\\x03\\x00\\x03\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00shipped_at\\x00\\x00\\x00@\\x03\\x00\\x04\\x00\\x00\\x04\\xa0\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x011\\x00\\x00\\x00\\x0eNWT-2026-00141\\x00\\x00\\x00\\x03DPD\\x00\\x00\\x00\\x162026-01-06 15:02:00+00"
+          },
+          {
+            "tag": "C",
+            "body": "FETCH 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "COMMIT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C24000\\x00Mcursor \"c\" is held from a previous transaction\\x00FexecCurrent.c\\x00L83\\x00RexecCurrentOf\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C24000\\x00Mcursor \"c\" is held from a previous transaction\\x00FexecCurrent.c\\x00L83\\x00RexecCurrentOf\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04id\\x00\\x00\\x00@\\x03\\x00\\x01\\x00\\x00\\x00\\x17\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00reference\\x00\\x00\\x00@\\x03\\x00\\x02\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00carrier\\x00\\x00\\x00@\\x03\\x00\\x03\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00shipped_at\\x00\\x00\\x00@\\x03\\x00\\x04\\x00\\x00\\x04\\xa0\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x012\\x00\\x00\\x00\\x0eNWT-2026-00188\\x00\\x00\\x00\\x0aRoyal Mail\\x00\\x00\\x00\\x162026-01-19 10:45:00+00"
+          },
+          {
+            "tag": "C",
+            "body": "FETCH 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C24000\\x00Mcursor \"c\" is held from a previous transaction\\x00FexecCurrent.c\\x00L83\\x00RexecCurrentOf\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "CLOSE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DECLARE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04id\\x00\\x00\\x00@\\x03\\x00\\x01\\x00\\x00\\x00\\x17\\x00\\x04\\xff\\xff\\xff\\xff\\x00\\x00reference\\x00\\x00\\x00@\\x03\\x00\\x02\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00carrier\\x00\\x00\\x00@\\x03\\x00\\x03\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00shipped_at\\x00\\x00\\x00@\\x03\\x00\\x04\\x00\\x00\\x04\\xa0\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x011\\x00\\x00\\x00\\x0eNWT-2026-00141\\x00\\x00\\x00\\x03DPD\\x00\\x00\\x00\\x162026-01-06 15:02:00+00"
+          },
+          {
+            "tag": "C",
+            "body": "FETCH 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C24000\\x00Mcursor \"h\" is held from a previous transaction\\x00FexecCurrent.c\\x00L83\\x00RexecCurrentOf\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "CLOSE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-estring",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x14root:x:0:0:root:/roo"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x14root:x:0:0:root:/roo"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x14root:x:0:0:root:/roo"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x14root:x:0:0:root:/roo"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22025\\x00Minvalid Unicode escape\\x00HUnicode escapes must be \\\\uXXXX or \\\\UXXXXXXXX.\\x00P10\\x00Fscan.l\\x00L700\\x00Rcore_yylex\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22021\\x00Minvalid byte sequence for encoding \"UTF8\": 0x00\\x00Fmbutils.c\\x00L1849\\x00Rreport_invalid_encoding_int\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22021\\x00Minvalid byte sequence for encoding \"UTF8\": 0xff\\x00Fmbutils.c\\x00L1849\\x00Rreport_invalid_encoding_int\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Minvalid Unicode surrogate pair at or near \"'\"\\x00P16\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-file-length",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length too large\\x00Fgenfile.c\\x00L112\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length cannot be negative\\x00Fgenfile.c\\x00L246\\x00Rpg_read_file_common\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length too large\\x00Fgenfile.c\\x00L112\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x02\\xecroot:x:0:0:root:/root:/bin/sh\\x0abin:x:1:1:bin:/bin:/sbin/nologin\\x0adaemon:x:2:2:daemon:/sbin:/sbin/nologin\\x0alp:x:4:7:lp:/var/spool/lpd:/sbin/nologin\\x0async:x:5:0:sync:/sbin:/bin/sync\\x0ashutdown:x:6:0:shutdown:/sbin:/sbin/shutdown\\x0ahalt:x:7:0:halt:/sbin:/sbin/halt\\x0amail:x:8:12:mail:/var/mail:/sbin/nologin\\x0anews:x:9:13:news:/usr/lib/news:/sbin/nologin\\x0auucp:x:10:14:uucp:/var/spool/uucppublic:/sbin/nologin\\x0acron:x:16:16:cron:/var/spool/cron:/sbin/nologin\\x0aftp:x:21:21::/var/lib/ftp:/sbin/nologin\\x0asshd:x:22:22:sshd:/dev/null:/sbin/nologin\\x0agames:x:35:35:games:/usr/games:/sbin/nologin\\x0antp:x:123:123:NTP:/var/empty:/sbin/nologin\\x0aguest:x:405:100:guest:/dev/null:/sbin/nologin\\x0anobody:x:65534:65534:nobody:/:/sbin/nologin\\x0apostgres:x:70:70::/var/lib/postgresql:/bin/sh\\x0a"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length too large\\x00Fgenfile.c\\x00L112\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_binary_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x11\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length too large\\x00Fgenfile.c\\x00L112\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Mrequested length too large\\x00Fgenfile.c\\x00L112\\x00Rread_binary_file\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_read_file\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0a/postgresq"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-cursor-plans",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DECLARE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01tablename\\x00\\x00\\x00/\\x01\\x00\\x02\\x00\\x00\\x00\\x13\\x00@\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x09shipments"
+          },
+          {
+            "tag": "C",
+            "body": "FETCH 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C55000\\x00Mcursor can only scan forward\\x00HDeclare it with SCROLL option to enable backward scan.\\x00Fpquery.c\\x00L942\\x00RPortalRunSelect\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "E"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01is_scrollable\\x00\\x00\\x00/-\\x00\\x05\\x00\\x00\\x00\\x10\\x00\\x01\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 0\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "BEGIN\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DECLARE CURSOR\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01is_scrollable\\x00\\x00\\x00/-\\x00\\x05\\x00\\x00\\x00\\x10\\x00\\x01\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x01t"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01name\\x00\\x00\\x00/-\\x00\\x01\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 0\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "T"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "ROLLBACK\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-values",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "N",
+            "body": "SNOTICE\\x00VNOTICE\\x00C42622\\x00Midentifier \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" will be truncated to \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00Fscansup.c\\x00L99\\x00Rtruncate_identifier\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"client_encoding\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "N",
+            "body": "SNOTICE\\x00VNOTICE\\x00C42622\\x00Midentifier \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" will be truncated to \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00Fscansup.c\\x00L99\\x00Rtruncate_identifier\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"default_tablespace\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00DTablespace \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" does not exist.\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "N",
+            "body": "SNOTICE\\x00VNOTICE\\x00C42622\\x00Midentifier \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" will be truncated to \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00Fscansup.c\\x00L99\\x00Rtruncate_identifier\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"default_table_access_method\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00DTable access method \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" does not exist.\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"createrole_self_grant\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00DUnrecognized key word: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\".\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"DateStyle\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00DUnrecognized key word: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\".\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"restrict_nonsystem_relation_kind\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00DUnrecognized key word: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\".\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"wal_consistency_checking\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00DUnrecognized key word: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\".\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"createrole_self_grant\": \"set, xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\\x00DUnrecognized key word: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\".\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Minvalid value for parameter \"client_encoding\": \"MULE_INTERNAL\"\\x00DConversion between MULE_INTERNAL and UTF8 is not supported.\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C0A000\\x00Minvalid value for parameter \"client_encoding\": \"mule_internal\"\\x00DConversion between MULE_INTERNAL and UTF8 is not supported.\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"seq_page_cost\": \"1e400\"\\x00Fguc.c\\x00L3203\\x00Rparse_and_validate_value\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"seq_page_cost\": \"1e-400\"\\x00Fguc.c\\x00L3203\\x00Rparse_and_validate_value\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MInfinity is outside the valid range for parameter \"seq_page_cost\" (0 .. 1.79769e+308)\\x00Fguc.c\\x00L3221\\x00Rparse_and_validate_value\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00M-Infinity is outside the valid range for parameter \"seq_page_cost\" (0 .. 1.79769e+308)\\x00Fguc.c\\x00L3221\\x00Rparse_and_validate_value\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MInfinity is outside the valid range for parameter \"seq_page_cost\" (0 .. 1.79769e+308)\\x00Fguc.c\\x00L3221\\x00Rparse_and_validate_value\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00Minvalid value for parameter \"seq_page_cost\": \"nan\"\\x00Fguc.c\\x00L3203\\x00Rparse_and_validate_value\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "SET\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 36,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01seq_page_cost\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x018"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 38,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "SET\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 40,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01seq_page_cost\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0216"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 42,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "SET\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 44,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01seq_page_cost\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x013"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 46,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C22023\\x00MInfinity is outside the valid range for parameter \"seed\" (-1 .. 1)\\x00Fguc.c\\x00L3221\\x00Rparse_and_validate_value\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-short",
+    "replies": [
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 0,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00psql\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P16\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 4,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P14\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 6,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P11\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 8,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P12\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 10,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P12\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 12,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P10\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 14,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P10\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 16,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P17\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 18,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P16\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 20,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P13\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 22,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P14\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 24,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P12\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 26,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P11\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 28,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P15\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 30,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P13\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 32,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P14\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 34,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P16\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 36,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P26\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 38,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P29\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 40,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P18\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 42,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P20\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 44,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P16\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 46,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P16\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 48,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P15\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 50,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P11\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 52,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P29\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 54,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P31\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 56,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P21\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 58,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P33\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 60,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at end of input\\x00P35\\x00Fscan.l\\x00L1228\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-options-escape",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C22023\\x00Minvalid value for parameter \"search_path\": \"a b,C\"\\x00DList syntax is invalid.\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "session-options-ok",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00a ,public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 5,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01search_path\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x09a ,public"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 7,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01work_mem\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x038MB"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-options-double",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00a\\\\b c\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 5,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01application_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x05a\\\\b c"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-options-trailing",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00ab\\\\\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 5,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01application_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x03ab\\\\"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      }
+    ]
+  },
+  {
+    "scenario": "session-options-list",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C22023\\x00Minvalid value for parameter \"DateStyle\": \"nonsense\"\\x00DUnrecognized key word: \"nonsense\".\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "session-options-lists",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C22023\\x00Minvalid value for parameter \"search_path\": \"a,,b\"\\x00DList syntax is invalid.\\x00Fguc.c\\x00L6936\\x00Rcall_string_check_hook\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      }
+    ]
+  }
+]

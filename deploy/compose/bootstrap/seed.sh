@@ -7,7 +7,8 @@
 #   1. waits for the API, then reads the bootstrap API key it minted;
 #   2. registers the profile versions the decoys bind (409 = already there);
 #   3. renders the fleet definition and applies it (`rsh fleet apply`), holding back the
-#      decoys whose internet exposure two people have not approved yet;
+#      decoys whose internet exposure two people have not approved yet; skipped while a kill
+#      switch other than on a session or the twin farm is engaged;
 #   4. publishes the desired state;
 #   5. issues the farm node's credential when it has none or it is old.
 #
@@ -73,59 +74,77 @@ case "$EXPOSURE" in
   internal | external_unattributed | external_branded | lab) ;;
   *) die "RSH_DECOY_EXPOSURE must be internal, external_unattributed, external_branded or lab, not \"$EXPOSURE\"" ;;
 esac
-rsh_api() { RSH_API_URL="$API" RSH_API_KEY_FILE="$KEY_FILE" rsh "$@"; }
+# Every step of the fleet definition. Not run while a switch holds (below).
+apply_fleet() {
+  rsh_api() { RSH_API_URL="$API" RSH_API_KEY_FILE="$KEY_FILE" rsh "$@"; }
 
-# Every decoy of the template wants RSH_DECOY_EXPOSURE and `active` (config/fleet.yaml.tmpl).
-# shellcheck disable=SC2016 # a literal ${ to match, not an expansion
-ids="$(grep -o '\${EXPOSURE_[A-Za-z0-9_]*}' "$RSH_FLEET_TEMPLATE" | sed 's/^\${EXPOSURE_//; s/}$//' | sort -u)"
-for id in $ids; do
-  export "EXPOSURE_$id=$EXPOSURE" "LIFECYCLE_$id=active"
-done
-python3 -I /opt/rsh/render.py "$RSH_FLEET_TEMPLATE" /tmp/fleet.yaml
-rsh_api --output json fleet plan -f /tmp/fleet.yaml >/tmp/plan.json || die "rsh fleet plan failed"
+  # Every decoy of the template wants RSH_DECOY_EXPOSURE and `active` (config/fleet.yaml.tmpl).
+  # shellcheck disable=SC2016 # a literal ${ to match, not an expansion
+  ids="$(grep -o '\${EXPOSURE_[A-Za-z0-9_]*}' "$RSH_FLEET_TEMPLATE" | sed 's/^\${EXPOSURE_//; s/}$//' | sort -u)"
+  for id in $ids; do
+    export "EXPOSURE_$id=$EXPOSURE" "LIFECYCLE_$id=active"
+  done
+  python3 -I /opt/rsh/render.py "$RSH_FLEET_TEMPLATE" /tmp/fleet.yaml
+  rsh_api --output json fleet plan -f /tmp/fleet.yaml >/tmp/plan.json || die "rsh fleet plan failed"
 
-# Never undo an approved internet exposure: the decoys would stay published as internal ones.
-narrowed="$(jq -r '.changes[] | select(.action == "replace" and .kind == "decoys") | .key as $k
-  | .changes[] | select(.field == "exposure")
-  | select((.from // "" | tostring | startswith("external_")) and (.to | tostring | startswith("external_") | not))
-  | "  \($k): \(.from) -> \(.to)"' /tmp/plan.json)"
-[ -z "$narrowed" ] || die "these decoys are internet-facing, RSH_DECOY_EXPOSURE=$EXPOSURE would narrow them:
+  # Never undo an approved internet exposure: the decoys would stay published as internal ones.
+  narrowed="$(jq -r '.changes[] | select(.action == "replace" and .kind == "decoys") | .key as $k
+    | .changes[] | select(.field == "exposure")
+    | select((.from // "" | tostring | startswith("external_")) and (.to | tostring | startswith("external_") | not))
+    | "  \($k): \(.from) -> \(.to)"' /tmp/plan.json)"
+  [ -z "$narrowed" ] || die "these decoys are internet-facing, RSH_DECOY_EXPOSURE=$EXPOSURE would narrow them:
 $narrowed
 Set RSH_DECOY_EXPOSURE in .env to their exposure, or narrow them in the console first. Nothing was changed."
 
-# Decoys waiting for a two-person exposure approval keep their exposure and are held back.
-# The plan lists a gate under `changes` until its request is filed, under `waiting` after.
-jq -r '[.changes[] | select(.action == "create" and .kind == "decoys") | .key] as $new
-  | (.changes + (.waiting // []))[] | select(.action == "approval" and .approval_kind == "decoy.exposure")
-  | [.key, (.from | tostring), .state, (.approval_id // "-"),
-     (.key as $k | if ($new | index($k)) == null then "existing" else "new" end)] | @tsv' \
-  /tmp/plan.json >/tmp/gates.tsv
-: >/tmp/held
-while IFS="$(printf '\t')" read -r key from state approval new; do
-  if [ "$new" = new ]; then
-    lifecycle=draft
-  else
-    lifecycle="$(api GET "/api/v1/decoys/$key" | jq -r '.lifecycle // .spec.lifecycle // empty')"
-    case "$(status)" in 2??) ;; *) die "reading decoy $key answered $(status)" ;; esac
-    case "$lifecycle" in active | deploying | burned | rotating) lifecycle=paused ;; esac
-  fi
-  export "EXPOSURE_$key=$from" "LIFECYCLE_$key=$lifecycle"
-  case "$state" in
-    to_file) what="nobody has requested it yet" ;;
-    pending) what="request $approval waits for a second person's approval" ;;
-    approved) what="request $approval is approved: its requester or approver executes it" ;;
-    conflict) what="request $approval asks for a different change: withdraw or reject it first" ;;
-    *) what="waits for an earlier request on this decoy" ;;
-  esac
-  printf '%s\t%s\t%s\n' "$key" "$lifecycle" "$what" >>/tmp/held
-done </tmp/gates.tsv
+  # Decoys waiting for a two-person exposure approval keep their exposure and are held back.
+  # The plan lists a gate under `changes` until its request is filed, under `waiting` after.
+  jq -r '[.changes[] | select(.action == "create" and .kind == "decoys") | .key] as $new
+    | (.changes + (.waiting // []))[] | select(.action == "approval" and .approval_kind == "decoy.exposure")
+    | [.key, (.from | tostring), .state, (.approval_id // "-"),
+       (.key as $k | if ($new | index($k)) == null then "existing" else "new" end)] | @tsv' \
+    /tmp/plan.json >/tmp/gates.tsv
+  : >/tmp/held
+  while IFS="$(printf '\t')" read -r key from state approval new; do
+    if [ "$new" = new ]; then
+      lifecycle=draft
+    else
+      lifecycle="$(api GET "/api/v1/decoys/$key" | jq -r '.lifecycle // .spec.lifecycle // empty')"
+      case "$(status)" in 2??) ;; *) die "reading decoy $key answered $(status)" ;; esac
+      case "$lifecycle" in active | deploying | burned | rotating) lifecycle=paused ;; esac
+    fi
+    export "EXPOSURE_$key=$from" "LIFECYCLE_$key=$lifecycle"
+    case "$state" in
+      to_file) what="nobody has requested it yet" ;;
+      pending) what="request $approval waits for a second person's approval" ;;
+      approved) what="request $approval is approved: its requester or approver executes it" ;;
+      conflict) what="request $approval asks for a different change: withdraw or reject it first" ;;
+      *) what="waits for an earlier request on this decoy" ;;
+    esac
+    printf '%s\t%s\t%s\n' "$key" "$lifecycle" "$what" >>/tmp/held
+  done </tmp/gates.tsv
 
-if [ -s /tmp/held ]; then
-  python3 -I /opt/rsh/render.py "$RSH_FLEET_TEMPLATE" /tmp/fleet.yaml
+  if [ -s /tmp/held ]; then
+    python3 -I /opt/rsh/render.py "$RSH_FLEET_TEMPLATE" /tmp/fleet.yaml
+  fi
+  rsh_api --yes fleet apply -f /tmp/fleet.yaml --reason "deploy/compose seed" \
+    || die "rsh fleet apply failed (exit $?)"
+  say "fleet applied (exposure $EXPOSURE)"
+}
+
+# While a switch on decoys, sensors or everything is engaged (a restored backup may hold one),
+# the API refuses to activate what it covers and to set its sensor active again. The job would
+# fail, and compose would not start the farm, also for what no switch covers. So the definition
+# is not applied then: what is stopped stays so, everything else stays as it is.
+switches="$(api GET '/api/v1/kill-switches?q=state%3Aengaged%20-scope%3Asession&limit=500')"
+case "$(status)" in 2??) ;; *) die "reading the kill switches answered $(status)" ;; esac
+engaged="$(printf '%s' "$switches" | jq -r '[(.items[] | select(.scope != "twin_farm") | .id),
+  (.next_cursor // empty | "and more")] | join(" ")')"
+if [ -n "$engaged" ]; then
+  say "kill switch engaged ($engaged): the fleet definition is NOT applied; decoys, sensors and nodes stay as they are"
+  say "once it is released, run 'docker compose up -d' again"
+else
+  apply_fleet
 fi
-rsh_api --yes fleet apply -f /tmp/fleet.yaml --reason "deploy/compose seed" \
-  || die "rsh fleet apply failed (exit $?)"
-say "fleet applied (exposure $EXPOSURE)"
 
 # --- 4. desired state ------------------------------------------------------------------------
 pub="$(api POST /api/v1/desired-state/publish)"

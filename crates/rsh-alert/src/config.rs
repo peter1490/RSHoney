@@ -153,6 +153,15 @@ pub struct EngineConfig {
     /// `superseded` when a more severe rule of the group fires for the same activity, and a
     /// less severe firing is dropped while a more severe alert of the group is open for it.
     pub exclusive_across_events: bool,
+    /// `Updated` actions of one alert, for firings that re-notify nobody, sent at once before
+    /// they are coalesced: each carries a copy of the whole alert, so a flood of firings on
+    /// one alert would cost one copy each. Past this many, one per `update_interval`, carrying
+    /// the alert as it then is (the rest are sent on `tick`, never lost: a re-notification or
+    /// the closing carries the whole state). 0: no limit.
+    pub update_burst: u32,
+    /// How often one more `Updated` action of an alert is allowed after the burst. Zero or
+    /// negative: no limit.
+    pub update_interval: Millis,
 }
 
 impl Default for EngineConfig {
@@ -180,6 +189,8 @@ impl Default for EngineConfig {
             destinations: DestinationSpec::defaults(),
             emit_silent_updates: true,
             exclusive_across_events: true,
+            update_burst: 8,
+            update_interval: Millis::secs(1),
         }
     }
 }

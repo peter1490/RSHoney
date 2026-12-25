@@ -19,6 +19,9 @@ use crate::lists::ListClass;
 
 #[cfg(feature = "http-provider")]
 pub mod http;
+pub(crate) mod quota;
+
+use self::quota::{DayUse, QuotaFile};
 
 /// Terms that must never appear in anything sent to a provider.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +350,7 @@ pub(crate) struct GuardedProvider {
     policy: ProviderPolicy,
     env: Arc<dyn Env>,
     limiter: Mutex<Limiter>,
+    quota_file: Option<Arc<QuotaFile>>,
     requests: AtomicU64,
     failures: AtomicU64,
     skipped: AtomicU64,
@@ -357,8 +361,16 @@ impl GuardedProvider {
         provider: Arc<dyn Provider>,
         policy: ProviderPolicy,
         env: Arc<dyn Env>,
+        quota_file: Option<Arc<QuotaFile>>,
     ) -> Self {
         let now = env.monotonic();
+        let today = rsh_base::unix_seconds(env.as_ref()) / 86_400;
+        // What an earlier run of the process used today.
+        let used_today = quota_file
+            .as_ref()
+            .and_then(|f| f.get(provider.name()))
+            .filter(|u| u.day == today)
+            .map_or(0, |u| u.used);
         let burst = f64::from(policy.burst);
         Self {
             provider,
@@ -373,9 +385,10 @@ impl GuardedProvider {
                     open_until: Duration::ZERO,
                     probe_in_flight: false,
                 },
-                quota_day: rsh_base::unix_seconds(env.as_ref()) / 86_400,
-                quota_used: 0,
+                quota_day: today,
+                quota_used: used_today,
             }),
+            quota_file,
             policy,
             env,
             requests: AtomicU64::new(0),
@@ -443,7 +456,48 @@ impl GuardedProvider {
         }
         l.quota_used = l.quota_used.saturating_add(1);
         l.breaker.start();
+        if let Some(f) = &self.quota_file
+            && self.policy.daily_quota.is_some()
+        {
+            let used = DayUse {
+                day: l.quota_day,
+                used: l.quota_used,
+            };
+            f.note(self.provider.name(), used);
+        }
         Ok(())
+    }
+
+    /// Writes the quota counts before a request that counts is sent.
+    async fn keep_quota(&self) {
+        let Some(file) = self.quota_file.clone() else {
+            return;
+        };
+        if self.policy.daily_quota.is_none() {
+            return;
+        }
+        let saved = tokio::task::spawn_blocking(move || file.save()).await;
+        match saved {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "provider quota file not written"),
+            Err(e) => tracing::warn!(error = %e, "provider quota file not written"),
+        }
+    }
+
+    /// How long the circuit stays closed to calls; `None` when it lets one through now.
+    pub(crate) fn circuit_wait(&self) -> Option<Duration> {
+        let now = self.env.monotonic();
+        let l = self.limiter.lock();
+        match l.breaker.state {
+            BreakerState::Closed => None,
+            BreakerState::Open => l
+                .breaker
+                .open_until
+                .checked_sub(now)
+                .filter(|w| !w.is_zero()),
+            // A probe is out: its outcome is not known yet.
+            BreakerState::HalfOpen => l.breaker.probe_in_flight.then_some(Duration::ZERO),
+        }
     }
 
     /// Calls the provider if its policy allows it.
@@ -453,6 +507,7 @@ impl GuardedProvider {
             return CallOutcome::Skipped(reason);
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
+        self.keep_quota().await;
         let timeout = Duration::from_millis(self.policy.timeout_ms.max(1));
         let result = match tokio::time::timeout(timeout, self.provider.lookup(ip)).await {
             Ok(r) => r,
@@ -612,7 +667,7 @@ mod tests {
     fn guarded(policy: ProviderPolicy) -> (Arc<TestEnv>, Arc<MockProvider>, GuardedProvider) {
         let env = Arc::new(TestEnv::default());
         let mock = Arc::new(MockProvider::new("mock"));
-        let g = GuardedProvider::new(mock.clone(), policy, env.clone());
+        let g = GuardedProvider::new(mock.clone(), policy, env.clone(), None);
         (env, mock, g)
     }
 

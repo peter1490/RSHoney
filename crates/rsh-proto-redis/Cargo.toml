@@ -11,6 +11,9 @@ publish.workspace = true
 base64 = { workspace = true }
 bytes = { workspace = true }
 hex = { workspace = true }
+# The trigonometry of the reference's C library (musl's, ported; pure Rust, MIT), so that a
+# `GEO` distance has its last digit.
+libm = "0.2.16"
 # Decompresses the captured command table carried by a persona (pure Rust, MIT/Zlib/Apache-2.0).
 miniz_oxide = "0.9.1"
 rsh-base = { workspace = true }
@@ -22,6 +25,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+# XXH3, for `DIGEST` and the digest conditions (pure Rust, MIT).
+twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash3_64"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

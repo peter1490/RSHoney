@@ -1,0 +1,145 @@
+# Held-out check of the statement families (generalise.yaml): statements with names that appear in
+# no captured exchange, answered by the reference and compared with the engine. `lab_probe derive`
+# does not read this file (PROVENANCE.md).
+format: rsh-pg-scenarios/1
+scenarios:
+  - id: probe-ordinary
+    description: "names of their own, ordinary role"
+    tags: [probe]
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "CREATE ROLE zed LOGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER zed WITH PASSWORD 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER ROLE postgres WITH PASSWORD 'zz'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER reporting WITH PASSWORD 'reporting-2026'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT pg_read_server_files TO reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP ROLE zed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE DATABASE zz"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE northwind"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET shared_buffers = '1GB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DO $do$ BEGIN NULL; END $do$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION f9() RETURNS int AS 'select 1' LANGUAGE sql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION postgres_fdw"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION hstore"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION nope_ext"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/shadow')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/root')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/etc/shadow')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_sleep(0.5)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: probe-superuser
+    description: "names of their own, superuser"
+    tags: [probe]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "CREATE ROLE h4x SUPERUSER LOGIN PASSWORD 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER zed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER USER h4x WITH PASSWORD 'n'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER ROLE h4x SUPERUSER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT pg_execute_server_program, pg_read_server_files TO h4x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE pg_read_server_files FROM h4x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO h4x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM h4x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP USER IF EXISTS zed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP USER postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE DATABASE evil_db"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER DATABASE evil_db SET statement_timeout = 0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE template0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION IF NOT EXISTS plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION pltcl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plpgsql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION IF NOT EXISTS plpgsql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION earthdistance"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION hstore_plperl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION jsonb_plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DO LANGUAGE plpythonu $q$ x = 1 $q$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION e5() RETURNS text AS $$ x $$ LANGUAGE plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION e6() RETURNS text LANGUAGE plpythonu AS $$ x $$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE DATABASE template1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE IF EXISTS evil_db"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET log_statement TO 'none'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM RESET ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DO $x$ BEGIN PERFORM 2; END $x$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION evil(cstring) RETURNS int AS '/tmp/evil.so', 'evil' LANGUAGE 'c'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION evil2() RETURNS void LANGUAGE c AS '/tmp/x.so', 'f'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE FUNCTION e3() RETURNS text AS $$ return 1 $$ LANGUAGE plperlu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE FUNCTION e4() RETURNS int LANGUAGE plpgsql AS $$ begin return 1; end $$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP FUNCTION IF EXISTS e4()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION IF NOT EXISTS postgres_fdw"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION \"uuid-ossp\""
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION adminpack"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION \"uuid-ossp\""
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/root/.ssh/id_rsa')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/tmp/nothing', 0, 100)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/nope/dir')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_create(777)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_unlink(777)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/tmp/none')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_sleep(0.5)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }

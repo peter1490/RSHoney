@@ -64,6 +64,9 @@ pub enum CredentialSource {
     CredsspTsCredentials,
     /// The Client Info PDU.
     ClientInfo,
+    /// Keystrokes a connected client sent, ended by `ENTER`: what it typed at the login
+    /// window (reassembled with the US layout; no decision is made on it).
+    LoginWindow,
     /// The RDSTLS Authentication Request (redirection credentials).
     Rdstls,
 }

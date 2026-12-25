@@ -10,14 +10,19 @@
 //! rename and delete (see [`crate::notify`]): connections that must not learn each other's
 //! file names belong in different scopes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 
+use crate::fs::SmbPath;
+use crate::kept::KeptFiles;
 use crate::locks::LockTable;
 use crate::notify::ChangeHub;
+use crate::server::Durable;
 
 /// Conflicts one connection can be behind with before further ones are dropped.
 const BACKLOG: usize = 64;
@@ -68,8 +73,12 @@ pub(crate) struct LeaseId {
 /// One open of a connection, as far as other opens are concerned.
 #[derive(Clone, Debug)]
 pub(crate) struct Holding {
-    /// Share and path, case-folded.
+    /// Identity of the file (see [`crate::server::file_key`]).
     pub(crate) file: String,
+    /// The name the file is open under (see [`crate::server::name_key`]).
+    pub(crate) name: String,
+    /// The `CreateGuid` the open was asked with, under its client.
+    pub(crate) create_guid: Option<LeaseId>,
     pub(crate) lease: Option<LeaseId>,
     /// An attribute-only open that caches nothing: it disturbs nobody's caching.
     pub(crate) stat: bool,
@@ -79,6 +88,10 @@ pub(crate) struct Holding {
     pub(crate) handle: bool,
     /// Has a break it has not acknowledged yet.
     pub(crate) breaking: bool,
+    /// Holds an oplock of Level II or above, not a lease.
+    pub(crate) oplock: bool,
+    /// Marked its file for deletion.
+    pub(crate) delete_pending: bool,
     pub(crate) sharing: Sharing,
 }
 
@@ -95,6 +108,10 @@ pub(crate) struct Others {
     pub(crate) clash: bool,
     /// Such a one holds handle caching, so it may close when told.
     pub(crate) clash_cached: bool,
+    /// One of them holds an oplock.
+    pub(crate) oplock: bool,
+    /// One of them holds a lease with handle caching.
+    pub(crate) lease_handle: bool,
 }
 
 impl Others {
@@ -105,6 +122,8 @@ impl Others {
             self.any |= !other.stat;
             self.exclusive |= other.exclusive;
             self.breaking |= other.breaking;
+            self.oplock |= other.oplock;
+            self.lease_handle |= other.lease.is_some() && other.handle;
         }
         if other.sharing.clashes(own.sharing) {
             self.clash = true;
@@ -128,8 +147,19 @@ pub(crate) enum Conflict {
         /// The open waits until the breaks are acknowledged.
         waits: bool,
     },
+    /// Renamed by another connection: opens of the name `from` are of the name `to` now, and
+    /// a mark for deletion set on it is gone.
+    Renamed { from: String, to: SmbPath },
     /// Changed: read caching must go.
     Written {
+        file: String,
+        lease: Option<LeaseId>,
+    },
+    /// The mark for deletion of the name `name` was cleared through another connection.
+    Unmarked { name: String },
+    /// Renamed or marked for deletion by an open outside `lease`: handle caching must go,
+    /// and the request waits for the acknowledgements.
+    Handles {
         file: String,
         lease: Option<LeaseId>,
     },
@@ -200,12 +230,31 @@ pub struct CachingScope {
     state: Mutex<State>,
     locks: Arc<LockTable>,
     changes: Arc<ChangeHub>,
+    /// Extended attributes and descriptors clients set.
+    kept: Arc<KeptFiles>,
+    /// Durable opens of connections that have ended, oldest first.
+    durables: Mutex<Vec<Durable>>,
+    /// Signalled when an open is added to `durables`.
+    kept_added: Notify,
+    /// Whether a task is closing the kept opens as they time out. Cleared under the lock of
+    /// `durables`.
+    sweeping: AtomicBool,
+    /// The last number given to an open of a connection of the scope.
+    opens: AtomicU64,
+    /// Names marked for deletion whose marking open has closed while others stayed: the last
+    /// close deletes them.
+    orphans: Mutex<HashSet<String>>,
 }
 
 impl CachingScope {
     /// An empty scope.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The extended attributes and descriptors the connections keep.
+    pub(crate) fn kept(&self) -> Arc<KeptFiles> {
+        self.kept.clone()
     }
 
     /// The byte-range locks the connections of the scope share.
@@ -221,6 +270,90 @@ impl CachingScope {
     /// Number of files on which a byte-range lock is held or waited for.
     pub fn locked_files(&self) -> usize {
         self.locks.files()
+    }
+
+    /// Number of durable opens kept for a client to reconnect to. Those that have timed out
+    /// are closed first.
+    pub fn disconnected_opens(&self) -> usize {
+        let (gone, left) = {
+            let mut held = self.durables.lock();
+            let gone = take_gone(&mut held, |_| false);
+            (gone, held.len())
+        };
+        abandon(gone);
+        left
+    }
+
+    /// Keeps a durable open of a connection that ended; past `limit` the oldest goes. An open
+    /// that goes without having been taken up again is reported closed: when it times out (at
+    /// once while a runtime runs, else at the next use of the scope), when another open
+    /// disturbs it, when the limit pushes it out or with the scope.
+    pub(crate) fn keep(self: &Arc<Self>, durable: Durable, limit: usize) {
+        let gone = {
+            let mut held = self.durables.lock();
+            let mut gone = take_gone(&mut held, |_| false);
+            held.push(durable);
+            let over = held.len().saturating_sub(limit);
+            gone.extend(held.drain(..over));
+            gone
+        };
+        abandon(gone);
+        self.kept_added.notify_one();
+        self.sweep();
+    }
+
+    /// Starts the task that closes the kept opens as they time out, if none runs.
+    fn sweep(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.sweeping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let scope = self.clone();
+        runtime.spawn(async move {
+            loop {
+                let next = {
+                    let held = scope.durables.lock();
+                    let next = held.iter().map(|d| d.expires).min();
+                    if next.is_none() {
+                        scope.sweeping.store(false, Ordering::SeqCst);
+                    }
+                    next
+                };
+                let Some(at) = next else { return };
+                tokio::select! {
+                    () = tokio::time::sleep_until(at) => {
+                        scope.disconnected_opens();
+                    }
+                    () = scope.kept_added.notified() => {}
+                }
+            }
+        });
+    }
+
+    /// Takes the kept open that `which` accepts.
+    pub(crate) fn reclaim(&self, which: impl Fn(&Durable) -> bool) -> Option<Durable> {
+        let (gone, taken) = {
+            let mut held = self.durables.lock();
+            let gone = take_gone(&mut held, |_| false);
+            let at = held.iter().position(which);
+            (gone, at.map(|at| held.remove(at)))
+        };
+        abandon(gone);
+        taken
+    }
+
+    /// Closes the kept opens of `file`: another open disturbs it, and the server does not
+    /// keep them for clients that are not there to answer a break.
+    pub(crate) fn purge(&self, file: &str) {
+        let gone = take_gone(&mut self.durables.lock(), |d| d.file == file);
+        abandon(gone);
+    }
+
+    /// A number no open of the scope has had.
+    pub(crate) fn next_open(&self) -> u64 {
+        self.opens.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
     /// Number of connections currently in the scope.
@@ -253,6 +386,27 @@ impl CachingScope {
     }
 }
 
+/// Takes the kept opens `gone` accepts, and those that have timed out, out of `held`. They are
+/// to be reported closed once its lock is released.
+fn take_gone(held: &mut Vec<Durable>, gone: impl Fn(&Durable) -> bool) -> Vec<Durable> {
+    let now = Instant::now();
+    let (out, left) = std::mem::take(held)
+        .into_iter()
+        .partition(|d| d.expires <= now || gone(d));
+    *held = left;
+    out
+}
+
+fn abandon(gone: Vec<Durable>) {
+    gone.into_iter().for_each(Durable::abandon);
+}
+
+impl Drop for CachingScope {
+    fn drop(&mut self) {
+        abandon(std::mem::take(self.durables.get_mut()));
+    }
+}
+
 /// One connection's place in a scope, left when dropped.
 #[derive(Debug)]
 pub(crate) struct Membership {
@@ -279,6 +433,11 @@ impl Membership {
         if let Some(m) = self.scope.state.lock().members.get_mut(&self.id) {
             m.holdings = holdings;
         }
+    }
+
+    /// A number for a new open, that no open of the scope has had.
+    pub(crate) fn next_open(&self) -> u64 {
+        self.scope.next_open()
     }
 
     /// This connection takes conflicts up again.
@@ -310,6 +469,8 @@ impl Membership {
                         exclusive: false,
                         handle: false,
                         breaking: false,
+                        oplock: false,
+                        delete_pending: false,
                         ..h.clone()
                     };
                     others.see(&h, holding);
@@ -346,12 +507,192 @@ impl Membership {
             .any(|(_, m)| m.holdings.iter().any(|h| h.file == file))
     }
 
+    /// Keeps a durable open of this connection, which is ending.
+    pub(crate) fn keep(&self, durable: Durable, limit: usize) {
+        self.scope.keep(durable, limit);
+    }
+
+    /// Takes the kept open that `which` accepts.
+    pub(crate) fn reclaim(&self, which: impl Fn(&Durable) -> bool) -> Option<Durable> {
+        self.scope.reclaim(which)
+    }
+
+    /// Drops the kept opens of `file`.
+    pub(crate) fn purge(&self, file: &str) {
+        self.scope.purge(file);
+    }
+
+    /// Whether another connection holds a lease of `file` with handle caching, outside
+    /// `own`, that could still be asked for it.
+    pub(crate) fn handle_leased(&self, file: &str, own: Option<LeaseId>) -> bool {
+        let s = self.scope.state.lock();
+        s.members
+            .iter()
+            .filter(|(id, m)| **id != self.id && !m.stalled)
+            .flat_map(|(_, m)| &m.holdings)
+            .any(|h| {
+                h.file == file
+                    && h.lease.is_some()
+                    && (own.is_none() || h.lease != own)
+                    && (h.handle || h.breaking)
+            })
+    }
+
+    /// Whether another connection has `file` open.
+    pub(crate) fn open_elsewhere(&self, file: &str) -> bool {
+        let s = self.scope.state.lock();
+        s.members
+            .iter()
+            .filter(|(id, _)| **id != self.id)
+            .any(|(_, m)| m.holdings.iter().any(|h| h.file == file))
+    }
+
+    /// Whether an open of another connection was asked with this `CreateGuid`.
+    pub(crate) fn create_guid_held(&self, guid: LeaseId) -> bool {
+        let s = self.scope.state.lock();
+        s.members
+            .iter()
+            .filter(|(id, _)| **id != self.id)
+            .any(|(_, m)| m.holdings.iter().any(|h| h.create_guid == Some(guid)))
+    }
+
+    /// Whether the name `name` is marked for deletion by another connection, or by an open
+    /// that has closed.
+    pub(crate) fn delete_pending(&self, name: &str) -> bool {
+        if self.scope.orphans.lock().contains(name) {
+            return true;
+        }
+        let s = self.scope.state.lock();
+        s.members
+            .iter()
+            .filter(|(id, _)| **id != self.id)
+            .any(|(_, m)| {
+                m.holdings
+                    .iter()
+                    .any(|h| h.name == name && h.delete_pending)
+            })
+    }
+
+    /// The marking open of `name` closed while its file stayed open under it.
+    pub(crate) fn orphan(&self, name: &str) {
+        self.scope.orphans.lock().insert(name.to_owned());
+    }
+
+    /// Whether `name` was left to be deleted by its last close; the mark is taken.
+    pub(crate) fn take_orphan(&self, name: &str) -> bool {
+        self.scope.orphans.lock().remove(name)
+    }
+
+    /// Whether `name` was left to be deleted.
+    pub(crate) fn orphaned(&self, name: &str) -> bool {
+        self.scope.orphans.lock().contains(name)
+    }
+
+    /// Whether another connection has the name `name` open.
+    pub(crate) fn name_open_elsewhere(&self, name: &str) -> bool {
+        let s = self.scope.state.lock();
+        s.members
+            .iter()
+            .filter(|(id, _)| **id != self.id)
+            .any(|(_, m)| m.holdings.iter().any(|h| h.name == name))
+    }
+
+    /// The file `file` that had the name `name` has the name `to_name` (identity `to_file`):
+    /// the other connections that hold it are told, their records and the kept durable opens
+    /// follow, and a mark for deletion of the old name is gone. Returns what to wait for.
+    pub(crate) fn renamed(
+        &self,
+        file: &str,
+        name: &str,
+        to_file: &str,
+        to_name: &str,
+        to: &SmbPath,
+    ) -> Vec<Delivery> {
+        self.scope.orphans.lock().remove(name);
+        for d in self.scope.durables.lock().iter_mut() {
+            d.renamed(file, name, to_file, to);
+        }
+        let mut told = Vec::new();
+        let mut s = self.scope.state.lock();
+        for (id, m) in s.members.iter_mut().filter(|(id, _)| **id != self.id) {
+            let mut held = false;
+            for h in &mut m.holdings {
+                if h.file == file && h.name == name {
+                    to_file.clone_into(&mut h.file);
+                    to_name.clone_into(&mut h.name);
+                    h.delete_pending = false;
+                    held = true;
+                }
+            }
+            if !held {
+                continue;
+            }
+            let (answer, done) = oneshot::channel();
+            let notice = Done {
+                answer: Some(answer),
+                wake: self.wake.clone(),
+            };
+            let renamed = Conflict::Renamed {
+                from: name.to_owned(),
+                to: to.clone(),
+            };
+            if m.conflicts.try_send((renamed, notice)).is_ok() && !m.stalled {
+                told.push(Delivery { member: *id, done });
+            }
+        }
+        told
+    }
+
+    /// Whether any other connection has a file under the directory named `name` open.
+    pub(crate) fn open_below(&self, name: &str) -> bool {
+        let below = format!("{name}\\");
+        let s = self.scope.state.lock();
+        s.members
+            .iter()
+            .filter(|(id, _)| **id != self.id)
+            .flat_map(|(_, m)| &m.holdings)
+            .any(|h| h.name.starts_with(&below))
+    }
+
+    /// The mark for deletion of the name `name` is cleared: what an open that has closed left
+    /// is forgotten, and the other connections that hold the name are told to clear theirs.
+    /// Returns what to wait for.
+    pub(crate) fn unmark(&self, name: &str) -> Vec<Delivery> {
+        self.scope.orphans.lock().remove(name);
+        let mut told = Vec::new();
+        let mut s = self.scope.state.lock();
+        for (id, m) in s.members.iter_mut().filter(|(id, _)| **id != self.id) {
+            let mut marked = false;
+            for h in &mut m.holdings {
+                if h.name == name && h.delete_pending {
+                    h.delete_pending = false;
+                    marked = true;
+                }
+            }
+            if !marked {
+                continue;
+            }
+            let (answer, done) = oneshot::channel();
+            let notice = Done {
+                answer: Some(answer),
+                wake: self.wake.clone(),
+            };
+            let unmarked = Conflict::Unmarked {
+                name: name.to_owned(),
+            };
+            if m.conflicts.try_send((unmarked, notice)).is_ok() && !m.stalled {
+                told.push(Delivery { member: *id, done });
+            }
+        }
+        told
+    }
+
     /// Whether an open of `file` elsewhere does not let it be deleted or renamed.
-    pub(crate) fn pins(&self, file: &str) -> bool {
+    pub(crate) fn pins(&self, file: &str, share: u32) -> bool {
         let s = self.scope.state.lock();
         let wanted = Sharing {
             access: DELETING,
-            share: SHARE_READ | SHARE_WRITE | SHARE_DELETE,
+            share,
         };
         s.members
             .iter()
@@ -392,11 +733,15 @@ mod tests {
     fn holding(file: &str, held: Sharing) -> Holding {
         Holding {
             file: file.to_owned(),
+            name: file.to_owned(),
+            create_guid: None,
             lease: None,
             stat: false,
             exclusive: true,
             handle: true,
             breaking: false,
+            oplock: false,
+            delete_pending: false,
             sharing: held,
         }
     }
@@ -438,8 +783,8 @@ mod tests {
         let (b, _b_rx) = scope.clone().join();
         let alone = a.claim(holding("F", sharing(0x1, 0x1)), true);
         assert!(!alone.any && !alone.clash);
-        assert!(!a.pins("F"), "its own");
-        assert!(b.pins("F") && !b.pins("G"));
+        assert!(!a.pins("F", 0x7), "its own");
+        assert!(b.pins("F", 0x7) && !b.pins("G", 0x7));
         let refused = b.claim(holding("F", sharing(0x2, 0x7)), true);
         assert!(refused.clash && refused.clash_cached && refused.exclusive);
         assert!(!a.peek_any("F"));

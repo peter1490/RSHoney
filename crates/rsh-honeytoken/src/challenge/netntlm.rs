@@ -40,15 +40,18 @@ fn nt_hash(password: &str) -> [u8; 16] {
     Md4::digest(utf16le(password)).into()
 }
 
-/// The LM hash; only for passwords it can express (ASCII, at most 14 characters).
+/// The LM hash. Only ASCII passwords can be computed: anything else depends on the code page
+/// of the client. A longer password is cut at 14 characters, as the clients that still send
+/// a response for one do.
 fn lm_hash(password: &str) -> Option<[u8; 16]> {
-    if !password.is_ascii() || password.len() > 14 {
+    if !password.is_ascii() {
         return None;
     }
+    let cut = password.get(..password.len().min(14))?;
     let mut upper = [0u8; 14];
     upper
-        .get_mut(..password.len())?
-        .copy_from_slice(password.to_ascii_uppercase().as_bytes());
+        .get_mut(..cut.len())?
+        .copy_from_slice(cut.to_ascii_uppercase().as_bytes());
     let mut out = [0u8; 16];
     for (key, slot) in upper.chunks_exact(7).zip(out.chunks_exact_mut(8)) {
         slot.copy_from_slice(&des7(key, LM_PLAINTEXT)?);

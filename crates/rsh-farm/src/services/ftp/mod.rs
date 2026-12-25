@@ -36,10 +36,14 @@ use rsh_proto_ftp::{
     Announce, FsSeed, FtpFileSystem, FtpHandler, FtpPersona, MemoryFs, OverlayRegistry,
     UnixIdentity,
 };
-use rsh_vfs::{Actor, BaseTree, Manifest, NullObserver, TemplateProvider, Vfs};
+use rsh_vfs::{Actor, BaseTree, Manifest, NullObserver, Ownership, TemplateProvider, Vfs};
 
-use self::bridge::{Bridge, BridgeParts, ControlSession, FtpTls, Pump, close_reason, handshake};
+use self::bridge::{
+    Bridge, BridgeParts, ControlSession, FtpTls, HoneyPaths, Pump, close_reason, handshake,
+};
 use self::descriptor::{FtpDescriptor, MANIFEST_KIND, PERSONA_KIND, SEED_KIND, TlsRef};
+use crate::catalog::world::files;
+use crate::catalog::world::{Collection, DecoyWorld};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
 use crate::shared::overlay::{StateOverlayStore, actor_quota_warning, externalised_warning};
@@ -98,6 +102,8 @@ pub struct FtpInstance {
     implicit: bool,
     fs: FsBackend,
     identities: Arc<BTreeMap<String, UnixIdentity>>,
+    owners: Arc<Owners>,
+    honeytokens: Arc<HoneyPaths>,
     clients: Arc<AtomicU32>,
     auth: Arc<HoneyAuth>,
     warnings: Vec<String>,
@@ -161,12 +167,34 @@ fn resolve_tls(
     Ok(tls)
 }
 
-/// The file system and the identities its `/etc/passwd` and `/etc/group` give (`None`
-/// when it has no readable passwd file).
-type BuiltFs = (FsBackend, Option<BTreeMap<String, UnixIdentity>>);
+/// The file system, the identities its `/etc/passwd` and `/etc/group` give (`None` when it
+/// has no readable passwd file) and the honeytoken files of its manifest.
+type BuiltFs = (
+    FsBackend,
+    Option<BTreeMap<String, UnixIdentity>>,
+    HoneyPaths,
+    Owners,
+);
 
-fn build_fs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<BuiltFs, String> {
+/// What the new entries of each account belong to, on a decoy that lives in a world.
+type Owners = BTreeMap<String, Ownership>;
+
+/// Largest world file kept whole in the blob cache.
+const MAX_WORLD_BLOB_CACHE: u64 = 32 << 20;
+
+fn build_fs(
+    ctx: &DecoyContext<'_>,
+    desc: &FtpDescriptor,
+    warnings: &mut Vec<String>,
+) -> Result<BuiltFs, String> {
     let fs = &desc.filesystem;
+    if fs.world.is_some() && fs.manifest.is_none() {
+        return Err(
+            "ftp service: filesystem.world needs a manifest (an engine seed takes nothing \
+             from a world)"
+                .into(),
+        );
+    }
     if let Some(name) = &fs.seed {
         let text = descriptor_text(ctx, SEED_KIND, name)?;
         let seed: FsSeed = serde_yaml_ng::from_str(&text)
@@ -179,29 +207,93 @@ fn build_fs(ctx: &DecoyContext<'_>, desc: &FtpDescriptor) -> Result<BuiltFs, Str
             fs.overlay.unwrap_or_default(),
             fs.max_actors.unwrap_or(1),
         );
-        return Ok((FsBackend::Seed(Arc::new(registry)), ids));
+        return Ok((
+            FsBackend::Seed(Arc::new(registry)),
+            ids,
+            HoneyPaths::new(),
+            Owners::new(),
+        ));
     }
     let (Some(manifest_name), Some(config)) = (&fs.manifest, &fs.config) else {
         return Err("ftp service: the descriptor names no file system".into());
     };
     let text = descriptor_text(ctx, MANIFEST_KIND, manifest_name)?;
-    let manifest = Manifest::from_yaml(&text)
+    let mut manifest = Manifest::from_yaml(&text)
         .map_err(|e| format!("ftp service: manifest {manifest_name}: {e}"))?;
+    let mut config = config.clone();
+    let mut blobs = None;
+    // A world has many accounts, and the one the descriptor's `new_entries` names need not
+    // be any of them.
+    let mut owners = Owners::new();
+    if let Some(world) = &fs.world {
+        let view = DecoyWorld::open(&ctx.persona.persona, ctx.catalog)
+            .map_err(|e| format!("ftp service: {e}"))?;
+        let merged = files::merge(
+            &view,
+            world,
+            &[
+                Collection::FileTrees,
+                Collection::Shells,
+                Collection::LogStreams,
+            ],
+            &mut manifest,
+            None,
+        )
+        .map_err(|e| format!("ftp service: filesystem.world: {e}"))?;
+        config.limits.blob_cache_bytes = config
+            .limits
+            .blob_cache_bytes
+            .max(merged.largest.min(MAX_WORLD_BLOB_CACHE));
+        warnings.extend(merged.warnings);
+        blobs = Some(merged.blobs);
+        owners = merged
+            .owners
+            .into_iter()
+            .map(|(account, o)| {
+                let own = Ownership {
+                    uid: Some(o.uid),
+                    gid: Some(o.gid),
+                    owner: Some(o.name),
+                    group: o.group,
+                };
+                (account, own)
+            })
+            .collect();
+    }
     let ids = identity::from_manifest(&manifest);
+    let honeytokens: HoneyPaths = manifest
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let h = e.honeytoken.as_ref()?;
+            let path = format!(
+                "/{}",
+                e.path
+                    .split('/')
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            Some((path, (h.id.clone(), h.kind.clone())))
+        })
+        .collect();
     let base = BaseTree::from_manifest(manifest)
         .map_err(|e| format!("ftp service: manifest {manifest_name}: {e}"))?;
     let store =
-        StateOverlayStore::for_config(ctx.shared.state.clone(), &ctx.decoy.id.to_string(), config);
+        StateOverlayStore::for_config(ctx.shared.state.clone(), &ctx.decoy.id.to_string(), &config);
     let mut builder = Vfs::builder(Arc::new(base), config.clone(), ctx.shared.env.clone())
         .overlay_store(Arc::new(store))
         .observer(Arc::new(NullObserver));
+    if let Some(blobs) = blobs {
+        builder = builder.blob_store(blobs);
+    }
     for (name, template) in &fs.providers {
         builder = builder.provider(name.clone(), Arc::new(TemplateProvider::new(template)));
     }
     let vfs = builder
         .build()
         .map_err(|e| format!("ftp service: file system: {e}"))?;
-    Ok((FsBackend::Vfs(Arc::new(vfs)), ids))
+    Ok((FsBackend::Vfs(Arc::new(vfs)), ids, honeytokens, owners))
 }
 
 /// What the persona says about passive mode that belongs to the deployment, not to the
@@ -297,7 +389,7 @@ impl FtpInstance {
         }
         deployment_passive(persona_name, &mut persona, &mut warnings);
         check_persona(ctx, persona_name, &persona, &desc, &mut warnings);
-        let (fs, fs_ids) = build_fs(ctx, &desc)?;
+        let (fs, fs_ids, honeytokens, owners) = build_fs(ctx, &desc, &mut warnings)?;
         if let Some(w) = desc
             .filesystem
             .vfs_config()
@@ -337,6 +429,8 @@ impl FtpInstance {
             implicit,
             fs,
             identities: Arc::new(identities),
+            owners: Arc::new(owners),
+            honeytokens: Arc::new(honeytokens),
             clients,
             auth: Arc::new(ctx.auth.clone()),
             desc,
@@ -381,7 +475,11 @@ impl FtpInstance {
         let mut uploads: Option<Arc<vfs::ActorFs>> = None;
         let fs: Arc<dyn FtpFileSystem> = match &self.fs {
             FsBackend::Vfs(v) => {
-                let a = Arc::new(vfs::ActorFs::new(v.clone(), actor.clone()));
+                let a = Arc::new(vfs::ActorFs::with_owners(
+                    v.clone(),
+                    actor.clone(),
+                    self.owners.clone(),
+                ));
                 uploads = Some(a.clone());
                 a
             }
@@ -392,12 +490,14 @@ impl FtpInstance {
             pump: pump.clone(),
             auth: self.auth.clone(),
             fs,
+            logins: uploads.clone(),
             data: self.desc.data,
             capture: self.desc.capture,
             tls: self.tls.clone(),
             implicit: self.implicit,
             control_session,
             identities: self.identities.clone(),
+            honeytokens: self.honeytokens.clone(),
             clients,
         }));
         let result = rsh_proto_ftp::serve_connection(

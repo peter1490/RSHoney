@@ -46,6 +46,10 @@ pub struct NtlmPersona {
     /// host). Default: everything reported, nothing enforced.
     #[serde(default)]
     pub checks: AuthenticateChecks,
+    /// Messages the acceptor turns away although it can read them. Default: none; the
+    /// irregularity is reported and the message processed.
+    #[serde(default)]
+    pub strictness: Strictness,
     /// Connectionless (datagram) mode: the server speaks first with a CHALLENGE. `None`:
     /// the product does not offer it and a connectionless exchange fails.
     #[serde(default)]
@@ -61,6 +65,34 @@ pub enum CheckAction {
     Report,
     /// Reject the authentication (`Verification::Failed`) without consulting the policy.
     Reject,
+}
+
+/// Which readable messages a server refuses. Each entry is a behaviour that differs between
+/// implementations; `reject` takes the side of the stricter one.
+///
+/// The first five refusals end the exchange as failed (SMB answers them as a malformed
+/// token); `ntlmv1_known_account` is a failed verification (SMB answers it as a failed
+/// logon). No [`rsh_base::CapturedCredential`] reaches the transport for the former: the
+/// message is in [`crate::NtlmEvent::Authenticate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Strictness {
+    /// A second NEGOTIATE in one exchange.
+    pub second_negotiate: CheckAction,
+    /// An AUTHENTICATE with a non-empty payload field outside the message.
+    pub field_outside_message: CheckAction,
+    /// Key exchange negotiated and an encrypted session key that is not 16 bytes, anonymous
+    /// and unknown accounts included.
+    pub session_key_length: CheckAction,
+    /// An NTLMv2 response (more than 24 bytes) whose AV pair list does not decode: shorter
+    /// than the fixed structure, no `MsvAvEOL`, a truncated pair, a string of odd length, or
+    /// a value shorter than its type.
+    pub undecodable_av_pairs: CheckAction,
+    /// An NTLMv2 response that does not hand back every AV pair of the CHALLENGE unchanged.
+    pub av_pairs_not_echoed: CheckAction,
+    /// NTLMv1 and LM responses for an account whose password the decoy knows, right or
+    /// wrong.
+    pub ntlmv1_known_account: CheckAction,
 }
 
 /// Checks of the AUTHENTICATE message beyond the response itself.
@@ -450,6 +482,14 @@ pub struct SpnegoPersona {
     /// `negState` when NTLMSSP was not the client's preferred mechanism (or no NTLM token
     /// came with the NegTokenInit).
     pub non_preferred_state: NegState,
+    /// `negState` when NTLMSSP was the client's preferred mechanism but no token came with
+    /// the NegTokenInit. Absent: `non_preferred_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_without_token_state: Option<NegState>,
+    /// Name `supportedMech` again in the reply that carries the CHALLENGE when the first
+    /// reply carried no token.
+    #[serde(default)]
+    pub repeat_supported_mech: bool,
     pub mech_list_mic: MechListMicPolicy,
     /// Return a `negState: reject` token when authentication fails.
     pub reject_token: bool,

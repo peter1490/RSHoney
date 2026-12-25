@@ -226,6 +226,32 @@ pub struct CurlArgs {
     pub body: Vec<BodyPart>,
     /// The body came from `-T`/`--upload-file` (sent as is, not joined).
     pub upload: bool,
+    /// `-w`/`--write-out` format.
+    pub write_out: Option<String>,
+    /// `-I`/`--head`: the response headers only.
+    pub head: bool,
+    /// `-i`/`--include`: headers before the body.
+    pub include: bool,
+}
+
+/// The standard reason phrase of an HTTP status; empty for others.
+pub(super) fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
 }
 
 /// A `-d` value: `@file` reads a file except for `--data-raw`.
@@ -304,10 +330,18 @@ pub fn parse_curl(argv: &[String]) -> Result<CurlArgs, String> {
                     }
                 }
                 "--url" => a.urls.extend(val),
+                "--write-out" => a.write_out = val,
+                "--head" => {
+                    a.head = true;
+                    if a.method == "GET" {
+                        a.method = "HEAD".into();
+                    }
+                }
+                "--include" => a.include = true,
                 "--insecure" | "--location" | "--header" | "--user-agent" | "--user"
                 | "--max-time" | "--connect-timeout" | "--referer" | "--proxy" | "--cookie"
-                | "--retry" | "--write-out" | "--compressed" | "--progress-bar" | "--verbose"
-                | "--head" | "--globoff" | "--ipv4" | "--ipv6" => {}
+                | "--retry" | "--compressed" | "--progress-bar" | "--verbose" | "--globoff"
+                | "--ipv4" | "--ipv6" => {}
                 other => return Err(other.to_owned()),
             }
             continue;
@@ -332,6 +366,7 @@ pub fn parse_curl(argv: &[String]) -> Result<CurlArgs, String> {
                             a.upload = true;
                             a.body = val.map(BodyPart::File).into_iter().collect();
                         }
+                        'w' => a.write_out = val,
                         _ => {}
                     }
                     break;
@@ -341,8 +376,14 @@ pub fn parse_curl(argv: &[String]) -> Result<CurlArgs, String> {
                     's' => a.silent = true,
                     'S' => a.show_error = true,
                     'f' => a.fail = true,
-                    'L' | 'k' | 'v' | '4' | '6' | 'g' | 'I' | '#' | 'q' | 'N' | 'R' | 'i' | 'j' => {
+                    'I' => {
+                        a.head = true;
+                        if a.method == "GET" {
+                            a.method = "HEAD".into();
+                        }
                     }
+                    'i' => a.include = true,
+                    'L' | 'k' | 'v' | '4' | '6' | 'g' | '#' | 'q' | 'N' | 'R' | 'j' => {}
                     other => return Err(format!("-{other}")),
                 }
             }

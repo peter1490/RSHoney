@@ -181,6 +181,10 @@ pub fn register(r: &mut Registrar) {
     r.add(
         Op::get("/healthz", "getHealth", Access::Public)
             .summary("Liveness")
+            .describe(
+                "On a deployment with `api.neutral_public`, the body is empty (as is that of a \
+                 ready `/readyz`), and `/api/v1/openapi.json` answers `404`.",
+            )
             .ok::<Health>(200, "The process is up.")
             .example(json!({"status": "ok"})),
         health,
@@ -272,10 +276,16 @@ pub fn register(r: &mut Registrar) {
     );
 }
 
-async fn health() -> Json<Health> {
+/// With [`neutral_public`](crate::ApiConfig::neutral_public), a probe learns only that
+/// something answered.
+async fn health(State(state): State<AppState>) -> Response {
+    if state.config().neutral_public {
+        return StatusCode::OK.into_response();
+    }
     Json(Health {
         status: "ok".into(),
     })
+    .into_response()
 }
 
 async fn ready(State(state): State<AppState>) -> Response {
@@ -300,10 +310,20 @@ async fn ready(State(state): State<AppState>) -> Response {
         .filter(|c| !c.ok)
         .map(|c| c.name.as_str())
         .collect();
+    let neutral = state.config().neutral_public;
     if !failing.is_empty() {
-        return ApiError::unavailable()
+        let refused = ApiError::unavailable();
+        if neutral {
+            // The names of the checks say what stands behind the listener.
+            tracing::warn!(failing = %failing.join(", "), "not ready");
+            return refused.into_response();
+        }
+        return refused
             .detail(format!("not ready: {}", failing.join(", ")))
             .into_response();
+    }
+    if neutral {
+        return StatusCode::OK.into_response();
     }
     let body = Readiness {
         status: "ready".into(),
@@ -313,6 +333,9 @@ async fn ready(State(state): State<AppState>) -> Response {
 }
 
 async fn openapi(State(state): State<AppState>) -> Response {
+    if state.config().neutral_public {
+        return ApiError::new(ErrorCode::NotFound).into_response();
+    }
     let mut resp = Json(state.contract().clone()).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,

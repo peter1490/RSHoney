@@ -1,0 +1,12 @@
+
+    <!-- HTTPS, added by the lab: the TLS connector of conf/server.xml's own comment, without the
+         HTTP/2 upgrade, with a PEM certificate and the JSSE implementation (the image loads
+         Tomcat Native, which would otherwise serve TLS through OpenSSL). -->
+    <Connector port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"
+               maxThreads="150" SSLEnabled="true" scheme="https" secure="true"
+               sslImplementationName="org.apache.tomcat.util.net.jsse.JSSEImplementation">
+        <SSLHostConfig>
+            <Certificate certificateFile="/seed/tls/cert.pem"
+                         certificateKeyFile="/seed/tls/key.pem" type="RSA" />
+        </SSLHostConfig>
+    </Connector>

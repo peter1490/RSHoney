@@ -9,6 +9,8 @@ WEBTOOLS_IMAGE="rshlab/webtools:whatweb0.6.4-nuclei3.11.1"
 NMAP_IMAGE="instrumentisto/nmap:7.98@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827"
 WPSCAN_IMAGE="wpscanteam/wpscan:v4.2.1@sha256:428abd3f648d7b1f19961fb6f9130fd0be2bc2afd0bc4cf9c57a53c990f8720d"
 NUCLEI_TEMPLATES="$TOOLS_CACHE/nuclei-templates-10.5.4"
+# Public honeypot-detection templates besides those of the nuclei templates (tools.lock).
+HONEYPOT_TEMPLATES="$TOOLS_CACHE/honeypots-detection-b2a194f8"
 
 # tool_lock <file>: "<sha256> <url>" for a tools.lock entry.
 tool_lock() {
@@ -62,10 +64,16 @@ tool_endpoint() {
   return 0
 }
 
-# tool_outdir <tool>: create and print lab/out/tools/<tool>/<ref>-<variant>/<UTC stamp>/
+# tool_outdir <tool>: create and print <root>/<tool>/<ref>-<variant>/<UTC stamp>/, where
+# <root> is lab/out/tools or $RSHLAB_TOOL_OUT (rsh-lab measure keeps the runs of one
+# measurement together with it).
 tool_outdir() {
-  local d; d="$LAB_OUT/tools/$1/$T_REF-$T_VARIANT/$(date -u +%Y%m%dT%H%M%SZ)"
+  local root="${RSHLAB_TOOL_OUT:-$LAB_OUT/tools}"
+  local d; d="$root/$1/$T_REF-$T_VARIANT/$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir -p "$d"
+  # Tools run as an unprivileged user in their container. A Linux engine keeps the host's
+  # owner on a bind mount (Docker Desktop does not), so the run directory is writable.
+  chmod 0777 "$d"
   { echo "ref: $T_REF"; echo "variant: $T_VARIANT"; echo "host: $T_HOST"; echo "service: $T_SERVICE";
     echo "address: $T_IP"; echo "network: $T_NETWORK"; echo "endpoints: $T_ENDPOINTS";
     echo "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"; } > "$d/run.txt"

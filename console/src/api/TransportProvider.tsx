@@ -1,19 +1,32 @@
 import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
+import { isChange } from './errors';
 import { NotConfiguredContext, NotConfiguredStore } from './notConfigured';
+import { OverdueContext, OverdueStore } from './overdue';
 import type { Transport } from './transport';
 
 const TransportContext = createContext<Transport | null>(null);
 
-/** The same transport, remembering what the server says it has nothing configured for. */
-function remembering(transport: Transport, store: NotConfiguredStore): Transport {
+/**
+ * The same transport, remembering what the server says it has nothing configured for, and timing
+ * every change so that one without an answer is said to be of unknown outcome.
+ */
+function remembering(
+  transport: Transport,
+  store: NotConfiguredStore,
+  overdue: OverdueStore,
+): Transport {
   const stream = transport.stream?.bind(transport);
   return {
     kind: transport.kind,
     call: async (id, ...rest) => {
+      const answered = isChange(id) ? overdue.begin(id, rest[0]) : null;
       try {
-        return await transport.call(id, ...rest);
+        const result = await transport.call(id, ...rest);
+        answered?.(true);
+        return result;
       } catch (error) {
         store.record(id, rest[0], error);
+        answered?.(false, error);
         throw error;
       }
     },
@@ -31,10 +44,13 @@ export function TransportProvider({
   children: ReactNode;
 }) {
   const [store] = useState(() => new NotConfiguredStore());
-  const value = useMemo(() => remembering(transport, store), [transport, store]);
+  const [overdue] = useState(() => new OverdueStore());
+  const value = useMemo(() => remembering(transport, store, overdue), [transport, store, overdue]);
   return (
     <NotConfiguredContext.Provider value={store}>
-      <TransportContext.Provider value={value}>{children}</TransportContext.Provider>
+      <OverdueContext.Provider value={overdue}>
+        <TransportContext.Provider value={value}>{children}</TransportContext.Provider>
+      </OverdueContext.Provider>
     </NotConfiguredContext.Provider>
   );
 }

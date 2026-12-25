@@ -148,7 +148,10 @@ probe set versions the key added (`lab.corpora.publish` in the audit log gives t
   `approval_ttl`). Person 2 sends `override.request` → promoted. Both human (`human_required`),
   distinct (`self_approval_forbidden`), not expired (`approval_expired`), not executed twice
   (`approval_already_executed`), stale when the version or its blockers changed
-  (`approval_stale`). One pending request per promotion (`conflict` with `approval_id`).
+  (`approval_stale`). One pending request per promotion (`conflict` with `approval_id`). The
+  request is also a platform approval (`profile.gate_override`): rejected or withdrawn through
+  `/api/v1/approvals`, it reads `rejected` or `cancelled` from then on (settled at the first read,
+  audited by `system:approvals`) and a new one can be requested.
 - **Vuln packs** go through `fleet::exposure::commit`: for a deployed decoy the world rules and
   the desired-state validation run before anything is written, then a new signed desired state
   is published. A draft is recorded without publication.
@@ -157,7 +160,7 @@ probe set versions the key added (`lab.corpora.publish` in the audit log gives t
 
 | Port | Default | Production |
 |---|---|---|
-| `dyn ProfileRegistry` (get, list `BundleRecord`) | `MemoryProfileRegistry` (empty) | `rsh-profile` loader/registry: bundle digest, `SignatureStatus`, `GateStatus`, packs |
+| `dyn ProfileRegistry` (get, list `BundleRecord`) | `registry::ReleaseRegistry`: derived from the latest uploaded release of each profile (signature checked against `registry::BundleTrust`) | the same; `MemoryProfileRegistry` in tests |
 | `dyn FidelityLab` (scorecard, diff, enqueue replay) | `MemoryLab` (replays stay queued) | `backend/lab.rs`: the job queue and results in the state store, worked by `rsh-lab serve` |
 | `dyn Repository<CorpusSet>` | `MemoryRepository` | written by `rsh-lab serve` under a job it holds (`lab/corpus/<set>`) |
 | `dyn Repository<Miss>` | `MemoryRepository` | `counted::CountedMisses`: the records `rsh-workers` writes from farm events that carry `rshoney.response.miss`, with their counters (`miss_tally`) |
@@ -181,8 +184,6 @@ probe set versions the key added (`lab.corpora.publish` in the audit log gives t
 - A drift check needs the request to name the reference: the control plane does not know
   which one a bundle was made from.
 - Probe set versions cannot be removed.
-- The override flow is still module-local; `ApprovalKind::ProfileGateOverride` exists in the
-  framework and the flow should move onto it so overrides show in `/approvals`.
 - Nothing creates `Miss` records from the farm's miss events yet (`rsh-workers`), and the farm
   keeps request bodies only (`request_sha256`): a replay of such a request is refused by the
   lab, which needs the request line.

@@ -107,6 +107,8 @@ pub enum AnomalyKind {
     OverLongLine,
     /// Bytes pipelined after STARTTLS.
     StartTlsInjection,
+    /// What followed the `220` of STARTTLS does not start a TLS record.
+    InvalidTlsHello,
     /// A dot line ended by a non-CRLF sequence inside message data (SMTP smuggling probe).
     NonStandardDataTerminator,
     /// 8-bit bytes in DATA without `BODY=8BITMIME`.

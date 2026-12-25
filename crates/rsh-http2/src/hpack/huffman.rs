@@ -84,6 +84,17 @@ fn canonical() -> &'static Canonical {
 
 /// Decodes `input`, appending to `dst`, refusing to produce more than `max_out` octets.
 pub fn decode(input: &[u8], dst: &mut Vec<u8>, max_out: usize) -> Result<(), HuffmanError> {
+    decode_with(input, dst, max_out, false)
+}
+
+/// [`decode`]; with `long_padding`, padding of 8 to 29 one bits is accepted too (a
+/// leniency of some decoders that RFC 7541 §5.2 forbids).
+pub fn decode_with(
+    input: &[u8],
+    dst: &mut Vec<u8>,
+    max_out: usize,
+    long_padding: bool,
+) -> Result<(), HuffmanError> {
     let c = canonical();
     let mut code: u32 = 0;
     let mut len: usize = 0;
@@ -113,7 +124,7 @@ pub fn decode(input: &[u8], dst: &mut Vec<u8>, max_out: usize) -> Result<(), Huf
         }
     }
     // Remaining bits must be a prefix of EOS (all ones) and shorter than 8 bits.
-    if len > 7 || code != (1u32 << len) - 1 {
+    if (len > 7 && !long_padding) || len >= 30 || code != (1u32 << len) - 1 {
         return Err(HuffmanError::BadPadding);
     }
     Ok(())

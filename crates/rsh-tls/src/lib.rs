@@ -44,10 +44,15 @@ pub mod cert;
 mod codec;
 pub mod codes;
 mod conn;
+#[cfg(test)]
+mod cost_tests;
 mod crypto;
 pub mod describe;
 pub mod error;
 mod ffdhe;
+#[cfg(test)]
+mod fidelity_tests;
+mod flight;
 #[cfg(test)]
 mod golden_tests;
 pub mod hello;
@@ -71,6 +76,8 @@ mod scenario_tests;
 mod server;
 pub mod session;
 pub mod stream;
+#[cfg(test)]
+mod strict_tests;
 mod suites;
 #[cfg(test)]
 mod testclient;
@@ -85,7 +92,9 @@ pub use error::{TlsError, TlsErrorKind};
 pub use hello::{ClientHelloInfo, HelloAnomaly, HelloError, KeyShareEntry, RawExtension};
 pub use identity::{CertifiedKey, IdentityEntry, ServerIdentity};
 pub use keys::{KeyError, KeyKind, PrivateKey};
-pub use persona::{ExtensionRule, PersonaError, PersonaWarning, Reaction, TlsPersona};
+pub use persona::{
+    ExtensionRule, PeerAlertReaction, PersonaError, PersonaWarning, Reaction, TlsPersona,
+};
 pub use server::{AcceptOptions, HandshakeInfo, accept, accept_shared, accept_with};
 pub use session::SessionCache;
 pub use stream::{RenegotiationEvent, RenegotiationOutcome, TlsStream};

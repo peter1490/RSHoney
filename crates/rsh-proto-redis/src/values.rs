@@ -2,7 +2,7 @@
 //! number formats they are answered in.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use bytes::Bytes;
 
@@ -81,6 +81,14 @@ impl ZSet {
         let (k, old) = self.scores.remove_entry(member)?;
         self.order.remove(&(old, k));
         Some(old.get())
+    }
+
+    /// Members with a score in `[from, to)`, in order.
+    pub(crate) fn within(&self, from: f64, to: f64) -> impl Iterator<Item = (&Bytes, f64)> {
+        self.order
+            .range((Score(from), Bytes::new())..)
+            .take_while(move |(s, _)| s.get() < to)
+            .map(|(s, m)| (m, s.get()))
     }
 
     /// Members in order.
@@ -174,47 +182,10 @@ pub(crate) fn parse_u64(t: &str) -> Option<u64> {
     t.parse().ok()
 }
 
-/// Entries of a stream and what it remembers about them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stream {
-    pub(crate) entries: BTreeMap<StreamId, Vec<(Bytes, Bytes)>>,
-    pub(crate) last_id: StreamId,
-    pub(crate) entries_added: u64,
-    pub(crate) max_deleted: StreamId,
-    /// Consumer groups created: name and last delivered identifier.
-    pub(crate) groups: Vec<(Bytes, StreamId)>,
-}
-
-/// Bytes counted for one stream entry.
-pub(crate) fn entry_bytes(fields: &[(Bytes, Bytes)]) -> usize {
-    fields
-        .iter()
-        .map(|(f, v)| f.len() + v.len() + 16)
-        .sum::<usize>()
-        + 24
-}
-
-impl Stream {
-    /// Entries held.
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn size(&self) -> usize {
-        self.entries.values().map(|f| entry_bytes(f)).sum::<usize>()
-            + self.groups.iter().map(|(n, _)| n.len() + 24).sum::<usize>()
-    }
-
-    /// Removes `id`, remembering the largest removed identifier.
-    pub(crate) fn remove(&mut self, id: StreamId) -> Option<usize> {
-        let f = self.entries.remove(&id)?;
-        self.max_deleted = self.max_deleted.max(id);
-        Some(entry_bytes(&f))
-    }
-}
+pub(crate) use crate::stream_data::{Stream, entry_bytes};
 
 /// A score as Redis writes it (`addReplyDouble`): integers within ±2^62 as integers, else the
-/// shortest digits laid out as `fpconv_dtoa` does.
+/// digits of `fpconv_dtoa`, laid out as it does.
 pub(crate) fn format_score(v: f64) -> String {
     if v.is_nan() {
         return "nan".into();
@@ -226,16 +197,13 @@ pub(crate) fn format_score(v: f64) -> String {
     if v.fract() == 0.0 && (-LIMIT..=LIMIT).contains(&v) {
         return format!("{}", v as i64);
     }
-    // Shortest round-trip digits and their decimal exponent.
-    let e = format!("{:e}", v.abs());
-    let Some((mantissa, exp)) = e.split_once('e') else {
-        return e;
+    // The digits and the power of ten of the last of them; zero is an integer.
+    let Some((digits, last)) = crate::dtoa::digits(v.abs()) else {
+        return "0".into();
     };
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let exp: i64 = exp.parse().unwrap_or(0);
     let n = i64::try_from(digits.len()).unwrap_or(1);
-    // Exponent of the last digit.
-    let k = exp.saturating_sub(n - 1);
+    let k = i64::from(last);
+    let exp = k.saturating_add(n - 1);
     let sci = exp.unsigned_abs();
     let mut out = String::new();
     if v.is_sign_negative() {
@@ -276,9 +244,30 @@ pub(crate) fn format_score(v: f64) -> String {
     out
 }
 
-/// A score argument as `strtod` reads it in Redis: the whole argument, no surrounding blanks,
-/// `inf`/`infinity` in any case, hexadecimal integers; never NaN.
+/// A score argument as Redis reads it: [`parse_bound`], but a number too large or too small
+/// for a double is refused rather than read as an infinity or a zero.
 pub(crate) fn parse_score(s: &[u8]) -> Option<f64> {
+    let v = parse_bound(s)?;
+    let body = s
+        .strip_prefix(b"-")
+        .or_else(|| s.strip_prefix(b"+"))
+        .unwrap_or(s);
+    let named = body.eq_ignore_ascii_case(b"inf") || body.eq_ignore_ascii_case(b"infinity");
+    let overflow = v.is_infinite() && !named;
+    let digits = body
+        .split(|&b| b == b'e' || b == b'E')
+        .next()
+        .unwrap_or_default();
+    let underflow = v == 0.0
+        && !body.starts_with(b"0x")
+        && !body.starts_with(b"0X")
+        && digits.iter().any(|b| matches!(b, b'1'..=b'9'));
+    (!overflow && !underflow).then_some(v)
+}
+
+/// A number as `strtod` reads it: the whole argument, no surrounding blanks, `inf`/`infinity`
+/// in any case, hexadecimal integers; never NaN. The bounds of a score range are read so.
+pub(crate) fn parse_bound(s: &[u8]) -> Option<f64> {
     if s.is_empty() || s.len() > 5 * 1024 {
         return None;
     }

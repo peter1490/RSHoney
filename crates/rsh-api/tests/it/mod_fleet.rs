@@ -1230,3 +1230,171 @@ async fn a_template_naming_a_withdrawn_profile_is_refused() {
     let after = items(&h.get("/api/v1/decoys", &dee).await.json, "items").len();
     assert_eq!(after, before);
 }
+
+/// Item of docs/03 §12: a decoy publicly tagged as a honeypot is a stored finding with its
+/// source and date, recorded by an analyst or imported, shown in health with the advice to
+/// rotate, and over once the decoy has moved or somebody clears it.
+#[tokio::test]
+async fn a_public_honeypot_tag_shows_in_health_and_advises_rotation() {
+    let fx = setup().await;
+    let h = &fx.h;
+    let dee = fx.dee.clone();
+    let ann = h.token("ann", &["analyst"]);
+    let vic = h.token("vic", &["viewer"]);
+    let one = decoy(&fx, &fx.personas[0], &[EU[0]], true).await;
+    let two = decoy(&fx, &fx.personas[1], &[EU[1]], true).await;
+    let draft = decoy(&fx, &fx.personas[2], &[EU[2]], false).await;
+    let path = "/api/v1/fleet/honeypot-tags";
+    let body = json!({"decoy": one, "source": "a search engine", "tag": "honeypot",
+                      "reference": "https://search.example/host/198.51.100.10"});
+    let r = h.post(path, &vic, body.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    check(h, "recordHoneypotTag", &r);
+    let r = h.post(path, &ann, body.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    check(h, "recordHoneypotTag", &r);
+    assert_eq!(r.json["standing"], true);
+    assert_eq!(r.json["origin"], "analyst");
+    assert_eq!(r.json["addresses"], json!([EU[0]]));
+    let first = r.json["id"].as_str().unwrap().to_owned();
+    assert!(audited(h, "recordHoneypotTag", "user:ann"));
+    // Said again: the standing finding is refreshed, not doubled.
+    let r = h.post(path, &ann, body).await;
+    assert_eq!(r.json["id"], first.as_str(), "{}", r.text());
+
+    // What is not a finding is refused.
+    for bad in [
+        json!({"decoy": one, "source": "  ", "tag": "honeypot"}),
+        json!({"decoy": one, "source": "x", "tag": "a\nb"}),
+        json!({"decoy": one, "source": "x", "tag": "t", "address": "203.0.113.200"}),
+        json!({"decoy": one, "source": "x", "tag": "t", "observed_at": "2099-01-01T00:00:00Z"}),
+        json!({"decoy": one, "source": "x", "tag": "t", "extra": 1}),
+    ] {
+        let r = h.post(path, &ann, bad.clone()).await;
+        assert_eq!(r.code(), "validation_failed", "{bad}: {}", r.text());
+    }
+
+    // An import by address: one decoy matches, one address belongs to nobody.
+    let import = format!("{path}/import");
+    let items = json!({"items": [
+        {"address": EU[1], "source": "shared list", "tag": "honeypot"},
+        {"address": "203.0.113.200", "source": "shared list", "tag": "honeypot"},
+    ]});
+    let r = h.post(&import, &dee, items.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    check(h, "importHoneypotTags", &r);
+    assert_eq!(r.json["recorded"], 1);
+    assert_eq!(r.json["refreshed"], 0);
+    assert_eq!(r.json["unmatched"], json!(["203.0.113.200"]));
+    let r = h.post(&import, &dee, items).await;
+    assert_eq!(r.json["recorded"], 0, "{}", r.text());
+    assert_eq!(r.json["refreshed"], 1);
+
+    let r = h.get("/api/v1/fleet/health", &vic).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    check(h, "getFleetHealth", &r);
+    let entry = |v: &Value, id: &str| {
+        v["decoys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    for id in [&one, &two] {
+        let d = entry(&r.json, id);
+        assert_eq!(d["burn"], "burned", "{d}");
+        assert_eq!(d["rotation"]["because"], "honeypot_tag", "{d}");
+        assert!(d["rotation"]["since"].is_string(), "{d}");
+        let tags = d["honeypot_tags"].as_array().unwrap();
+        assert!(tags[0].as_str().unwrap().contains("honeypot ("), "{d}");
+        // Nobody reported on these decoys: the findings are no telemetry of zeros.
+        assert!(d.get("telemetry").is_none(), "{d}");
+    }
+    // Seen again later: the advice still says since when.
+    let since = entry(&r.json, &one)["rotation"]["since"].clone();
+    let later = rsh_core::Timestamp::from_unix_seconds(
+        rsh_core::Timestamp::now(h.env.as_ref()).unix_seconds() + 3600,
+    )
+    .unwrap();
+    let r = h
+        .post(
+            path,
+            &ann,
+            json!({"decoy": one, "source": "a search engine", "tag": "honeypot",
+                   "observed_at": later}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_ne!(
+        r.json["observed_at"],
+        r.json["first_observed_at"],
+        "{}",
+        r.text()
+    );
+    let r = h.get("/api/v1/fleet/health", &vic).await;
+    assert_eq!(entry(&r.json, &one)["rotation"]["since"], since);
+
+    // A draft decoy answers nowhere: the finding is shown, and no rotation is advised.
+    let r = h
+        .post(
+            path,
+            &ann,
+            json!({"decoy": draft, "source": "a report", "tag": "honeypot"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let draft_finding = r.json["id"].as_str().unwrap().to_owned();
+    let r = h.get("/api/v1/fleet/health", &vic).await;
+    let d = entry(&r.json, &draft);
+    assert_eq!(d["burn"], "not_exposed", "{d}");
+    assert!(d.get("rotation").is_none(), "{d}");
+    assert!(d.get("telemetry").is_none(), "{d}");
+    assert!(
+        d["reasons"].to_string().contains("tagged as a honeypot"),
+        "{d}"
+    );
+    let r = h
+        .post(&format!("{path}/{draft_finding}/clear"), &ann, json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h
+        .get(&format!("{path}?q={}", enc("standing:true")), &vic)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    check(h, "listHoneypotTags", &r);
+    assert_eq!(r.json["items"].as_array().unwrap().len(), 2, "{}", r.text());
+
+    // A finding judged wrong stays listed and counts no longer.
+    let clear = format!("{path}/{first}/clear");
+    let r = h
+        .post(&clear, &ann, json!({"note": "a test of theirs"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    check(h, "clearHoneypotTag", &r);
+    assert_eq!(r.json["standing"], false);
+    assert_eq!(r.json["cleared_by"], "user:ann");
+    let r = h.get("/api/v1/fleet/health", &vic).await;
+    let d = entry(&r.json, &one);
+    assert_ne!(d["burn"], "burned", "{d}");
+    assert!(d.get("rotation").is_none(), "{d}");
+
+    // Moving the decoy ends a finding about the address it left.
+    let r = rotate(
+        h,
+        &dee,
+        &two,
+        json!({"addresses": [EU[5]], "persona": fx.personas[5],
+               "reason": "publicly listed as a honeypot"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h.get("/api/v1/fleet/health", &vic).await;
+    let d = entry(&r.json, &two);
+    assert_ne!(d["burn"], "burned", "{d}");
+    let r = h
+        .get(&format!("{path}?q={}", enc("standing:false")), &vic)
+        .await;
+    assert_eq!(r.json["items"].as_array().unwrap().len(), 3, "{}", r.text());
+}

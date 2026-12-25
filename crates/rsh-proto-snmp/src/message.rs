@@ -263,6 +263,9 @@ pub enum ScopedData {
     Plain(ScopedPdu),
     /// encryptedPDU octets.
     Encrypted(Bytes),
+    /// Data that is not where or what the message's security level asks for, or a damaged
+    /// scopedPDU (with `decoding.v3.scoped_after_security`).
+    Unreadable,
 }
 
 /// A ScopedPDU.
@@ -295,8 +298,22 @@ pub struct V3Message {
     pub security_params_raw: Bytes,
     /// The scoped PDU data.
     pub data: ScopedData,
+    /// msgPrivacyParameters could not be read and the persona calls that a decryption error
+    /// (`decoding.v3.bad_priv_params_are_decryption_errors`).
+    pub bad_priv_params: bool,
     /// Wire features.
     pub features: WireFeatures,
+    /// What was read of a scopedPDU that did not decode ([`ScopedData::Unreadable`]).
+    pub unreadable: UnreadScoped,
+}
+
+/// The parts of a damaged scopedPDU that were read before the damage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnreadScoped {
+    /// PDU identifier octet.
+    pub pdu_tag: Option<u8>,
+    /// request-id and its element as received.
+    pub request_id: Option<(i32, Bytes)>,
 }
 
 /// A decoded message.
@@ -386,7 +403,18 @@ fn decode_varbinds(
         let name = ber::decode_oid(name_t.content(data), name_t.content_start, ctx)?;
         let value_t = inner.read_tlv(ctx)?;
         let value = Value::decode(&value_t, data, ctx)?;
-        inner.finish(ctx, false)?;
+        if ctx.opts.varbind_ends_with_value {
+            if value_t.end < vb.end {
+                ctx.note(
+                    AnomalyKind::InnerTrailingBytes,
+                    value_t.end,
+                    ber::Tolerance::Accept,
+                )?;
+                cur.resume_at(value_t.end);
+            }
+        } else {
+            inner.finish_varbind(ctx)?;
+        }
         out.push(VarBind {
             name,
             value,
@@ -563,17 +591,26 @@ fn decode_inner(
                     ber::Tolerance::Accept,
                 )?;
             }
+            let strict = ctx.opts.v3.clone();
             let flags_t = gd.expect(tag::OCTET_STRING, ctx)?;
             let fl = flags_t.content(data);
             if fl.len() != 1 {
-                ctx.note(
-                    AnomalyKind::InvalidMsgFlags,
-                    flags_t.start,
-                    ber::Tolerance::Accept,
-                )?;
+                let tolerance = if strict.exact_msg_flags {
+                    ber::Tolerance::Reject
+                } else {
+                    ber::Tolerance::Accept
+                };
+                ctx.note(AnomalyKind::InvalidMsgFlags, flags_t.start, tolerance)?;
             }
             let flags = fl.first().copied().unwrap_or(0);
             let (security_model, _) = read_i32(&mut gd, ctx)?;
+            if strict.closed_header && !gd.is_empty() {
+                ctx.note(
+                    AnomalyKind::InnerTrailingBytes,
+                    gd.pos(),
+                    ber::Tolerance::Reject,
+                )?;
+            }
             gd.finish(ctx, false)?;
             let sp_t = cur.expect(tag::OCTET_STRING, ctx)?;
             let usm = if security_model == 3 {
@@ -581,67 +618,161 @@ fn decode_inner(
             } else {
                 None
             };
-            let data_t = cur.read_tlv(ctx)?;
-            let scoped = match data_t.tag {
-                tag::OCTET_STRING => {
-                    ScopedData::Encrypted(slice(data, data_t.content_start..data_t.end))
+            let bad_priv_params = usm.as_ref().is_some_and(|u| u.bad_priv_params);
+            let misplaced = usm.as_ref().is_some_and(|u| u.more_follows);
+            let scoped = if strict.scoped_after_security {
+                let private = flags & flags::PRIV != 0;
+                let readable = if misplaced || bad_priv_params {
+                    None
+                } else {
+                    cur.read_tlv(ctx).ok()
+                };
+                match readable {
+                    Some(t) if t.tag == tag::OCTET_STRING && private => {
+                        ScopedData::Encrypted(slice(data, t.content_start..t.end))
+                    }
+                    Some(t) if t.tag == tag::SEQUENCE && !private => {
+                        match decode_scoped_inner(&t, data, ctx, max_varbinds, partial) {
+                            Ok(s) => ScopedData::Plain(s),
+                            Err(_) => ScopedData::Unreadable,
+                        }
+                    }
+                    _ => ScopedData::Unreadable,
                 }
-                tag::SEQUENCE => ScopedData::Plain(decode_scoped_inner(
-                    &data_t,
-                    data,
-                    ctx,
-                    max_varbinds,
-                    partial,
-                )?),
-                found => {
-                    return Err(Inner::Ber(BerError::UnexpectedTag {
-                        offset: data_t.start,
-                        found,
-                    }));
+            } else {
+                let data_t = cur.read_tlv(ctx)?;
+                match data_t.tag {
+                    tag::OCTET_STRING => {
+                        ScopedData::Encrypted(slice(data, data_t.content_start..data_t.end))
+                    }
+                    tag::SEQUENCE => ScopedData::Plain(decode_scoped_inner(
+                        &data_t,
+                        data,
+                        ctx,
+                        max_varbinds,
+                        partial,
+                    )?),
+                    found => {
+                        return Err(Inner::Ber(BerError::UnexpectedTag {
+                            offset: data_t.start,
+                            found,
+                        }));
+                    }
                 }
             };
-            cur.finish(ctx, false)?;
+            if !matches!(scoped, ScopedData::Unreadable) {
+                cur.finish(ctx, false)?;
+            }
             let pdu = match &scoped {
                 ScopedData::Plain(s) => Some(&s.pdu),
-                ScopedData::Encrypted(_) => None,
+                ScopedData::Encrypted(_) | ScopedData::Unreadable => None,
             };
             let features = features_of(&msg_t, None, pdu, data);
+            let unreadable = if matches!(scoped, ScopedData::Unreadable) {
+                UnreadScoped {
+                    pdu_tag: partial.pdu_tag,
+                    request_id: partial.request_id.zip(partial.request_id_raw.clone()),
+                }
+            } else {
+                UnreadScoped::default()
+            };
             Ok(Message::V3(Box::new(V3Message {
                 msg_id,
                 msg_id_raw: slice(data, mid_t.start..mid_t.end),
                 msg_max_size,
                 flags,
                 security_model,
-                usm,
+                usm: usm.map(|u| u.params),
+                bad_priv_params,
                 security_params_raw: slice(data, sp_t.content_start..sp_t.end),
                 data: scoped,
                 features,
+                unreadable,
             })))
         }
         other => Err(Inner::Version(other)),
     }
 }
 
-fn decode_usm(sp_t: &Tlv, data: &Bytes, ctx: &mut DecodeCtx<'_>) -> Result<UsmParams, BerError> {
+/// The security parameters and what was wrong with them without being fatal.
+struct Usm {
+    params: UsmParams,
+    /// Something follows msgPrivacyParameters.
+    more_follows: bool,
+    /// msgPrivacyParameters could not be read.
+    bad_priv_params: bool,
+}
+
+/// One OCTET STRING of the security parameters, of at most `max` octets.
+fn usm_string(
+    c: &mut Cursor<'_>,
+    ctx: &mut DecodeCtx<'_>,
+    max: Option<usize>,
+) -> Result<Tlv, BerError> {
+    let t = c.expect(tag::OCTET_STRING, ctx)?;
+    if max.is_some_and(|max| t.content_len() > max) {
+        return Err(BerError::Invalid {
+            offset: t.start,
+            what: "security parameter length",
+        });
+    }
+    Ok(t)
+}
+
+/// msgAuthoritativeEngineBoots or -Time.
+fn usm_integer(c: &mut Cursor<'_>, ctx: &mut DecodeCtx<'_>) -> Result<i32, BerError> {
+    if !ctx.opts.v3.unsigned31_boots_and_time {
+        return read_i32(c, ctx).map(|(v, _)| v);
+    }
+    let t = c.expect(tag::INTEGER, ctx)?;
+    let v = ber::decode_integer(t.content(c.data()), t.content_start, ctx)?;
+    // The low 32 bits, unsigned.
+    let low = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+    i32::try_from(low).map_err(|_| BerError::Invalid {
+        offset: t.start,
+        what: "engine boots or time",
+    })
+}
+
+fn decode_usm(sp_t: &Tlv, data: &Bytes, ctx: &mut DecodeCtx<'_>) -> Result<Usm, BerError> {
+    let strict = ctx.opts.v3.clone();
     let mut outer = sp_t.enter(data);
     let seq = outer.expect(tag::SEQUENCE, ctx)?;
+    let mut more_follows = !outer.is_empty();
     outer.finish(ctx, false)?;
     let mut c = seq.enter(data);
-    let eid = c.expect(tag::OCTET_STRING, ctx)?;
-    let (boots, _) = read_i32(&mut c, ctx)?;
-    let (time, _) = read_i32(&mut c, ctx)?;
-    let user = c.expect(tag::OCTET_STRING, ctx)?;
-    let auth = c.expect(tag::OCTET_STRING, ctx)?;
-    let privp = c.expect(tag::OCTET_STRING, ctx)?;
-    c.finish(ctx, false)?;
-    Ok(UsmParams {
+    let eid = usm_string(&mut c, ctx, strict.max_engine_id)?;
+    let boots = usm_integer(&mut c, ctx)?;
+    let time = usm_integer(&mut c, ctx)?;
+    let user = usm_string(&mut c, ctx, strict.max_user_name)?;
+    let auth = usm_string(&mut c, ctx, strict.max_auth_params)?;
+    let mut params = UsmParams {
         engine_id: slice(data, eid.content_start..eid.end),
         boots,
         time,
         user: slice(data, user.content_start..user.end),
         auth_params: slice(data, auth.content_start..auth.end),
-        priv_params: slice(data, privp.content_start..privp.end),
+        priv_params: Bytes::new(),
         auth_params_range: auth.content_start..auth.end,
+    };
+    let privp = match usm_string(&mut c, ctx, strict.max_priv_params) {
+        Ok(t) => t,
+        Err(_) if strict.bad_priv_params_are_decryption_errors => {
+            return Ok(Usm {
+                params,
+                more_follows: false,
+                bad_priv_params: true,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    params.priv_params = slice(data, privp.content_start..privp.end);
+    more_follows |= !c.is_empty();
+    c.finish(ctx, false)?;
+    Ok(Usm {
+        params,
+        more_follows,
+        bad_priv_params: false,
     })
 }
 
@@ -652,9 +783,21 @@ fn decode_scoped_inner(
     max_varbinds: usize,
     partial: &mut Partial,
 ) -> Result<ScopedPdu, BerError> {
+    let strict = ctx.opts.v3.clone();
     let mut c = seq.enter(data);
-    let ce = c.expect(tag::OCTET_STRING, ctx)?;
-    let cn = c.expect(tag::OCTET_STRING, ctx)?;
+    let ce = context_string(&mut c, ctx, &strict.context_string_tags)?;
+    let cn = context_string(&mut c, ctx, &strict.context_string_tags)?;
+    for (t, max) in [
+        (&ce, strict.max_context_engine_id),
+        (&cn, strict.max_context_name),
+    ] {
+        if max.is_some_and(|max| t.content_len() > max) {
+            return Err(BerError::Invalid {
+                offset: t.start,
+                what: "context length",
+            });
+        }
+    }
     let pdu_t = c.read_tlv(ctx)?;
     let pdu = decode_pdu(&pdu_t, data, ctx, max_varbinds, partial)?;
     c.finish(ctx, false)?;
@@ -663,6 +806,18 @@ fn decode_scoped_inner(
         context_name: slice(data, cn.content_start..cn.end),
         pdu,
     })
+}
+
+/// contextEngineID or contextName: an OCTET STRING, or a type the persona also accepts.
+fn context_string(
+    c: &mut Cursor<'_>,
+    ctx: &mut DecodeCtx<'_>,
+    also: &[u8],
+) -> Result<Tlv, BerError> {
+    match c.peek_tag() {
+        Some(t) if also.contains(&t) => c.read_tlv(ctx),
+        _ => c.expect(tag::OCTET_STRING, ctx),
+    }
 }
 
 /// Decodes a decrypted ScopedPDU. Decrypted plaintext may carry padding after the

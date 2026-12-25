@@ -14,6 +14,14 @@ use crate::persona::{DotDotAboveRoot, PathRules};
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FtpPath(Vec<Vec<u8>>);
 
+/// A path is looked up in a map by the slice of its names, so a walk down it needs no copy
+/// per level. (The derived order and hash of the path are those of the slice.)
+impl std::borrow::Borrow<[Vec<u8>]> for FtpPath {
+    fn borrow(&self) -> &[Vec<u8>] {
+        &self.0
+    }
+}
+
 impl FtpPath {
     /// The root, `/`.
     pub fn root() -> Self {
@@ -253,7 +261,7 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persona::EmptyArgument;
+    use crate::persona::{EmptyArgument, TildeRules};
 
     fn rules(backslash: bool, fail: bool) -> PathRules {
         PathRules {
@@ -265,6 +273,7 @@ mod tests {
                 DotDotAboveRoot::Clamp
             },
             tilde_home: false,
+            tilde: TildeRules::default(),
         }
     }
 

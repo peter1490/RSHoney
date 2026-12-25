@@ -1,0 +1,18 @@
+# Compiler configuration for Apache Tomcat 11.0.30 (lab reference tomcat-11.0.30, variant A).
+# Identity fields the target definition does not carry. They are metadata of the bundle,
+# never served: vendor is the maintainer of the pinned image, build is the image reference
+# the captures were taken from (lab/refs/tomcat-11.0.30/a/target.yaml, product.image).
+profile:
+  id: tomcat-11.0.30
+  vendor: Apache Software Foundation (official Docker image)
+  name: Apache Tomcat
+  version: 11.0.30
+  build: tomcat:11.0.30-jre21-temurin-noble@sha256:43015c01cf2689d32821d53287b88838212d7f0c15f6c504a8090a6e77247fd6
+  platform: linux
+# The TLS persona observed from this reference (profiles/tls/), named in the https surface.
+tls_persona: tomcat/11.0.30
+# A request whose form no capture holds is answered like this captured one, and counted as a miss.
+# Tomcat's error pages write the request path (HTML-escaped, "/" as "&#47;") and the compiler has
+# no such echo, so the page of a miss names this path, not the one asked (README.md).
+miss:
+  answer: tomcat/scan-get-absent-index-html

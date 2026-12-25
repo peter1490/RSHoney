@@ -16,15 +16,20 @@
 //!   `(other)`.
 //! * User names are stored in display form, truncated to `max_key_bytes`. Secrets are
 //!   stored only as keyed hashes.
+//! * **Pepper rotation.** A record of the dual-hash period carries the hash of its secret
+//!   under both peppers. The store remembers which hashes name the same secret, and lists
+//!   every secret once, under the pepper of the newest record. At most `max_hash_links`
+//!   such pairs are kept (oldest first); a secret never seen during the period stays listed
+//!   under the old pepper until its buckets age out.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::IpAddr;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::keys::KeyedHash;
+use crate::keys::{KeyId, KeyedHash};
 use crate::observation::CredentialRecord;
 use crate::timestamp::Timestamp;
 
@@ -184,6 +189,13 @@ pub struct StoreSnapshot {
     /// Late attempts not counted.
     #[serde(default)]
     pub dropped_late: u64,
+    /// Pepper of the newest record that carried a secret hash, and that record's time in
+    /// Unix milliseconds. Written only once a rotation has linked hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_pepper: Option<(KeyId, u64)>,
+    /// Hashes of one secret under two peppers, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hash_links: Vec<(KeyedHash, KeyedHash)>,
 }
 
 /// What a restore kept and what the restoring store's limits made it drop.
@@ -217,6 +229,8 @@ pub struct StoreLimits {
     pub top_k_capacity: usize,
     /// Bytes kept of a user name.
     pub max_key_bytes: usize,
+    /// Pairs of hashes of one secret under two peppers, kept during a rotation.
+    pub max_hash_links: usize,
 }
 
 impl Default for StoreLimits {
@@ -228,7 +242,80 @@ impl Default for StoreLimits {
             max_values_per_bucket: 1024,
             top_k_capacity: 32,
             max_key_bytes: 128,
+            max_hash_links: 100_000,
         }
+    }
+}
+
+/// Which hashes name the same secret under two peppers.
+#[derive(Debug, Default)]
+struct HashLinks {
+    /// Pepper of the newest record, and that record's time.
+    current: Option<(KeyId, u64)>,
+    /// Peppers that links mention.
+    peppers: Vec<KeyId>,
+    /// (hash, pepper asked for) to the hash of the same secret under that pepper.
+    other: HashMap<(KeyedHash, KeyId), KeyedHash>,
+    /// The pairs held, oldest first.
+    order: VecDeque<(KeyedHash, KeyedHash)>,
+}
+
+/// Peppers remembered: a rotation involves two.
+const MAX_PEPPERS: usize = 8;
+
+impl HashLinks {
+    fn note_pepper(&mut self, pepper: &KeyId, t: u64) {
+        match &mut self.current {
+            Some((_, since)) if t < *since => {}
+            Some((current, since)) => {
+                if current != pepper {
+                    current.clone_from(pepper);
+                }
+                *since = t;
+            }
+            None => self.current = Some((pepper.clone(), t)),
+        }
+    }
+
+    /// Remembers that `a` and `b` name the same secret.
+    fn link(&mut self, a: &KeyedHash, b: &KeyedHash, cap: usize) {
+        if a.key_id == b.key_id || self.other.contains_key(&(a.clone(), b.key_id.clone())) {
+            return;
+        }
+        while self.order.len() >= cap.max(1) {
+            if let Some((x, y)) = self.order.pop_front() {
+                self.other.remove(&(x.clone(), y.key_id.clone()));
+                self.other.remove(&(y, x.key_id));
+            }
+        }
+        for h in [a, b] {
+            if !self.peppers.contains(&h.key_id) && self.peppers.len() < MAX_PEPPERS {
+                self.peppers.push(h.key_id.clone());
+            }
+        }
+        self.other.insert((a.clone(), b.key_id.clone()), b.clone());
+        self.other.insert((b.clone(), a.key_id.clone()), a.clone());
+        self.order.push_back((a.clone(), b.clone()));
+    }
+
+    /// The hash of the secret of `h` under the current pepper, when a link says so; `h`
+    /// otherwise. Two rotations are followed through the pepper between them.
+    fn current<'a>(&'a self, h: &'a KeyedHash) -> &'a KeyedHash {
+        let Some((current, _)) = &self.current else {
+            return h;
+        };
+        if h.key_id == *current || self.order.is_empty() {
+            return h;
+        }
+        let to = |from: &KeyedHash, pepper: &KeyId| self.other.get(&(from.clone(), pepper.clone()));
+        to(h, current)
+            .or_else(|| {
+                self.peppers
+                    .iter()
+                    .filter_map(|p| to(h, p))
+                    .find_map(|between| to(between, current))
+            })
+            .unwrap_or(h)
     }
 }
 
@@ -299,9 +386,18 @@ impl<T: Hash + Eq + Clone + Ord> SpaceSaving<T> {
         dropped
     }
 
-    fn merge_into(&self, acc: &mut HashMap<T, (u64, u64)>) {
+    /// Counts what is held under `from` as `to`.
+    fn rename(&mut self, from: &T, to: &T) {
+        if let Some((count, error)) = self.counts.remove(from) {
+            let slot = self.counts.entry(to.clone()).or_insert((0, 0));
+            slot.0 = slot.0.saturating_add(count);
+            slot.1 = slot.1.saturating_add(error);
+        }
+    }
+
+    fn merge_into(&self, acc: &mut HashMap<T, (u64, u64)>, name: impl Fn(&T) -> T) {
         for (k, (c, e)) in &self.counts {
-            let a = acc.entry(k.clone()).or_insert((0, 0));
+            let a = acc.entry(name(k)).or_insert((0, 0));
             a.0 = a.0.saturating_add(*c);
             a.1 = a.1.saturating_add(*e);
         }
@@ -368,6 +464,7 @@ struct StoreState {
     evicted_buckets: u64,
     overflowed: u64,
     dropped_late: u64,
+    links: HashLinks,
 }
 
 /// In-memory [`CredStore`] with the bounds described in the module documentation.
@@ -450,6 +547,12 @@ impl InMemoryCredStore {
             evicted_buckets: st.evicted_buckets,
             overflowed: st.overflowed,
             dropped_late: st.dropped_late,
+            current_pepper: st
+                .links
+                .current
+                .clone()
+                .filter(|_| !st.links.order.is_empty()),
+            hash_links: st.links.order.iter().cloned().collect(),
         }
     }
 
@@ -482,6 +585,11 @@ impl InMemoryCredStore {
             dropped_late: snap.dropped_late,
             ..StoreState::default()
         };
+        // Oldest first, so that a smaller cap keeps the newest pairs.
+        for (a, b) in &snap.hash_links {
+            st.links.link(a, b, lim.max_hash_links);
+        }
+        st.links.current.clone_from(&snap.current_pepper);
         // Newest first, so the bucket and aggregate caps keep recent data.
         let mut order: Vec<&BucketSnapshot> = snap.buckets.iter().collect();
         order.sort_by_key(|b| std::cmp::Reverse(b.start_ms));
@@ -609,6 +717,19 @@ impl CredStore for InMemoryCredStore {
         );
         let k = self.limits.top_k_capacity;
         let mut st = self.state.lock();
+        // Hashes of the same secret under the other peppers of a rotation.
+        let mut previous: Vec<KeyedHash> = Vec::new();
+        if let Some(current) = secret {
+            st.links.note_pepper(&current.key_id, t);
+            for other in record
+                .alt_hashes
+                .iter()
+                .filter_map(|a| a.secret_hash.as_ref())
+            {
+                st.links.link(current, other, self.limits.max_hash_links);
+                previous.push(other.clone());
+            }
+        }
         if !st.buckets.contains_key(&start) {
             let cap = self.limits.max_buckets.max(1);
             if st.buckets.len() >= cap {
@@ -666,6 +787,12 @@ impl CredStore for InMemoryCredStore {
                 created = true;
                 Aggregate::new(k)
             });
+            // What this aggregate counted under another pepper is the same secret.
+            if let Some(current) = secret {
+                for other in &previous {
+                    agg.secrets.rename(other, current);
+                }
+            }
             agg.add(t, user.as_deref(), secret);
             if created {
                 let ty_now = type_name(&dim);
@@ -697,8 +824,9 @@ impl CredStore for InMemoryCredStore {
                 attempts = attempts.saturating_add(a.attempts);
                 first = first.min(a.first);
                 last = last.max(a.last);
-                a.users.merge_into(&mut users);
-                a.secrets.merge_into(&mut secrets);
+                a.users.merge_into(&mut users, Clone::clone);
+                a.secrets
+                    .merge_into(&mut secrets, |h| st.links.current(h).clone());
             }
         }
         if !found {
@@ -775,7 +903,7 @@ mod tests {
         }
         assert!(s.counts.len() <= 4);
         let mut acc = HashMap::new();
-        s.merge_into(&mut acc);
+        s.merge_into(&mut acc, Clone::clone);
         let t = top(acc, 1);
         assert_eq!(t.first().map(|e| e.value.as_str()), Some("heavy"));
         assert!(t.first().is_some_and(|e| e.count >= 1000));

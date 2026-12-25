@@ -1068,8 +1068,7 @@ scenarios:
       - query: "SELECT DATABASE(), USER(), CURRENT_USER()"
       - command: { hex: "01", read: close }
   - id: existing-table-erp
-    description: "a table that exists: answered by a twin, not by the engine"
-    known_difference: "table contents are a twin's; without one the engine answers the persona's miss error (never 'doesn't exist')"
+    description: "a table that exists: answered from the recorded rows"
     steps:
       - greeting: {}
       - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
@@ -1513,4 +1512,1116 @@ scenarios:
       - query: "SET sql_notes = -1"
       - query: "SELECT @@autocommit, @@foreign_key_checks"
       - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+
+  # ---------------------------------------------------------------- reconnaissance, data
+  # collection, persistence and host access of post-login attacker sessions (SHOW family,
+  # information_schema, mysql and performance_schema tables, DDL/DML/admin statements).
+  - id: atk-setup-root
+    description: "puts the account in the caching_sha2_password cache (not compared)"
+    setup: true
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - command: { hex: "01", read: close }
+  - id: atk-setup-erp
+    description: "puts the account in the caching_sha2_password cache (not compared)"
+    setup: true
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026 }
+      - command: { hex: "01", read: close }
+  - id: atk-recon-root
+    description: "reconnaissance as root"
+    masks:
+      - { pattern: '20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', replace: '<ts>' }
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SHOW DATABASES"
+      - query: "show tables"
+      - query: "SHOW TABLES FROM mysql"
+      - query: "Show Full Tables"
+      - query: "SHOW TABLES LIKE 'cust%'"
+      - query: "SHOW TABLES LIKE 'CUST%'"
+      - query: "SHOW COLUMNS FROM customers"
+      - query: "show fields from orders"
+      - query: "DESCRIBE mysql.user"
+      - query: "desc customers"
+      - query: "SHOW FULL COLUMNS FROM customers"
+      - query: "SHOW COLUMNS FROM customers LIKE 'E%'"
+      - query: "SHOW CREATE TABLE customers"
+      - query: "SHOW CREATE TABLE `northwind_erp`.`orders`"
+      - query: "SHOW CREATE DATABASE northwind_erp"
+      - query: "SHOW ENGINES"
+      - query: "SHOW PLUGINS"
+      - query: "SHOW PRIVILEGES"
+      - query: "SHOW CHARACTER SET"
+      - query: "SHOW CHARSET LIKE 'utf%'"
+      - query: "SHOW COLLATION LIKE 'utf8mb4_0900%'"
+      - query: "SHOW BINARY LOG STATUS"
+      - query: "SHOW REPLICA STATUS"
+      - query: "SHOW TRIGGERS"
+      - query: "SHOW EVENTS"
+      - query: "SHOW PROCEDURE STATUS WHERE Db='northwind_erp'"
+      - query: "SHOW FUNCTION STATUS WHERE Db = 'sys'"
+      - query: "SHOW CREATE TABLE nosuch"
+      - query: "SHOW TABLES FROM nosuch"
+      - query: "SHOW GRANTS"
+      - query: "SHOW GRANTS FOR 'root'@'%'"
+      - query: "SHOW GRANTS FOR 'nobody'@'%'"
+      - query: "SHOW WARNINGS"
+      - command: { hex: "01", read: close }
+  - id: atk-recon-erp
+    description: "reconnaissance as erp_app"
+    masks:
+      - { pattern: '20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', replace: '<ts>' }
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
+      - query: "SHOW DATABASES"
+      - query: "show tables"
+      - query: "SHOW TABLES FROM mysql"
+      - query: "Show Full Tables"
+      - query: "SHOW TABLES LIKE 'cust%'"
+      - query: "SHOW TABLES LIKE 'CUST%'"
+      - query: "SHOW COLUMNS FROM customers"
+      - query: "show fields from orders"
+      - query: "DESCRIBE mysql.user"
+      - query: "desc customers"
+      - query: "SHOW FULL COLUMNS FROM customers"
+      - query: "SHOW COLUMNS FROM customers LIKE 'E%'"
+      - query: "SHOW CREATE TABLE customers"
+      - query: "SHOW CREATE TABLE `northwind_erp`.`orders`"
+      - query: "SHOW CREATE DATABASE northwind_erp"
+      - query: "SHOW ENGINES"
+      - query: "SHOW PLUGINS"
+      - query: "SHOW PRIVILEGES"
+      - query: "SHOW CHARACTER SET"
+      - query: "SHOW CHARSET LIKE 'utf%'"
+      - query: "SHOW COLLATION LIKE 'utf8mb4_0900%'"
+      - query: "SHOW BINARY LOG STATUS"
+      - query: "SHOW REPLICA STATUS"
+      - query: "SHOW TRIGGERS"
+      - query: "SHOW EVENTS"
+      - query: "SHOW PROCEDURE STATUS WHERE Db='northwind_erp'"
+      - query: "SHOW FUNCTION STATUS WHERE Db = 'sys'"
+      - query: "SHOW CREATE TABLE nosuch"
+      - query: "SHOW WARNINGS"
+      - query: "SHOW TABLES FROM nosuch"
+      - query: "SHOW GRANTS"
+      - query: "SHOW GRANTS FOR 'root'@'%'"
+      - query: "SHOW GRANTS FOR 'nobody'@'%'"
+      - command: { hex: "01", read: close }
+  - id: atk-data-root
+    description: "data collection as root"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SELECT * FROM customers"
+      - query: "select * from northwind_erp.orders"
+      - query: "SELECT name, email FROM customers WHERE city = 'London'"
+      - query: "SELECT id, name FROM customers WHERE id = 2"
+      - query: "SELECT * FROM customers LIMIT 1"
+      - query: "SELECT * FROM customers LIMIT 1, 2"
+      - query: "SELECT COUNT(*) FROM customers"
+      - query: "select count(*) from orders where customer_id=1"
+      - query: "SELECT group_concat(name) FROM customers"
+      - query: "SELECT concat(name, ':', email) FROM customers"
+      - query: "SELECT * FROM customers ORDER BY id DESC LIMIT 2"
+      - query: "select email from customers where name like '%hotel%'"
+      - query: "SELECT * FROM customers WHERE id IN (1,3)"
+      - query: "select id from orders where total > 500"
+      - query: "select nocolumn from customers"
+      - query: "select * from nosuchtable"
+      - query: "SELECT User, Host FROM mysql.user WHERE User='root'"
+      - query: "SELECT group_concat(user) FROM mysql.user"
+      - query: "SELECT concat(user,0x3a,plugin) FROM mysql.user"
+      - query: "SELECT schema_name FROM information_schema.schemata"
+      - query: "SELECT table_name FROM information_schema.tables WHERE table_schema = 'northwind_erp'"
+      - query: "SELECT COUNT(*) FROM information_schema.tables"
+      - query: "SELECT * FROM information_schema.user_privileges WHERE grantee=\"'root'@'%'\""
+      - query: "select * from information_schema.schema_privileges"
+      - query: "SELECT plugin_name, plugin_version FROM information_schema.plugins WHERE plugin_library IS NULL LIMIT 5"
+      - query: "SELECT COUNT(*) FROM northwind_erp.customers"
+      - query: "SELECT `name`,city,created_at,email,id FROM northwind_erp.customers ORDER BY id"
+      - command: { hex: "01", read: close }
+  - id: atk-data-erp
+    description: "data collection as erp_app"
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
+      - query: "SELECT * FROM customers"
+      - query: "select * from northwind_erp.orders"
+      - query: "SELECT name, email FROM customers WHERE city = 'London'"
+      - query: "SELECT id, name FROM customers WHERE id = 2"
+      - query: "SELECT * FROM customers LIMIT 1"
+      - query: "SELECT * FROM customers LIMIT 1, 2"
+      - query: "SELECT COUNT(*) FROM customers"
+      - query: "select count(*) from orders where customer_id=1"
+      - query: "SELECT group_concat(name) FROM customers"
+      - query: "SELECT concat(name, ':', email) FROM customers"
+      - query: "SELECT * FROM customers ORDER BY id DESC LIMIT 2"
+      - query: "select email from customers where name like '%hotel%'"
+      - query: "SELECT * FROM customers WHERE id IN (1,3)"
+      - query: "select id from orders where total > 500"
+      - query: "select nocolumn from customers"
+      - query: "select * from nosuchtable"
+      - query: "SELECT User, Host FROM mysql.user WHERE User='root'"
+      - query: "SELECT group_concat(user) FROM mysql.user"
+      - query: "SELECT concat(user,0x3a,plugin) FROM mysql.user"
+      - query: "SELECT schema_name FROM information_schema.schemata"
+      - query: "SELECT table_name FROM information_schema.tables WHERE table_schema = 'northwind_erp'"
+      - query: "SELECT COUNT(*) FROM information_schema.tables"
+      - query: "SELECT * FROM information_schema.user_privileges WHERE grantee=\"'root'@'%'\""
+      - query: "select * from information_schema.schema_privileges"
+      - query: "SELECT plugin_name, plugin_version FROM information_schema.plugins WHERE plugin_library IS NULL LIMIT 5"
+      - query: "SELECT COUNT(*) FROM northwind_erp.customers"
+      - query: "SELECT `name`,city,created_at,email,id FROM northwind_erp.customers ORDER BY id"
+      - command: { hex: "01", read: close }
+  - id: atk-expr-root
+    description: "expressions and UDF checks as root"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "select 1"
+      - query: "select 1,2,3"
+      - query: "select 'a', 1.5, NULL, TRUE, 0x41"
+      - query: "select @@version"
+      - query: "select @@datadir, @@hostname"
+      - query: "select version(), user(), database()"
+      - query: "select current_user"
+      - query: "select sleep(1)"
+      - query: "SELECT SLEEP(0.1)"
+      - query: "select pi()"
+      - query: "select @@global.secure_file_priv"
+      - query: "select @@plugin_dir"
+      - query: "select load_file('/etc/passwd')"
+      - query: "select hex(load_file('/etc/passwd'))"
+      - query: "select length(load_file('/etc/passwd'))"
+      - query: "select sys_exec('id')"
+      - query: "select sys_eval('id')"
+      - query: "call mysql.sys_exec('id')"
+      - query: "select * from mysql.func"
+      - command: { hex: "01", read: close }
+  - id: atk-expr-erp
+    description: "expressions and UDF checks as erp_app"
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
+      - query: "select 1"
+      - query: "select 1,2,3"
+      - query: "select 'a', 1.5, NULL, TRUE, 0x41"
+      - query: "select @@version"
+      - query: "select @@datadir, @@hostname"
+      - query: "select version(), user(), database()"
+      - query: "select current_user"
+      - query: "select sleep(1)"
+      - query: "SELECT SLEEP(0.1)"
+      - query: "select pi()"
+      - query: "select @@global.secure_file_priv"
+      - query: "select @@plugin_dir"
+      - query: "select load_file('/etc/passwd')"
+      - query: "select hex(load_file('/etc/passwd'))"
+      - query: "select length(load_file('/etc/passwd'))"
+      - query: "select sys_exec('id')"
+      - query: "select sys_eval('id')"
+      - query: "call mysql.sys_exec('id')"
+      - query: "select * from mysql.func"
+      - command: { hex: "01", read: close }
+  - id: atk-admin-root
+    description: "persistence and tampering as root"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create database exfil"
+      - query: "create database exfil"
+      - query: "use exfil"
+      - query: "select database()"
+      - query: "create table t (a int)"
+      - query: "select database()"
+      - query: "drop database nosuch"
+      - query: "drop database if exists nosuch"
+      - query: "create user 'support'@'%' identified by 'Sup-9999!'"
+      - query: "create user 'root'@'%' identified by 'x'"
+      - query: "grant all privileges on *.* to 'support'@'%' with grant option"
+      - query: "flush privileges"
+      - query: "set password for 'support'@'%' = 'Other-9999!'"
+      - query: "alter user 'support'@'%' identified by 'Third-9999!'"
+      - query: "revoke all privileges on *.* from 'support'@'%'"
+      - query: "drop user 'support'@'%'"
+      - query: "drop user if exists 'support'@'%'"
+      - query: "set global general_log = 'OFF'"
+      - query: "set global slow_query_log = 1"
+      - query: "set global general_log_file = '/var/www/html/shell.php'"
+      - query: "use northwind_erp"
+      - query: "update orders set total_gbp = total_gbp + 1 where id = 1"
+      - query: "delete from orders where id = 4"
+      - query: "kill 999999"
+      - query: "lock tables customers read"
+      - query: "unlock tables"
+      - query: "savepoint sp"
+      - query: "truncate table nosuch"
+      - query: "drop table nosuch"
+      - query: "drop table if exists nosuch"
+      - query: "drop function if exists sys_exec"
+      - query: "purge binary logs before now()"
+      - command: { hex: "01", read: close }
+  - id: atk-admin-erp
+    description: "denials as erp_app"
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
+      - query: "create database exfil"
+      - query: "drop database northwind_erp2"
+      - query: "create user 'x'@'%' identified by 'y'"
+      - query: "grant all on *.* to 'erp_app'@'%'"
+      - query: "flush privileges"
+      - query: "set global general_log='OFF'"
+      - query: "drop user 'root'@'%'"
+      - query: "show binary log status"
+      - query: "show replica status"
+      - query: "show grants for 'root'@'%'"
+      - query: "show tables from mysql"
+      - query: "kill 999999"
+      - query: "call mysql.sys_exec('id')"
+      - query: "create function sys_exec returns integer soname 'x.so'"
+      - query: "drop function if exists sys_exec"
+      - query: "select user from mysql.user"
+      - query: "SHOW COLUMNS FROM mysql.user"
+      - query: "create table rsh_t(a int)"
+      - query: "drop table rsh_t"
+      - command: { hex: "01", read: close }
+  - id: atk-misc-root
+    description: "sqlmap probes and monitoring without a default database"
+    masks:
+      - { pattern: '20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', replace: '<ts>' }
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SELECT (CASE WHEN (QUARTER(NULL XOR NULL) IS NULL) THEN 1 ELSE 0 END)"
+      - query: "SELECT (CASE WHEN (SESSION_USER() LIKE USER()) THEN 1 ELSE 0 END)"
+      - query: "SELECT (CASE WHEN (VERSION() LIKE '%MariaDB%') THEN 1 ELSE 0 END)"
+      - query: "SELECT VERSION(), CURRENT_USER(), DATABASE(), @@HOSTNAME, @@plugin_dir"
+      - query: "SHOW STATUS LIKE 'Ssl_cipher'"
+      - query: "SHOW GLOBAL VARIABLES LIKE 'secure_file_priv'"
+      - query: "SELECT * FROM performance_schema.global_variables WHERE variable_name='secure_file_priv'"
+      - query: "SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME='Threads_connected'"
+      - query: "SELECT * FROM sys.version"
+      - command: { hex: "01", read: close }
+  - id: atk-insert-id
+    description: "an INSERT reports the id it generated"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "insert into customers (name,city,email,created_at) values ('x','y','z@example.invalid','2026-01-01 00:00:00')"
+      - command: { hex: "01", read: close }
+  - id: atk-probes-root
+    description: "what clients send by themselves and first probes: the dollar-quote test, comment-only and empty queries, SHOW WARNINGS with a limit, integer arithmetic"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "select @@version_comment limit 1"
+      - query: "select $$"
+      - query: "SHOW WARNINGS"
+      - query: "show warnings limit 1"
+      - query: "/* ping */"
+      - query: "-- ping"
+      - query: "#ping"
+      - query: "/*!99999 select 1 */"
+      - query: "/*M!100100 SET @@MAX_STATEMENT_TIME=0.000000 */"
+      - query: "SHOW WARNINGS"
+      # Without the parameter counts that `CLIENT_QUERY_ATTRIBUTES` puts before the text.
+      - command: { hex: "03", read: result }
+      - command: { hex: "030001", read: result }
+      - command: { hex: "030001202020", read: result }
+      - query: ";;"
+      - query: "/* a */ ;"
+      - query: "/*!40101 */"
+      - query: "/* open"
+      - command: { hex: "162f2a2078202a2f", read: result }
+      - query: "show warnings limit 0,1"
+      - query: "select 1+1"
+      - query: "select 1+1, 'a', 0x41, null, true"
+      - query: "select 2*3"
+      - query: "select 10-1"
+      - query: "select 1-10"
+      - query: "select 100+1"
+      - query: "select 12*12"
+      - query: "select 7*7, 1+1+1"
+      - query: "select 1 + 1 as two, -1+1, 1+-1, 100*100*100"
+      - query: "select 2147483647*2147483647"
+      - query: "rename table nothing to other"
+      - command: { hex: "01", read: close }
+  - id: atk-probes-erp
+    description: "what an account with rights on one database is refused"
+    masks:
+      # The row of the session's own thread: connection id and client port.
+      - { pattern: '\\x0[1-9]\d+\\x07erp_app\\x(0f|11)(10\.231\.10\.2|127\.0\.0\.1):\d{4,5}', replace: '<id>erp_app<peer>' }
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
+      - query: "select * from performance_schema.threads limit 3"
+      - query: "select * from performance_schema.accounts limit 10"
+      - query: "select * from performance_schema.hosts"
+      - query: "select * from performance_schema.users"
+      - query: "select * from performance_schema.processlist"
+      - query: "select * from sys.version"
+      - query: "show create user 'root'@'%'"
+      - query: "show warnings limit 1"
+      - query: "rename table nothing to other"
+      - command: { hex: "01", read: close }
+  - id: atk-literals-root
+    description: "literals beside table columns, ORDER BY a selected name, a lower-case placeholder, JDBC browsing"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "select null, 'x', 7, -2, 1.5, true, name from customers order by id limit 2"
+      - query: "select 1 from mysql.user"
+      - query: "select 'a' as t, count(*) from customers"
+      - query: "SELECT SCHEMA_NAME AS TABLE_CAT FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY TABLE_CAT"
+      - query: "select id as name from customers order by name"
+      - query: "select user as host from mysql.user order by host"
+      - prepare: "select ?"
+      - execute: { params: ["x"] }
+      - stmt_close: {}
+      - command: { hex: "01", read: close }
+  - id: atk-literals-erp
+    description: "the same as erp_app"
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
+      - query: "select null, name from customers order by id"
+      - query: "select 1, city from customers"
+      - query: "SELECT SCHEMA_NAME AS TABLE_CAT FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY TABLE_CAT"
+      - prepare: "select ?"
+      - execute: { params: ["42"] }
+      - stmt_close: {}
+      - command: { hex: "01", read: close }
+  - id: atk-jdbc-root
+    description: "Connector/J's database metadata statements as root"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' OR TABLE_SCHEMA = 'sys' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE = 'TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME LIKE '%' ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"
+      - query: "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE) = 'DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'TINYINT UNSIGNED' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE) = 'SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE) = 'SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE) = 'INT' THEN 4 WHEN UPPER(DATA_TYPE) = 'INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'FLOAT' THEN 7 WHEN UPPER(DATA_TYPE) = 'FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE) = 'DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE) = 'DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE) = 'NULL' THEN 0 WHEN UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE) = 'BIGINT' THEN -5 WHEN UPPER(DATA_TYPE) = 'BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 91 WHEN UPPER(DATA_TYPE) = 'TIME' THEN 92 WHEN UPPER(DATA_TYPE) = 'DATETIME' THEN 93 WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 91 WHEN UPPER(DATA_TYPE) = 'VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE) = 'VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE) = 'BIT' THEN -7 WHEN UPPER(DATA_TYPE) = 'JSON' THEN -1 WHEN UPPER(DATA_TYPE) = 'ENUM' THEN 1 WHEN UPPER(DATA_TYPE) = 'SET' THEN 1 WHEN UPPER(DATA_TYPE) = 'TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE) = 'TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE) = 'MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'BLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'TEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'CHAR' THEN 1 WHEN UPPER(DATA_TYPE) = 'BINARY' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE) = 'VECTOR' THEN -4 WHEN UPPER(DATA_TYPE) = 'UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE) = 'POINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN -2 ELSE 1111 END AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE) = 'POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 10 WHEN UPPER(DATA_TYPE) = 'DATETIME' OR UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 19 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TIME' THEN 8 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE) = 'JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE, 65535 AS BUFFER_LENGTH, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE) = 'FLOAT' OR UPPER(DATA_TYPE) = 'DOUBLE' THEN IF(NUMERIC_SCALE IS NULL, 0, NUMERIC_SCALE) ELSE NULL END) AS DECIMAL_DIGITS, 10 AS NUM_PREC_RADIX, CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'NO' THEN 0 ELSE CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'YES' THEN 1 ELSE 2 END END AS NULLABLE, COLUMN_COMMENT AS REMARKS, COLUMN_DEFAULT AS COLUMN_DEF, 0 AS SQL_DATA_TYPE, 0 AS SQL_DATETIME_SUB, CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE, IF (EXTRA COLLATE utf8mb3_general_ci LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA COLLATE utf8mb3_general_ci LIKE  '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'orders' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+      - query: "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE) = 'DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'TINYINT UNSIGNED' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE) = 'SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE) = 'SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE) = 'INT' THEN 4 WHEN UPPER(DATA_TYPE) = 'INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'FLOAT' THEN 7 WHEN UPPER(DATA_TYPE) = 'FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE) = 'DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE) = 'DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE) = 'NULL' THEN 0 WHEN UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE) = 'BIGINT' THEN -5 WHEN UPPER(DATA_TYPE) = 'BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 91 WHEN UPPER(DATA_TYPE) = 'TIME' THEN 92 WHEN UPPER(DATA_TYPE) = 'DATETIME' THEN 93 WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 91 WHEN UPPER(DATA_TYPE) = 'VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE) = 'VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE) = 'BIT' THEN -7 WHEN UPPER(DATA_TYPE) = 'JSON' THEN -1 WHEN UPPER(DATA_TYPE) = 'ENUM' THEN 1 WHEN UPPER(DATA_TYPE) = 'SET' THEN 1 WHEN UPPER(DATA_TYPE) = 'TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE) = 'TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE) = 'MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'BLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'TEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'CHAR' THEN 1 WHEN UPPER(DATA_TYPE) = 'BINARY' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE) = 'VECTOR' THEN -4 WHEN UPPER(DATA_TYPE) = 'UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE) = 'POINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN -2 ELSE 1111 END AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE) = 'POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 10 WHEN UPPER(DATA_TYPE) = 'DATETIME' OR UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 19 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TIME' THEN 8 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE) = 'JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE, 65535 AS BUFFER_LENGTH, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE) = 'FLOAT' OR UPPER(DATA_TYPE) = 'DOUBLE' THEN IF(NUMERIC_SCALE IS NULL, 0, NUMERIC_SCALE) ELSE NULL END) AS DECIMAL_DIGITS, 10 AS NUM_PREC_RADIX, CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'NO' THEN 0 ELSE CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'YES' THEN 1 ELSE 2 END END AS NULLABLE, COLUMN_COMMENT AS REMARKS, COLUMN_DEFAULT AS COLUMN_DEF, 0 AS SQL_DATA_TYPE, 0 AS SQL_DATETIME_SUB, CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE, IF (EXTRA COLLATE utf8mb3_general_ci LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA COLLATE utf8mb3_general_ci LIKE  '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'customers' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+      - query: "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_SEQ, 'PRIMARY' AS PK_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'orders' AND INDEX_NAME = 'PRIMARY' ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX"
+      - query: "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_SEQ, 'PRIMARY' AS PK_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'customers' AND INDEX_NAME = 'PRIMARY' ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX"
+      - command: { hex: "01", read: close }
+  - id: atk-jdbc-erp
+    description: "Connector/J's database metadata statements as erp_app"
+    steps:
+      - greeting: {}
+      - login: { user: erp_app, password: erp-app-2026, db: northwind_erp }
+      - query: "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' OR TABLE_SCHEMA = 'sys' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE = 'TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME LIKE '%' ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"
+      - query: "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE) = 'DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'TINYINT UNSIGNED' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE) = 'SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE) = 'SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE) = 'INT' THEN 4 WHEN UPPER(DATA_TYPE) = 'INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'FLOAT' THEN 7 WHEN UPPER(DATA_TYPE) = 'FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE) = 'DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE) = 'DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE) = 'NULL' THEN 0 WHEN UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE) = 'BIGINT' THEN -5 WHEN UPPER(DATA_TYPE) = 'BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 91 WHEN UPPER(DATA_TYPE) = 'TIME' THEN 92 WHEN UPPER(DATA_TYPE) = 'DATETIME' THEN 93 WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 91 WHEN UPPER(DATA_TYPE) = 'VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE) = 'VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE) = 'BIT' THEN -7 WHEN UPPER(DATA_TYPE) = 'JSON' THEN -1 WHEN UPPER(DATA_TYPE) = 'ENUM' THEN 1 WHEN UPPER(DATA_TYPE) = 'SET' THEN 1 WHEN UPPER(DATA_TYPE) = 'TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE) = 'TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE) = 'MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'BLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'TEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'CHAR' THEN 1 WHEN UPPER(DATA_TYPE) = 'BINARY' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE) = 'VECTOR' THEN -4 WHEN UPPER(DATA_TYPE) = 'UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE) = 'POINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN -2 ELSE 1111 END AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE) = 'POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 10 WHEN UPPER(DATA_TYPE) = 'DATETIME' OR UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 19 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TIME' THEN 8 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE) = 'JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE, 65535 AS BUFFER_LENGTH, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE) = 'FLOAT' OR UPPER(DATA_TYPE) = 'DOUBLE' THEN IF(NUMERIC_SCALE IS NULL, 0, NUMERIC_SCALE) ELSE NULL END) AS DECIMAL_DIGITS, 10 AS NUM_PREC_RADIX, CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'NO' THEN 0 ELSE CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'YES' THEN 1 ELSE 2 END END AS NULLABLE, COLUMN_COMMENT AS REMARKS, COLUMN_DEFAULT AS COLUMN_DEF, 0 AS SQL_DATA_TYPE, 0 AS SQL_DATETIME_SUB, CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE, IF (EXTRA COLLATE utf8mb3_general_ci LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA COLLATE utf8mb3_general_ci LIKE  '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'orders' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+      - query: "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE) = 'DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'TINYINT UNSIGNED' THEN IF(LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0, -7, -6) WHEN UPPER(DATA_TYPE) = 'BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE) = 'SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE) = 'SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE) = 'INT' THEN 4 WHEN UPPER(DATA_TYPE) = 'INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'FLOAT' THEN 7 WHEN UPPER(DATA_TYPE) = 'FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE) = 'DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE) = 'DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE) = 'NULL' THEN 0 WHEN UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE) = 'BIGINT' THEN -5 WHEN UPPER(DATA_TYPE) = 'BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 91 WHEN UPPER(DATA_TYPE) = 'TIME' THEN 92 WHEN UPPER(DATA_TYPE) = 'DATETIME' THEN 93 WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 91 WHEN UPPER(DATA_TYPE) = 'VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE) = 'VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE) = 'BIT' THEN -7 WHEN UPPER(DATA_TYPE) = 'JSON' THEN -1 WHEN UPPER(DATA_TYPE) = 'ENUM' THEN 1 WHEN UPPER(DATA_TYPE) = 'SET' THEN 1 WHEN UPPER(DATA_TYPE) = 'TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE) = 'TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE) = 'MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'BLOB' THEN -4 WHEN UPPER(DATA_TYPE) = 'TEXT' THEN -1 WHEN UPPER(DATA_TYPE) = 'CHAR' THEN 1 WHEN UPPER(DATA_TYPE) = 'BINARY' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE) = 'VECTOR' THEN -4 WHEN UPPER(DATA_TYPE) = 'UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE) = 'POINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN -2 ELSE 1111 END AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE) = 'POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'YEAR' THEN 4 WHEN UPPER(DATA_TYPE) = 'DATE' THEN 10 WHEN UPPER(DATA_TYPE) = 'DATETIME' OR UPPER(DATA_TYPE) = 'TIMESTAMP' THEN 19 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TIME' THEN 8 + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, DATETIME_PRECISION) WHEN UPPER(DATA_TYPE) = 'TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE) = 'MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE) = 'JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE) = 'GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE) = 'MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE) = 'GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE, 65535 AS BUFFER_LENGTH, UPPER(CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE) = 'FLOAT' OR UPPER(DATA_TYPE) = 'DOUBLE' THEN IF(NUMERIC_SCALE IS NULL, 0, NUMERIC_SCALE) ELSE NULL END) AS DECIMAL_DIGITS, 10 AS NUM_PREC_RADIX, CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'NO' THEN 0 ELSE CASE WHEN IS_NULLABLE COLLATE utf8mb3_general_ci= 'YES' THEN 1 ELSE 2 END END AS NULLABLE, COLUMN_COMMENT AS REMARKS, COLUMN_DEFAULT AS COLUMN_DEF, 0 AS SQL_DATA_TYPE, 0 AS SQL_DATETIME_SUB, CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE, IF (EXTRA COLLATE utf8mb3_general_ci LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA COLLATE utf8mb3_general_ci LIKE  '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'customers' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+      - query: "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_SEQ, 'PRIMARY' AS PK_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'orders' AND INDEX_NAME = 'PRIMARY' ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX"
+      - query: "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_SEQ, 'PRIMARY' AS PK_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = 'northwind_erp' AND TABLE_NAME = 'customers' AND INDEX_NAME = 'PRIMARY' ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX"
+      - command: { hex: "01", read: close }
+  - id: atk-write-refused
+    description: "destructive statements and writes on what does not exist: every one is refused or changes nothing"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "DROP TABLE customers"
+      - query: "DELETE FROM customers"
+      - query: "TRUNCATE TABLE customers"
+      - query: "TRUNCATE customers"
+      - query: "DROP TABLE nosuch_t"
+      - query: "DROP TABLE IF EXISTS nosuch_t"
+      - query: "SHOW WARNINGS"
+      - query: "DELETE FROM nosuch_t"
+      - query: "UPDATE nosuch_t SET x=1"
+      - query: "INSERT INTO nosuch_t VALUES (1)"
+      - query: "UPDATE customers SET nosuchcol=1"
+      - query: "DELETE FROM customers WHERE nosuchcol=1"
+      - query: "UPDATE customers SET city='x' WHERE 1=0"
+      - query: "DELETE FROM orders WHERE 1=0"
+      - query: "UPDATE customers SET city='x' WHERE id='1x'"
+      - query: "SHOW WARNINGS"
+      - query: "USE nosuchdb"
+      - query: "DROP DATABASE nosuchdb"
+      - query: "DROP DATABASE IF EXISTS nosuchdb"
+      - query: "SHOW WARNINGS"
+      - query: "SHOW TABLES FROM nosuchdb"
+      - query: "SELECT * FROM nosuch_t"
+      - command: { hex: "01", read: close }
+  - id: atk-write-session-table
+    description: "a table made, filled, listed and dropped again in one session, with the ids refused rows use up"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "CREATE TABLE rsh_s1 (id int AUTO_INCREMENT PRIMARY KEY, u int UNIQUE, v varchar(10) DEFAULT 'x')"
+      - query: "SHOW CREATE TABLE rsh_s1"
+      - query: "INSERT INTO rsh_s1 (u) VALUES (1)"
+      - query: "INSERT INTO rsh_s1 (u) VALUES (1)"
+      - query: "INSERT INTO rsh_s1 (u) VALUES (2),(1),(3)"
+      - query: "INSERT IGNORE INTO rsh_s1 (u) VALUES (1),(6)"
+      - query: "INSERT INTO rsh_s1 (u) VALUES (7)"
+      - query: "SELECT * FROM rsh_s1 ORDER BY id"
+      - query: "SELECT id FROM rsh_s1"
+      - query: "SELECT COUNT(*) FROM rsh_s1"
+      - query: "SHOW CREATE TABLE rsh_s1"
+      - query: "DESCRIBE rsh_s1"
+      - query: "SHOW TABLES"
+      - query: "DROP TABLE rsh_s1"
+      - query: "SELECT * FROM rsh_s1"
+      - command: { hex: "01", read: close }
+  - id: atk-write-global
+    description: "the general log pointed at a file: the values are read back, and put back"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SELECT @@global.general_log, @@global.general_log_file"
+      - query: "SET GLOBAL general_log_file='/var/lib/mysql/x.php'"
+      - query: "SET GLOBAL general_log='ON'"
+      - query: "SHOW VARIABLES LIKE 'general_log%'"
+      - query: "SELECT @@general_log_file"
+      - query: "SHOW GLOBAL VARIABLES LIKE 'general_log%'"
+      - query: "SELECT * FROM performance_schema.global_variables WHERE variable_name='general_log'"
+      - query: "SET GLOBAL general_log_file='/nonexistent/x'"
+      - query: "SET GLOBAL general_log_file=1"
+      - query: "SET general_log='ON'"
+      - query: "SET GLOBAL general_log='OFF'"
+      - query: "SET GLOBAL general_log_file=DEFAULT"
+      - query: "SELECT @@global.general_log, @@global.general_log_file"
+      - command: { hex: "01", read: close }
+  - id: atk-write-outfile
+    description: "a file written into secure_file_priv and read back"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SELECT 'rsh-probe' INTO OUTFILE '/var/lib/mysql-files/rsh_sc_a.txt'"
+      - query: "SELECT LOAD_FILE('/var/lib/mysql-files/rsh_sc_a.txt')"
+      - query: "SELECT 'rsh-probe' INTO OUTFILE '/var/lib/mysql-files/rsh_sc_a.txt'"
+      - query: "SELECT 'x' INTO DUMPFILE '/var/lib/mysql-files/rsh_sc_b.bin'"
+      - query: "SELECT HEX(LOAD_FILE('/var/lib/mysql-files/rsh_sc_b.bin'))"
+      - command: { hex: "01", read: close }
+  - id: atk-write-grants
+    description: "an account made, granted, revoked and dropped again"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "CREATE USER rsh_bk IDENTIFIED BY 'x-Tmp-9999'"
+      - query: "GRANT SELECT, INSERT ON northwind_erp.* TO rsh_bk"
+      - query: "REVOKE DELETE ON northwind_erp.* FROM rsh_bk"
+      - query: "GRANT ALL ON *.* TO rsh_bk WITH GRANT OPTION"
+      - query: "SHOW GRANTS FOR rsh_bk"
+      - query: "REVOKE ALL ON *.* FROM rsh_bk"
+      - query: "SHOW GRANTS FOR rsh_bk"
+      - query: "ALTER USER rsh_bk IDENTIFIED WITH mysql_native_password BY 'x'"
+      - query: "DROP USER rsh_bk"
+      - query: "SHOW GRANTS FOR rsh_bk"
+      - command: { hex: "01", read: close }
+  - id: atk-write-grants-recorded
+    description: "grants of accounts that were there before, changed, listed and put back"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "GRANT SELECT ON mysql.* TO erp_app"
+      - query: "GRANT INSERT ON northwind_erp.customers TO erp_app"
+      - query: "SHOW GRANTS FOR erp_app"
+      - query: "REVOKE SELECT ON northwind_erp.* FROM erp_app"
+      - query: "REVOKE ALL ON `northwind\\_erp`.* FROM erp_app"
+      - query: "GRANT ALL ON *.* TO erp_app WITH GRANT OPTION"
+      - query: "SHOW GRANTS FOR erp_app"
+      - query: "REVOKE DROP, SHUTDOWN ON *.* FROM root"
+      - query: "SHOW GRANTS"
+      - query: "REVOKE ALL ON *.* FROM erp_app"
+      - query: "GRANT ALL ON `northwind\\_erp`.* TO erp_app"
+      - query: "SHOW GRANTS FOR erp_app"
+      - query: "GRANT DROP, SHUTDOWN ON *.* TO root"
+      - query: "SHOW GRANTS FOR root"
+      - command: { hex: "01", read: close }
+  - id: atk-write-stacked
+    description: "stacked statements from a client that did not ask for several: refused at the second, nothing runs"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp, caps: [long_password, long_flag, protocol_41, transactions, secure_connection, multi_results, plugin_auth, plugin_auth_lenenc_client_data, connect_with_db] }
+      - query: "SELECT 1; SELECT 2"
+      - query: "SELECT * FROM customers WHERE id=1; DROP TABLE orders"
+      - query: "SELECT COUNT(*) FROM orders"
+      - query: "SELECT 1;"
+      - command: { hex: "01", read: close }
+  - id: atk-write-info
+    description: "the info string of an OK packet without session tracking"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp, caps: [long_password, long_flag, protocol_41, transactions, secure_connection, multi_results, plugin_auth, plugin_auth_lenenc_client_data, connect_with_db] }
+      - query: "CREATE TABLE rsh_i (a int)"
+      - query: "INSERT INTO rsh_i VALUES (1),(2)"
+      - query: "UPDATE rsh_i SET a=3"
+      - query: "ALTER TABLE rsh_i ADD b int"
+      - query: "DROP TABLE rsh_i"
+      - command: { hex: "01", read: close }
+  - id: atk-write-tls-status
+    description: "the TLS status variables of an encrypted connection"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SHOW SESSION STATUS LIKE 'Ssl_cipher'"
+      - query: "SHOW STATUS LIKE 'Ssl_version'"
+      - query: "SELECT variable_value FROM performance_schema.session_status WHERE variable_name='Ssl_cipher'"
+      - command: { hex: "01", read: close }
+  - id: atk-read-conditions
+    description: "constant conditions, as injection probes write them"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SELECT * FROM customers WHERE 1=1"
+      - query: "SELECT * FROM customers WHERE 1=0"
+      - query: "SELECT * FROM customers WHERE 1"
+      - query: "SELECT * FROM customers WHERE 0"
+      - query: "SELECT * FROM customers WHERE name='x' OR 1=1"
+      - query: "SELECT * FROM customers WHERE id=1 OR 1=1"
+      - query: "SELECT name FROM customers WHERE 'a'='a'"
+      - query: "SELECT * FROM customers WHERE 1=1 AND name='x'"
+      - query: "SELECT * FROM customers WHERE 1=1 AND id=1"
+      - query: "SELECT id FROM customers WHERE 1=1"
+      - query: "SELECT COUNT(*) FROM customers WHERE 1=1"
+      - query: "SELECT * FROM customers WHERE id=1 AND 1=0"
+      - query: "SELECT * FROM customers WHERE 2>1"
+      - command: { hex: "01", read: close }
+  - id: atk-read-no-database
+    description: "listings and reads that need a database, with none selected"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SHOW TABLES"
+      - query: "SHOW FULL TABLES"
+      - query: "SHOW COLUMNS FROM customers"
+      - query: "DESCRIBE customers"
+      - query: "SHOW CREATE TABLE customers"
+      - query: "SHOW TABLE STATUS"
+      - query: "SHOW TRIGGERS"
+      - query: "SHOW EVENTS"
+      - query: "SELECT * FROM customers"
+      - query: "USE NORTHWIND_ERP"
+      - query: "USE INFORMATION_SCHEMA"
+      - query: "SHOW TABLES LIKE 'table%'"
+      - command: { hex: "01", read: close }
+  - id: atk-refused-definitions
+    description: "table and database definitions the server refuses; nothing is made"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rd01 (a int primary key, b int primary key)"
+      - query: "create table rd02 (a int default 'abc')"
+      - query: "create table rd03 (a int not null default null)"
+      - query: "create table rd04 (a varchar(65535))"
+      - query: "create table rd05 (a char(300))"
+      - query: "create table rd06 (a decimal(80,2))"
+      - query: "create table rd07 (a decimal(5,10))"
+      - query: "create table rd08 (a bit(100))"
+      - query: "create table rd09 (a int) engine=foo"
+      - query: "create table rd10 (a int) charset=foo"
+      - query: "create table rd11 (a int) collate=foo"
+      - query: "create table rd12 (a text default 'x')"
+      - query: "create table rd13 (a text primary key)"
+      - query: "create table rd14 (a blob unique)"
+      - query: "create table rd15 (a json unique)"
+      - query: "create table rd16 (a varchar(10) auto_increment)"
+      - query: "create table rd17 (select int)"
+      - query: "create table `bad/name `(a int)"
+      - query: "create table rd18 (a varchar(16383), b varchar(16383))"
+      - query: "create table rd19 (a int) charset=latin1 collate=utf8mb4_bin"
+      - query: "create table rd20 (a enum('x','x'))"
+      - query: "create table rd21 (a int, primary key (b))"
+      - query: "create table rd22 (a int auto_increment)"
+      - query: "alter table customers add column z int default 'q'"
+      - query: "alter table customers add column w varchar(99999)"
+      - query: "create database rd23 character set nosuch"
+      - query: "create database select"
+      - query: "show tables"
+      - query: "show databases"
+      - command: { hex: "01", read: close }
+  - id: atk-udf-drop
+    description: "a library written into the mysql database and dumped to a file"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "use mysql"
+      - query: "create table rsh_foo (line blob)"
+      - query: "insert into rsh_foo values (load_file('/etc/hostname'))"
+      - query: "insert into rsh_foo values (unhex('7F454C4601'))"
+      - query: "insert into rsh_foo values (concat('a', 'b'))"
+      - query: "select * from rsh_foo"
+      - query: "select @@plugin_dir"
+      - query: "set @a = unhex('4D5A9000')"
+      - query: "create table rsh_udf (data longblob)"
+      - query: "insert into rsh_udf values ('')"
+      - query: "update rsh_udf set data = @a"
+      - query: "select * from rsh_udf"
+      - query: "select data from rsh_udf into dumpfile '/var/lib/mysql-files/rsh_udf_1.so'"
+      - query: "select hex(load_file('/var/lib/mysql-files/rsh_udf_1.so'))"
+      - query: "select @a into dumpfile '/var/lib/mysql-files/rsh_udf_2.so'"
+      - query: "select hex(load_file('/var/lib/mysql-files/rsh_udf_2.so'))"
+      - query: "select unhex('4D5A') into dumpfile '/var/lib/mysql-files/rsh_udf_3.so'"
+      - query: "select length(load_file('/var/lib/mysql-files/rsh_udf_3.so'))"
+      - query: "drop table rsh_foo"
+      - query: "drop table rsh_udf"
+      - query: "show tables like 'rsh%'"
+      - command: { hex: "01", read: close }
+  - id: atk-write-savepoints
+    description: "savepoints over rows the session wrote"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_sp (a int)"
+      - query: "savepoint a"
+      - query: "rollback to a"
+      - query: "begin"
+      - query: "insert into rsh_sp values (1)"
+      - query: "savepoint a"
+      - query: "insert into rsh_sp values (2)"
+      - query: "savepoint b"
+      - query: "insert into rsh_sp values (3)"
+      - query: "rollback to savepoint A"
+      - query: "select * from rsh_sp"
+      - query: "rollback to b"
+      - query: "savepoint c"
+      - query: "release savepoint c"
+      - query: "rollback to c"
+      - query: "rollback to nosuch"
+      - query: "release savepoint nosuch"
+      - query: "savepoint 'x'"
+      - query: "rollback to savepoint a"
+      - query: "commit"
+      - query: "rollback to a"
+      - query: "select * from rsh_sp"
+      - query: "drop table rsh_sp"
+      - command: { hex: "01", read: close }
+  - id: atk-read-columns
+    description: "looking through information_schema.COLUMNS for columns of interest"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SELECT table_schema, table_name FROM information_schema.columns WHERE column_name='email'"
+      - query: "SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE column_name LIKE '%mail%'"
+      - query: "SELECT column_name FROM information_schema.columns WHERE table_name='customers' AND column_name IN ('id','name')"
+      - query: "SELECT column_name, column_type, ordinal_position FROM information_schema.columns WHERE column_name='authentication_string'"
+      - query: "SELECT table_schema, table_name FROM information_schema.columns WHERE column_name='total_gbp' AND table_schema NOT IN ('mysql','information_schema','performance_schema','sys')"
+      - query: "SELECT count(*) FROM information_schema.columns"
+      - query: "SELECT count(*) FROM information_schema.columns WHERE table_schema='sys'"
+      - query: "SELECT count(*) FROM performance_schema.global_variables"
+      - command: { hex: "01", read: close }
+  - id: atk-write-grant-levels
+    description: "privileges a level does not take and names the server cannot keep"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create user rsh_s1 identified by 'x-Tmp-9999'"
+      - query: "grant file on northwind_erp.* to rsh_s1"
+      - query: "grant select, process on northwind_erp.* to rsh_s1"
+      - query: "grant file on northwind_erp.customers to rsh_s1"
+      - query: "grant connection_admin on northwind_erp.* to rsh_s1"
+      - query: "grant connection_admin on northwind_erp.customers to rsh_s1"
+      - query: "grant file on northwind_erp.* to rsh_nosuch"
+      - query: "revoke super on northwind_erp.* from rsh_s1"
+      - query: "create user uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu identified by 'x-Tmp-9999'"
+      - query: "drop user if exists uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"
+      - query: "show grants for 'uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu'@'%'"
+      - query: "create user nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn identified by 'x-Tmp-9999'"
+      - query: "show grants for rsh_s1"
+      - query: "drop user rsh_s1"
+      - command: { hex: "01", read: close }
+  - id: atk-write-variables
+    description: "values SET refuses, cuts or rewrites"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "set max_connections = 99999999"
+      - query: "set global max_connections = 'x'"
+      - query: "set global max_connections = 99999999"
+      - query: "show warnings"
+      - query: "select @@global.max_connections"
+      - query: "set global max_connections = 151"
+      - query: "set sort_buffer_size = 1"
+      - query: "show warnings"
+      - query: "select @@sort_buffer_size"
+      - query: "set sort_buffer_size = default"
+      - query: "set join_buffer_size = 1234567"
+      - query: "select @@join_buffer_size"
+      - query: "set wait_timeout = 1.5"
+      - query: "set wait_timeout = '5'"
+      - query: "set wait_timeout = null"
+      - query: "set long_query_time = 'abc'"
+      - query: "set long_query_time = 2.5"
+      - query: "select @@long_query_time"
+      - query: "set global secondary_engine_cost_threshold = -5"
+      - query: "show warnings"
+      - query: "select @@global.secondary_engine_cost_threshold"
+      - query: "set global secondary_engine_cost_threshold = default"
+      - query: "set default_storage_engine = foo"
+      - query: "set default_storage_engine = innobase"
+      - query: "select @@default_storage_engine"
+      - query: "set time_zone = 'nowhere'"
+      - query: "set time_zone = '+14:01'"
+      - query: "set time_zone = '+5:30'"
+      - query: "select @@time_zone"
+      - query: "set time_zone = 'europe/paris'"
+      - query: "select @@time_zone"
+      - query: "set character_set_results = foo"
+      - query: "set names foo"
+      - query: "set collation_connection = 'nosuch'"
+      - query: "set binlog_format = 'zzz'"
+      - query: "set @saved = @@character_set_client"
+      - query: "set character_set_client = latin1"
+      - query: "set character_set_client = @saved"
+      - query: "select @@character_set_client"
+      - query: "set @a = concat(1, 2), @b = unhex('4142'), @c = 1+1"
+      - query: "select @a, @b, @c"
+      - query: "select @@global.sql_log_bin"
+      - query: "set global sql_log_bin = 0"
+      - query: "purge binary logs to 'x'"
+      - query: "purge master logs before '2000-01-01'"
+      - command: { hex: "01", read: close }
+  - id: atk-write-row-order
+    description: "implicit values, key order, automatic numbers and a dump of several rows"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_o1 (id int primary key, n int not null)"
+      - query: "insert ignore into rsh_o1 (id) values (1)"
+      - query: "show warnings"
+      - query: "insert into rsh_o1 values (5, 1), (3, 1)"
+      - query: "select * from rsh_o1"
+      - query: "create table rsh_o2 (id int auto_increment primary key, n int)"
+      - query: "insert into rsh_o2 values (5, 1)"
+      - query: "insert into rsh_o2 values (2, 1)"
+      - query: "insert into rsh_o2 (n) values (1)"
+      - query: "begin"
+      - query: "insert into rsh_o2 (n) values (1)"
+      - query: "rollback"
+      - query: "insert into rsh_o2 (n) values (1)"
+      - query: "select last_insert_id()"
+      - query: "select * from rsh_o2"
+      - query: "create table rsh_o3 (a int) charset=utf8"
+      - query: "show warnings"
+      - query: "create database rsh_o4 character set utf8"
+      - query: "show warnings"
+      - query: "select id from customers into dumpfile '/var/lib/mysql-files/rsh_order_1'"
+      - query: "select load_file('/var/lib/mysql-files/rsh_order_1')"
+      - query: "drop database rsh_o4"
+      - query: "drop table rsh_o1, rsh_o2, rsh_o3"
+      - command: { hex: "01", read: close }
+  - id: atk-write-transaction-state
+    description: "what a client that tracks session state is told of its transactions"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "commit"
+      - query: "rollback"
+      - query: "begin"
+      - query: "begin"
+      - query: "select 1"
+      - query: "create table rsh_tx (a int)"
+      - query: "begin"
+      - query: "insert into rsh_tx values (1)"
+      - query: "savepoint x"
+      - query: "commit"
+      - query: "set autocommit=0"
+      - query: "insert into rsh_tx values (2)"
+      - query: "commit"
+      - query: "set autocommit=1"
+      - query: "begin"
+      - query: "set autocommit=1"
+      - query: "rollback"
+      - query: "start transaction"
+      - query: "drop table rsh_tx"
+      - command: { hex: "01", read: close }
+  - id: atk-write-modes
+    description: "sql_mode, log_output, SET NAMES and the keys of a table made"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_k (a int primary key, b int, c varchar(10), key(b), unique key(c))"
+      - query: "show columns from rsh_k"
+      - query: "select column_name, column_key from information_schema.columns where table_schema='northwind_erp' and table_name='rsh_k'"
+      - query: "drop table rsh_k"
+      - query: "set sql_mode='nosuch'"
+      - query: "set sql_mode=''"
+      - query: "select @@sql_mode"
+      - query: "set sql_mode='ANSI'"
+      - query: "select @@sql_mode"
+      - query: "set sql_mode='TRADITIONAL,ansi_quotes'"
+      - query: "select @@sql_mode"
+      - query: "set sql_mode=5"
+      - query: "select @@sql_mode"
+      - query: "set sql_mode=768"
+      - query: "set timestamp=-5"
+      - query: "set timestamp=3000000000"
+      - query: "set timestamp=default"
+      - query: "set sql_mode=1.5"
+      - query: "set sql_mode=default"
+      - query: "select @@sql_mode"
+      - query: "set global log_output='table,file'"
+      - query: "select @@global.log_output"
+      - query: "set global log_output=''"
+      - query: "set global log_output=default"
+      - query: "set names utf8"
+      - query: "show warnings"
+      - query: "set names utf8mb4 collate latin1_bin"
+      - query: "set names utf8mb4 collate nosuch"
+      - query: "set names utf8mb4 collate utf8mb4_bin"
+      - query: "select @@collation_connection"
+      - query: "set names default"
+      - query: "select @@collation_connection"
+      - query: "set character_set_results=utf8mb3"
+      - query: "show warnings"
+      - command: { hex: "01", read: close }
+  - id: atk-write-signs-and-variables
+    description: "variables and signed numbers written against the operator, in several spellings"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_s (id int primary key auto_increment, data longblob, n int)"
+      - query: "set @a=concat('',0x7f454c46020101000000000000000000)"
+      - query: "SET @b=@a"
+      - query: "set @c :=@b, @d:=-1"
+      - query: "insert into rsh_s (data, n) values ('', -1),('', 0),('', 5)"
+      - query: "update rsh_s set data=@a"
+      - query: "UPDATE rsh_s SET data =@b WHERE n=-1"
+      - query: "update rsh_s set data= @c where n>-1"
+      - query: "update rsh_s set n=-2 where n<>-1 and n<-0"
+      - query: "select id, n from rsh_s where n=-1"
+      - query: "select id from rsh_s where n<=-1"
+      - query: "select id from rsh_s where n >= -1 and n<=+5"
+      - query: "select id from rsh_s where n!=-1"
+      - query: "select id from rsh_s where n=@d"
+      - query: "select id from rsh_s where n = @d/*c*/and data=@a"
+      - query: "select id from rsh_s where n in (-1,@d,0)"
+      - query: "select id from rsh_s where n not in (-1,null)"
+      - query: "select id from rsh_s where n=@nosuch"
+      - query: "delete from rsh_s where n=@d"
+      - query: "set @p=@@version"
+      - query: "set@r=@@basedir"
+      - query: "select id from rsh_s where n=null or n in (null,0) or n not in (null)"
+      - query: "drop table rsh_s"
+      - command: { hex: "01", read: close }
+  - id: atk-udf-write-spacing
+    description: "a library written through a column, with and without spaces around the variable"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "set @a = concat('',0x7f454c46020101000000000000000000deadbeef)"
+      - query: "create table rsh_lib(data LONGBLOB)"
+      - query: "insert into rsh_lib values(\"\")"
+      - query: "update rsh_lib set data=@a"
+      - query: "select data from rsh_lib into dumpfile '/var/lib/mysql-files/rsh_lib_w1.so'"
+      - query: "select length(load_file('/var/lib/mysql-files/rsh_lib_w1.so'))"
+      - query: "update rsh_lib set data = @a"
+      - query: "select data from rsh_lib into dumpfile '/var/lib/mysql-files/rsh_lib_w2.so'"
+      - query: "select hex(load_file('/var/lib/mysql-files/rsh_lib_w2.so'))"
+      - query: "drop table rsh_lib"
+      - command: { hex: "01", read: close }
+  - id: atk-write-implicit-commit
+    description: "statements that commit implicitly end the savepoints"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_t (a int)"
+      - query: "start transaction"
+      - query: "insert into rsh_t values (1)"
+      - query: "savepoint s1"
+      - query: "create table rsh_u (a int)"
+      - query: "rollback to savepoint s1"
+      - query: "rollback"
+      - query: "select * from rsh_t"
+      - query: "BEGIN"
+      - query: "insert into rsh_t values (2)"
+      - query: "SAVEPOINT S2"
+      - query: "  Drop   Table /*x*/ rsh_u"
+      - query: "ROLLBACK TO S2"
+      - query: "rollback"
+      - query: "select * from rsh_t"
+      - query: "begin work"
+      - query: "savepoint s3"
+      - query: "create user 'rsh_new_u'@'%' identified by 'Xy-12345!'"
+      - query: "rollback work to savepoint s3"
+      - query: "begin"
+      - query: "savepoint s4"
+      - query: "grant select on northwind_erp.* to 'rsh_new_u'@'%'"
+      - query: "release savepoint s4"
+      - query: "begin"
+      - query: "savepoint s5"
+      - query: "drop user 'rsh_new_u'@'%'"
+      - query: "rollback to `s5`"
+      - query: "begin"
+      - query: "savepoint s6"
+      - query: "flush privileges"
+      - query: "rollback to s6"
+      - query: "begin"
+      - query: "savepoint s7"
+      - query: "create table rsh_t (a int)"
+      - query: "rollback to s7"
+      - query: "begin"
+      - query: "savepoint s8"
+      - query: "alter table rsh_t add b int"
+      - query: "rollback to s8"
+      - query: "begin"
+      - query: "savepoint s9"
+      - query: "truncate rsh_t"
+      - query: "rollback to s9"
+      - query: "set autocommit=0"
+      - query: "insert into rsh_t (a) values (3)"
+      - query: "savepoint s10"
+      - query: "analyze table rsh_t"
+      - query: "rollback to s10"
+      - query: "set autocommit=1"
+      - query: "begin"
+      - query: "savepoint s11"
+      - query: "set @a=1"
+      - query: "select 1"
+      - query: "rollback to s11"
+      - query: "commit"
+      - query: "drop table rsh_t"
+      - command: { hex: "01", read: close }
+  - id: atk-write-read-only
+    description: "read-only transactions and sessions, as connectors set them"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_r (a int)"
+      - query: "SET SESSION TRANSACTION READ ONLY"
+      - query: "select @@transaction_read_only, @@session.transaction_read_only"
+      - query: "insert into rsh_r values (1)"
+      - query: "UPDATE rsh_r SET a=2"
+      - query: "delete from rsh_r"
+      - query: "drop table rsh_r"
+      - query: "create table rsh_r2 (a int)"
+      - query: "truncate table rsh_r"
+      - query: "show warnings"
+      - query: "select * from rsh_r"
+      - query: "set session transaction read write"
+      - query: "insert into rsh_r values (1)"
+      - query: "set  session /*x*/ transaction read only"
+      - query: "start transaction"
+      - query: "insert into rsh_r values (2)"
+      - query: "commit"
+      - query: "set @@session.transaction_read_only=0"
+      - query: "start transaction read only"
+      - query: "insert into rsh_r values (2)"
+      - query: "set session transaction read write"
+      - query: "insert into rsh_r values (2)"
+      - query: "rollback"
+      - query: "START TRANSACTION  /*x*/ READ ONLY"
+      - query: "select * from rsh_r"
+      - query: "commit"
+      - query: "start transaction read write"
+      - query: "set transaction read only"
+      - query: "set @@transaction_read_only=1"
+      - query: "set @@transaction_isolation='serializable'"
+      - query: "set session transaction isolation level serializable"
+      - query: "insert into rsh_r values (3)"
+      - query: "rollback"
+      - query: "set transaction read only"
+      - query: "select 1"
+      - query: "select @@transaction_read_only"
+      - query: "insert into rsh_r values (4)"
+      - query: "select * from rsh_r"
+      - query: "insert into rsh_r values (4)"
+      - query: "set @@transaction_read_only=1"
+      - query: "start transaction"
+      - query: "insert into rsh_r values (5)"
+      - query: "rollback"
+      - query: "set session transaction isolation level read committed"
+      - query: "select @@transaction_isolation"
+      - query: "set transaction isolation level serializable"
+      - query: "select @@transaction_isolation"
+      - query: "SET SESSION TRANSACTION ISOLATION LEVEL Read Uncommitted, READ ONLY"
+      - query: "select @@transaction_isolation, @@transaction_read_only"
+      - query: "set session transaction isolation level repeatable read, read write"
+      - query: "start transaction foo bar"
+      - query: "start transaction read only, read write"
+      - query: "start transaction read only read write"
+      - query: "start transaction read"
+      - query: "set transaction isolation level foo"
+      - query: "set transaction isolation level committed"
+      - query: "set transaction read only, read write"
+      - query: "set transaction, read only"
+      - query: "set session transaction"
+      - query: "select * from rsh_r"
+      - query: "drop table rsh_r"
+      - command: { hex: "01", read: close }
+  - id: atk-write-definitions-shown
+    description: "keys, NOT NULL implied by AUTO_INCREMENT, generated defaults and widths, as shown"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_d1 (id int unique auto_increment, b tinyint(1), c boolean)"
+      - query: "show warnings"
+      - query: "describe rsh_d1"
+      - query: "show create table rsh_d1"
+      - query: "create table rsh_d2 (id serial, v varchar(20) default 'CURRENT_TIMESTAMP')"
+      - query: "describe rsh_d2"
+      - query: "show create table rsh_d2"
+      - query: "create table rsh_d3 (a int not null unique, b int unique, ts timestamp default current_timestamp)"
+      - query: "describe rsh_d3"
+      - query: "show create table rsh_d3"
+      - query: "create table rsh_d4 (id serial primary key, c datetime not null default now())"
+      - query: "describe rsh_d4"
+      - query: "show create table rsh_d4"
+      - query: "create table rsh_d5 (a int, b int not null, unique (b))"
+      - query: "describe rsh_d5"
+      - query: "create table rsh_d6 (a int auto_increment primary key, d date default '2020-01-01 10:00:00', f float default 3.14159265)"
+      - query: "show warnings"
+      - query: "show columns from rsh_d6"
+      - query: "insert into rsh_d6 (d, f) values ('2020-01-01 11:00:00', 16777217)"
+      - query: "show warnings"
+      - query: "insert into rsh_d6 (f) values (1.23456789012)"
+      - query: "select a, f from rsh_d6"
+      - query: "drop table rsh_d1, rsh_d2, rsh_d3, rsh_d4, rsh_d5, rsh_d6"
+      - command: { hex: "01", read: close }
+  - id: atk-refused-values
+    description: "definitions and values refused, with the conditions each leaves"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "create table rsh_e (a int null primary key)"
+      - query: "create table rsh_e (a int primary key null)"
+      - query: "create table rsh_e (a int auto_increment null, primary key(a))"
+      - query: "create table rsh_e (a int null default null primary key)"
+      - query: "create table rsh_e (a time default '10:61:00')"
+      - query: "show warnings"
+      - query: "create table rsh_e (a year default 1800)"
+      - query: "show warnings"
+      - query: "create table rsh_e (a int default 'x')"
+      - query: "show warnings"
+      - query: "create table rsh_e (a int(11), b float default 'x')"
+      - query: "show warnings"
+      - query: "show count(*) warnings"
+      - query: "create table rsh_e (a decimal(5,2) default 12345)"
+      - query: "show warnings"
+      - query: "create table rsh_e (a timestamp default '2039-01-01 00:00:00')"
+      - query: "show warnings"
+      - query: "create table rsh_e (a varchar(2) default 'abc')"
+      - query: "show errors"
+      - query: "create table rsh_e (a int) engine)"
+      - query: "create table rsh_e (n int, g float, j timestamp null)"
+      - query: "insert into rsh_e (n,N) values (1,2)"
+      - query: "insert into rsh_e (g) values ('x')"
+      - query: "show warnings"
+      - query: "insert into rsh_e (j) values ('2039-01-01')"
+      - query: "insert into rsh_e (j) values ('1969-01-01')"
+      - query: "insert into rsh_e (j) values ('2038-01-19 03:14:07')"
+      - query: "select n, j from rsh_e"
+      - query: "create user 'rsh_new_g'@'%' identified by 'Xy-12345!'"
+      - query: "grant create on northwind_erp.rsh_nosuch to 'rsh_new_g'@'%'"
+      - query: "grant select on northwind_erp.rsh_nosuch2 to 'rsh_new_g'@'%'"
+      - query: "drop user 'rsh_new_g'@'%'"
+      - query: "drop table rsh_e"
+      - command: { hex: "01", read: close }
+  - id: atk-databases-unconverted
+    description: "SHOW DATABASES with character_set_results NULL (as Connector/J sends it), in the spellings the recorded exchange does not know"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, db: northwind_erp }
+      - query: "SET character_set_results = NULL"
+      - query: "show schemas"
+      - query: "SHOW SCHEMAS like 'n%'"
+      - query: "/* mysql-connector-j */ SHOW DATABASES"
       - command: { hex: "01", read: close }

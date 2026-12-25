@@ -463,8 +463,10 @@ impl EapMessage {
         if len != b.len() {
             return None;
         }
+        // A request or response of just the header has no type: RFC 3748 requires one, but
+        // implementations accept the message, so it is not a broken payload.
         let (eap_type, data) = match code {
-            1 | 2 => (Some(r.u8()?), r.take_rest().to_vec()),
+            1 | 2 => (r.u8(), r.take_rest().to_vec()),
             _ => (None, r.take_rest().to_vec()),
         };
         Some(Self {

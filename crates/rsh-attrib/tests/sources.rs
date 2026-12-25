@@ -148,7 +148,7 @@ fn ids_mapping() {
     assert_eq!(c.vulns, vec!["CVE-2099-2001".to_owned()]);
     assert_eq!(c.techniques, vec!["T1190".to_owned()]);
     assert_eq!(c.stage, Some(Stage::Trigger));
-    assert!((c.confidence - 0.6).abs() < 1e-9);
+    assert!((c.confidence - defaults::IDS_STRUCTURED_CONFIDENCE).abs() < 1e-9);
     assert!(c.evidence[0].contains("rule metadata"));
     let c = m.contribution(&alerts[1]).unwrap();
     assert_eq!(c.vulns, vec!["CVE-2099-2002".to_owned()]);
@@ -156,7 +156,10 @@ fn ids_mapping() {
     assert_eq!(c.stage, Some(Stage::Check));
     let c = m.contribution(&alerts[2]).unwrap();
     assert_eq!(c.vulns, vec!["CVE-2099-2003".to_owned()]);
-    assert!((c.confidence - 0.4).abs() < 1e-9, "message text is weaker");
+    assert!(
+        (c.confidence - defaults::IDS_MESSAGE_CONFIDENCE).abs() < 1e-9,
+        "message text is weaker"
+    );
     m.ignore_rules.push("9000003".into());
     assert!(m.contribution(&alerts[2]).is_none());
     // An alert naming nothing.
@@ -414,7 +417,7 @@ fn template_shapes_match() {
     assert_eq!(hit.len(), 1);
     assert_eq!(hit[0].vulns, vec!["CVE-2099-1001".to_owned()]);
     assert_eq!(hit[0].stage, Some(Stage::Check));
-    assert!((hit[0].confidence - 0.5).abs() < 1e-9);
+    assert!((hit[0].confidence - defaults::TEMPLATE_BASE_CONFIDENCE).abs() < 1e-9);
     assert_eq!(
         hit[0].references,
         vec!["https://example.invalid/advisory/1001".to_owned()]
@@ -448,7 +451,8 @@ fn template_shapes_match() {
     );
     let hit = template_hits(&idx, &with_marker);
     assert_eq!(hit.len(), 1);
-    assert!((hit[0].confidence - 0.65).abs() < 1e-9);
+    let marked = defaults::TEMPLATE_BASE_CONFIDENCE + defaults::TEMPLATE_MARKER_BONUS;
+    assert!((hit[0].confidence - marked).abs() < 1e-9);
     assert!(hit[0].evidence[0].contains("header x-illustrative-bypass"));
     let body_only = with_body(
         http("POST", b"/login"),
@@ -558,8 +562,12 @@ fn sources_combine_with_precedence() {
     let r = a.attribute(&obs);
     assert_eq!(r.findings.len(), 1);
     let f = &r.findings[0];
-    // Template 0.5, IDS 0.6, signature 0.8: 1 - 0.5 * 0.4 * 0.2 = 0.96.
-    assert!((f.confidence - 0.96).abs() < 1e-9, "{}", f.confidence);
+    // Template 0.7, IDS 0.8, signature 0.8: 1 - 0.3 * 0.2 * 0.2 = 0.988.
+    let expected = 1.0
+        - (1.0 - defaults::TEMPLATE_BASE_CONFIDENCE)
+            * (1.0 - defaults::IDS_STRUCTURED_CONFIDENCE)
+            * (1.0 - 0.8);
+    assert!((f.confidence - expected).abs() < 1e-9, "{}", f.confidence);
     assert_eq!(f.best_source, SourceKind::Signature);
     assert_eq!(
         f.stage,
@@ -599,7 +607,8 @@ fn low_confidence_findings_are_not_reported_at_top_level() {
         index().0,
         AttributorConfig {
             combine: CombineConfig {
-                min_report_confidence: 0.6,
+                // Just above what one template match gives.
+                min_report_confidence: defaults::TEMPLATE_BASE_CONFIDENCE + 0.01,
                 ..CombineConfig::default()
             },
             ..AttributorConfig::default()

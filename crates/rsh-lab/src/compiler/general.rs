@@ -229,7 +229,11 @@ fn form_of(
     segment: Option<(&[u8], &str)>,
 ) -> Result<(String, Emitted), String> {
     let r0 = p.runs.first().ok_or("no run")?;
-    let msg = p.msgs.get(c.exchange).ok_or("silent response")?;
+    let msg = c
+        .message
+        .as_ref()
+        .or_else(|| p.msgs.get(c.exchange))
+        .ok_or("silent response")?;
     let e0 = p
         .exchanges
         .first()
@@ -1138,7 +1142,7 @@ fn shared<T: PartialEq + Clone>(v: &[T]) -> Option<T> {
 /// A `%` that two hexadecimal digits do not follow.
 const BAD_ESCAPE: &str = r"(?-u)%(?:$|[^0-9A-Fa-f]|[0-9A-Fa-f](?:$|[^0-9A-Fa-f]))";
 
-fn has_bad_escape(path: &[u8]) -> bool {
+pub(crate) fn has_bad_escape(path: &[u8]) -> bool {
     path.iter().enumerate().any(|(i, &b)| {
         b == b'%'
             && !path
@@ -1646,7 +1650,9 @@ pub(crate) async fn generalise(
                 | KeyPlan::Param { method, .. }
                 | KeyPlan::AnyQuery { method, .. } => method.clone(),
                 // Groups are formed from exact keys only.
-                KeyPlan::Limit { .. } | KeyPlan::TargetPattern { .. } => continue,
+                KeyPlan::Limit { .. } | KeyPlan::Timeout { .. } | KeyPlan::TargetPattern { .. } => {
+                    continue;
+                }
             };
             let p0 = &probes[g[0].0];
             let rid = ident(&format!("param.{}.{}", p0.set, pattern.replace('/', "_")));

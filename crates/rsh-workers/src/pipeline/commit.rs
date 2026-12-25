@@ -168,12 +168,13 @@ impl Committer {
                     self.events.push(StoredEvent {
                         key: item.key.clone(),
                         event,
+                        replayed: item.replayed,
                     });
                 } else {
                     // No ingest stage in the plan: nothing to store.
                     tracing::debug!(key = %item.key, "event item without a parsed event");
                 }
-                self.route_derived(std::mem::take(&mut item.derived));
+                self.route_derived(std::mem::take(&mut item.derived), item.replayed);
                 self.pending.push(Pending {
                     ticket: item.seq,
                     action: DoneAction::Ack,
@@ -204,7 +205,10 @@ impl Committer {
                     at: now,
                 };
                 let key = format!("{}/quarantine", item.key);
-                self.route_derived(vec![Derived::stored(key, DerivedRecord::Quarantine(rec))]);
+                self.route_derived(
+                    vec![Derived::stored(key, DerivedRecord::Quarantine(rec))],
+                    item.replayed,
+                );
                 let detail = format!("stage={}; reason={}; {}", q.stage, q.code, q.detail);
                 self.pending.push(Pending {
                     ticket: item.seq,
@@ -218,7 +222,7 @@ impl Committer {
                 tracing::warn!(key = %item.key, stage = %q.stage, code = %q.code, "carrier quarantined; its records are dropped");
             }
             (ItemKind::Carrier, _) => {
-                self.route_derived(std::mem::take(&mut item.derived));
+                self.route_derived(std::mem::take(&mut item.derived), item.replayed);
             }
         }
         self.mark_oldest();
@@ -262,7 +266,7 @@ impl Committer {
         }
     }
 
-    fn route_derived(&mut self, records: Vec<Derived>) {
+    fn route_derived(&mut self, records: Vec<Derived>, replayed: bool) {
         for d in records {
             if let DerivedRecord::Session(s) = &d.record
                 && s.phase == SessionPhase::Closed
@@ -290,7 +294,11 @@ impl Committer {
                     if event.event.ingested.is_none() {
                         event.event.ingested = Some(Timestamp::now(self.env.as_ref()));
                     }
-                    self.events.push(StoredEvent { key: d.key, event });
+                    self.events.push(StoredEvent {
+                        key: d.key,
+                        event,
+                        replayed,
+                    });
                 }
                 _ if self.sinks.derived.is_some() => self.derived.push(d),
                 _ => {}

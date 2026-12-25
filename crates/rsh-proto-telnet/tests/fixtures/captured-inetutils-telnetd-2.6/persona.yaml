@@ -1,0 +1,237 @@
+# Compiled from captures of GNU inetutils telnetd 2.6 with util-linux login on Debian 13.
+# See PROVENANCE.md for what each value rests on and what is not captured.
+identity:
+  hostname: nwt-term01
+negotiation:
+  opening:
+    - send:
+        - will: authentication
+        - will: encrypt
+        - do: ttype
+        - do: tspeed
+        - do: xdisploc
+        - do: new_environ
+        - do: environ
+    # Everything but AUTHENTICATION must be answered; a silent client waits for ever.
+    - await_negotiation:
+        answers: [encrypt, ttype, tspeed, xdisploc, new_environ, environ]
+    - send:
+        - when: { remote: [tspeed], send: [ { sb: { option: tspeed, hex: "01" } } ] }
+        - when: { remote: [xdisploc], send: [ { sb: { option: xdisploc, hex: "01" } } ] }
+        - when: { remote: [new_environ], send: [ { sb: { option: new_environ, hex: "01" } } ] }
+        - when:
+            remote: [environ]
+            not_remote: [new_environ]
+            send: [ { sb: { option: environ, hex: "01" } } ]
+        - when: { remote: [ttype], send: [ { sb: { option: ttype, hex: "01" } } ] }
+    - await_negotiation:
+        subnegotiations: [tspeed, xdisploc, new_environ, environ, ttype]
+    # telnetd starts login here and carries on. Login flushes its terminal at once, and telnetd
+    # hands it what the client typed only after the opening: a client that answers without
+    # delay loses what it sent early, one that takes a round trip of its own does not.
+    - start_login: { flush_ms: 5, prompt_ms: 40 }
+    # Starting login takes telnetd a moment: what it answered before and what it asks after
+    # leave as separate segments, which THC-Hydra needs.
+    - pause_ms: 1
+    - send:
+        - will: sga
+        - do: echo
+        - do: linemode
+        - do: naws
+        - will: status
+        - do: lflow
+    - await_negotiation:
+        answers: [naws]
+    # A client that refuses NAWS is not waited for over ECHO: telnetd goes on as if it had
+    # agreed, without DONT ECHO.
+    - await_negotiation:
+        answers: [echo]
+        if_remote: [naws]
+    - send:
+        # A client that offered LFLOW before it was asked gets the settings after DO BINARY.
+        - when: { remote: [lflow], not_remote_unasked: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
+        - when: { remote: [echo], send: [ { dont: echo } ] }
+        - will: echo
+        - when: { not_remote: [linemode], send: [ { do: timing_mark } ] }
+        - do: binary
+        - when: { local: [binary], send: [ { wont: binary } ] }
+        - when: { remote_unasked: [lflow], send: [ { raw: { hex: "fffa2103fff000" } } ] }
+        - when: { remote: [linemode], send: [ { dont: linemode }, { deferred_slc: true } ] }
+    # The banner leaves as a segment of its own.
+    - send:
+        - text: "\r\nLinux 6.18.44-fc-v5705 (nwt-term01.northwind-trading.example) (pts/0)\r\n\r\n"
+    - assume_remote: [echo]
+  options:
+    binary: { local: accept, remote: accept }
+    echo: { local: accept, remote: refuse }
+    sga: { local: accept, remote: accept }
+    status: { local: accept, remote: refuse }
+    timing_mark:
+      local: always
+      remote: silent
+      on_remote_enabled:
+        - wont: sga
+      # A client that refuses the timing mark is offered SGA and ECHO again.
+      on_remote_refused:
+        - will: sga
+        - will: echo
+    logout: { local: accept, remote: refuse, close_on_local_enabled: true }
+    ttype: { local: refuse, remote: accept }
+    naws: { local: refuse, remote: accept }
+    tspeed: { local: refuse, remote: accept }
+    lflow: { local: refuse, remote: accept }
+    linemode:
+      local: refuse
+      remote: accept
+      on_remote_enabled:
+        # A client that has said WILL TIMING-MARK (kludge line mode) is sent no MODE.
+        - when:
+            not_will_received: [timing_mark]
+            send:
+              - sb: { option: linemode, hex: "0103" }
+              - raw: { hex: "00" }
+      on_remote_enabled_unasked:
+        - sb: { option: linemode, hex: "0110" }
+        - raw: { hex: "00" }
+    xdisploc: { local: refuse, remote: accept }
+    environ: { local: refuse, remote: accept }
+    new_environ: { local: refuse, remote: accept }
+    authentication:
+      local: refuse
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: authentication, hex: "01 02 02 02 00" }
+    encrypt:
+      local: accept
+      remote: accept
+      on_remote_enabled:
+        - sb: { option: encrypt, hex: "01" }
+  unlisted: { local: refuse, remote: refuse }
+  # A window size for an option that is off changes nothing (the shell keeps 0x0).
+  subneg_when_disabled: record_only
+  ttype_requests: 0
+  # Display and environment answers count only as IS; any terminal type answer counts.
+  answer_prefix: { xdisploc: "00", new_environ: "00", environ: "00" }
+  ttype_cycle:
+    other_answer_ends: true
+    known: [ansi, cons25, cygwin, dumb, hurd, linux, mach, mach-bold, mach-color, mach-gnu,
+            mach-gnu-color, pcansi, rxvt, rxvt-basic, rxvt-m, rxvt-unicode, rxvt-unicode-256color,
+            screen, screen-256color, screen-256color-bce, screen-bce, screen-s, screen-w,
+            screen.xterm-256color, sun, tmux, tmux-256color, vt100, vt102, vt220, vt52, wsvt25,
+            wsvt25m, xterm, xterm-256color, xterm-color, xterm-debian, xterm-mono, xterm-r5,
+            xterm-r6, xterm-vt220, xterm-xfree86]
+  linemode:
+    mode_mask: 0x1b
+    mode_ack_masked: true
+    mode_trailer: "00"
+    slc: { action: ack_supported }
+    defer_slc: true
+    slc_table:
+      max_function: 18
+      max_triplets: 33
+      initial: "0a0300 0b0300 0c0300 0d0300 0e0300"
+      defaults: "036203 04220f 07621c 080204 09421a 0a027f 0b0215 0c0217 0d0212 0e0216 0f0111 100113"
+  status:
+    pending: true
+    omit_remote: [timing_mark]
+    suffixes:
+      - remote: lflow
+        hex: "fa2101f0fa2103f0"
+input:
+  line_endings: [cr, lf]
+  erase: [0x7f]
+  erase_echo: "08 20 08"
+  kill: [0x15]
+  non_printable: keep
+  echo_newline: "0d 0a"
+  strip_high_bit_unless_binary: true
+  binary_cr_keeps_next: true
+  echo_beyond_limit: true
+  command_ends_cr_swallow: true
+  tty:
+    echo_control: true
+    word_erase: [0x17]
+    reprint: [0x12]
+    latin1_words: true
+    literal_next: [0x16]
+    stop: [0x13]
+    start: [0x11]
+    eof: [0x04]
+    flush_mark: "ff f2"
+    signals:
+      - { byte: 0x03, echo: "5e43" }
+      - { byte: 0x1a, echo: "5e5a" }
+      - { byte: 0x1c, echo: "5e5c" }
+output:
+  bare_lf: crlf
+  bare_cr: cr_nul
+  # DO BINARY makes telnetd switch LF conversion off; login puts the modes back after a line.
+  binary_unconverted: true
+  binary_raw_newlines: true
+  read_restores_modes: true
+login:
+  steps:
+    - prompt: "nwt-term01 login: "
+      field: username
+      echo: chars
+      eof: { with_text: submit, empty: fail_now }
+      extra_newline_at: 4095
+    - prompt: "Password: "
+      field: password
+      echo: none
+      newline_without_echo: true
+      eof: { with_text: submit, empty: fail_now }
+  failure: "Login incorrect\r\n\r\n"
+  final_failure: "\r\nLogin incorrect\r\n"
+  failure_delay_ms: 2000
+  failure_delay_spread_pct: 50
+  max_attempts: 5
+  at_limit_delay_ms: 5000
+  restart_from: 0
+  c_strings: true
+  username_from_environ: false
+  reject_username_prefix: "-"
+  empty_username: accept
+  echo_requires_will_echo: true
+  restores_echo: true
+  echo_while_unanswered: true
+  linemode_keeps_echo: true
+  restores_strip: true
+  discard_typeahead:
+    { first_prompt: true, username: true, failure: true, success: true, password: true }
+session:
+  input_mode: line
+  echo: chars
+commands:
+  ayt: "\r\n[Yes]\r\n"
+  interrupt_at_login: ignore
+  erase_commands: false
+  as_input:
+    - { command: 244, input: "03" }
+    - { command: 243, input: "1c" }
+    - { command: 238, input: "1c" }
+    - { command: 237, input: "1a" }
+    - { command: 247, input: "7f" }
+    - { command: 248, input: "15" }
+    - { command: 236, input: "04" }
+    - { command: 245, send: "fff2", input: "0f" }
+limits:
+  line_max: 4095
+  over_long: { action: truncate }
+  subneg_max: 4096
+  negotiations_per_option: 4096
+  negotiations_total: 4096
+  max_input_bytes: 1048576
+  session_secs: 3600
+  write_timeout_secs: 30
+  backend_queue: 64
+  backend_chunk: 1024
+  max_keystroke_gaps: 256
+  max_line_events: 1000
+  max_anomaly_events: 64
+  held_input_max: 65536
+timeouts:
+  login_secs: 60
+  login_from_prompt: true
+  login_text: "login: timed out after 60 seconds"
+  idle_secs: 3600

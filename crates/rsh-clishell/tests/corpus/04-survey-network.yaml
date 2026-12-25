@@ -1,0 +1,39 @@
+# Network position.
+group: survey_network
+cases:
+  - ifconfig
+  - ifconfig -a
+  - ifconfig eth0
+  - ifconfig nosuch0
+  - ip a
+  - ip addr
+  - ip addr show eth0
+  - ip -4 addr
+  - ip -o -4 addr show
+  - ip route
+  - ip r
+  - ip route show default
+  - ip link
+  - "ip a | grep 'inet ' | awk '{print $2}'"
+  - netstat -an | head -n 5
+  - netstat -tulpn
+  - netstat -lntp
+  - netstat -antp | grep ESTABLISHED
+  - ss -tulpn
+  - ss -lntp
+  - ss -s
+  - route -n
+  - arp -a
+  - ip neigh
+  - cat /etc/resolv.conf
+  - cat /etc/hosts
+  - cat /proc/net/dev
+  - cat /proc/net/route
+  - curl ifconfig.me
+  - curl -s ipinfo.io/ip
+  - wget -qO- ifconfig.me
+  - ping -c 1 8.8.8.8
+  - nc -h
+  - iptables -L
+  - iptables -F
+  - ufw status

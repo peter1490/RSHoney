@@ -614,6 +614,10 @@ pub struct CampaignSummary {
     pub id: CampaignId,
     /// Still active (no `end`).
     pub ongoing: bool,
+    /// The campaign that took this one in: its activity continues there. Set for an absorbed
+    /// identifier, naming the campaign at the end of the chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<CampaignId>,
     /// First activity.
     pub start: Timestamp,
     /// Last activity, once ended.

@@ -266,6 +266,8 @@ pub enum EndReason {
     TlsFailed,
     StartTlsPipelined,
     SaslLayer,
+    /// The persona closes the connection instead of answering the request.
+    Refused,
     Io {
         error: String,
     },

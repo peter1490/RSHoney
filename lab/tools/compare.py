@@ -5,6 +5,8 @@
 
 A run directory is lab/out/tools/<tool>/<target>/<stamp>/. Only what a tool concluded is kept:
 addresses, clocks, durations, counters and the requests it made are left out, and nothing else.
+A certificate's dates belong to the installation that made it, so of them only the validity
+period is compared, and a Date header a tool quotes is masked.
 Exit 0: the same conclusions. Exit 3: they differ, and the differences are printed.
 """
 
@@ -13,9 +15,35 @@ import json
 import re
 import sys
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 
 LAB_ADDRESS = re.compile(r"10\.231\.\d{1,3}\.\d{1,3}")
+CERT_DATES = re.compile(
+    r"Not valid before: (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\n"
+    r"Not valid after:  (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)"
+)
+# Header lines as nmap quotes them in fingerprint-strings and as HTTP writes them.
+# A line break may be quoted as the four characters \x0A, so that no word boundary precedes.
+DATE_HEADER = re.compile(
+    r"((?:(?<=\\x0A)|(?<![-\w]))[Dd]ate: )[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} [\d:]{8} GMT"
+)
+
+
+def validity(match):
+    """The period a certificate is valid for, whenever it was issued."""
+    try:
+        begin, end = (datetime.fromisoformat(t) for t in match.groups())
+    except ValueError:
+        return match.group(0)
+    return f"Validity: {(end - begin).total_seconds() / 86400:g} days"
+
+
+def output(text):
+    """A script's output without what belongs to the moment or the installation."""
+    if text is None:
+        return None
+    return DATE_HEADER.sub(r"\1<date>", CERT_DATES.sub(validity, text))
 
 
 def clean(value):
@@ -49,7 +77,7 @@ def nmap(run):
             "cpe": [] if service is None else [c.text for c in service.findall("cpe")],
             # ssl-date is the server's clock against the scanner's.
             "scripts": {
-                s.get("id"): s.get("output")
+                s.get("id"): output(s.get("output"))
                 for s in port.findall("script")
                 if s.get("id") != "ssl-date"
             },

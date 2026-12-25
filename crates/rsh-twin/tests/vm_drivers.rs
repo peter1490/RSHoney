@@ -212,7 +212,9 @@ fn twin_spec(backend: BackendSpec) -> TwinSpec {
         kind: kind("vm"),
         services: vec![ServicePort {
             name: "http".into(),
-            port: 80,
+            // Nothing answers at the twin's address, which the tests rely on: not a web port,
+            // which a host with a transparent proxy answers for any address.
+            port: 8080,
         }],
         limits: ResourceLimits {
             cpu_millis: 1000,
@@ -594,7 +596,27 @@ impl Stand {
             .stderr(Stdio::null())
             .spawn()
             .expect("sh");
-        Self(child)
+        let mut stand = Self(child);
+        stand.await_command_line(program, args);
+        stand
+    }
+
+    /// `spawn` returns before the kernel has the new program's arguments in place: until then
+    /// `/proc/<pid>/cmdline`, where the drivers look, reads empty. What an earlier run left
+    /// behind has had them for long, so a stand-in is used only once it has its own.
+    fn await_command_line(&mut self, program: &str, args: &[String]) {
+        let expected: Vec<u8> = [program, "-c", "read x", "sh"]
+            .into_iter()
+            .chain(args.iter().map(String::as_str))
+            .flat_map(|a| a.bytes().chain([0]))
+            .collect();
+        let path = format!("/proc/{}/cmdline", self.0.id());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while std::fs::read(&path).ok().as_deref() != Some(expected.as_slice()) {
+            assert!(self.running(), "the stand-in ended");
+            assert!(Instant::now() < deadline, "the stand-in has no arguments");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn qemu(runtime: &Path, id: &TwinId) -> Self {

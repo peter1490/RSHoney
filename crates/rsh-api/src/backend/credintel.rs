@@ -70,9 +70,12 @@ pub(crate) async fn credential_findings(
     state: &dyn StateStore,
     kinds: &[&str],
     max: usize,
-) -> Result<Vec<Finding>, StoreError> {
+) -> Result<(Vec<Finding>, bool), StoreError> {
     let mut out = Vec::new();
-    for row in super::findings::stage_rows(state, STAGE, kinds, max).await? {
+    let rows = super::findings::stage_rows(state, STAGE, kinds, max).await?;
+    // At the bound, more may exist: a total over these is not known.
+    let bounded = rows.len() >= max;
+    for row in rows {
         match serde_json::from_value::<Finding>(row.detail) {
             Ok(f) => out.push(f),
             Err(e) => tracing::warn!(
@@ -82,7 +85,7 @@ pub(crate) async fn credential_findings(
             ),
         }
     }
-    Ok(out)
+    Ok((out, bounded))
 }
 
 fn kind_name<T: serde::Serialize>(v: &T) -> Option<String> {
@@ -190,13 +193,18 @@ impl PatternStore for StorePatternStore {
         query: &'a ListQuery,
     ) -> BoxFuture<'a, Result<PageOut<CredentialPattern>, StoreError>> {
         Box::pin(async move {
-            let rows = credential_findings(self.state.as_ref(), PATTERN_KINDS, self.max_scan)
-                .await?
+            let (findings, bounded) =
+                credential_findings(self.state.as_ref(), PATTERN_KINDS, self.max_scan).await?;
+            let rows = findings
                 .iter()
                 .filter_map(pattern_of)
                 .map(|p| (p.id.clone(), p))
                 .collect();
-            Ok(select_rows(rows, query))
+            let mut page = select_rows(rows, query);
+            if bounded {
+                page.total = None;
+            }
+            Ok(page)
         })
     }
 }
@@ -271,9 +279,10 @@ impl DirectoryIndex for FindingsDirectoryIndex {
         Box::pin(async move {
             // Newest first: the first finding seen for a name wins.
             let mut known: HashMap<(String, Option<String>), DirectoryMatch> = HashMap::new();
-            for f in credential_findings(self.state.as_ref(), &["directory_match"], self.max_scan)
-                .await?
-            {
+            let (findings, _) =
+                credential_findings(self.state.as_ref(), &["directory_match"], self.max_scan)
+                    .await?;
+            for f in findings {
                 let Some(m) = directory_match_of(&f) else {
                     continue;
                 };
@@ -442,11 +451,13 @@ impl HoneyCredentialStore for StoreHoneyCredentials {
         query: &'a ListQuery,
     ) -> BoxFuture<'a, Result<PageOut<HoneyCredential>, StoreError>> {
         Box::pin(async move {
-            let findings =
+            let (findings, mut bounded) =
                 credential_findings(self.state.as_ref(), HONEY_KINDS, self.max_scan).await?;
             let mut from_findings = honey_of_findings(&findings);
             let mut rows = Vec::new();
-            for (id, v) in self.registered.scan(self.max_scan).await? {
+            let registered = self.registered.scan(self.max_scan).await?;
+            bounded |= registered.len() >= self.max_scan;
+            for (id, v) in registered {
                 let mut c = self.with_trips(v.value).await?;
                 if let Some(f) = from_findings.remove(&id) {
                     c.uses = c.uses.saturating_add(f.uses);
@@ -466,7 +477,11 @@ impl HoneyCredentialStore for StoreHoneyCredentials {
                 rows.push((id, c));
             }
             rows.extend(from_findings);
-            Ok(select_rows(rows, query))
+            let mut page = select_rows(rows, query);
+            if bounded {
+                page.total = None;
+            }
+            Ok(page)
         })
     }
 

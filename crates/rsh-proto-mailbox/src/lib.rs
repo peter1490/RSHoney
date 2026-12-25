@@ -34,6 +34,7 @@ mod handler;
 pub mod imap;
 mod mime;
 mod mutf7;
+mod penalty;
 mod persona;
 pub mod pop3;
 mod sasl;
@@ -42,6 +43,7 @@ mod sortthread;
 mod store;
 mod stream;
 mod template;
+mod work;
 
 use rsh_base::TlsSummary;
 use serde::{Deserialize, Serialize};
@@ -54,12 +56,14 @@ pub use handler::{
     AppendInfo, AppendOutcome, AppendSink, AppendWriter, AppendedMessage, EventLog, MailboxHandler,
     MailboxObserver, MailboxServices, MemoryAppendSink, NullAppendSink, NullObserver, SinkError,
 };
+pub use penalty::LoginPenalties;
 pub use persona::*;
 pub use search::{SearchKey, SeqNum, SeqSet, matches as search_matches};
 pub use store::{
-    Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates, FolderInfo, FolderSeed,
-    FolderSnapshot, FolderStatus, MailDate, MailStore, MailboxSeed, MemoryStore, MessageMeta,
-    MessageSeed, SearchLimits, SearchOutcome, StoreError, StoreLimits, StoreResult, StoreSeed,
+    AccountHistory, Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates, Flags,
+    FolderHistory, FolderInfo, FolderSeed, FolderSnapshot, FolderStatus, MailDate, MailStore,
+    MailboxSeed, MemoryStore, MessageMeta, MessageSeed, SearchLimits, SearchOutcome, StoreError,
+    StoreLimits, StoreResult, StoreSeed,
 };
 pub use template::{Template, TemplateError};
 

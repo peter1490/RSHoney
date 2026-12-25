@@ -72,6 +72,7 @@ delivery:                               # optional local delivery (see below)
   utc_offset_minutes: 0                 # internal date offset of delivered messages
   prepend: ["Return-Path: <{sender}>"]  # {sender} {recipient} {client_name} {client_ip} {queue_id}
 bridge: { event_queue: 1024 }           # engine -> bus queue; overflow is dropped and counted
+world: { roots: [mailboxes] }           # optional: the world's addresses are local recipients
 ```
 
 ### IMAP / POP3 descriptor (`imap/<profile>.yaml`, `pop3/<profile>.yaml`)
@@ -82,7 +83,7 @@ by_protocol: { imaps: { persona: ..., tls: ... } }
 tls: { tls_persona: illustrative-modern, certificate: mail }
 ntlm_persona: illustrative-standalone-server   # required iff the persona offers AUTH=NTLM
 store: illustrative-mailbox             # mailbox-seed
-store_limits:                           # rsh_proto_mailbox::StoreLimits, every field required
+store_limits:                           # rsh_proto_mailbox::StoreLimits, all required but the last
   max_principals: 64
   append_bytes_per_principal: 4194304
   folders_per_principal: 64
@@ -90,10 +91,32 @@ store_limits:                           # rsh_proto_mailbox::StoreLimits, every 
   keywords_per_folder: 32
   flags_per_message: 16
   folder_name_max: 255
+  overlay_bytes_per_principal: 33554432 # memory a principal's changes may hold (default 32 MiB)
 bridge: { event_queue: 1024 }
 ```
 
 All descriptors use `deny_unknown_fields`.
+
+**Mailboxes of a generated world** (`SERVICES.md`). The mailbox seed, shared by IMAP and POP3,
+may name them:
+
+```yaml
+# UNVERIFIED example, in the mailbox-seed document
+world:
+  roots: [mailboxes]
+  folders: { inbox: INBOX, sent: Sent, drafts: Drafts, deleted: Trash, archive: Archive }
+  special_use: { sent: '\Sent', drafts: '\Drafts', deleted: '\Trash' }
+  uid_validity: 1700000000       # each folder adds its position
+  quota_bytes: 1073741824        # optional, what IMAP QUOTA reports
+  headers: []                    # optional lines before each message: {from_address}
+                                 # {message_id} {date}
+  delivery_delay_secs: 0         # arrival after sending
+  max_total_bytes: 134217728     # optional
+```
+
+A persona account that lists `imap`, `pop3`, `smtp` or `*` reads the mailbox of the person
+with its user name, or the one whose address is its `email` or has its user name before the
+`@`. A folder the seed lists itself wins over the world's.
 
 TLS resolution, first match wins:
 

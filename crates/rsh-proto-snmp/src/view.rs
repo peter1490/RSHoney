@@ -243,6 +243,8 @@ mod tests {
             format: TREE_FORMAT.into(),
             source: "t".into(),
             objects: vec![],
+            exact_objects: vec![],
+            engine_id: None,
             instances: oids
                 .iter()
                 .map(|o| InstanceDesc {

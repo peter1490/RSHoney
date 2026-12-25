@@ -284,6 +284,26 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
             Ok(w) => report.warnings.extend(w),
             Err(e) => report.errors.push(e),
         }
+        report
+            .errors
+            .extend(crate::twin::desired_conflicts(twins, &state.twin_pools));
+        if config.state.actor_key == crate::config::ActorKey::None {
+            report.warnings.push(
+                "state.actor_key is none: no actor is remembered, so no connection qualifies \
+                 for a twin by what earlier ones showed"
+                    .into(),
+            );
+        }
+        if matches!(twins.driver, crate::config::TwinDriverConfig::Memory { .. })
+            && !state.twin_pools.is_empty()
+        {
+            report.warnings.push(
+                "twins.driver memory is for development: the pools' hypervisor, image, \
+                 image_sha256, profile and dressed fields are checked only for kinds in \
+                 twins.identities"
+                    .into(),
+            );
+        }
     }
     report.ok = report.errors.is_empty() && report.decoys.iter().all(|d| d.status != "failed");
     report

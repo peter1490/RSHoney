@@ -4,10 +4,11 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::*;
 use rsh_base::{CapturedSecret, ConnInfo};
-use rsh_proto_ftp::{EndReason, FtpEventKind, FtpPersona, FtpSummary};
+use rsh_proto_ftp::{AnomalyKind, EndReason, FtpEventKind, FtpPersona, FtpSummary};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The greeting is read, `script` is sent in one write, and the client leaves.
@@ -206,4 +207,51 @@ proptest::proptest! {
             .count();
         proptest::prop_assert_eq!(seen as u32, summary.commands);
     }
+}
+
+/// vsftpd goes on waiting for the data connection of a client that has closed its control
+/// connection, and serves it (probed on the reference). The departure is reported when it
+/// happens.
+#[tokio::test]
+async fn a_client_that_leaves_while_data_is_awaited_is_reported_at_once_and_still_served() {
+    let (svc, probes) = services("kestrel");
+    let (addr, _server) = serve_tcp(kestrel(), svc).await;
+    let mut c = Client::new(tokio::net::TcpStream::connect(addr).await.expect("connect"));
+    c.reply().await;
+    login_alice(&mut c).await;
+    let port = pasv_port(&c.cmd("PASV").await);
+    c.send(b"LIST\r\nPWD\r\n").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(c);
+    let seen = |wanted: fn(&FtpEventKind) -> bool| {
+        let probes = &probes;
+        async move {
+            for _ in 0..500 {
+                if probes.kinds().iter().any(wanted) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        }
+    };
+    let left = |k: &FtpEventKind| {
+        matches!(
+            k,
+            FtpEventKind::Anomaly {
+                kind: AnomalyKind::LeftAwaitingData,
+                ..
+            }
+        )
+    };
+    assert!(
+        seen(left).await,
+        "not reported while the data connection is awaited"
+    );
+    let listing = read_all(data_connect(port).await).await;
+    assert!(!listing.is_empty());
+    let ended = |k: &FtpEventKind| matches!(k, FtpEventKind::SessionEnd(_));
+    assert!(seen(ended).await, "the session did not end");
+    let lines = commands(&probes.kinds());
+    assert!(lines.iter().any(|(l, _)| l == "PWD"), "{lines:?}");
 }

@@ -13,7 +13,7 @@ use crate::files::{
     DirEntry, FileAttributes, FileEvent, FileProtocol, FsError, OpenFlags, ScpMode, file_name,
     name_from_wire, name_to_wire, parent_of, resolve_named,
 };
-use crate::glob::{Pattern, Quotable, braces};
+use crate::glob::{self, Pattern, Quotable, braces};
 use crate::persona::{ScpPersona, ScpProtocolError};
 use crate::transfer::{Capture, FileService, expand};
 
@@ -48,13 +48,13 @@ const WORK_PER_STEP: u64 = 32;
 const STEPS_PER_YIELD: u64 = 256;
 
 /// `word` followed by the path components `parts`.
-fn joined(word: &str, parts: &[&str]) -> String {
+fn joined<S: AsRef<str>>(word: &str, parts: &[S]) -> String {
     let mut out = word.to_owned();
     for part in parts {
         if !out.is_empty() && !out.ends_with('/') {
             out.push('/');
         }
-        out.push_str(part);
+        out.push_str(part.as_ref());
     }
     out
 }
@@ -81,16 +81,15 @@ fn wildcard(&(c, quoted): &Quotable) -> bool {
     !quoted && matches!(c, '*' | '?' | '[')
 }
 
-/// The pattern of a word: a quoted wildcard is one character like any other, written as the
-/// set that holds it alone.
+/// The pattern of a word, as a shell hands it to its matcher: a quoted character that could
+/// mean something there has a backslash before it, and stands for itself.
 fn pattern(chars: &[Quotable]) -> String {
     let mut out = String::with_capacity(chars.len());
     for &(c, quoted) in chars {
-        if quoted && matches!(c, '*' | '?' | '[') {
-            out.extend(['[', c, ']']);
-        } else {
-            out.push(c);
+        if quoted && glob::special(c) {
+            out.push('\\');
         }
+        out.push(c);
     }
     out
 }
@@ -273,6 +272,8 @@ pub(crate) fn parse_command(
 enum Stop {
     /// The client went away or the stream failed.
     Gone,
+    /// The input ended where an acknowledgement or a file's data was awaited.
+    Lost,
     /// A fatal error was reported.
     Fatal,
 }
@@ -378,14 +379,15 @@ pub(crate) async fn serve(
         steps_left,
         unyielded: 0,
     };
-    let _ = match s.cmd.mode {
+    let ended = match s.cmd.mode {
         ScpMode::Sink => s.sink().await,
         ScpMode::Source => s.source().await,
     };
+    let lost = matches!(ended, Err(Stop::Lost)) && s.p.lost_connection.is_some();
     let _ = s.out.shutdown().await;
     let _ = stderr.shutdown().await;
     ExitStatus::Code {
-        code: if s.errors {
+        code: if s.errors || lost {
             s.p.exit_failure
         } else {
             s.p.exit_success
@@ -403,6 +405,18 @@ impl Scp {
         let raw = words.get(i).cloned().unwrap_or_default();
         match (self.cmd.from_home.get(i), raw.strip_prefix('~')) {
             (Some(true), Some(rest)) => format!("{}{rest}", self.home),
+            _ => raw,
+        }
+    }
+
+    /// [`Scp::in_home`] for a pattern: what the shell puts in for `~` is not matched as one.
+    fn in_home_pattern(&self, i: usize) -> String {
+        let raw = self.cmd.patterns.get(i).cloned().unwrap_or_default();
+        match (self.cmd.from_home.get(i), raw.strip_prefix('~')) {
+            (Some(true), Some(rest)) => {
+                let home: Vec<Quotable> = self.home.chars().map(|c| (c, true)).collect();
+                format!("{}{rest}", pattern(&home))
+            }
             _ => raw,
         }
     }
@@ -444,6 +458,8 @@ impl Scp {
     async fn send(&mut self, bytes: &[u8]) -> Result<(), Stop> {
         // A download has nowhere to go once the client is done with the channel.
         if matches!(self.cmd.mode, ScpMode::Source) && self.out.is_closing() {
+            // It had this to write all the same.
+            self.out.note_discarded();
             return Err(Stop::Gone);
         }
         match tokio::time::timeout(self.timeout(), self.out.write_all(bytes)).await {
@@ -533,7 +549,7 @@ impl Scp {
             Some(other) => Err(self
                 .fatal(&format!("unexpected acknowledgement {other}"))
                 .await),
-            None => Err(Stop::Gone),
+            None => Err(Stop::Lost),
         }
     }
 
@@ -764,7 +780,8 @@ impl Scp {
                 break;
             };
             let n = match tokio::time::timeout(self.timeout(), self.input.read(chunk)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(Stop::Gone),
+                Ok(Ok(0)) => return Err(self.file_cut().await),
+                Ok(Err(_)) | Err(_) => return Err(Stop::Gone),
                 Ok(Ok(n)) => n,
             };
             if let (Some(c), Some(data)) = (self.current.as_mut(), buf.get(..n)) {
@@ -779,6 +796,19 @@ impl Scp {
         }
         ok?;
         self.send(&[0]).await
+    }
+
+    /// The input ended inside a file's data: what the persona has `scp` say of it.
+    async fn file_cut(&mut self) -> Stop {
+        let said = self.p.lost_connection.as_ref().map(|l| l.file_cut.clone());
+        if let Some(template) = said.filter(|t| !t.is_empty()) {
+            let text = self.render(&template, "", "", "");
+            let mut line = vec![1u8];
+            line.extend_from_slice(&name_to_wire(&text));
+            line.push(b'\n');
+            let _ = self.send(&line).await;
+        }
+        Stop::Lost
     }
 
     // ---------------------------------------------------------------------------------------
@@ -796,7 +826,7 @@ impl Scp {
                 continue;
             };
             if expand && raw.contains(['*', '?', '[']) {
-                let pattern = self.in_home(i, &self.cmd.patterns);
+                let pattern = self.in_home_pattern(i);
                 let Some(matched) = self.expanded(&pattern).await else {
                     self.svc.operation(
                         "scp:expansion-limit",
@@ -866,10 +896,11 @@ impl Scp {
         let mut words = vec![String::from(if absolute { "/" } else { "" })];
         // Plain components since the last wildcard: written on the words only when they
         // are used, so that a long tail is not copied once for each of its components.
-        let mut plain: Vec<&str> = Vec::new();
+        let mut plain = Vec::new();
+        let escapes = self.p.shell_expansion;
         for part in word.split('/').skip(usize::from(absolute)) {
-            if !part.contains(['*', '?', '[']) {
-                plain.push(part);
+            if !glob::has_wildcard(part, escapes) {
+                plain.push(glob::unescaped(part, escapes));
                 continue;
             }
             if !self.charge(part.len()).await {
@@ -877,7 +908,7 @@ impl Scp {
             }
             let pattern = Pattern::new(part, self.p.shell_expansion);
             // A leading dot must be matched by a dot.
-            let dotted = part.starts_with('.');
+            let dotted = glob::unescaped(part, escapes).starts_with('.');
             let mut next = Vec::new();
             for word in &words {
                 if next.len() >= most {

@@ -5,29 +5,29 @@
 //! implementation shares (a digest line, a dump) are here. Everything reads and writes the
 //! virtual filesystem, and each byte built is charged to the line.
 
+use super::fs::ShellFs as _;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use md5::Md5;
 use minijinja::value::Value;
-use regex::bytes::Regex;
 use serde_json::Value as Json;
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
-use super::builtins::apply_mode;
+use super::builtins::{apply_mode, x1};
+use super::datearg;
 use super::engine::{Outcome, ShellEngine};
 use super::fs::FsError;
 use super::input::Measured;
 use super::octets;
+use super::sed;
 use super::syntax::{Part, Word};
-use super::text;
 use crate::engine::{Interaction, Response};
 use crate::event::{MissReason, ShellEvent, WriteCause};
 use crate::timefmt;
 
 /// How many commands of `sed` one script may hold.
-const MAX_SED_COMMANDS: usize = 256;
 /// How many arguments, and bytes of them, `xargs` gives one command.
 const XARGS_ARGS: usize = 4096;
 const XARGS_BYTES: usize = 128 * 1024;
@@ -44,7 +44,7 @@ fn hex_line(digest: &[u8]) -> String {
 
 /// A size as `dd` and friends write their operands: digits, a multiplier letter and `x`
 /// products (`1k`, `4kB`, `2b`, `1kx4`).
-fn dd_number(s: &str) -> Option<u64> {
+pub(super) fn dd_number(s: &str) -> Option<u64> {
     let mut product = 1u64;
     for factor in s.split('x').take(4) {
         let end = factor
@@ -145,321 +145,11 @@ struct Dd<'a> {
     no_transfer: bool,
 }
 
-/// One address of a `sed` command.
-enum Address {
-    Line(u64),
-    Last,
-    Matches(Regex, String),
-}
-
-enum SedOp {
-    Substitute {
-        re: Regex,
-        pattern: String,
-        replacement: Vec<Piece>,
-        global: bool,
-        nth: u64,
-        print: bool,
-    },
-    Delete,
-    Print,
-    Quit,
-    Number,
-    Append(Vec<u8>),
-    Insert(Vec<u8>),
-    Change(Vec<u8>),
-}
-
-/// A part of a replacement.
-enum Piece {
-    Text(Vec<u8>),
-    Group(usize),
-}
-
-struct SedCommand {
-    from: Option<Address>,
-    to: Option<Address>,
-    negate: bool,
-    op: SedOp,
-}
-
-/// Why a script does not parse: the dialect key, the character it stopped at (from 1) and
-/// the command letter.
-struct SedError {
-    key: &'static str,
-    at: usize,
-    command: String,
-}
-
 /// Conversions of GNU or BusyBox `dd` that this one does not do.
 const DD_CONVERSIONS_NOT_BUILT_IN: &[&str] = &[
     "ascii", "ebcdic", "ibm", "block", "unblock", "lcase", "ucase", "swab", "sparse", "excl",
     "nocreat",
 ];
-
-impl SedError {
-    /// Whether this is a command or flag that real `sed`s have and this one does not.
-    fn unimplemented(&self) -> bool {
-        let known = match self.key {
-            "unknown_command" => "ywrR{}nNgGhHxbt:DPlQTWzeFv~",
-            "bad_flag" => "wemM",
-            _ => return false,
-        };
-        !self.command.is_empty() && known.contains(&self.command)
-    }
-}
-
-struct SedParser<'a> {
-    s: &'a [u8],
-    i: usize,
-    extended: bool,
-}
-
-impl SedParser<'_> {
-    fn error(&self, key: &'static str, command: &[u8]) -> SedError {
-        SedError {
-            key,
-            at: self.i.min(self.s.len()).max(1),
-            command: String::from_utf8_lossy(command).into_owned(),
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.i).copied()
-    }
-
-    fn next(&mut self) -> Option<u8> {
-        let c = self.peek();
-        self.i += usize::from(c.is_some());
-        c
-    }
-
-    fn skip(&mut self, set: &[u8]) {
-        while self.peek().is_some_and(|c| set.contains(&c)) {
-            self.i += 1;
-        }
-    }
-
-    /// Text up to an unescaped `end`, which is consumed; `\end` stands for `end`, other
-    /// escapes stay as written.
-    fn until(&mut self, end: u8) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        loop {
-            match self.next()? {
-                c if c == end => return Some(out),
-                b'\\' => {
-                    let c = self.next()?;
-                    if c != end {
-                        out.push(b'\\');
-                    }
-                    out.push(c);
-                }
-                c => out.push(c),
-            }
-        }
-    }
-
-    fn regex(&self, pattern: &[u8], icase: bool) -> Result<(Regex, String), SedError> {
-        let pattern = String::from_utf8_lossy(pattern).into_owned();
-        match text::matcher(&pattern, false, self.extended, icase, false) {
-            Ok(re) => Ok((re, pattern)),
-            Err(_) => Err(self.error("bad_regex", b"")),
-        }
-    }
-
-    fn address(&mut self) -> Result<Option<Address>, SedError> {
-        match self.peek() {
-            Some(b'$') => {
-                self.i += 1;
-                Ok(Some(Address::Last))
-            }
-            Some(c) if c.is_ascii_digit() => {
-                let mut n = 0u64;
-                while let Some(d) = self.peek().filter(u8::is_ascii_digit) {
-                    n = n.saturating_mul(10).saturating_add(u64::from(d - b'0'));
-                    self.i += 1;
-                }
-                Ok(Some(Address::Line(n)))
-            }
-            Some(c @ (b'/' | b'\\')) => {
-                self.i += 1;
-                let end = if c == b'/' {
-                    b'/'
-                } else {
-                    self.next().unwrap_or(b'/')
-                };
-                let Some(pattern) = self.until(end) else {
-                    return Err(self.error("unterminated_address", b""));
-                };
-                let icase = self.peek() == Some(b'I');
-                self.i += usize::from(icase);
-                let (re, pattern) = self.regex(&pattern, icase)?;
-                Ok(Some(Address::Matches(re, pattern)))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn substitute(&mut self) -> Result<SedOp, SedError> {
-        let Some(end) = self.next().filter(|c| *c != b'\\' && *c != b'\n') else {
-            return Err(self.error("unterminated_command", b"s"));
-        };
-        let (Some(pattern), Some(with)) = (self.until(end), self.until(end)) else {
-            return Err(self.error("unterminated_command", b"s"));
-        };
-        let (mut global, mut print, mut icase, mut nth) = (false, false, false, 0u64);
-        while let Some(c) = self.peek() {
-            match c {
-                b'g' => global = true,
-                b'p' => print = true,
-                b'i' | b'I' => icase = true,
-                b'0'..=b'9' => {
-                    nth = nth.saturating_mul(10).saturating_add(u64::from(c - b'0'));
-                }
-                b';' | b'\n' | b' ' | b'\t' | b'}' => break,
-                _ => {
-                    self.i += 1;
-                    return Err(self.error("bad_flag", &[c]));
-                }
-            }
-            self.i += 1;
-        }
-        let (re, pattern) = self.regex(&pattern, icase)?;
-        let mut replacement = Vec::new();
-        let mut plain = Vec::new();
-        let mut it = with.into_iter();
-        while let Some(c) = it.next() {
-            let group = match c {
-                b'&' => Some(0),
-                b'\\' => match it.next() {
-                    Some(d @ b'0'..=b'9') => Some(usize::from(d - b'0')),
-                    Some(b'n') => {
-                        plain.push(b'\n');
-                        continue;
-                    }
-                    Some(b't') => {
-                        plain.push(b'\t');
-                        continue;
-                    }
-                    Some(b'r') => {
-                        plain.push(b'\r');
-                        continue;
-                    }
-                    Some(d) => {
-                        plain.push(d);
-                        continue;
-                    }
-                    None => None,
-                },
-                _ => None,
-            };
-            match group {
-                Some(g) if g < re.captures_len() => {
-                    if !plain.is_empty() {
-                        replacement.push(Piece::Text(std::mem::take(&mut plain)));
-                    }
-                    replacement.push(Piece::Group(g));
-                }
-                Some(_) => return Err(self.error("bad_reference", b"s")),
-                None => plain.push(c),
-            }
-        }
-        if !plain.is_empty() {
-            replacement.push(Piece::Text(plain));
-        }
-        Ok(SedOp::Substitute {
-            re,
-            pattern,
-            replacement,
-            global,
-            nth,
-            print,
-        })
-    }
-
-    /// The text of `a`, `i` and `c`, in the one-line form or after `\`.
-    fn text(&mut self) -> Vec<u8> {
-        self.skip(b" \t");
-        if self.peek() == Some(b'\\') {
-            self.i += 1;
-            self.skip(b"\n");
-        }
-        let mut out = Vec::new();
-        while let Some(c) = self.next() {
-            match c {
-                b'\n' => break,
-                b'\\' => match self.next() {
-                    Some(b'n') => out.push(b'\n'),
-                    Some(b't') => out.push(b'\t'),
-                    Some(d) => out.push(d),
-                    None => {}
-                },
-                c => out.push(c),
-            }
-        }
-        out
-    }
-
-    fn parse(mut self) -> Result<Vec<SedCommand>, SedError> {
-        let mut out = Vec::new();
-        loop {
-            self.skip(b" \t\n;");
-            if self.peek().is_none() {
-                return Ok(out);
-            }
-            if out.len() >= MAX_SED_COMMANDS {
-                return Err(self.error("unknown_command", b""));
-            }
-            if self.peek() == Some(b'#') {
-                while self.next().is_some_and(|c| c != b'\n') {}
-                continue;
-            }
-            let from = self.address()?;
-            let mut to = None;
-            if from.is_some() && self.peek() == Some(b',') {
-                self.i += 1;
-                to = self.address()?;
-                if to.is_none() {
-                    return Err(self.error("unexpected_comma", b","));
-                }
-            }
-            self.skip(b" \t");
-            let mut negate = false;
-            while self.peek() == Some(b'!') {
-                self.i += 1;
-                negate = true;
-                self.skip(b" \t");
-            }
-            let Some(c) = self.next() else {
-                return Err(self.error("missing_command", b""));
-            };
-            let op = match c {
-                b's' => self.substitute()?,
-                b'd' => SedOp::Delete,
-                b'p' => SedOp::Print,
-                b'q' => SedOp::Quit,
-                b'=' => SedOp::Number,
-                b'a' => SedOp::Append(self.text()),
-                b'i' => SedOp::Insert(self.text()),
-                b'c' => SedOp::Change(self.text()),
-                other => return Err(self.error("unknown_command", &[other])),
-            };
-            if !matches!(op, SedOp::Append(_) | SedOp::Insert(_) | SedOp::Change(_)) {
-                self.skip(b" \t");
-                if !matches!(self.peek(), None | Some(b';' | b'\n' | b'#' | b'}')) {
-                    self.i += 1;
-                    return Err(self.error("extra_characters", &[c]));
-                }
-            }
-            out.push(SedCommand {
-                from,
-                to,
-                negate,
-                op,
-            });
-        }
-    }
-}
 
 /// How `xargs` splits its input; the error is the dialect key of an open quote.
 fn xargs_items(
@@ -554,6 +244,42 @@ fn od_columns(chunk: &[u8], format: &str) -> String {
         "x1" => chunk
             .iter()
             .for_each(|b| out.push_str(&format!(" {b:02x}"))),
+        "x4" | "o4" | "u1" | "u2" | "u4" | "d1" | "d2" | "d4" => {
+            let (size, width) = match format {
+                "u1" => (1, 3),
+                "d1" => (1, 4),
+                "u2" => (2, 5),
+                "d2" => (2, 6),
+                "u4" => (4, 10),
+                "o4" => (4, 11),
+                "x4" => (4, 8),
+                _ => (4, 11),
+            };
+            for group in chunk.chunks(size) {
+                let mut word = [0u8; 4];
+                for (to, from) in word.iter_mut().zip(group) {
+                    *to = *from;
+                }
+                let n = u32::from_le_bytes(word);
+                match format {
+                    "x4" => out.push_str(&format!(" {n:0width$x}")),
+                    "o4" => out.push_str(&format!(" {n:0width$o}")),
+                    "d1" => {
+                        let v = i8::from_le_bytes([word[0]]);
+                        out.push_str(&format!(" {v:>width$}"));
+                    }
+                    "d2" => {
+                        let v = i16::from_le_bytes([word[0], word[1]]);
+                        out.push_str(&format!(" {v:>width$}"));
+                    }
+                    "d4" => {
+                        let v = i32::from_le_bytes(word);
+                        out.push_str(&format!(" {v:>width$}"));
+                    }
+                    _ => out.push_str(&format!(" {n:>width$}")),
+                }
+            }
+        }
         "o1" => chunk
             .iter()
             .for_each(|b| out.push_str(&format!(" {b:03o}"))),
@@ -606,6 +332,18 @@ fn literal(bytes: Vec<u8>, quoted: bool) -> Word {
             quoted,
         }],
         raw: bytes,
+    }
+}
+
+/// The hex digest of `data` as the checksum tool `imp` computes it.
+fn digest_of(imp: &str, data: &[u8]) -> String {
+    match imp {
+        "md5sum" => hex_line(&Md5::digest(data)),
+        "sha1sum" => hex_line(&Sha1::digest(data)),
+        "sha224sum" => hex_line(&Sha224::digest(data)),
+        "sha384sum" => hex_line(&Sha384::digest(data)),
+        "sha512sum" => hex_line(&Sha512::digest(data)),
+        _ => hex_line(&Sha256::digest(data)),
     }
 }
 
@@ -928,14 +666,63 @@ impl ShellEngine {
         let mut o = Outcome::default();
         let mut utc = false;
         let mut format = None;
-        for a in args {
-            match a.as_str() {
+        let mut iso = None;
+        let mut given: Option<String> = None;
+        let mut reference: Option<String> = None;
+        let mut set: Option<String> = None;
+        let mut iter = args.iter();
+        while let Some(a) = iter.next() {
+            let (flag, attached) = match a.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
+                _ => match (a.get(..2), a.get(2..)) {
+                    (Some(f @ ("-d" | "-r" | "-s")), Some(v)) if !v.is_empty() => {
+                        (f, Some(v.to_owned()))
+                    }
+                    _ => (a.as_str(), None),
+                },
+            };
+            let mut value = || attached.clone().or_else(|| iter.next().cloned());
+            match flag {
                 "-u" | "--utc" | "--universal" => utc = true,
-                "-R" | "--rfc-email" => format = Some("%a, %d %b %Y %H:%M:%S %z".to_owned()),
-                "-I" => format = Some("%Y-%m-%d".to_owned()),
+                "-R" | "--rfc-email" | "--rfc-2822" => {
+                    format = Some("%a, %d %b %Y %H:%M:%S %z".to_owned());
+                }
+                "-d" | "--date" => match value() {
+                    Some(v) => given = Some(v),
+                    None => return self.bad_option(name, a),
+                },
+                "-r" | "--reference" => match value() {
+                    Some(v) => reference = Some(v),
+                    None => return self.bad_option(name, a),
+                },
+                "-s" | "--set" => match value() {
+                    Some(v) => set = Some(v),
+                    None => return self.bad_option(name, a),
+                },
+                "--iso-8601" => iso = Some(attached.clone().unwrap_or_default()),
+                "--rfc-3339" => {
+                    format = Some(match attached.as_deref() {
+                        Some("date") => "%Y-%m-%d".to_owned(),
+                        Some("ns") => "%Y-%m-%d %H:%M:%S.%N%:z".to_owned(),
+                        _ => "%Y-%m-%d %H:%M:%S%:z".to_owned(),
+                    });
+                }
+                s if s.starts_with("-I") => iso = Some(s.get(2..).unwrap_or_default().to_owned()),
                 s if s.starts_with('+') => format = Some(s.get(1..).unwrap_or_default().to_owned()),
                 s => return self.bad_option(name, s),
             }
+        }
+        if let Some(what) = iso {
+            format = Some(
+                match what.as_str() {
+                    "" | "date" => "%Y-%m-%d",
+                    "hours" => "%Y-%m-%dT%H%:z",
+                    "minutes" => "%Y-%m-%dT%H:%M%:z",
+                    "seconds" => "%Y-%m-%dT%H:%M:%S%:z",
+                    _ => "%Y-%m-%dT%H:%M:%S,%N%:z",
+                }
+                .to_owned(),
+            );
         }
         let format = match format {
             Some(f) => f,
@@ -967,15 +754,58 @@ impl ShellEngine {
             Some(z) if !utc => z.to_owned(),
             _ => "UTC".to_owned(),
         };
-        let line = timefmt::strftime(
-            self.ctx.now_secs(),
-            &format,
-            offset,
-            &zone,
-            &self.d.dialect.locale,
-        );
+        let now = self.ctx.now_secs().saturating_add(self.clock_shift);
+        let forms = datearg::Forms {
+            relative: self.d.option("date", "relative").and_then(Json::as_bool) != Some(false),
+        };
+        let mut when = now;
+        if let Some(text) = &given {
+            match datearg::parse(text, now, offset, forms) {
+                Some(t) => when = t,
+                None => {
+                    self.fail(&mut o, name, "invalid_date", x1("arg", text.clone()), 1);
+                    return o;
+                }
+            }
+        }
+        if let Some(file) = &reference {
+            match self.path(file).and_then(|p| self.fs.stat(&p)) {
+                Ok(m) => when = m.mtime,
+                Err(e) => {
+                    self.fail_path(&mut o, name, e.key(), file, 1);
+                    return o;
+                }
+            }
+        }
+        let mut refused = false;
+        if let Some(text) = &set {
+            match datearg::parse(text, now, offset, forms) {
+                Some(t) => when = t,
+                None => {
+                    self.fail(&mut o, name, "invalid_date", x1("arg", text.clone()), 1);
+                    return o;
+                }
+            }
+            if self.user.uid == 0 {
+                self.clock_shift = when.saturating_sub(self.ctx.now_secs());
+            } else {
+                self.fail(&mut o, name, "cannot_set", BTreeMap::new(), 1);
+                refused = true;
+            }
+        }
+        // Nanoseconds are not kept: digits that change with the second.
+        let format = if format.contains("%N") {
+            let nanos =
+                (when.unsigned_abs().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) % 1_000_000_000;
+            format.replace("%N", &format!("{nanos:09}"))
+        } else {
+            format
+        };
+        let line = timefmt::strftime(when, &format, offset, &zone, &self.d.dialect.locale);
+        let status = o.status;
         o.stdout = octets::encode(&line).into_owned();
         o.stdout.push(b'\n');
+        o.status = if refused { status } else { 0 };
         o
     }
 
@@ -984,7 +814,7 @@ impl ShellEngine {
     // ---------------------------------------------------------------------------------------
 
     /// The bytes of one operand, or of standard input for `-`; a failure is said.
-    fn operand(
+    pub(super) fn operand(
         &mut self,
         cmd: &str,
         file: &str,
@@ -1013,9 +843,13 @@ impl ShellEngine {
         let mut o = Outcome::default();
         let mut files = Vec::new();
         let mut binary = false;
+        let (mut check, mut quiet, mut silent) = (false, false, false);
         for a in args {
             match a.as_str() {
                 "-b" | "--binary" => binary = true,
+                "-c" | "--check" => check = true,
+                "--quiet" if check => quiet = true,
+                "--status" | "-s" if check => silent = true,
                 "-t" | "--text" | "--" => {}
                 s if s.starts_with('-') && s.len() > 1 => return self.bad_option(name, s),
                 s => files.push(s.to_owned()),
@@ -1023,6 +857,9 @@ impl ShellEngine {
         }
         if files.is_empty() {
             files.push("-".to_owned());
+        }
+        if check {
+            return self.check_digests(imp, name, &files, stdin, quiet, silent);
         }
         let mut status = 0;
         let mut measured = match self.measured.take() {
@@ -1043,11 +880,7 @@ impl ShellEngine {
                     if !self.ctx.meter.work(64 + data.len() as u64 / 8) {
                         break;
                     }
-                    match imp {
-                        "md5sum" => hex_line(&Md5::digest(&data)),
-                        "sha1sum" => hex_line(&Sha1::digest(&data)),
-                        _ => hex_line(&Sha256::digest(&data)),
-                    }
+                    digest_of(imp, &data)
                 }
             };
             let mark = if binary { '*' } else { ' ' };
@@ -1060,16 +893,100 @@ impl ShellEngine {
         o
     }
 
-    /// `od` and `hexdump -C`.
-    pub(super) fn b_od(
+    /// `md5sum -c` and its kin: every `HEX  name` line of each list is verified.
+    fn check_digests(
         &mut self,
         imp: &str,
+        name: &str,
+        lists: &[String],
+        mut stdin: Option<Vec<u8>>,
+        quiet: bool,
+        silent: bool,
+    ) -> Outcome {
+        let mut o = Outcome::default();
+        let length = match imp {
+            "md5sum" => 32,
+            "sha1sum" => 40,
+            "sha224sum" => 56,
+            "sha384sum" => 96,
+            "sha512sum" => 128,
+            _ => 64,
+        };
+        let (mut failed, mut unread, mut malformed, mut checked) = (0u64, 0u64, 0u64, 0u64);
+        for list in lists {
+            let Some(data) = self.operand(name, list, &mut stdin, &mut o) else {
+                return o;
+            };
+            for line in data.split(|b| *b == b'\n').take(10_000) {
+                if line.is_empty() {
+                    continue;
+                }
+                let entry = line
+                    .get(..length)
+                    .zip(line.get(length..))
+                    .and_then(|(hex, rest)| {
+                        let file = rest
+                            .strip_prefix(b"  ")
+                            .or_else(|| rest.strip_prefix(b" *"))?;
+                        (hex.iter().all(u8::is_ascii_hexdigit) && !file.is_empty())
+                            .then(|| (octets::decode(hex).to_ascii_lowercase(), file))
+                    });
+                let Some((want, file)) = entry else {
+                    malformed += 1;
+                    continue;
+                };
+                let file = octets::decode(file);
+                checked += 1;
+                let Ok(data) = self.read_file(&file) else {
+                    unread += 1;
+                    self.fail(&mut o, name, "no_such_file", x1("path", file.clone()), 1);
+                    if !silent {
+                        let mut x = x1("path", file);
+                        x.insert("result", Value::from("FAILED open or read"));
+                        self.say(&mut o, name, "checked", x, 1, true, false);
+                    }
+                    continue;
+                };
+                if !self.ctx.meter.work(64 + data.len() as u64 / 8) {
+                    return o;
+                }
+                let got = digest_of(imp, &data);
+                let ok = got == want;
+                failed += u64::from(!ok);
+                if !silent && !(quiet && ok) {
+                    let mut x = x1("path", file);
+                    x.insert("result", Value::from(if ok { "OK" } else { "FAILED" }));
+                    self.say(&mut o, name, "checked", x, 0, true, false);
+                }
+            }
+        }
+        if checked == 0 {
+            let list = lists.first().cloned().unwrap_or_default();
+            self.say(&mut o, name, "no_lines", x1("path", list), 1, true, true);
+        } else if !silent {
+            for (count, key) in [
+                (malformed, "bad_lines"),
+                (unread, "unread_count"),
+                (failed, "failed_count"),
+            ] {
+                if count > 0 {
+                    self.say(&mut o, name, key, x1("count", count), 1, true, true);
+                }
+            }
+        }
+        o.status = i32::from(failed > 0 || unread > 0 || checked == 0);
+        o
+    }
+
+    /// `od`.
+    pub(super) fn b_od(
+        &mut self,
         name: &str,
         args: &[String],
         mut stdin: Option<Vec<u8>>,
     ) -> Outcome {
         let mut o = Outcome::default();
-        let (mut canonical, mut all) = (false, false);
+        let mut all = false;
         let (mut format, mut base) = ("o2".to_owned(), 'o');
         let (mut skip, mut count) = (0u64, None);
         let mut files = Vec::new();
@@ -1089,30 +1006,26 @@ impl ShellEngine {
                     Some(rest.to_owned())
                 }
             };
-            let hexdump = imp == "hexdump";
             match letter {
-                'C' if hexdump => canonical = true,
                 'v' => all = true,
-                'n' if hexdump => count = value().and_then(|v| dd_number(&v)),
-                's' if hexdump => skip = value().and_then(|v| dd_number(&v)).unwrap_or(0),
-                'N' if !hexdump => count = value().and_then(|v| dd_number(&v)),
-                'j' if !hexdump => skip = value().and_then(|v| dd_number(&v)).unwrap_or(0),
-                'A' if !hexdump => match value().as_deref() {
+                'N' => count = value().and_then(|v| dd_number(&v)),
+                'j' => skip = value().and_then(|v| dd_number(&v)).unwrap_or(0),
+                'A' => match value().as_deref() {
                     Some(b @ ("o" | "d" | "x" | "n")) => base = b.chars().next().unwrap_or('o'),
                     _ => return self.bad_option(name, a),
                 },
-                't' if !hexdump => match value().as_deref() {
-                    Some(t @ ("x1" | "x2" | "o1" | "o2" | "c")) => t.clone_into(&mut format),
-                    Some("x1z") | None | Some(_) => return self.bad_option(name, a),
+                't' => match value().as_deref() {
+                    Some(
+                        t @ ("x1" | "x2" | "x4" | "o1" | "o2" | "o4" | "u1" | "u2" | "u4" | "d1"
+                        | "d2" | "d4" | "c"),
+                    ) => t.clone_into(&mut format),
+                    _ => return self.bad_option(name, a),
                 },
-                'c' if !hexdump && rest.is_empty() => "c".clone_into(&mut format),
-                'x' if !hexdump && rest.is_empty() => "x2".clone_into(&mut format),
-                'b' if !hexdump && rest.is_empty() => "o1".clone_into(&mut format),
+                'c' if rest.is_empty() => "c".clone_into(&mut format),
+                'x' if rest.is_empty() => "x2".clone_into(&mut format),
+                'b' if rest.is_empty() => "o1".clone_into(&mut format),
                 _ => return self.bad_option(name, a),
             }
-        }
-        if imp == "hexdump" && !canonical {
-            return self.bad_option(name, "");
         }
         if files.is_empty() {
             files.push("-".to_owned());
@@ -1146,41 +1059,12 @@ impl ShellEngine {
                 _ => String::new(),
             }
         };
-        if canonical {
-            let line = |at: usize, chunk: &[u8]| {
-                let mut hex = String::new();
-                for i in 0..16 {
-                    if i == 8 {
-                        hex.push(' ');
-                    }
-                    match chunk.get(i) {
-                        Some(b) => hex.push_str(&format!(" {b:02x}")),
-                        None => hex.push_str("   "),
-                    }
-                }
-                let shown: String = chunk
-                    .iter()
-                    .map(|b| match b {
-                        0x20..=0x7e => char::from(*b),
-                        _ => '.',
-                    })
-                    .collect();
-                format!("{:08x} {hex}  |{shown}|\n", at.saturating_add(start))
-            };
-            dump(data, all, &line, &mut o.stdout);
-            if !data.is_empty() {
-                o.stdout.extend_from_slice(
-                    format!("{:08x}\n", start.saturating_add(data.len())).as_bytes(),
-                );
-            }
-        } else {
-            let line =
-                |at: usize, chunk: &[u8]| format!("{}{}\n", offset(at), od_columns(chunk, &format));
-            dump(data, all, &line, &mut o.stdout);
-            if base != 'n' {
-                o.stdout
-                    .extend_from_slice(format!("{}\n", offset(data.len())).as_bytes());
-            }
+        let line =
+            |at: usize, chunk: &[u8]| format!("{}{}\n", offset(at), od_columns(chunk, &format));
+        dump(data, all, &line, &mut o.stdout);
+        if base != 'n' {
+            o.stdout
+                .extend_from_slice(format!("{}\n", offset(data.len())).as_bytes());
         }
         o
     }
@@ -1258,18 +1142,9 @@ impl ShellEngine {
                 // Without a count it goes on until there is no room.
                 let n = wanted.unwrap_or(usize::MAX).min(max);
                 let full = wanted.is_none_or(|w| w > max);
-                if !self.ctx.meter.build(n) || !self.ctx.meter.work(n as u64 / 64) {
-                    return Err(FsError::TooLarge);
-                }
-                let mut data = vec![0u8; n];
-                if path != "/dev/zero" {
-                    for chunk in data.chunks_mut(32) {
-                        let random: [u8; 32] = rsh_base::random_array(self.ctx.env.as_ref());
-                        for (to, from) in chunk.iter_mut().zip(random) {
-                            *to = from;
-                        }
-                    }
-                }
+                let data = self
+                    .device_bytes(n, path != "/dev/zero")
+                    .ok_or(FsError::TooLarge)?;
                 // Skipping an endless device changes nothing.
                 Ok((data, full))
             }
@@ -1480,7 +1355,15 @@ impl ShellEngine {
                         ("short", Value::from(human_busybox(n))),
                         ("seconds", Value::from(general(seconds))),
                         ("seconds_fixed", Value::from(format!("{seconds:.6}"))),
-                        ("rate", Value::from(si(rate))),
+                        // Nothing copied is still given a unit.
+                        (
+                            "rate",
+                            Value::from(if bytes == 0 {
+                                "0.0 kB".into()
+                            } else {
+                                si(rate)
+                            }),
+                        ),
                         ("rate_short", Value::from(human_busybox(rate))),
                     ]);
                     self.say(o, name, "summary", extra, status, true, true);
@@ -1513,6 +1396,8 @@ impl ShellEngine {
         let (mut per, mut replace, mut delimiter) = (None, None, None);
         let (mut skip_empty, mut trace) = (false, false);
         let mut rest = argv.get(1..).unwrap_or_default();
+        let (mut max_lines, mut eof, mut arg_file) = (None, None, None);
+        let accepted = self.opt_str(name, "flags");
         while let Some((a, tail)) = rest.split_first() {
             let a = octets::decode(a);
             if a == "--" {
@@ -1523,9 +1408,34 @@ impl ShellEngine {
                 break;
             };
             rest = tail;
-            let mut chars = flag.chars();
-            let letter = chars.next().unwrap_or_default();
-            let attached = chars.as_str().to_owned();
+            // A long option is the letter it stands for, with its `=value` attached.
+            let (letter, attached) = if let Some(long) = flag.strip_prefix('-') {
+                let (word, value) = long.split_once('=').unwrap_or((long, ""));
+                let letter = match word {
+                    "null" => '0',
+                    "no-run-if-empty" => 'r',
+                    "verbose" => 't',
+                    "max-args" => 'n',
+                    "max-lines" => 'L',
+                    "max-procs" => 'P',
+                    "max-chars" => 's',
+                    "replace" => 'i',
+                    "delimiter" => 'd',
+                    "eof" => 'e',
+                    "arg-file" => 'a',
+                    "exit" => 'x',
+                    "open-tty" => 'o',
+                    _ => return self.bad_option(name, &a),
+                };
+                (letter, value.to_owned())
+            } else {
+                let mut chars = flag.chars();
+                let letter = chars.next().unwrap_or_default();
+                (letter, chars.as_str().to_owned())
+            };
+            if accepted.as_ref().is_some_and(|f| !f.contains(letter)) {
+                return self.bad_option(name, &format!("-{letter}"));
+            }
             let mut value = || {
                 if !attached.is_empty() {
                     return Some(attached.clone());
@@ -1535,16 +1445,37 @@ impl ShellEngine {
                 Some(octets::decode(v))
             };
             match letter {
-                '0' if attached.is_empty() => delimiter = Some(0),
-                'r' if attached.is_empty() => skip_empty = true,
-                't' if attached.is_empty() => trace = true,
-                'n' => match value()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|n| *n > 0)
-                {
-                    Some(n) => per = Some(n),
-                    None => return self.bad_option(name, &a),
-                },
+                // Flags that take no value may be written together.
+                '0' | 'r' | 't' | 'x' | 'o' => {
+                    for c in std::iter::once(letter).chain(attached.chars()) {
+                        match c {
+                            '0' => delimiter = Some(0),
+                            'r' => skip_empty = true,
+                            't' => trace = true,
+                            'x' | 'o' => {}
+                            _ => return self.bad_option(name, &format!("-{c}")),
+                        }
+                    }
+                }
+                'n' | 'L' | 'P' | 's' => {
+                    let number = value().and_then(|v| v.parse::<usize>().ok());
+                    match (letter, number) {
+                        ('n', Some(n)) if n > 0 => per = Some(n),
+                        ('L', Some(n)) if n > 0 => max_lines = Some(n),
+                        // Commands run one after the other whatever is asked.
+                        ('P' | 's', Some(_)) => {}
+                        _ => return self.bad_option(name, &a),
+                    }
+                }
+                'l' => {
+                    max_lines = Some(
+                        attached
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .unwrap_or(1),
+                    );
+                }
                 'I' => match value().filter(|v| !v.is_empty()) {
                     Some(v) => replace = Some(octets::encode(&v).into_owned()),
                     None => return self.bad_option(name, &a),
@@ -1556,26 +1487,75 @@ impl ShellEngine {
                         octets::encode(&attached).into_owned()
                     });
                 }
+                'E' => eof = value().map(|v| octets::encode(&v).into_owned()),
+                'e' => {
+                    eof = (!attached.is_empty()).then(|| octets::encode(&attached).into_owned());
+                }
+                'a' => arg_file = value(),
                 'd' => match value().map(|v| (v.len(), v)) {
                     Some((1, v)) => delimiter = v.bytes().next(),
                     Some((2, v)) if v == r"\n" => delimiter = Some(b'\n'),
                     Some((2, v)) if v == r"\0" => delimiter = Some(0),
+                    Some((2, v)) if v == r"\t" => delimiter = Some(b'\t'),
                     _ => return self.bad_option(name, &a),
                 },
                 _ => return self.bad_option(name, &a),
             }
         }
+        let data = match arg_file {
+            Some(file) => match self.read_file(&file) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    self.fail_path(&mut o, name, e.key(), &file, 1);
+                    return o;
+                }
+            },
+            None => None,
+        };
         let mut command: Vec<Vec<u8>> = rest.to_vec();
         if command.is_empty() {
             command.push(b"echo".to_vec());
         }
-        let data = stdin.unwrap_or_default();
+        let data = data.or(stdin).unwrap_or_default();
         if !self.ctx.meter.work(64 + data.len() as u64 / 4)
             || !self.ctx.meter.build(data.len().saturating_mul(2))
         {
             return o;
         }
-        let (items, open) = xargs_items(&data, delimiter, replace.is_some() && delimiter.is_none());
+        // `-L`: a line that ends in a blank goes on in the next.
+        let mut lines_of: Vec<usize> = Vec::new();
+        let (mut items, open) = match max_lines {
+            Some(_) if delimiter.is_none() && replace.is_none() => {
+                let mut items = Vec::new();
+                let mut open = None;
+                let mut joined = Vec::new();
+                for line in data.split_inclusive(|c| *c == b'\n') {
+                    joined.extend_from_slice(line);
+                    let body = line.strip_suffix(b"\n").unwrap_or(line);
+                    if body.ends_with(b" ") || body.ends_with(b"\t") {
+                        if joined.ends_with(b"\n") {
+                            joined.pop();
+                        }
+                        continue;
+                    }
+                    let (mut some, unmatched) = xargs_items(&joined, None, false);
+                    joined.clear();
+                    if !some.is_empty() {
+                        lines_of.push(some.len());
+                        items.append(&mut some);
+                    }
+                    open = open.or(unmatched);
+                }
+                (items, open)
+            }
+            _ => xargs_items(&data, delimiter, replace.is_some() && delimiter.is_none()),
+        };
+        // `-E`: what follows the end string is not read.
+        if let Some(eof) = eof.filter(|_| delimiter.is_none())
+            && let Some(at) = items.iter().position(|i| *i == eof)
+        {
+            items.truncate(at);
+        }
         // Which words each command gets.
         let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
         if let Some(mark) = &replace {
@@ -1597,8 +1577,22 @@ impl ShellEngine {
             let most = per.unwrap_or(XARGS_ARGS).min(XARGS_ARGS);
             let mut words = command.clone();
             let (mut n, mut size) = (0, 0);
-            for item in items {
-                if n >= most || (n > 0 && size + item.len() > XARGS_BYTES) {
+            // With `-L`, the items of so many lines go to one command.
+            let mut line_ends = Vec::new();
+            if let Some(per_command) = max_lines {
+                let mut total = 0;
+                for (i, count) in lines_of.iter().enumerate() {
+                    total += count;
+                    if (i + 1) % per_command == 0 {
+                        line_ends.push(total);
+                    }
+                }
+            }
+            for (at, item) in items.into_iter().enumerate() {
+                if n >= most
+                    || (n > 0 && size + item.len() > XARGS_BYTES)
+                    || (n > 0 && line_ends.binary_search(&at).is_ok())
+                {
                     batches.push(std::mem::replace(&mut words, command.clone()));
                     (n, size) = (0, 0);
                 }
@@ -1666,7 +1660,7 @@ impl ShellEngine {
     }
 
     /// Whether `xargs` can run `name`: a command of the dialect, by name or in its place.
-    fn runs(&self, name: &str) -> bool {
+    pub(super) fn runs(&self, name: &str) -> bool {
         match name.rsplit_once('/') {
             Some((dir, base)) => {
                 self.d.dialect.bin_dirs.iter().any(|b| b == dir)
@@ -1687,30 +1681,94 @@ impl ShellEngine {
         mut stdin: Option<Vec<u8>>,
     ) -> Outcome {
         let mut o = Outcome::default();
-        let (mut quiet, mut extended) = (false, false);
+        let flag = |s: &Self, key: &str, otherwise: bool| {
+            s.d.option(name, key)
+                .and_then(Json::as_bool)
+                .unwrap_or(otherwise)
+        };
+        let flavor = sed::Flavor {
+            gnu: flag(self, "gnu", true),
+            lenient: flag(self, "lenient", false),
+        };
+        let (mut quiet, mut extended, mut separate, mut zero) = (false, false, false, false);
         let mut in_place: Option<String> = None;
-        let mut scripts = Vec::new();
+        let mut scripts: Vec<Vec<u8>> = Vec::new();
+        let mut script_files = Vec::new();
         let mut operands = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            match a.as_str() {
-                "-n" | "--quiet" | "--silent" => quiet = true,
-                "-E" | "-r" | "--regexp-extended" => extended = true,
-                "-ne" => {
-                    quiet = true;
-                    scripts.extend(it.next().cloned());
+            if a == "--" {
+                operands.extend(it.by_ref().cloned());
+                break;
+            }
+            if let Some(long) = a.strip_prefix("--") {
+                let (word, value) = match long.split_once('=') {
+                    Some((w, v)) => (w, Some(v.to_owned())),
+                    None => (long, None),
+                };
+                match word {
+                    "quiet" | "silent" => quiet = true,
+                    "regexp-extended" => extended = true,
+                    "separate" if flavor.gnu => separate = true,
+                    "null-data" if flavor.gnu => zero = true,
+                    "in-place" => in_place = Some(value.unwrap_or_default()),
+                    "expression" => {
+                        let v = value.or_else(|| it.next().cloned()).unwrap_or_default();
+                        scripts.push(octets::encode(&v).into_owned());
+                    }
+                    "file" => script_files.extend(value.or_else(|| it.next().cloned())),
+                    _ => return self.bad_option(name, a),
                 }
-                "-e" | "--expression" => scripts.extend(it.next().cloned()),
-                "-s" | "--separate" => {}
-                "--" => operands.extend(it.by_ref().cloned()),
-                s if s.starts_with("-i") => {
-                    in_place = Some(s.get(2..).unwrap_or_default().to_owned());
+                continue;
+            }
+            let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+                operands.push(a.clone());
+                continue;
+            };
+            for (i, c) in cluster.char_indices() {
+                let rest = cluster.get(i + c.len_utf8()..).unwrap_or_default();
+                match c {
+                    'n' => quiet = true,
+                    'E' | 'r' => extended = true,
+                    's' if flavor.gnu => separate = true,
+                    'z' if flavor.gnu => zero = true,
+                    'e' | 'f' => {
+                        let value = if rest.is_empty() {
+                            it.next().cloned()
+                        } else {
+                            Some(rest.to_owned())
+                        };
+                        let Some(value) = value else {
+                            return self.bad_option(name, a);
+                        };
+                        if c == 'e' {
+                            scripts.push(octets::encode(&value).into_owned());
+                        } else {
+                            script_files.push(value);
+                        }
+                        break;
+                    }
+                    'i' => {
+                        in_place = Some(rest.to_owned());
+                        break;
+                    }
+                    _ => return self.bad_option(name, &format!("-{c}")),
                 }
-                s if s.starts_with("--in-place") => {
-                    in_place = Some(s.get(11..).unwrap_or_default().to_owned());
+            }
+        }
+        for file in script_files {
+            match self.read_file(&file) {
+                Ok(mut data) => {
+                    if data.ends_with(b"\n") {
+                        data.pop();
+                    }
+                    scripts.push(data);
                 }
-                s if s.starts_with('-') && s.len() > 1 => return self.bad_option(name, s),
-                _ => operands.push(a.clone()),
+                Err(e) => {
+                    let extra = x([("path", Value::from(file)), ("error", Value::from(e.key()))]);
+                    self.fail(&mut o, name, "no_script_file", extra, 1);
+                    return o;
+                }
             }
         }
         if scripts.is_empty() {
@@ -1718,228 +1776,158 @@ impl ShellEngine {
                 self.fail(&mut o, name, "usage", BTreeMap::new(), 1);
                 return o;
             }
-            scripts.push(operands.remove(0));
+            scripts.push(octets::encode(&operands.remove(0)).into_owned());
         }
-        let script = scripts.join("\n");
-        let script = octets::encode(&script);
-        if !self.ctx.meter.work(64 + script.len() as u64 * 8)
-            || !self.ctx.meter.build(script.len().saturating_mul(64))
+        let size = scripts.iter().map(Vec::len).sum::<usize>();
+        if !self.ctx.meter.work(64 + size as u64 * 8)
+            || !self.ctx.meter.build(size.saturating_mul(64))
         {
             return o;
         }
-        let parser = SedParser {
-            s: &script,
-            i: 0,
-            extended,
-        };
-        let commands = match parser.parse() {
-            Ok(c) => c,
+        let script = match sed::Script::parse(&scripts, extended, flavor) {
+            Ok(s) => s,
             Err(e) => {
-                let unimplemented = e.unimplemented();
-                let extra = x([
-                    ("pos", Value::from(e.at as u64)),
-                    ("command", Value::from(e.command)),
-                ]);
-                self.fail(&mut o, name, e.key, extra, 1);
-                // A real `sed` would have run it: the dialect's text stands in, as a miss.
-                if unimplemented {
-                    o.missing = Some(MissReason::UnsupportedArguments);
-                }
+                self.sed_error(&mut o, name, &e);
                 return o;
             }
         };
+        if in_place.is_some() && operands.is_empty() {
+            self.fail(&mut o, name, "no_input_files", BTreeMap::new(), 4);
+            return o;
+        }
         if operands.is_empty() {
             operands.push("-".to_owned());
         }
-        match in_place {
-            None => {
-                let mut data = Vec::new();
-                let max = self.ctx.limits.max_file_bytes;
-                for f in &operands {
-                    if let Some(d) = self.operand(name, f, &mut stdin, &mut o) {
-                        // A file that does not end its line does not run into the next.
-                        if !data.is_empty() && !data.ends_with(b"\n") {
-                            data.push(b'\n');
-                        }
-                        data.extend(d);
-                        data.truncate(max);
+        let files = script.files();
+        let mut reads = BTreeMap::new();
+        for file in files.read {
+            // A file that cannot be read is as if empty.
+            if let Ok(data) = self.read_file(&file) {
+                reads.insert(file, data);
+            }
+        }
+        // What `w` names is emptied before the first line.
+        for file in &files.write {
+            if !matches!(file.as_str(), "/dev/stdout" | "/dev/stderr")
+                && let Err(e) = self.write_file(file, b"", false, WriteCause::Builtin)
+            {
+                let extra = x([
+                    ("path", Value::from(file.clone())),
+                    ("error", Value::from(e.key())),
+                ]);
+                self.fail(&mut o, name, "cannot_write", extra, 4);
+                return o;
+            }
+        }
+        let delimiter = if zero { b'\0' } else { b'\n' };
+        let max = self.ctx.limits.max_file_bytes;
+        let mut texts: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut held = 0usize;
+        for f in &operands {
+            if let Some(mut d) = self.operand(name, f, &mut stdin, &mut o) {
+                d.truncate(max.saturating_sub(held));
+                held += d.len();
+                texts.push((f.clone(), d));
+            }
+        }
+        let read_status = o.status;
+        // Each file of `-i` and `-s` is a stream of its own.
+        let streams: Vec<Vec<usize>> = if in_place.is_some() || separate {
+            (0..texts.len()).map(|i| vec![i]).collect()
+        } else {
+            vec![(0..texts.len()).collect()]
+        };
+        let mut status = read_status;
+        let mut written: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for stream in streams {
+            if self.exhausted() {
+                break;
+            }
+            let mut input = sed::Input::new();
+            for (name, data) in stream.iter().filter_map(|i| texts.get(*i)) {
+                input.push(name, data, delimiter);
+            }
+            if !self.ctx.meter.build(input.lines.len().saturating_mul(40)) {
+                break;
+            }
+            let run = script.run(&input, &reads, quiet, delimiter, max, &self.ctx.meter);
+            if run.truncated {
+                self.ctx.emit(ShellEvent::Anomaly {
+                    kind: "output_truncated".to_owned(),
+                    detail: format!("{max} bytes"),
+                });
+            }
+            for (file, data) in run.written {
+                let into = written.entry(file).or_default();
+                if into.len().saturating_add(data.len()) <= max {
+                    into.extend(data);
+                }
+            }
+            o.stderr.extend(run.err);
+            match &in_place {
+                None => {
+                    if o.stdout.len() <= max {
+                        o.stdout.extend(run.out);
                     }
                 }
-                let status = o.status;
-                o.stdout = self.sed_run(&commands, &data, quiet);
-                o.status = status;
-            }
-            Some(suffix) => {
-                let mut status = 0;
-                for f in &operands {
-                    let Some(data) = self.operand(name, f, &mut stdin, &mut o) else {
-                        status = o.status;
+                Some(suffix) => {
+                    let Some((file, data)) = stream.first().and_then(|i| texts.get(*i)) else {
                         continue;
                     };
-                    let new = self.sed_run(&commands, &data, quiet);
                     if self.exhausted() {
                         break;
                     }
                     let mut saved = Ok(());
                     if !suffix.is_empty() {
-                        let copy = format!("{f}{suffix}");
+                        let copy = format!("{file}{suffix}");
                         saved = self
-                            .write_file(&copy, &data, false, WriteCause::Copy)
+                            .write_file(&copy, data, false, WriteCause::Copy)
                             .map(|_| ());
                     }
-                    let saved =
-                        saved.and_then(|()| self.write_file(f, &new, false, WriteCause::Builtin));
+                    let saved = saved
+                        .and_then(|()| self.write_file(file, &run.out, false, WriteCause::Builtin));
                     if let Err(e) = saved {
-                        self.fail_path(&mut o, name, e.key(), f, 1);
+                        self.fail_path(&mut o, name, e.key(), file, 4);
                         status = o.status;
                     }
                 }
-                o.status = status;
+            }
+            if let Some(e) = run.failed {
+                self.sed_error(&mut o, name, &e);
+                status = o.status;
+                break;
+            }
+            if let Some(code) = run.status {
+                if code != 0 {
+                    status = i32::from(code);
+                }
+                break;
             }
         }
+        for (file, data) in written {
+            if !matches!(file.as_str(), "/dev/stdout" | "/dev/stderr")
+                && let Err(e) = self.write_file(&file, &data, false, WriteCause::Builtin)
+            {
+                self.fail_path(&mut o, name, e.key(), &file, 4);
+                status = o.status;
+            }
+        }
+        o.status = status;
         o
     }
 
-    /// Runs a parsed script over `input`. What it builds is bounded like a file and charged
-    /// to the line, and so is each match it tries.
-    fn sed_run(&mut self, commands: &[SedCommand], input: &[u8], quiet: bool) -> Vec<u8> {
-        let max = self.ctx.limits.max_file_bytes;
-        let mut out = Vec::new();
-        let mut open = vec![false; commands.len()];
-        let count = text::line_count(input);
-        let unended = !input.is_empty() && !input.ends_with(b"\n");
-        let body = input.strip_suffix(b"\n").unwrap_or(input);
-        let lines = body.split(|b| *b == b'\n').take(count);
-        for (index, line) in lines.enumerate() {
-            let number = index as u64 + 1;
-            let last = index + 1 == count;
-            if !self.ctx.meter.work(64 + commands.len() as u64 * 8) {
-                break;
-            }
-            let mut space = line.to_vec();
-            let mut after: Vec<&[u8]> = Vec::new();
-            let (mut deleted, mut quit) = (false, false);
-            let before = out.len();
-            for (command, open) in commands.iter().zip(&mut open) {
-                let hit = |address: &Address, space: &[u8]| match address {
-                    Address::Line(n) => *n == number,
-                    Address::Last => last,
-                    Address::Matches(re, pattern) => {
-                        self.ctx.meter.work(text::match_cost(pattern, space.len()))
-                            && re.is_match(space)
-                    }
-                };
-                let mut ends_range = false;
-                let selected = match (&command.from, &command.to) {
-                    (None, _) => true,
-                    (Some(from), None) => hit(from, &space),
-                    (Some(from), Some(to)) => {
-                        if *open {
-                            let end = match to {
-                                Address::Line(n) => number >= *n,
-                                other => hit(other, &space),
-                            };
-                            ends_range = end;
-                            *open = !end;
-                            true
-                        } else if hit(from, &space) {
-                            // A range that would end before it starts is one line.
-                            let one = matches!(to, Address::Line(n) if *n <= number);
-                            ends_range = one;
-                            *open = !one;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                };
-                if selected == command.negate {
-                    continue;
-                }
-                match &command.op {
-                    SedOp::Delete => {
-                        deleted = true;
-                        break;
-                    }
-                    SedOp::Print => {
-                        out.extend_from_slice(&space);
-                        out.push(b'\n');
-                    }
-                    SedOp::Quit => {
-                        quit = true;
-                        break;
-                    }
-                    SedOp::Number => out.extend_from_slice(format!("{number}\n").as_bytes()),
-                    SedOp::Append(t) => after.push(t),
-                    SedOp::Insert(t) => {
-                        out.extend_from_slice(t);
-                        out.push(b'\n');
-                    }
-                    SedOp::Change(t) => {
-                        // Once for a range, where it ends.
-                        if command.to.is_none() || command.negate || ends_range {
-                            out.extend_from_slice(t);
-                            out.push(b'\n');
-                        }
-                        deleted = true;
-                        break;
-                    }
-                    SedOp::Substitute {
-                        re,
-                        pattern,
-                        replacement,
-                        global,
-                        nth,
-                        print,
-                    } => {
-                        if !self.ctx.meter.work(text::match_cost(pattern, space.len())) {
-                            break;
-                        }
-                        let (new, changed) =
-                            substitute(re, &space, replacement, *global, *nth, max);
-                        if changed {
-                            if !self.ctx.meter.build(new.len())
-                                || !self.ctx.meter.work(new.len() as u64 / 16)
-                            {
-                                break;
-                            }
-                            space = new;
-                            if *print {
-                                out.extend_from_slice(&space);
-                                out.push(b'\n');
-                            }
-                        }
-                    }
-                }
-                if out.len() > max || self.exhausted() {
-                    break;
-                }
-            }
-            if !deleted && !quiet {
-                out.extend_from_slice(&space);
-                out.push(b'\n');
-            }
-            for t in after {
-                out.extend_from_slice(t);
-                out.push(b'\n');
-            }
-            // A last line without a newline stays without one.
-            if last && unended && out.len() > before {
-                out.pop();
-            }
-            if out.len() > max {
-                out.truncate(max);
-                self.ctx.emit(ShellEvent::Anomaly {
-                    kind: "output_truncated".to_owned(),
-                    detail: format!("{max} bytes"),
-                });
-                break;
-            }
-            if !self.ctx.meter.build(out.len() - before) || quit {
-                break;
-            }
+    fn sed_error(&mut self, o: &mut Outcome, name: &str, e: &sed::Error) {
+        let extra = x([
+            ("column", Value::from(e.at as u64)),
+            ("pos", Value::from(e.at as u64)),
+            ("expression", Value::from(e.expression as u64)),
+            ("command", Value::from(e.command.clone())),
+        ]);
+        self.fail(o, name, e.key, extra, 1);
+        // A real `sed` would have run it: the dialect's text stands in, as a miss.
+        if e.key == "unknown_command" && e.command == "e" {
+            o.missing = Some(MissReason::UnsupportedArguments);
         }
-        out
     }
 }
 
@@ -1961,47 +1949,4 @@ fn replaced(word: &[u8], mark: &[u8], item: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// `s///` on one line: the new line and whether anything matched. Stops past `max` bytes.
-fn substitute(
-    re: &Regex,
-    line: &[u8],
-    replacement: &[Piece],
-    global: bool,
-    nth: u64,
-    max: usize,
-) -> (Vec<u8>, bool) {
-    let first = nth.max(1);
-    let mut out = Vec::new();
-    let mut copied = 0usize;
-    let mut changed = false;
-    let mut seen = 0u64;
-    for found in re.captures_iter(line) {
-        seen += 1;
-        if seen < first {
-            continue;
-        }
-        let Some(all) = found.get(0) else { break };
-        out.extend_from_slice(line.get(copied..all.start()).unwrap_or_default());
-        for piece in replacement {
-            match piece {
-                Piece::Text(t) => out.extend_from_slice(t),
-                Piece::Group(g) => {
-                    out.extend_from_slice(found.get(*g).map_or(&[][..], |m| m.as_bytes()));
-                }
-            }
-            if out.len() > max {
-                break;
-            }
-        }
-        copied = all.end();
-        changed = true;
-        if !global || out.len() > max {
-            break;
-        }
-    }
-    out.extend_from_slice(line.get(copied..).unwrap_or_default());
-    out.truncate(max.saturating_add(1));
-    (out, changed)
 }

@@ -204,18 +204,7 @@ impl Session {
     /// Resolves `given` and opens it as a directory: it must exist, be a directory (after
     /// links), be reachable and be readable.
     async fn open_dir(&mut self, fs: &dyn FtpFileSystem, given: &[u8]) -> Option<FtpPath> {
-        let p = Arc::clone(&self.persona);
-        let r = path::resolve(
-            &self.cwd,
-            &self.root,
-            given,
-            &p.paths,
-            p.limits.max_path_bytes,
-        );
-        if !r.shapes.is_empty() {
-            self.path_anomaly(&r.shapes, given);
-        }
-        let target = r.path?;
+        let target = self.resolve_path(given)?;
         let meta = fs.stat(&target).await.ok()?;
         if !meta.is_dir() || !self.may(&meta, 4) || !self.may_reach(fs, &target).await {
             return None;
@@ -224,12 +213,12 @@ impl Session {
     }
 
     /// Resolves a path without reporting anomalies.
-    fn resolve_quiet(&self, given: &[u8]) -> Option<FtpPath> {
+    pub(crate) fn resolve_quiet(&self, given: &[u8]) -> Option<FtpPath> {
         let p = &self.persona;
         path::resolve(
             &self.cwd,
             &self.root,
-            given,
+            &self.expand_home(given),
             &p.paths,
             p.limits.max_path_bytes,
         )
@@ -246,11 +235,57 @@ pub(crate) fn glob_match(pat: &[u8], name: &[u8]) -> bool {
 
 /// [`glob_match`], with `{a,b}` recognised only when `braces`.
 pub(crate) fn glob_match_with(pat: &[u8], name: &[u8], braces: bool) -> bool {
-    let mut budget = GLOB_BUDGET;
-    glob(pat, name, &mut budget, braces)
+    glob_match_opts(pat, name, braces, false)
 }
 
-fn glob(pat: &[u8], name: &[u8], budget: &mut u32, braces: bool) -> bool {
+/// [`glob_match_with`], with `[a-z]` and `[!a]` classes recognised when `brackets`.
+pub(crate) fn glob_match_opts(pat: &[u8], name: &[u8], braces: bool, brackets: bool) -> bool {
+    let mut budget = GLOB_BUDGET;
+    glob(pat, name, &mut budget, Syntax { braces, brackets })
+}
+
+#[derive(Clone, Copy)]
+struct Syntax {
+    braces: bool,
+    brackets: bool,
+}
+
+/// Whether `c` is in the class that `pat` starts (the bytes after `[`), and what follows
+/// the class; `None` when it has no closing `]`.
+fn class(pat: &[u8], c: u8) -> Option<(bool, &[u8])> {
+    let (negated, body) = match pat.split_first() {
+        Some((b'!' | b'^', rest)) => (true, rest),
+        _ => (false, pat),
+    };
+    // A `]` in first place is a member.
+    let close = body
+        .iter()
+        .skip(1)
+        .position(|&b| b == b']')?
+        .checked_add(1)?;
+    let members = body.get(..close)?;
+    let after = body.get(close.checked_add(1)?..)?;
+    let mut found = false;
+    let mut i = 0;
+    while let Some(&low) = members.get(i) {
+        match (
+            members.get(i.saturating_add(1)),
+            members.get(i.saturating_add(2)),
+        ) {
+            (Some(b'-'), Some(&high)) => {
+                found |= (low..=high).contains(&c);
+                i = i.saturating_add(3);
+            }
+            _ => {
+                found |= low == c;
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    Some((found != negated, after))
+}
+
+fn glob(pat: &[u8], name: &[u8], budget: &mut u32, syntax: Syntax) -> bool {
     if *budget == 0 {
         return false;
     }
@@ -265,30 +300,40 @@ fn glob(pat: &[u8], name: &[u8], budget: &mut u32, braces: bool) -> bool {
                 let n = rest.iter().take_while(|&&b| b == b'*').count();
                 rest.get(n..).unwrap_or_default()
             };
-            (0..=name.len()).any(|i| glob(rest, name.get(i..).unwrap_or_default(), budget, braces))
+            (0..=name.len()).any(|i| glob(rest, name.get(i..).unwrap_or_default(), budget, syntax))
         }
         b'?' => match name.split_first() {
-            Some((_, tail)) => glob(rest, tail, budget, braces),
+            Some((_, tail)) => glob(rest, tail, budget, syntax),
             None => false,
         },
-        b'{' if braces => match rest.iter().position(|&b| b == b'}') {
+        b'[' if syntax.brackets => {
+            let Some((&first, tail)) = name.split_first() else {
+                return false;
+            };
+            match class(rest, first) {
+                Some((true, after)) => glob(after, tail, budget, syntax),
+                Some((false, _)) => false,
+                None => first == c && glob(rest, tail, budget, syntax),
+            }
+        }
+        b'{' if syntax.braces => match rest.iter().position(|&b| b == b'}') {
             Some(end) => {
                 let inner = rest.get(..end).unwrap_or_default();
                 let after = rest.get(end.saturating_add(1)..).unwrap_or_default();
                 inner.split(|&b| b == b',').any(|alt| {
                     let mut p = alt.to_vec();
                     p.extend_from_slice(after);
-                    glob(&p, name, budget, braces)
+                    glob(&p, name, budget, syntax)
                 })
             }
             None => {
                 name.first() == Some(&c)
-                    && glob(rest, name.get(1..).unwrap_or_default(), budget, braces)
+                    && glob(rest, name.get(1..).unwrap_or_default(), budget, syntax)
             }
         },
         _ => {
             name.first() == Some(&c)
-                && glob(rest, name.get(1..).unwrap_or_default(), budget, braces)
+                && glob(rest, name.get(1..).unwrap_or_default(), budget, syntax)
         }
     }
 }
@@ -313,6 +358,19 @@ mod tests {
     }
 
     #[test]
+    fn classes() {
+        let m = |p: &[u8], n: &[u8]| super::glob_match_opts(p, n, false, true);
+        assert!(m(b"[r]eports", b"reports"));
+        assert!(m(b"[a-z]eports", b"reports"));
+        assert!(m(b"[!a]eports", b"reports"));
+        assert!(!m(b"[!r]eports", b"reports"));
+        assert!(!m(b"[abc]eports", b"reports"));
+        assert!(m(b"a[]]b", b"a]b"));
+        assert!(m(b"a[b", b"a[b"));
+        assert!(!m(b"{a,b}", b"a"));
+    }
+
+    #[test]
     fn pathological_patterns_end() {
         let pat = b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
         let name = [b'a'; 200];
@@ -328,6 +386,7 @@ mod tests {
             name in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
         ) {
             let _ = glob_match(&pat, &name);
+            let _ = super::glob_match_opts(&pat, &name, true, true);
         }
 
         #[test]

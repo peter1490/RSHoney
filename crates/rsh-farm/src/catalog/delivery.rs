@@ -273,6 +273,11 @@ impl Delivered {
         self.worlds.get(id).map(|w| w.world.clone())
     }
 
+    /// The SHA-256 of world `id`, when delivered and held.
+    pub(crate) fn world_digest(&self, id: &str) -> Option<Sha256Digest> {
+        self.worlds.get(id).map(|w| w.sha256)
+    }
+
     /// The persona `id`, when the control plane delivers it.
     pub fn persona(&self, id: PersonaId) -> Option<&Result<LoadedPersona, ContentFailure>> {
         self.personas.get(&id)

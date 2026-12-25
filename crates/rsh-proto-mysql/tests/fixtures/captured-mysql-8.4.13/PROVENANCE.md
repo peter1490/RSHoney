@@ -25,6 +25,10 @@ next to the value.
 | `scenarios.yaml` | the client actions (format `rsh-mysql-scenarios/1`, read by `tests/scenario/mod.rs`) | written for this persona |
 | `expected.yaml` | what the reference sent for each scenario, normalised (scramble, connection id, RSA key, counters masked) | `examples/lab_scenarios --expected` |
 | `derive.py` | the derivation of the variable and character-set tables (standard library only) | |
+| `gen_statements.py` | writes the generated blocks of `exchanges.yaml` (`generated:admin`, `generated:tables`, `generated:expressions`) from a fresh reference | run as below |
+| `variable_checks.py` | what `SET` takes for each variable and which have no `GLOBAL` value: writes `check:` and `session_only:` into the variable lines of `persona.yaml`, the `generated:variable-errors` block, and `global-variable-names.txt` | run as below |
+| `global-variable-names.txt` | the names `SHOW GLOBAL VARIABLES` lists (624) | `variable_checks.py` |
+| `connector-j-statements.sql` | what MySQL Connector/J 26.10.0 sends for `DatabaseMetaData.getTables`, `getColumns`, `getPrimaryKeys`, `getCatalogs`; read by `gen_statements.py` | the reference's general log (`log_output='TABLE'`) while a small JDBC program ran against it, 2026-12-24 |
 | `real_client.py` | Oracle's `mysql`/`mysqladmin` from the reference's image, the same 19 actions against the reference and the engine (standard library, Docker) | |
 
 ## Commands
@@ -104,6 +108,145 @@ left root in the authentication cache.
 20 of 21 actions identical (`erp-table` is the twin's), both algorithms reported by `status` on
 both sides.
 
+## Third capture (2026-12-23 and 2026-12-24): statement coverage
+
+Same image and digest, `lab/up.sh mysql-8.4.13 --no-build` on a Linux x86_64 host, reached on
+`127.0.0.1:18150`. The persona keeps what the first capture read where this run differs only
+by the host (`version_compile_machine`, paths, the errno of `CREATE FUNCTION … SONAME`: 11
+here, 0 there).
+
+**What to capture.** The statements were listed by the reference's general log while these ran
+against it on 2026-12-23: Oracle's `mysql` and `mysqldump` 8.4.13, `mariadb-dump` 11.8.9,
+sqlmap 1.9.6 with `-d` (PyMySQL 1.1.1), Hydra 9.5 and nmap 7.94 `mysql-*` scripts, and typed
+sessions of an intruder (reconnaissance, data, users and grants, files, UDFs, `SET GLOBAL`).
+On 2026-12-24 also MySQL Connector/J 26.10.0 (`mysql-connector-j-26.10.0.jar` from Maven Central,
+SHA-1 `6394cd2713b8bfb8c6692a1ca92bff5ddb939415`, on `tomcat:11.0.30-jre21-temurin-noble`) and
+mysql-connector-python 26.10.0 (PyPI wheel, `use_pure`), both run against the reference and the
+engine and their output compared.
+
+**Recording.** On a reference just brought up (the write statements change it):
+
+```sh
+cargo build --example lab_scenarios          # from crates/rsh-proto-mysql
+python3 gen_statements.py --scenarios-bin <lab_scenarios> --target 127.0.0.1:18150 \
+    --scratch <empty directory>
+# The atk-* scenarios of scenarios.yaml (2026-12-23), appended to expected.yaml:
+<lab_scenarios> --target 127.0.0.1:18150 --scenarios scenarios.yaml --reps 2 \
+    --only atk-setup-root,… --expected <new file>
+```
+
+The generated blocks of `exchanges.yaml` in this directory are from the run of 2026-12-24
+02:03 UTC. `expected.yaml`'s `atk-*` records are from 2026-12-23, except `atk-recon-erp` (its
+`SHOW WARNINGS` moved), `atk-probes-root` and `atk-probes-erp` (2026-12-24 01:23 UTC) and
+`atk-literals-root`, `atk-literals-erp`, `atk-jdbc-root`, `atk-jdbc-erp` (2026-12-24 02:02 UTC,
+recorded after a first pass had filled the authentication cache), same command. The script replaces
+what a server varies between runs by templates (connection id, client address and port,
+uptime, the current statement) and the reference's public key by the persona's
+(`{fact.auth_public_key}`).
+
+| Field | Observed in |
+|---|---|
+| `generated:tables` (recorded tables, `shows`) | `SELECT * FROM …` and each `SHOW` as root and as erp_app (the script's `tables_plan`); the status bits of `LIKE` forms from its `LIKE_PROBES` |
+| `generated:expressions` | a `SELECT` of each literal, function and aggregate form |
+| `generated:admin` | each statement sent once, as root or erp_app (`admin_plan`); `removed-statements` quotes from the second word as the reference did |
+| `persona.yaml` `global_error: session_variable` (14 variables) | `SET GLOBAL <v>=1` for 22 candidate variables: 1228 for these (2026-12-24) |
+| `session.show_variables.global_table` | `SHOW GLOBAL VARIABLES` |
+| literals beside table columns, `ORDER BY` a selected name, a lower-case `select ?`, Connector/J's statements | `atk-literals-root`, `atk-literals-erp`, `atk-jdbc-root`, `atk-jdbc-erp` |
+| `shows.listed_in` (a table that exists and is not recorded is a miss), `information_schema`'s 1109 | `SHOW COLUMNS`/`CREATE TABLE` of tables that exist and do not, as root and erp_app, reference and engine side by side |
+| `select $$` → 1064 near `'$$'` | what `mysql` 8.4.13 sends on connecting; seen with `tcpdump`, not in the general log |
+| `persona.yaml` `session.comment_only_ok`, `comment_version`, `errors.unsupported_prepared`; `expressions.arithmetic` | `atk-probes-root` |
+| `max_rows: 4096` | the largest recorded result (`mysql.help_relation`, 1985 rows) |
+
+Without `ORDER BY` the reference lists the columns of a table by position on a server just
+started, and by name (without regard to case) on one seen later in this work; the recorded
+`information_schema.COLUMNS` rows are sorted by name, the persona having been up since
+`boot_unix`. What changes the server's plan was not established.
+
+Not recorded: the rows of `mysql.help_topic`, `time_zone_transition` and
+`time_zone_transition_type` (megabytes), answered as empty tables with `escalate`. Recorded
+values of one installation: table times and sizes, InnoDB statistics, binary log sizes, the
+open-table list, status counters, `Ssl_server_not_before`/`not_after`, password hashes of the
+lab accounts.
+
+## Fourth capture (2026-12-24): writes worked out per connection
+
+Same image and digest, x86_64 host, `lab/up.sh mysql-8.4.13 --no-build`, `127.0.0.1:18150`, the
+server brought up again before each recording (the statements change it).
+
+- The generated blocks of `exchanges.yaml` (now with `generated:catalog`: errors, info strings,
+  listing layouts, grants, files, maintenance, `SHOW CREATE TABLE` options) are rewritten by
+  `gen_statements.py`, command as above. The status values that differ over TLS come from
+  `SHOW SESSION STATUS LIKE 'Ssl%'` over TLS 1.3 and in clear text; the suite's OpenSSL name was
+  checked over TLS 1.2 (`ECDHE-RSA-AES256-GCM-SHA384`).
+- `persona.yaml` `boot_unix` and the clock of `tests/captured_mysql_8_4.rs` follow the run that
+  generated the listings (table times).
+- `persona.yaml` `global_only`, the file variables' `directories`, `type_error`: `SET x = 1`
+  and `SET GLOBAL general_log_file = …` of each directory, read back.
+- Eleven more `atk-write-*`/`atk-read-*` scenarios, recorded with one repetition after a login
+  of root had filled the authentication cache, and appended to `expected.yaml`:
+
+```sh
+<lab_scenarios> --target 127.0.0.1:18150 --scenarios scenarios.yaml --reps 1 \
+    --only atk-write-refused,… --expected <new file>
+```
+
+Probes that are not kept as scenarios (each statement sent to the reference and to
+`examples/lab_candidate`, packets compared): destructive statements, writes on what does not
+exist, `SHOW` listings, accounts and grants (also the order of the lines of `SHOW GRANTS` after
+grants to accounts the server had: global, then databases, then tables, each by name), ids
+used up by refused rows, TLS status. They led
+to the behaviour; the scenarios are what keeps it.
+
+`expressions.max_delay_ms` (30 000) is not captured.
+
+## Fifth capture (2026-12-24): what is refused
+
+Same image and digest, x86_64 host, a fresh reference for each step.
+
+- `gen_statements.py` (command as above) also captures the errors of 27 refused table and
+  database definitions, the levels a privilege may be granted at, a missing savepoint and a
+  user name over 32 characters; it records `information_schema.COLUMNS` of every schema for
+  each login user, the reserved words (`information_schema.keywords`) and which `PURGE BINARY
+  LOGS` forms succeed. `exchanges.yaml` was written again from that reference, so its table
+  times and `persona.yaml` `boot_unix` are of this run.
+- `variable_checks.py`, after `derive.py persona`:
+
+```sh
+lab/up.sh mysql-8.4.13 --no-build            # fresh: the variables are written
+python3 variable_checks.py --scenarios-bin <lab_scenarios> --target 127.0.0.1:18150 \
+    --scratch <empty directory>
+```
+
+- `session.track.transaction`: the session-state entry of type 5 around `BEGIN`, `COMMIT`,
+  `ROLLBACK` and data definition (scenario `atk-write-transaction-state`).
+- Nine scenarios (`atk-refused-definitions`, `atk-udf-drop`, `atk-write-savepoints`,
+  `atk-read-columns`, `atk-write-grant-levels`, `atk-write-variables`, `atk-write-row-order`,
+  `atk-write-transaction-state`, `atk-write-modes`), one repetition each after a login of root
+  had filled the authentication cache, appended to `expected.yaml`. `atk-read-columns` was
+  recorded a second time: on the server just started one `LIKE` query carried
+  `SERVER_QUERY_NO_INDEX_USED`, which it did not again.
+
+## Sixth capture (2026-12-24): signs, implicit commit, read-only transactions, definitions
+
+Same image and digest, x86_64 host, a fresh reference.
+
+- Seven scenarios (`atk-write-signs-and-variables`, `atk-udf-write-spacing`,
+  `atk-write-implicit-commit`, `atk-write-read-only`, `atk-write-definitions-shown`,
+  `atk-refused-values`, `atk-databases-unconverted`), one repetition each after a login of root
+  had filled the authentication cache, appended to `expected.yaml`.
+- `persona.yaml` `session.implicit_commit`, `session.read_only` and the errors
+  `read_only_transaction` and `transaction_in_progress`; `exchanges.yaml`
+  `session.characteristics` (it replaces four exact `START TRANSACTION`/`SET TRANSACTION`
+  exchanges): the statements sent one by one to the reference, errors, status bits and the
+  session-state entry read back.
+- `exchanges.yaml` `catalog.limits` (name, key, row, comment, type and account name lengths):
+  each boundary accepted and the next value refused by the reference. Four errors added to
+  `catalog.errors`, captured by hand.
+- `exchanges.yaml` `catalog.show_databases.column_unconverted`: `SHOW DATABASES` after
+  `SET character_set_results = NULL`.
+- `gen_statements.py` captures the new errors, the limits and that column as well; it was not
+  run again, the lines above were added to `exchanges.yaml` by hand.
+
 ## Where each value was observed
 
 Scenario names refer to `scenarios.yaml`; "corpus" to the `lab/corpus/mysql` captures.
@@ -167,7 +310,8 @@ Oracle's `mysql` client) and TLS 1.2 (`ECDHE-RSA-AES256-GCM-SHA384`) are accepte
 - `facts.hostname` `nwt-db01`: the lab persona's (fictional).
 - `facts.server_uuid`: generated for this persona (UUID version 1 with a random multicast node,
   like the server's own), not the reference's.
-- `facts.boot_unix` (for `{uptime}`): the reference's first start, 2026-12-16 06:40 UTC.
+- `facts.boot_unix` (for `{uptime}`): the start of the reference that the listings of
+  `exchanges.yaml` were generated from, 2026-12-24 17:15 UTC (their table times follow it).
 - `auth.key_pair`: an RSA-2048 key generated for this persona with
   `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` (the reference generates its
   own at first start). Lab only; never deploy it.

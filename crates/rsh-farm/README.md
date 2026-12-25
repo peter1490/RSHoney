@@ -80,6 +80,13 @@ twins.egress_check(&Decoy, &TwinKind) -> (Result<(), String>, Vec<String>);
 twin::fetch_policy(&FetchPolicy, &grants, &sessions) -> FetchPolicy;  twin::TwinDirectory (SessionDirectory);
 twins.note_actor(decoy, actor, QualifiedActor);  twins.first_byte_facts(decoy, actor, peer, session, exposure) -> SessionFacts;
 twin::ActorFactsSink::new(Arc<dyn EventSink>, Arc<TwinManager>)  // EventSink: feeds note_actor
+twins.remember_actors_in(Arc<dyn StateStore>);  twins.keeps_actors();
+twins.recall_actor(decoy, actor).await;   // before a twin decision, bounded; never on the event path
+twins.refused_pools() -> BTreeMap<pool, reasons>;
+twin::{pool_conflicts(&TwinsSection, &TwinPoolSpec, &KindConfig), desired_conflicts(&TwinsSection, &[TwinPoolSpec])} -> Vec<String>;
+twin::gateway_wiring(&TwinsSection, Option<&FakeNetSection>) -> Result<Vec<String>, String>;
+safety.unknown_targets() -> Vec<String>;                  // kill-list sensors and groups never heard of
+shared::state::HandlerStore::new(Arc<dyn StateStore>, session_ttl, actor_ttl);  // handler variables expire
 NodeHoneytokens::with_platform_minter(self, &HoneytokensSection, state_dir, env) -> Result<Self, FarmError>;
 logging::{subscriber(spec: Option<&str>, writer) -> impl Subscriber, init(), within_caps(&Metadata)};
 
@@ -110,8 +117,9 @@ version, if any, keeps serving.
 `--check` also fetches and verifies what the control plane delivers, as the node would, and
 writes and removes nothing.
 
-`--check` also reads what the start reads and fails where the start would: an empty, malformed or
-missing recorder or honeytoken key, a corrupt manifest chain checkpoint, a state, spool or
+`--check` also reads what the start reads and fails where the start would: a twin gateway
+wired to the wrong listeners, a desired twin pool the node's kinds cannot honour, an empty,
+malformed or missing recorder or honeytoken key, a corrupt manifest chain checkpoint, a state, spool or
 recording directory that is a file or that the user running the check cannot write in, spool and
 twin settings, the kill list's CA file, and the NATS credential and TLS files. Run it as the
 service's user. It listens to nothing and connects only to the control plane. It does not see a
@@ -129,9 +137,11 @@ Names are `rsh_farm_` plus the name below; no labels.
 | `kill_list_last_pull_timestamp_seconds` | a list with a good signature last received; 0: never since the start |
 | `desired_state_last_pull_timestamp_seconds` | the first source (the URL, where set) last delivered a verified document; 0: never since the start |
 | `kill_switches_engaged` | switches of the signed lists in force on this node |
+| `kill_switch_unknown_targets` | sensors and groups those switches name that this node has never heard of |
 | `kill_switches_unacknowledged` | of those, not told to the control plane: not in a list whose generation a later fetch carried there (absent with a file source). Switches added from an older or future list stay here |
 | `kill_list_stops_everything` | 1: the node stops everything (no recent list, unusable stored list, too many switches) |
 | `kill_list_ok`, `kill_list_generation`, `kill_list_errors` | applied and fresh; generation applied; polls that failed or were refused |
+| `twin_pools_refused` | desired twin pools this node's kinds cannot honour (they give no twin) |
 
 | Counter | Counts |
 |---|---|
@@ -165,8 +175,9 @@ max_pairs_per_peer 8, amplification_ratio 12, amplification_allowance_bytes 4096
 outside `[A-Za-z0-9_-]` replaced by `_`), subject_prefix, redact_secrets), `recorder` (sink
 `memory`/`dir`/`s3`, config, signing_key_file, key_id), `state` (kind `memory`/`bus_kv`,
 max_entries, bucket, actor_key `source_address`/`source_prefix`/`none`), `twins` (driver
-`memory`/`docker`, pool, kind_by_pool, node_rules, watchlist, exchange, replay limits,
-maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`, `safety` (kill_file, decoy_kill_dir,
+`memory`/`docker`, pool, kind_by_pool, `identities` (below), `actor_memory_secs` 7776000
+(at least 1: how long what an actor showed counts for twin-first), node_rules, watchlist,
+exchange, replay limits, maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`, `safety` (kill_file, decoy_kill_dir,
 check_interval_ms, `kill_list` {url (https, default: `kill-switches` beside `desired_state.url`)
 | file, poll_interval_ms 5000 (100..=30000), timeout_ms 10000 (100..=20000), max_age_ms (300000
 for a URL, none for a file), dark_after_ms 86400000 (1000..=86400000, in force with
@@ -195,13 +206,34 @@ credential is reported. An external extractor whose mechanism is not named extra
 (warned at build).
 
 **Desired state and twins.** `twin_pools` size the twin kinds (`kind_by_pool`, else the pool
-name): at start, from the last good desired state, warm twins `min(min_warm, max_twins)`,
-twins `min(max_twins, max_size)`, session and idle limits and per-twin limits (`vcpus` ×
-1000 millicores, memory, disk, bandwidth) the smaller of node and desired; at every apply,
-`max_size` caps the pool's sessions in use (0 refuses), `max_session_seconds` ends a twin
-session (watchdog) and caps relays, `idle_timeout_seconds` caps relay idle time. A changed
-`min_warm` waits for the next start (warning). Decoy egress modes are mapped onto twin
-networks (`SERVICES.md`, stream hand-over).
+name): at start, from the last good desired state (with none kept, from the one the source
+serves then), warm twins `min(min_warm, max_twins)`, twins `min(max_twins, max_size)`,
+session and idle limits and per-twin limits (`vcpus` × 1000 millicores, memory, disk,
+bandwidth) the smaller of node and desired; at every apply, `max_size` caps the pool's
+sessions in use (0 refuses), `max_session_seconds` ends a twin session (watchdog) and caps
+relays, `idle_timeout_seconds` caps relay idle time; `min_warm` is applied live. Decoy egress
+modes are mapped onto twin networks (`SERVICES.md`, stream hand-over).
+
+A pool's `hypervisor`, `image`, `image_sha256`, `profile` and `dressed` are applied or the
+pool is refused: it then gives no twin (sessions stay with the engine), the node logs an
+error naming each field and counts it (`twin_pools_refused`), and `--check` reports it as an
+error. A virtual-machine kind must be of the pool's `hypervisor` and declare the same `image`
+and `image_sha256`; a container kind must run the pool's image name, pinned by the pool's
+digest (an unpinned one is pinned when the node starts, so a changed digest needs a restart),
+and stands in for a virtual machine only when told to. `profile` and `dressed` must be what
+the kind declares. What a spec does not say is declared per kind in
+`twins.identities.<kind>`: `{image, image_sha256, profile, dressed (false),
+stands_in_for}` (`image` and `image_sha256` are for virtual-machine kinds and are not
+measured). The in-memory driver (development and tests) runs no image: a kind without an
+identity there is not checked.
+
+A Docker pool with a `gateway` (a default route for twins) is refused, by `--check` and at
+start, when the fake internet's `listen.gateway[]` for its upstreams has an empty
+`trusted_peers` or one that trusts almost anyone, or when no `listen.dns_udp` and
+`listen.dns_tcp` listener is its `dns_upstream`.
+
+Pool quotas (`twins.pool.quotas`) count the twins of HTTP, stream hand-over, SSH forwarding
+and RDP sessions, each under the actor key and source address of the session.
 
 Environment: `RSH_NODE_NAME`, `RSH_STATE_DIR`, `RSH_DESIRED_STATE_FILE`, `RSH_DESIRED_STATE_URL`,
 `RSH_DESIRED_STATE_CA_FILE`, `RSH_DESIRED_STATE_TOKEN_FILE`, `RSH_METRICS_LISTEN`,
@@ -414,6 +446,9 @@ annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin
 `rshoney.capture.request_body_sha256` with the raw request's facts (below). Credentials go only in `rshoney.credential` events
 (`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
 Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
+An HTTP response says `interim_not_sent` when interim answers were due and could not be sent
+(HTTP/2, a request without a body), and `handler_state: kept` when the farm saved the state of
+a handler that gave no response.
 **Raw requests.** Each HTTP request is kept as one object of the recording, head and body as
 received (media type `application/http`, label `http-request`), so that it can be replayed.
 The event names it: `rshoney.capture.request_sha256`, `request_bytes` (how long the request
@@ -427,8 +462,11 @@ the same bytes again are not stored again. An object that is not kept is named a
 own bound), `budget` (the spool has no room for what this client sends, see the S3 sink) or
 `storage`. `request_truncated` is also true when
 the request was answered on its head, whose body is then only in the recording, and for an
-HTTP/2 body longer than what is held. The body object (`request_body_sha256`) stays as
-before, so those bytes are stored twice, the part of them inside the limit: a replay needs
+HTTP/2 body longer than what is held, or one with trailers (`request_trailers_dropped:
+true`: the rebuilt form has none; the event lists them in `rshoney.http.request_trailers`,
+each value cut at 8 KiB, credentials in them reported and cut as header fields are, and
+`request_trailers_omitted` counts those not held). The body object (`request_body_sha256`)
+stays as before, so those bytes are stored twice, the part of them inside the limit: a replay needs
 one object for a request, and nothing can compose two. Not kept this way: pipelined bytes
 discarded after a closing answer and a body drained after an early answer (both are in the
 recording), and the requests a decoy pushes itself.
@@ -478,8 +516,20 @@ by the client's FIN, a timeout) or that the connection policy dealt with by itse
 something). When the session ends such a request yields its `rshoney.http`
 event with `answered: false` and the cause, and its credential events without a decision:
 those of its authorization and URL fields, and those in the fields where the profile reads a
-login (`credentials` of the bundle, whatever their `when` says). At most 256 such requests a
-connection; how many more there were is said in an anomaly. A Telnet client that leaves is
+login (`credentials` of the bundle, whatever their `when` says). HTTP/2 is alike, for a
+stream the client resets (also in the middle of an upload) and for a client that leaves: the
+event says `answered: false`, `cause` (`client_reset`, `client_closed`, …) and
+`request_truncated: true` when the body was not all received. At most 256 such requests a
+connection; how many more there were is said in an anomaly. A request the HTTP/2 engine
+answers itself (a persona's `respond` reaction, such as nginx's 400 page) is recorded the
+same way, from its header fields, with `answered: true`, `cause: policy` and the status
+sent; it counts toward the same 256. Streams the engine resets, or ends the connection over,
+for a violation or a limit are counted by kind in one `streams_refused` anomaly a session.
+An HTTP/2 client that sends a request and is gone at once resets the connection, and the
+decoy's next write fails: what had arrived is read and handled all the same (profile,
+credentials, events), and the session closes with `io_error`. The response fields of such a
+request, over HTTP/1.1 as over HTTP/2, say what the decoy decided to send, not that it
+arrived. A Telnet client that leaves is
 handled alike: what was recorded but not served says `answered: false`, and commands say they
 were not executed. So do SQL Server batches, FTP commands, and MySQL and PostgreSQL
 statements (outcome `not_run`); a login among them has no decision. IMAP and POP3 commands
@@ -501,8 +551,10 @@ of its first 256 passwords (SQL Server: distinct, with their account). Past thos
 say how many were left (`passwords_not_reported`) and carry `access: credential`; nothing cuts
 them, so they stay in the statement. The MySQL and PostgreSQL engines also count them in a
 `passwords_not_reported` anomaly. `passwords_uncounted: true` says that there were more than
-were even counted (SQL Server: a request looks up 64 variables; one connection string is read
-for at most 64 passwords).
+were even counted (a text is read for at most 256 passwords; SQL Server: a request looks up 64
+variables). A connection string with more than 64 passwords is read in pieces by the farm; a
+credential the engine did not report itself says `past_reader_limit: true` (PostgreSQL). See
+Known gaps for what each engine still leaves out.
 
 **Redaction.** Passwords belong in `rshoney.credential` events, where they are sealed or
 redacted downstream. One rule (`shared::redact`): **only bytes that a credential event of the
@@ -678,12 +730,17 @@ starts from the current time in microseconds. Two nodes must not share a produce
 installed): `e2e_http` (clear HTTP/1, TLS+HTTP/1, TLS+HTTP/2, curl, golden bytes, schema-valid
 events, manifests verify, state across requests and sessions, honey login, degraded miss,
 vuln annotations, honeytokens), `twin` (miss to a twin with both sides recorded, containment
-and recorder failures), `bus` (outage, spool, recovery without loss or duplicates),
+and recorder failures), `state_store` (a state store that does not answer delays and loses
+no event on a decoy with twins; what an actor showed is known after a restart of the node; the
+variables of a handler that returns no response are saved), `mysql_marks` (the MySQL handshake
+packet and the answer for another plugin are marked in the manifest and the events), `bus`
+(outage, spool, recovery without loss or duplicates),
 `reconcile` (add/change/remove, rollback, signature refusal, last good state across restart,
 desired-state drain), `core_delivery` (delivered content served and reported, restart without
 a control plane, only the affected decoys rebuilt, every refusal of a newer release or
 catalogue, no local fallback, a damaged store, a full disk, rate-limit answers),
-`kill_switches` (every scope of the signed list and its release;
+`kill_switches` (every scope of the signed list and its release; a node restarted in the
+middle of an engaged switch;
 unreachable, wrongly signed and unreadable lists; sessions of replaced decoy versions; a kill
 during a rebuild, while a connection waits for a session slot and during twin acquisition; the
 desired state's twin switch; unapproved egress; the time to effect on a manual clock;
@@ -697,7 +754,8 @@ answering, bounded state, aggregate summaries), `core_bus_contract` (headers, su
 sequences contiguous across a clean restart and increasing across a simulated crash, through
 rsh-bus's in-memory JetStream double), `core_objects` (spool while the store is down and
 drain, full-spool policies, leftovers after restart, a node recording to rsh-store's
-in-memory double, credentials from files or environment and never shown), `core_visibility`
+in-memory double, credentials from files or environment and never shown), `raw_requests` (the stored raw requests and their marks; HTTP/2 trailers, reset uploads,
+leaving clients, interim answers and requests the engine refuses), `s3_real` (below), `core_visibility`
 (dropped-event reports, budget-refusal events per source and window), `core_reload` (editing
 a document a service read rebuilds its decoy; other edits do not; a missing document rolls
 back), `core_node_token` (bearer token on a local HTTPS control plane, refused and missing
@@ -721,8 +779,11 @@ A service function that holds events by value can need hundreds of KiB of stack,
 overflow aborts the node. Sessions of SMB, RDP and LDAP run on 768 KiB workers, SNMP and IKE
 on 640 KiB, and command lines that recurse as deeply as the shell allows on a production
 worker's 2 MiB. The bounds were measured on debug builds on macOS arm64 only.
-No test talks to a real S3 store: the RustFS image is not present on the build machine
-(only an untagged layer), and the task forbids pulling it.
+`s3_real` talks to a real S3 store: it starts RustFS 1.0.7 (the image `deploy/dev` pins) in
+a container on a loopback port and checks small and multipart objects, a store paused and
+resumed, a wrong secret followed by a restart with the right one, and a node whose session
+manifest is read back from the store. It prints `SKIPPED` without Docker or the image and
+never pulls it; `rsh-farm-s3-<pid>` is removed afterwards.
 
 ## Verified against a real system vs assumed
 
@@ -746,39 +807,59 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 
 ## Known gaps
 
-- Delivery: a delivered world is checked and held (`Catalog::world(id)`), but no service takes
-  content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` does not
-  pull the node catalogue. The HTTPS routes are exercised end to end by
+- Delivery: a world generated again is published at a node's next pull. A node without
+  `node.state_dir` does not pull the node catalogue. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.
-- HTTP/2: the trailers of a rebuilt request are dropped, yet its event says
-  `request_truncated: false` (only `request_form: rebuilt` says it is not the client's bytes).
-  An upload reset midway is not recorded: `rsh-http2` does not hand it over.
+- HTTP/2: a request that carries no body gets no interim (1xx) answer, because `rsh-http2`
+  gives such a request's handler no writer; its event says `interim_not_sent` with how many
+  were due. A stream reset before its handler first ran may be only counted
+  (`requests_not_handled`), without its content.
+- HTTP/2: a request the engine resets or refuses without an answer (over the stream limits,
+  or malformed where the persona does not name a `respond` reaction) has no event of its
+  own, because `rsh-http2` does not give its fields: it is only counted (`streams_refused`),
+  and what it held may be only in the session's recording.
+- HTTP/2: the body of a request the engine refuses is only in the session recording, and
+  `request_truncated` says so only when the request declared one (`content-length`).
+- The test `spoofed_flood_stays_within_budgets` (IKE) depends on the machine's speed and can
+  fail on a loaded one; the likely reason is that the fixture's half-open exchanges expire
+  (1.5 s) while the flood is still running.
+- The HTTP profile runtime keeps its counters and flows in the state store: a request whose
+  state cannot be read or written is a miss (`state_unavailable`), not the profile's answer,
+  and waits as long as the store takes to fail. So an HTTP decoy is not served as itself
+  while the store is away. This is not the twin-first memory, which holds nothing up.
 - The `access=credential` mark is missing from uploads and mail that hold a persona password
   and from data forwarded over SSH. The mark is a label: names a client chooses are escaped in
   it (`access%3Dcredential`).
-- A connection string is read for at most 64 passwords; later ones get neither a credential
-  event nor the mark.
+- A connection string or URL with more than 64 passwords, which the engines' reader stops
+  at: SQL Server statements are read in pieces, so each is reported and cut. PostgreSQL
+  reports the later ones of a statement and of a bound value as well (`past_reader_limit:
+  true`), but not of a `Bind` the engine skips or refuses after a failed `Parse`, nor past
+  its event size. MySQL credential events stop at 64 a string: the others stay in clear in
+  the statement's events, counted (`passwords_not_reported`) and marked `access:
+  credential`. A statement captured with such a string says `targets_omitted` (PostgreSQL).
 - SMB: a manifest's `rules.max_depth` above 512 is refused at build, because `rsh-vfs` frees
   a tree recursively. The captured server accepts 2 049.
 - Commands a client sent before it left are recorded behind a slow command for Telnet only;
   no other service has that case tested.
 - Several of these paths are not covered against mutations: the `cut` flag, `stored_requests`,
-  the anomaly of dropped requests, the manifest marks of SQL Server bulk loads and logins,
-  PostgreSQL and the MySQL handshake, `answered: false` outside TDS and Telnet, and the
-  shared SMB scope.
+  the anomaly of dropped requests, `answered: false` outside TDS and Telnet, and the shared
+  SMB scope.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with
   the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static
-  sensors), so a sensor or group it has never heard of stops nothing until it does. A switch
-  on a decoy the node does not serve is kept and applies if the decoy arrives. Nothing here was run against a
+  sensors). A group switch fails towards stopping: a static sensor whose group the node does
+  not know is stopped by any sensor-group switch in force. A switch on a sensor the node has
+  never heard of stops nothing on this node; it is kept and applies if the sensor appears.
+  Unknown sensors and groups are logged and counted (`kill_switch_unknown_targets`); the
+  control plane is not told, the report has no field for it. A switch on a decoy the node does
+  not serve is kept and applies if the decoy arrives. Nothing here was run against a
   deployed control plane: the list's signature, kind and wire form are shared code
   (`rsh_core::fleet::kill`), the HTTPS pull is the desired state's client.
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
 - Raw requests: the manifest has no access field (the mark is in the label), captures are not
   marked, and the API and `rsh-lab` still take the body's digest for the request's.
-- HTTP/2: requests of a client that leaves are not recorded this way (the HTTP/2 engine is not
-  part of this work).
-- The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.
+- The S3 sink is tested against RustFS 1.0.7 over plain HTTP (`s3_real`), not against AWS S3,
+  another server or a TLS endpoint (`ca_file` is not exercised against a server).
 - SFTP `hard_link` lets a user link a file they do not own. Linux with
   `fs.protected_hardlinks=1` refuses that. Not captured (the capture only links over an
   existing name): assumed.
@@ -789,23 +870,30 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   takeover exists only in HTTP (request replay) and RDP: no other engine hands back the bytes
   it consumed. Twin-first qualification uses what *earlier* sessions of the actor key showed
   on the decoy (accepted credentials, commands, HTTP exploit stages, MySQL misses after a
-  honey login), kept in memory (4096 actors, lost at restart); the current session's own
-  credentials come after its first byte. With `state.actor_key: none` nothing is remembered.
-- Egress: `controlled_callback` is never provided (warning). `fetch_proxy` needs the twin's
+  honey login); the current session's own credentials come after its first byte. It is held
+  in memory (4096 actors) and in the state store (`twins.actor_memory_secs`), so it survives
+  a restart only with `state.kind: bus_kv`. With `state.actor_key: none` nothing is remembered
+  (warned at start and by `--check`).
+- Twin-first memory and the state store: publishing an event never waits for the store, which
+  is read and written by tasks of their own. A decision (stream hand-over, RDP, an HTTP miss)
+  waits for the read for 2 s at most; after a read that fails or is not answered in time the
+  store is left alone for 10 s, and connections judged meanwhile have only what the process
+  remembers. A write that fails is made again at the actor's next login or command, not
+  before; a node that stops waits up to 5 s for the writes in flight. SSH forwarding does not
+  wait: it decides on what has been read since the connection opened. Tested with a store that
+  hangs in process and with the manager's unit tests, not against a NATS server that is away.
+- Egress: `controlled_callback` is not provided: a decoy that asks for it is refused, at
+  build and by `--check`. `fetch_proxy` needs the twin's
   traffic tied to its session (a fixed `network.twin_address`, or a twin gateway naming the
   twin in a PROXY header). Each granted decoy has its own fetch policy (its grant's size,
   count and scheme limits); a fetch that cannot be attributed falls under the strictest of
   them all, and the node policy's rate stays the ceiling for every decoy together.
-- Twin pools: `min_warm` applies live (`TwinPool::resize`; a kind no desired pool names
-  returns to its configured warm count); the desired `max_size` caps sessions in use, not
-  the kind's `max_twins`. The desired `hypervisor`, `image`, `image_sha256`, `profile` and
-  `dressed` fields are not applied (the node's kind spec is used; a hypervisor mismatch is
-  warned about).
+- Twin pools: a kind no desired pool names returns to its configured warm count; the desired
+  `max_size` caps sessions in use, not the kind's `max_twins`. A virtual-machine image's
+  digest is what `twins.identities` declares, not measured. No VM driver was run.
 - Twin default route (Docker `gateway`): the fake internet's `listen.gateway[].trusted_peers`
   must be written by the operator (the gateways' uplink addresses are not known before they
-  start); a `dns_upstream` without a matching `listen.dns_udp` is only a warning. Quotas
-  (`twins.pool.quotas`) count HTTP and stream hand-over sessions; SSH forwarding and RDP
-  still acquire without a requester (not counted; refused with `quotas.require_identity`).
+  start).
 - Honeytokens: minted values need the platform keyring on the node (a secret shared with the
   pipeline); without it values are derived locally and trips are recognised only through
   the node key. Minted tokens carry no discriminator (every session sees one value). The
@@ -814,16 +902,20 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   while serving is logged and the value is kept for the life of the process only.
 - A verdict covers one request: a request after the handshake, on the same connection and
   without `Authorization`, has none (the profile keeps the login with its own session or flow
-  state). Digest credentials the engine captures have no verifier (the auth policy rejects
-  them). WASM handler state lives in the node's state store (not shared
-  between nodes unless `state.kind: bus_kv`); `state.kind: bus_kv` with NATS needs the bus
-  reachable at start; `handler_state.session_ttl_secs` and `actor_ttl_secs` are ignored; the
-  state changes of a handler that returns no response are dropped.
+  state). The farm verifies a Digest login the engine captures against the honey accounts and
+  reports it accepted or rejected; the profile sees that verdict (and answers a login) only
+  where its extractor has a `digest` scheme.
+- WASM handler state lives in the node's state store (not shared between nodes unless
+  `state.kind: bus_kv`); `state.kind: bus_kv` with NATS needs the bus reachable at start.
+  `handler_state.session_ttl_secs` and `actor_ttl_secs` count from the last time the handler
+  saved. The changes of a handler that returns no response are saved by the farm
+  (`handler_state: kept` in the request's event) if the handler had read its state, over what
+  it read; `rsh-profile` itself does not commit them.
 - Profile early answers (`respond_before_body`) are skipped for twin-attached sessions and
   requests carrying NTLM/Negotiate, and are not replayed to a twin. Credentials the engine
   captures on an early-answered request are reported at the next request or at session end.
 - HTTP/2: the answer's timing is approximated (first byte before HEADERS, the rest spread
-  evenly over the DATA frames); interim (1xx) responses are not sent; an early answer leaves
+  evenly over the DATA frames); an early answer leaves
   the unread body to the engine whatever the route's body fate. Extended CONNECT tunnels are
   never relayed: a 2xx answer opens the stream, whose bytes are kept as an artifact.
   Server push: a request the HTTP/2 persona promised (`StreamMeta.pushed_from`) is the

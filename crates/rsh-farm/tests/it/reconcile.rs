@@ -257,3 +257,41 @@ async fn a_desired_state_that_drains_this_node_stops_every_decoy() {
     );
     farm.stop().await;
 }
+
+/// `egress.controlled_callback` is not something the farm provides: a decoy that asks for it,
+/// properly approved, is refused rather than served with the exception silently dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controlled_callback_is_refused_not_ignored() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let d1 = farm.fleet.decoy.to_string();
+    let http = farm.http_addr();
+
+    let mut asking = farm.fleet.decoy();
+    asking.egress.controlled_callback = Some(rsh_core::fleet::ControlledCallback {
+        destination: "198.51.100.7:4444"
+            .parse()
+            .unwrap_or_else(|e| panic!("{e}")),
+        expires_at: rsh_core::Timestamp::from_unix_seconds(4_000_000_000)
+            .unwrap_or_else(|| panic!("time")),
+        max_bytes: 4096,
+    });
+    for who in ["alice", "bob"] {
+        asking.approvals.push(rsh_core::fleet::Approval {
+            approver: who.into(),
+            scope: rsh_core::fleet::ApprovalScope::Egress,
+            at: rsh_core::Timestamp::from_unix_seconds(1_700_000_000)
+                .unwrap_or_else(|| panic!("time")),
+            comment: None,
+        });
+    }
+    let r = farm.apply(vec![asking]).await;
+    assert_eq!(r.failed.len(), 1, "{r:?}");
+    assert!(r.failed[0].1.contains("controlled_callback"), "{r:?}");
+    assert_eq!(r.rolled_back, vec![d1], "{r:?}");
+    // The version without the exception keeps serving.
+    assert_eq!(
+        http_once(http, &get_request("/favicon.ico")).await,
+        golden("favicon.http")
+    );
+    farm.stop().await;
+}

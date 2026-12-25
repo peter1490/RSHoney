@@ -1,7 +1,9 @@
 //! Answers that belong to the surface they were captured on: one that names its own scheme or
 //! port (a redirect to `http://…` sent in clear, say), or that sends the client to the same
 //! resource on the other surface, is not what the server says on the other surface. Nor is the
-//! answer of a generalised rule when the server gave one of its requests another status there.
+//! answer of a generalised rule when the server gave one of its requests another status there,
+//! or when a rule of the other surface answers the same requests with another page of the same
+//! status.
 
 use std::collections::HashMap;
 
@@ -16,6 +18,27 @@ const DEFAULT_PORTS: [u16; 2] = [80, 443];
 
 /// A request, byte for byte.
 type Request<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [(Bytes, Bytes)], &'a [u8]);
+
+/// The probe sent over TLS whose first request is, byte for byte, the first request of probe
+/// `pi` sent in clear: what the server says to it there. `None` for a probe over TLS.
+pub(crate) fn over_tls(
+    probes: &[ProbeIr<'_>],
+    pi: usize,
+    usable: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let tls = |p: &ProbeIr<'_>| p.runs.first().map(|r| !r.run.tls.is_empty());
+    let clear = probes.get(pi).filter(|p| tls(p) == Some(false))?;
+    let (request, _) = exchange(clear, 0)?;
+    probes
+        .iter()
+        .enumerate()
+        .find(|(i, p)| {
+            tls(p) == Some(true)
+                && usable(*i)
+                && exchange(p, 0).is_some_and(|(sent, _)| sent == request)
+        })
+        .map(|(i, _)| i)
+}
 
 /// The request of exchange `k` of `p` and the status code it was answered with.
 fn exchange<'a>(p: &'a ProbeIr<'_>, k: usize) -> Option<(Request<'a>, &'a [u8])> {
@@ -34,6 +57,75 @@ fn exchange<'a>(p: &'a ProbeIr<'_>, k: usize) -> Option<(Request<'a>, &'a [u8])>
     ))
 }
 
+/// The conditions of a rule, the surface apart.
+fn asked(route: &RouteSpec) -> Vec<&ConditionSpec> {
+    match &route.when {
+        Some(ConditionSpec::All(all)) => all.iter().collect::<Vec<_>>(),
+        other => other.iter().collect(),
+    }
+    .into_iter()
+    .filter(|c| !matches!(c, ConditionSpec::Tls(_)))
+    .collect()
+}
+
+/// Whether class rule `a` takes the requests of class rule `b` and gives them another page of
+/// one status.
+fn other_page(a: &RouteSpec, b: &RouteSpec) -> bool {
+    matches!(a.matcher, MatchSpec::Class(_))
+        && matches!(b.matcher, MatchSpec::Class(_))
+        && a.response.status == b.response.status
+        && a.response.body != b.response.body
+        && takes(&asked(a), &asked(b))
+}
+
+/// Whether the requests under `b` are asked as those under `a` are: the same conditions, or,
+/// where `a` says nothing of the query, those and that there be none.
+fn takes(a: &[&ConditionSpec], b: &[&ConditionSpec]) -> bool {
+    let any_query = !a
+        .iter()
+        .any(|c| matches!(c, ConditionSpec::QueryPresent(_) | ConditionSpec::Query(_)));
+    a.iter().copied().eq(b
+        .iter()
+        .copied()
+        .filter(|c| !(any_query && **c == ConditionSpec::QueryPresent(false))))
+}
+
+/// Holds to their surface the class rules that the rules of the other surface show to be
+/// surface-specific.
+fn keep_pages_apart(
+    routes: &mut [RouteSpec],
+    route_members: &[RouteMembers],
+    probes: &[ProbeIr<'_>],
+) {
+    let surface_of = |id: &str| -> Option<bool> {
+        let (_, members, _) = route_members.iter().find(|m| m.0 == id)?;
+        let mut tls = members
+            .iter()
+            .filter_map(|&(pi, _)| Some(!probes.get(pi)?.runs.first()?.run.tls.is_empty()));
+        let first = tls.next()?;
+        tls.all(|t| t == first).then_some(first)
+    };
+    let surfaces: Vec<Option<bool>> = routes.iter().map(|r| surface_of(&r.id)).collect();
+    let apart: Vec<(usize, bool)> = routes
+        .iter()
+        .zip(&surfaces)
+        .enumerate()
+        .filter_map(|(i, (route, surface))| {
+            let ours = (*surface)?;
+            routes
+                .iter()
+                .zip(&surfaces)
+                .any(|(other, theirs)| *theirs == Some(!ours) && other_page(route, other))
+                .then_some((i, ours))
+        })
+        .collect();
+    for (i, tls) in apart {
+        if let Some(route) = routes.get_mut(i) {
+            require(route, ConditionSpec::Tls(tls));
+        }
+    }
+}
+
 /// Restricts to its surface every route that was captured on one surface only and whose
 /// captured answer names the scheme or the port of that surface, or moves the client to the
 /// same resource on the other one. A class or parametric rule is restricted too when the very
@@ -44,6 +136,7 @@ pub(crate) fn keep_to_surface(
     route_members: &[RouteMembers],
     probes: &[ProbeIr<'_>],
 ) {
+    keep_pages_apart(routes, route_members, probes);
     // What each request was answered with, per surface.
     let mut answered: HashMap<Request<'_>, Vec<(bool, &[u8])>> = HashMap::new();
     for p in probes {
@@ -200,6 +293,38 @@ mod tests {
 
     fn hosts() -> Vec<Vec<u8>> {
         vec![b"www.example.test".to_vec()]
+    }
+
+    #[test]
+    fn a_page_for_any_query_is_compared_with_the_page_without_one() {
+        let route = |when: Vec<ConditionSpec>, page: &str| -> RouteSpec {
+            let mut route: RouteSpec = serde_json::from_value(serde_json::json!({
+                "id": "made-up",
+                "match": {"class": {"validated": true}},
+                "response": {"status": "HTTP/1.1 404 Not Found", "body": {"text": page}},
+            }))
+            .unwrap();
+            route.when = Some(ConditionSpec::All(when));
+            route
+        };
+        let version: ConditionSpec =
+            serde_json::from_value(serde_json::json!({"version": {"equals": "HTTP/1.1"}})).unwrap();
+        let clear = route(vec![version.clone()], "Port 80");
+        let none = ConditionSpec::QueryPresent(false);
+        let tls = route(
+            vec![version.clone(), none.clone(), ConditionSpec::Tls(true)],
+            "Port 443",
+        );
+        assert!(other_page(&clear, &tls));
+        // Not the other way: the rule without a query takes none of the requests with one.
+        assert!(!other_page(&tls, &clear));
+        assert!(!other_page(
+            &clear,
+            &route(vec![version.clone(), none], "Port 80")
+        ));
+        // A rule that asks for a query is not the one without.
+        let with = route(vec![version, ConditionSpec::QueryPresent(true)], "Port 80");
+        assert!(!other_page(&with, &tls));
     }
 
     #[test]

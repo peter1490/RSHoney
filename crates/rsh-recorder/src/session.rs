@@ -86,6 +86,14 @@ pub enum RecorderError {
     Pcapng(#[from] PcapngError),
     #[error("the finishing task failed: {0}")]
     Join(String),
+    /// Under [`FailurePolicy::FailClosed`]: the session was sealed and its manifest stored,
+    /// but the artifacts named could not be stored. The recorder also tells every session it
+    /// starts from now on to stop, until one is stored whole ([`Recorder::capture_lost`]).
+    #[error("captured material not stored: {}", lost.join(", "))]
+    CaptureLost {
+        finished: Box<FinishedSession>,
+        lost: Vec<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -102,6 +110,10 @@ pub(crate) struct RecorderShared {
     total_used: AtomicU64,
     checkpoint: Option<Arc<dyn CheckpointStore>>,
     checkpoint_lock: tokio::sync::Mutex<()>,
+    /// Why the checkpoint store may not be written (another recorder holds it).
+    checkpoint_refused: Option<String>,
+    /// The latest finished session could not be stored whole (`fail_closed` only).
+    capture_lost: AtomicBool,
 }
 
 impl RecorderShared {
@@ -110,6 +122,9 @@ impl RecorderShared {
         let Some(store) = &self.checkpoint else {
             return Ok(());
         };
+        if let Some(why) = &self.checkpoint_refused {
+            return Err(StorageError::Backend(why.clone()));
+        }
         let _g = self.checkpoint_lock.lock().await;
         let cp = self.chain.checkpoint();
         store.save(&cp).await
@@ -161,6 +176,10 @@ impl Recorder {
     /// pending, and after it the head itself. After a crash between the two,
     /// `recover_chain` finds the stored manifest and the next one follows it instead of
     /// reusing its sequence number.
+    ///
+    /// A store serves one recorder. `chain` from `recover_chain` carries the claim on it; for
+    /// a chain built another way the store is claimed here, and a recorder refused the claim
+    /// never writes it: every save fails, as a storage failure of the session.
     pub fn with_checkpoint(
         config: RecorderConfig,
         sink: Arc<dyn ObjectSink>,
@@ -179,9 +198,21 @@ impl Recorder {
         observer: Arc<dyn RecorderObserver>,
         env: Arc<dyn Env>,
         signer: ManifestSigner,
-        chain: ManifestChain,
+        mut chain: ManifestChain,
         checkpoint: Option<Arc<dyn CheckpointStore>>,
     ) -> Self {
+        let mut checkpoint_refused = None;
+        if let Some(store) = &checkpoint
+            && !chain.holds_claim()
+        {
+            match store.claim() {
+                Ok(claim) => chain.set_claim(claim),
+                Err(e) => {
+                    warn!(error = %e, "checkpoint store refused");
+                    checkpoint_refused = Some(e.to_string());
+                }
+            }
+        }
         Self {
             inner: Arc::new(RecorderShared {
                 config,
@@ -193,6 +224,8 @@ impl Recorder {
                 total_used: AtomicU64::new(0),
                 checkpoint,
                 checkpoint_lock: tokio::sync::Mutex::new(()),
+                checkpoint_refused,
+                capture_lost: AtomicBool::new(false),
             }),
         }
     }
@@ -221,6 +254,7 @@ impl Recorder {
             spill: tokio::sync::Mutex::new(SpillState::default()),
             spill_running: AtomicBool::new(false),
             spill_off: AtomicBool::new(false),
+            body_lost: AtomicBool::new(false),
             spill_floor: AtomicU64::new(0),
             body_done: tokio::sync::Notify::new(),
         });
@@ -230,6 +264,12 @@ impl Recorder {
             at: started.wall,
             connection: shared.conn.clone(),
         });
+        if self.inner.config.failure_policy == FailurePolicy::FailClosed && self.capture_lost() {
+            shared.storage_failure(
+                "start session",
+                &"captured material of an earlier session could not be stored",
+            );
+        }
         SessionRecorder {
             handle: SessionHandle { shared },
             done: false,
@@ -259,6 +299,15 @@ impl Recorder {
     /// The configuration.
     pub fn config(&self) -> &RecorderConfig {
         &self.inner.config
+    }
+
+    /// Under [`FailurePolicy::FailClosed`]: whether a session that finished could not be
+    /// stored whole. While set, every new session starts with its stop signal set, so that
+    /// nothing is served that cannot be recorded; those sessions are still recorded, and the
+    /// first one stored whole clears the state. A session that lost content to a failed spill,
+    /// or a body or file to a storage failure, does not clear it.
+    pub fn capture_lost(&self) -> bool {
+        self.inner.capture_lost.load(Ordering::Acquire)
     }
 }
 
@@ -397,6 +446,8 @@ pub(crate) struct SessionShared {
     spill_running: AtomicBool,
     /// Spilling stopped after a failed spill.
     spill_off: AtomicBool,
+    /// A body or file the sink took up was not stored for a storage failure.
+    body_lost: AtomicBool,
     /// Bytes still held after the last spill (what a spill cannot release).
     spill_floor: AtomicU64,
     body_done: tokio::sync::Notify,
@@ -559,7 +610,10 @@ impl SessionShared {
                 stream,
                 format!("body-{index:04} declined by the object sink: {why}"),
             ),
-            _ => self.storage_failure("store body", error),
+            _ => {
+                self.body_lost.store(true, Ordering::Release);
+                self.storage_failure("store body", error);
+            }
         }
     }
 
@@ -2181,6 +2235,8 @@ async fn finalise(
     };
 
     let mut artifacts: Vec<ArtifactEntry> = st.bodies;
+    // Artifacts the final write could not store.
+    let mut lost_names: Vec<String> = Vec::new();
 
     // TLS key log, exposed on its own: the spilled upload completed, or written whole.
     let key_log = (st.key_log_base, st.key_log.as_str());
@@ -2215,7 +2271,10 @@ async fn finalise(
                 emit_stored(&a, o.deduplicated);
                 artifacts.push(a);
             }
-            Err(e) => s.storage_failure("store keylog.txt", &e),
+            Err(e) => {
+                s.storage_failure("store keylog.txt", &e);
+                lost_names.push("keylog.txt".to_owned());
+            }
         }
     }
 
@@ -2259,7 +2318,10 @@ async fn finalise(
                 emit_stored(&a, false);
                 artifacts.push(a);
             }
-            Err(e) => s.storage_failure(&format!("store {name}"), &e),
+            Err(e) => {
+                s.storage_failure(&format!("store {name}"), &e);
+                lost_names.push(name.to_owned());
+            }
         }
     }
     let raw_open = sp.raw.take();
@@ -2284,7 +2346,10 @@ async fn finalise(
                 emit_stored(&a, false);
                 artifacts.push(a);
             }
-            Err(e) => s.storage_failure("store raw.pcapng", &e),
+            Err(e) => {
+                s.storage_failure("store raw.pcapng", &e);
+                lost_names.push("raw.pcapng".to_owned());
+            }
         }
     }
 
@@ -2332,7 +2397,10 @@ async fn finalise(
                 emit_stored(&a, false);
                 artifacts.push(a);
             }
-            Err(e) => s.storage_failure("store inflated.pcapng", &e),
+            Err(e) => {
+                s.storage_failure("store inflated.pcapng", &e);
+                lost_names.push("inflated.pcapng".to_owned());
+            }
         }
     }
     drop(inflated);
@@ -2374,7 +2442,10 @@ async fn finalise(
                 emit_stored(&a, o.deduplicated);
                 artifacts.push(a);
             }
-            Err(e) => s.storage_failure("store notes.jsonl", &e),
+            Err(e) => {
+                s.storage_failure("store notes.jsonl", &e);
+                lost_names.push("notes.jsonl".to_owned());
+            }
         }
     }
 
@@ -2446,16 +2517,22 @@ async fn finalise(
     };
     // Write-ahead: the checkpoint names the manifest before it exists, so that a crash before
     // the head is saved is repaired at start-up instead of reusing the sequence number.
+    let mut unsaved = false;
     if s.rec.checkpoint.is_some() {
         s.rec.chain.set_pending(head.clone());
         if let Err(e) = s.rec.save_checkpoint().await {
             s.storage_failure("checkpoint pending manifest", &e);
+            unsaved = true;
         }
     }
+    let fail_closed = s.config().failure_policy == FailurePolicy::FailClosed;
     let stored = match write_blob(&s, MEDIA_MANIFEST, &json).await {
         Ok(o) => o,
         Err(e) => {
             s.storage_failure("store manifest", &e);
+            if fail_closed {
+                s.rec.capture_lost.store(true, Ordering::Release);
+            }
             if s.rec.checkpoint.is_some() {
                 s.rec.chain.clear_pending(&s.conn.decoy_id);
                 if let Err(e) = s.rec.save_checkpoint().await {
@@ -2466,11 +2543,30 @@ async fn finalise(
         }
     };
     debug_assert_eq!(stored.sha256, digest);
-    s.rec.chain.advance(head);
+    s.rec.chain.advance(head.clone());
     if s.rec.checkpoint.is_some()
         && let Err(e) = s.rec.save_checkpoint().await
     {
         s.storage_failure("checkpoint chain head", &e);
+        unsaved = true;
+    }
+    // A checkpoint that could not be written does not know this manifest: the object store
+    // is told, so that `recover_chain` finds it after a restart.
+    if unsaved && let Err(e) = s.rec.sink.record_chain_head(&head).await {
+        s.storage_failure("record chain head", &e);
+    }
+    if fail_closed {
+        // Content lost with a failed spill or a failed body write: stored, but not whole.
+        let lost_on_the_way = sp.lost.iter().any(|l| *l)
+            || sp.keylog_lost
+            || sp.notes_lost
+            || sp.inflated_lost
+            || s.body_lost.load(Ordering::Acquire);
+        if !lost_names.is_empty() {
+            s.rec.capture_lost.store(true, Ordering::Release);
+        } else if !lost_on_the_way {
+            s.rec.capture_lost.store(false, Ordering::Release);
+        }
     }
     s.emit(RecorderEvent::CaptureFinished {
         session_id: s.conn.session_id.clone(),
@@ -2482,11 +2578,18 @@ async fn finalise(
         truncated: manifest.truncated(),
         end_reason: reason,
     });
-    Ok(FinishedSession {
+    let finished = FinishedSession {
         manifest,
         manifest_json: Bytes::from(json),
         manifest_sha256: digest,
-    })
+    };
+    if fail_closed && !lost_names.is_empty() {
+        return Err(RecorderError::CaptureLost {
+            finished: Box::new(finished),
+            lost: lost_names,
+        });
+    }
+    Ok(finished)
 }
 
 #[cfg(test)]

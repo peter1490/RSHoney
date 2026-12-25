@@ -72,10 +72,12 @@ pub use error::{HoneytokenError, Result};
 pub use export::{DetectionExport, ExportEntry, ExportMode, ExportOptions, export, export_records};
 pub use format::{Case, ChecksumAlgorithm, SecretFormat, WordCase};
 pub use keys::{KeyEntry, KeyId, KeyState, Keyring};
-pub use kind::{Carrier, CarrierDomain, DecoyKeyPair, TemplateKind, TokenKind};
+pub use kind::{Allowance, Carrier, CarrierDomain, DecoyKeyPair, TemplateKind, TokenKind};
 pub use minter::{Minter, MinterConfig};
 pub use registry::{ActiveSet, RegistryRecord};
-pub use scanner::{CredentialReport, ScanLimits, ScanReport, ScanStats, ScanStream, Scanner};
+pub use scanner::{
+    CredentialReport, NotTried, ScanLimits, ScanReport, ScanStats, ScanStream, Scanner,
+};
 pub use spec::{
     AlphabetSpec, CarrierSpec, FormatSpec, KindSpec, NamedAlphabet, PolicyRules, SegmentSpec,
 };

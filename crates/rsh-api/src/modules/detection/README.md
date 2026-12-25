@@ -19,6 +19,14 @@ Status: `complete`.
 | `exportRuleDraft` | `POST …/drafts/{id}/export` | `detection.write` | `If-Match`. `conflict` unless the current definition passed its test. The rendered text is re-checked, then written through `RuleRepository`; `not_configured` without one. |
 | `getDetectionJob` | `GET /api/v1/detection/jobs/{id}` | `data.read` | Test, export and back-test jobs. |
 
+`listAlertRules` filters `exclusive` against both forms of the field (`exclusive_group` against the
+object form only). Routes, windows, suppressions and known scanners carry `enforced`: the running
+engines have confirmed, by a read begun after the record's last write, that they run what the
+store holds (`LoadedAlertConfig::includes`; the API's write time is compared with the worker's
+read time, so the two hosts' clocks have to agree), and the record can have an effect (a suppression enabled and not
+expired; a route disabled, or with a destination the engines have; a scanner not expired, readable
+and not named in `lists_refused`). `false` while nothing can say.
+
 ## Back-tests (`backtest.rs`)
 
 `QueuedRuleTester` (installed by `StoreBackend::install_engines`) records a queued job and a

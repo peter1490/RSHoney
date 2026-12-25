@@ -8,8 +8,8 @@
 //! dropped if the client closes the channel or the connection.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -189,12 +189,25 @@ pub(crate) struct Output {
     pub channel: ChannelTag,
     pub stderr: bool,
     pub data: Bytes,
+    /// Instead of data: what became of one direction of a relayed stream.
+    pub far_end: Option<FarEnd>,
+}
+
+/// What a relay tells the engine about the far end of its stream, in the order of the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FarEnd {
+    /// It will send nothing more.
+    Ended,
+    /// It takes nothing more: a write to it failed.
+    Refuses,
 }
 
 /// Shared consumption counter used for flow control.
 #[derive(Debug, Default)]
 pub(crate) struct Consumed {
     pub bytes: AtomicU64,
+    /// Those of them the program read itself.
+    pub read: AtomicU64,
 }
 
 /// Reader side of a session's stdin. Reading returns `Ok(0)` once the client sent EOF.
@@ -228,9 +241,9 @@ impl AsyncRead for ChannelReader {
     ) -> Poll<std::io::Result<()>> {
         let n = std::task::ready!(self.rx.poll_read(cx, buf));
         if n > 0 {
-            self.consumed
-                .bytes
-                .fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
+            let n = u64::try_from(n).unwrap_or(0);
+            self.consumed.read.fetch_add(n, Ordering::Relaxed);
+            self.consumed.bytes.fetch_add(n, Ordering::Relaxed);
             self.notify.notify_one();
         }
         Poll::Ready(Ok(()))
@@ -255,6 +268,8 @@ struct ClosingState {
     bytes: AtomicUsize,
     writes: AtomicUsize,
     failures: AtomicUsize,
+    /// Told of the first write thrown away.
+    watcher: OnceLock<Arc<Notify>>,
 }
 
 impl Closing {
@@ -264,6 +279,28 @@ impl Closing {
 
     pub(crate) fn is_set(&self) -> bool {
         self.0.set.load(Ordering::Relaxed)
+    }
+
+    /// [`Closing::set`], with `watcher` told of the first write thrown away.
+    pub(crate) fn set_watched(&self, watcher: Arc<Notify>) {
+        let _ = self.0.watcher.set(watcher);
+        self.set();
+    }
+
+    /// Whether anything was written after [`Closing::set`].
+    pub(crate) fn written(&self) -> bool {
+        self.0.writes.load(Ordering::Relaxed) > 0
+    }
+
+    /// Counts a write that is thrown away; how many came before it.
+    fn count(&self) -> usize {
+        let before = self.0.writes.fetch_add(1, Ordering::Relaxed);
+        if before == 0
+            && let Some(watcher) = self.0.watcher.get()
+        {
+            watcher.notify_one();
+        }
+        before
     }
 
     /// Takes a write of `len` bytes and throws it away.
@@ -276,7 +313,7 @@ impl Closing {
                 Poll::Pending
             };
         }
-        let writes = state.writes.fetch_add(1, Ordering::Relaxed);
+        let writes = self.count();
         if writes % CLOSING_WRITES_PER_TURN == CLOSING_WRITES_PER_TURN - 1 {
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -329,6 +366,33 @@ impl ChannelWriter {
     pub(crate) fn closing(&self) -> Closing {
         self.closing.clone()
     }
+
+    /// Tells the engine about a relay's far end, after what has been written so far. Says
+    /// nothing once the client is done with the channel.
+    pub(crate) async fn mark(&mut self, far_end: FarEnd) {
+        if self.closing.is_set()
+            || std::future::poll_fn(|cx| self.tx.poll_reserve(cx))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        let item = Output {
+            channel: self.channel,
+            stderr: false,
+            data: Bytes::new(),
+            far_end: Some(far_end),
+        };
+        let _ = self.tx.send_item(item);
+    }
+
+    /// Records, once the client is done with the channel, that there was something to
+    /// write which was not written.
+    pub(crate) fn note_discarded(&self) {
+        if self.closing.is_set() {
+            self.closing.count();
+        }
+    }
 }
 
 impl AsyncWrite for ChannelWriter {
@@ -350,6 +414,7 @@ impl AsyncWrite for ChannelWriter {
                     channel: self.channel,
                     stderr: self.stderr,
                     data: Bytes::copy_from_slice(buf.get(..n).unwrap_or(&[])),
+                    far_end: None,
                 };
                 match self.tx.send_item(item) {
                     Ok(()) => Poll::Ready(Ok(n)),

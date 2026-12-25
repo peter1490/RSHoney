@@ -34,6 +34,9 @@ use crate::store::{Attribute, DirectoryStore, Entry, EntryId, Value};
 
 /// protocolError: what a request that gets no answer is recorded with.
 const PROTOCOL_ERROR: i64 = 2;
+/// The most filter steps of one datagram's search of the directory (the persona's budget, if
+/// smaller): it is answered in one go, and anyone can send one.
+const MAX_DATAGRAM_STEPS: u64 = 262_144;
 
 /// What the caller must do after a datagram.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +73,8 @@ pub struct CldapResponder {
     policy: CldapPolicy,
     directory: Arc<dyn DirectoryStore>,
     peers: IndexMap<IpAddr, Bucket>,
+    /// The budget of answer bytes of all sources, when the persona has one.
+    budget: Option<Bucket>,
     /// The anonymous class's hidden-entry filter.
     hidden_entries: Option<Filter>,
 }
@@ -123,6 +128,7 @@ impl CldapResponder {
             policy,
             directory,
             peers: IndexMap::new(),
+            budget: None,
             hidden_entries,
         })
     }
@@ -292,12 +298,12 @@ impl CldapResponder {
             return vec![Self::event(peer, None, None, "rate_limited", n, 0)];
         }
         let ctx = DecodeCtx::new(p.limits.decode, p.tolerance);
-        let framed = matches!(frame_len(bytes, &ctx), Ok(Some(l)) if l == n);
-        let decoded = if framed {
-            decode_message(bytes, p.limits.decode, p.tolerance).ok()
-        } else {
-            None
+        let first = match frame_len(bytes, &ctx) {
+            Ok(Some(l)) if l == n => Some(bytes),
+            Ok(Some(l)) if self.policy.ignores_trailing_bytes => bytes.get(..l),
+            _ => None,
         };
+        let decoded = first.and_then(|m| decode_message(m, p.limits.decode, p.tolerance).ok());
         let Some(d) = decoded else {
             let mut actions = vec![Self::event(peer, None, None, "malformed", n, 0)];
             actions.extend(self.anomaly(AnomalyKind::BadEnvelope, "cldap datagram", bytes, raw));
@@ -308,6 +314,8 @@ impl CldapResponder {
             ProtocolOp::SearchRequest(req) => req,
             op => {
                 let mut actions = vec![Self::event(peer, Some(id), None, "refused", n, 0)];
+                let answered = self.policy.answer_other_requests
+                    && !matches!(op, ProtocolOp::AbandonRequest(_));
                 // The event of a refused request says nothing of what it carried.
                 actions.extend(match op {
                     ProtocolOp::BindRequest(req) => Some(Self::bind_event(id, req)),
@@ -317,6 +325,9 @@ impl CldapResponder {
                             .map(|e| CldapAction::Event(Box::new(e)))
                     }
                 });
+                if answered {
+                    actions.extend(self.done(now, peer, id, n, Outcome::CldapBadRequest));
+                }
                 return actions;
             }
         };
@@ -329,6 +340,20 @@ impl CldapResponder {
         let mut shown = req.clone();
         let mut actions = self.take_asserted(id, &mut shown);
         if directory.is_none() && (!req.base.is_empty() || req.scope != 0) {
+            let refusal = if !req.base.is_empty() {
+                (self.policy.answer_bad_base).then_some((Outcome::CldapBadBase, "bad_base"))
+            } else {
+                (self.policy.answer_bad_scope).then_some((Outcome::CldapBadScope, "bad_scope"))
+            };
+            if let Some((outcome, kind)) = refusal
+                && let Some(CldapAction::Reply { to, payload }) =
+                    self.done(now, peer, id, n, outcome)
+            {
+                let sent = payload.len();
+                actions.push(Self::event(peer, Some(id), Some(&shown), kind, n, sent));
+                actions.push(CldapAction::Reply { to, payload });
+                return actions;
+            }
             actions.push(Self::event(peer, Some(id), Some(&shown), "refused", n, 0));
             return actions;
         }
@@ -348,11 +373,7 @@ impl CldapResponder {
             }
         };
         let total: usize = payloads.iter().map(Vec::len).sum();
-        let bound = self
-            .policy
-            .max_response_bytes
-            .min(n.saturating_mul(self.policy.max_amplification as usize));
-        if total > bound {
+        if total > self.bound(n) || !self.spend(now, total) {
             actions.push(Self::event(
                 peer,
                 Some(id),
@@ -390,6 +411,62 @@ impl CldapResponder {
         actions
     }
 
+    /// A search result done saying `outcome`, within the bounds of the request of `n` bytes.
+    fn done(
+        &mut self,
+        now: SystemTime,
+        peer: SocketAddr,
+        id: i64,
+        n: usize,
+        outcome: Outcome,
+    ) -> Option<CldapAction> {
+        let done = self.result(outcome, "", None);
+        let payload = encode_message(
+            &LdapMessage::new(id, ProtocolOp::SearchResultDone(done)),
+            &self.persona.encoding.lengths,
+        );
+        (payload.len() <= self.bound(n) && self.spend(now, payload.len()))
+            .then_some(CldapAction::Reply { to: peer, payload })
+    }
+
+    /// Most answer bytes a request of `n` bytes may get.
+    fn bound(&self, n: usize) -> usize {
+        self.policy
+            .max_response_bytes
+            .min(n.saturating_mul(self.policy.max_amplification as usize))
+    }
+
+    /// Takes `bytes` from the budget of all sources; `false` when it is short.
+    fn spend(&mut self, now: SystemTime, bytes: usize) -> bool {
+        let rate = u64::from(self.policy.reply_bytes_per_second);
+        if rate == 0 {
+            return true;
+        }
+        // Two seconds' worth, and at least one largest answer.
+        let cap = rate
+            .saturating_mul(2)
+            .max(self.policy.max_response_bytes as u64)
+            .saturating_mul(1000);
+        let b = self.budget.get_or_insert(Bucket {
+            milli: cap,
+            last: now,
+        });
+        let elapsed = now.duration_since(b.last).unwrap_or(Duration::ZERO);
+        let add = elapsed.as_millis().saturating_mul(u128::from(rate));
+        b.milli = u64::try_from(u128::from(b.milli).saturating_add(add))
+            .unwrap_or(u64::MAX)
+            .min(cap);
+        if elapsed > Duration::ZERO {
+            b.last = now;
+        }
+        let cost = (bytes as u64).saturating_mul(1000);
+        let ok = b.milli >= cost;
+        if ok {
+            b.milli -= cost;
+        }
+        ok
+    }
+
     /// Builds the answer datagrams; returns whether an entry was sent and the honeytokens
     /// it carried.
     fn answer(&self, now: SystemTime, id: i64, req: &SearchRequest) -> Answer {
@@ -399,7 +476,13 @@ impl CldapResponder {
         let canon = |s: &str| schema.canonical(s);
         // The root entry: persona attributes, then ping attributes.
         let mut attrs: Vec<RootAttr> = Vec::new();
-        for a in &p.root_dse.attributes {
+        let omitted = |name: &str| {
+            self.policy
+                .omit_attributes
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(name))
+        };
+        for a in p.root_dse.attributes.iter().filter(|a| !omitted(&a.name)) {
             let token = a
                 .values
                 .iter()
@@ -439,41 +522,63 @@ impl CldapResponder {
                 ping: true,
             });
         }
-        let matched = self.policy.filter_as_parameters || {
-            let entry = Entry {
-                dn: "".into(),
-                ndn: "".into(),
-                attributes: attrs
-                    .iter()
-                    .filter(|a| !a.ping)
-                    .map(|a| Attribute {
-                        name: Arc::from(a.name.as_str()),
-                        key: Arc::from(canon(&a.name).as_str()),
-                        values: a.values.iter().map(|v| Value::new(v.clone())).collect(),
-                    })
-                    .collect(),
-                token: None,
-            };
-            let none = |_: &str| false;
-            let ev = Evaluator::new(store, &p.matching, &none, now, p.limits.max_filter_steps);
-            matches!(
-                ev.eval(
-                    &req.filter,
-                    EntryView {
-                        entry: &entry,
-                        id: None
-                    }
-                ),
-                Ok(Tri::True)
-            )
-        };
-        // Selection.
-        let sel = &p.search.selectors;
         let requested: Vec<String> = req
             .attributes
             .iter()
             .map(|a| String::from_utf8_lossy(a).into_owned())
             .collect();
+        // A netlogon ping: the filter is its parameters, and no record means no entry.
+        let ping = self.policy.netlogon.as_ref().filter(|n| {
+            requested
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&n.attribute))
+        });
+        let mut answered_ping = false;
+        if let Some(n) = ping
+            && let Some(value) = n.answer(&req.filter, store)
+        {
+            answered_ping = true;
+            attrs.push(RootAttr {
+                name: n.attribute.clone(),
+                values: vec![value],
+                token: None,
+                on_request: true,
+                ping: true,
+            });
+        }
+        let parameters = ping.is_some() || self.policy.filter_as_parameters;
+        let matched = answered_ping
+            || (ping.is_none() && parameters)
+            || !parameters && {
+                let entry = Entry {
+                    dn: "".into(),
+                    ndn: "".into(),
+                    attributes: attrs
+                        .iter()
+                        .filter(|a| !a.ping)
+                        .map(|a| Attribute {
+                            name: Arc::from(a.name.as_str()),
+                            key: Arc::from(canon(&a.name).as_str()),
+                            values: a.values.iter().map(|v| Value::new(v.clone())).collect(),
+                        })
+                        .collect(),
+                    token: None,
+                };
+                let none = |_: &str| false;
+                let ev = Evaluator::new(store, &p.matching, &none, now, p.limits.max_filter_steps);
+                matches!(
+                    ev.eval(
+                        &req.filter,
+                        EntryView {
+                            entry: &entry,
+                            id: None
+                        }
+                    ),
+                    Ok(Tri::True)
+                )
+            };
+        // Selection.
+        let sel = &p.search.selectors;
         let all_user = requested.is_empty() || requested.contains(&sel.all_user);
         let all_op = sel
             .all_operational
@@ -629,12 +734,13 @@ impl CldapResponder {
             .map(|a| schema.canonical(a))
             .collect();
         let is_hidden = |k: &str| hidden.iter().any(|h| h == k);
+        // A datagram is answered on the spot: its search has a budget to match.
         let ev = Evaluator::new(
             store,
             &p.matching,
             &is_hidden,
             now,
-            p.limits.max_filter_steps,
+            p.limits.max_filter_steps.min(MAX_DATAGRAM_STEPS),
         );
         let hidden_entry = |e: &Entry, eid: EntryId| {
             self.hidden_entries.as_ref().is_some_and(|f| {

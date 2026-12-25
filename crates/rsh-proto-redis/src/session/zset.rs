@@ -9,7 +9,7 @@ use crate::data_types::SortedSetSpec;
 use crate::keyspace::{Slot, Stored, glob_match};
 use crate::persona::ReplySpec;
 use crate::resp::Value;
-use crate::values::{Score, ZSet, format_score, parse_score};
+use crate::values::{Score, ZSet, format_score, parse_bound, parse_score};
 
 /// Bytes a member counts for in the overlay.
 fn member_bytes(m: &[u8]) -> usize {
@@ -60,7 +60,7 @@ impl ScoreBound {
             _ => (false, s),
         };
         Some(Self {
-            v: parse_score(rest)?,
+            v: parse_bound(rest)?,
             open,
         })
     }
@@ -464,7 +464,8 @@ impl Session {
         let with_score = match args.len() {
             3 => false,
             4 if upper(arg(args, 3)) == "WITHSCORE" => true,
-            _ => return self.zerr(&self.p.errors.syntax.clone(), canon, args),
+            4 => return self.zerr(&self.p.errors.syntax.clone(), canon, args),
+            _ => return self.zerr(&self.p.errors.wrong_arity.clone(), canon, args),
         };
         let m = args.get(2).cloned().unwrap_or_default();
         let rev = canon == "zrevrank";
@@ -807,6 +808,17 @@ impl Session {
             .is_none()
         {
             return self.zerr(&self.p.errors.invalid_cursor.clone(), canon, args);
+        }
+        // The key is looked up before the options are read: none, an empty scan.
+        match self.zpeek(arg(args, 1), |z| z.is_some()) {
+            Err(e) => return Done::reply(self.kerr(e, canon, args)),
+            Ok(false) => {
+                return Done::reply(Reply::V(Value::Array(vec![
+                    Value::Bulk(Bytes::from_static(b"0")),
+                    Value::Array(Vec::new()),
+                ])));
+            }
+            Ok(true) => {}
         }
         let mut pat = None;
         let mut i = 3;

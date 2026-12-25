@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{CodecError, Cursor, ucs2};
+use super::{CodecError, Cursor, cp1252, ucs2};
 
 /// Type codes.
 pub mod code {
@@ -576,7 +576,7 @@ pub fn render_value(t: &TypeInfo, v: &RawValue) -> Option<String> {
     Some(match t.code() {
         code::NVARCHAR | code::NCHAR | code::NTEXT | code::XML => ucs2::decode_lossy(d),
         code::BIGVARCHAR | code::BIGCHAR | code::TEXT | code::CHAR | code::VARCHAR => {
-            d.iter().map(|&b| char::from(b)).collect()
+            cp1252::decode(d)
         }
         code::INT1 | code::BIT | code::BITN if d.len() == 1 => d[0].to_string(),
         code::INT2 | code::INTN if d.len() == 2 => i16::from_le_bytes([d[0], d[1]]).to_string(),

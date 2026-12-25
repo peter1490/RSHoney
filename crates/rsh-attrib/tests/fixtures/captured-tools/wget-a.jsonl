@@ -1,0 +1,3 @@
+{"body": "", "head": "GET / HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Wget/1.21.4\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: Keep-Alive\r\n\r\n", "kind": "http", "run": "wget-a", "t_ms": 0}
+{"ja4": "t13i301100_1d37bd780c83_ff1434b9ee95", "kind": "tls", "run": "wget-a", "t_ms": 24}
+{"body": "613d62", "head": "POST /login HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Wget/1.21.4\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: Keep-Alive\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\n", "kind": "http", "run": "wget-a", "t_ms": 39}

@@ -166,11 +166,15 @@ assert typ == 'NO', (typ, data)
 assert M.enable('QRESYNC')[0] == 'OK'
 assert M.select('INBOX')[0] == 'OK'
 assert M.response('HIGHESTMODSEQ')[1] == [b'1']
-typ, data = M.uid('FETCH', '1:*', '(FLAGS)', '(CHANGEDSINCE 1)')
+# Sent as commands: newer imaplib releases refuse modifier arguments in uid().
+def uid(name, *args):
+    typ, dat = M._simple_command('UID', name, *args)
+    return M._untagged_response(typ, dat, 'FETCH')
+typ, data = uid('FETCH', '1:*', '(FLAGS)', '(CHANGEDSINCE 1)')
 assert data == [None], data
-typ, data = M.uid('STORE', '2', '(UNCHANGEDSINCE 1)', '+FLAGS', '(\\Deleted)')
+typ, data = uid('STORE', '2', '(UNCHANGEDSINCE 1)', '+FLAGS', '(\\Deleted)')
 assert typ == 'OK' and b'MODSEQ (2)' in data[0] and b'UID 2' in data[0], data
-typ, data = M.uid('STORE', '2', '(UNCHANGEDSINCE 1)', '+FLAGS', '(\\Flagged)')
+typ, data = uid('STORE', '2', '(UNCHANGEDSINCE 1)', '+FLAGS', '(\\Flagged)')
 assert M.response('MODIFIED')[1] is not None or typ == 'OK'
 typ, data = M.expunge()
 assert typ == 'OK'

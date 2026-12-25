@@ -6,11 +6,15 @@
 //! comes from the [`ImapPersona`].
 
 mod acl;
+mod entities;
 mod fetch;
+mod lexer;
+mod listmatch;
 mod mailbox;
 mod metadata;
 mod notify;
 mod parser;
+mod preview;
 mod wire;
 
 pub(crate) use notify::event_bit;
@@ -19,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, ConnInfo, Env, Io};
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::events::{
@@ -27,12 +32,13 @@ use crate::events::{
 };
 use crate::handler::MailboxHandler;
 use crate::persona::{
-    ImapCheck, ImapPersona, ImapReply, ImapStatus, MailboxEncoding, MechanismKind, OversizeNonSync,
-    StartTlsPipelined, ViolationAction,
+    IdleKeepalive, ImapCheck, ImapPersona, ImapReply, ImapStatus, MailboxEncoding, MechanismKind,
+    OversizeNonSync, StartTlsPipelined, ViolationAction,
 };
 use crate::sasl::{self, SaslHost, SaslOutcome, SaslParams, Step};
-use crate::stream::{EXCERPT, Line, Stream, StreamError};
+use crate::stream::{EXCERPT, EarlyLine, Line, Stream, StreamError};
 use crate::template::{RenderContext, Values};
+use crate::work::{self, Work};
 use crate::{ImapError, ImapSummary, MailboxSummary};
 
 use parser::{AppendStart, Args, Command, FailKind, ParseLimits};
@@ -109,7 +115,14 @@ enum Input {
 }
 
 pub(crate) struct Session {
+    /// The persona in force: before authentication, `full` with the
+    /// `not_authenticated` overrides.
     p: Arc<ImapPersona>,
+    full: Arc<ImapPersona>,
+    /// When the current command's first line arrived.
+    cmd_start: Option<Instant>,
+    /// Time spent waiting for the client during the current command.
+    waited: Duration,
     handler: Arc<dyn MailboxHandler>,
     env: Arc<dyn Env>,
     conn: ConnInfo,
@@ -125,6 +138,8 @@ pub(crate) struct Session {
     /// The registration of NOTIFY SET.
     notify: Option<notify::Watch>,
     enabled: Vec<String>,
+    /// The penalty level the current login attempt started with.
+    penalty_level: usize,
     profile: ClientProfile,
     stats: Stats,
     cur: CurCmd,
@@ -145,14 +160,25 @@ pub(crate) struct Session {
     condstore: bool,
     /// CONDSTORE was just enabled with a mailbox selected: HIGHESTMODSEQ is still to be sent.
     modseq_unannounced: bool,
+    /// Messages whose PREVIEW has been worked out, by folder and UID.
+    previewed: std::collections::HashSet<(String, u32)>,
+    /// Keywords this session named, by folder, which no message need carry.
+    named_keywords: Vec<(String, String)>,
     /// QRESYNC is enabled (RFC 7162 §3.2).
     qresync: bool,
+    /// The connection was upgraded with STARTTLS.
+    used_starttls: bool,
+    /// CAPABILITY came before authentication, on a connection not upgraded by STARTTLS by
+    /// then: how such a client is told of a successful login differs.
+    asked_capability: bool,
     /// UTF8=ACCEPT is enabled (RFC 6855): mailbox names are UTF-8 on the wire.
     utf8_accept: bool,
     /// COMPRESS=DEFLATE is active.
     compressed: bool,
     /// IMAP4rev2 is enabled (RFC 9051): UTF-8 names, ESEARCH, no \Recent.
     rev2: bool,
+    /// What the current command may still do, and the turns owed to other sessions.
+    work: Work,
 }
 
 /// What IMAP4rev2 folded into the base protocol (RFC 9051, appendix E item 2). Only the FETCH
@@ -192,6 +218,16 @@ fn capped(b: &[u8]) -> Vec<u8> {
     b.get(..b.len().min(EXCERPT)).unwrap_or(&[]).to_vec()
 }
 
+/// A random number of milliseconds in `0..=max`.
+pub(crate) fn jitter(env: &dyn Env, max: u64) -> u64 {
+    if max == 0 {
+        return 0;
+    }
+    let mut b = [0u8; 8];
+    env.fill_random(&mut b);
+    u64::from_le_bytes(b) % max.saturating_add(1)
+}
+
 impl Session {
     fn new(
         io: rsh_base::BoxedIo,
@@ -201,6 +237,15 @@ impl Session {
         env: Arc<dyn Env>,
     ) -> Self {
         let l = &p.limits;
+        let advertised = |name: &str| {
+            [
+                &p.capabilities.plain,
+                &p.capabilities.tls,
+                &p.capabilities.authenticated,
+            ]
+            .iter()
+            .any(|l| l.iter().any(|c| c.eq_ignore_ascii_case(name)))
+        };
         let limits = ParseLimits {
             nesting: l.nesting_max,
             ranges: l.sequence_ranges_max,
@@ -209,13 +254,33 @@ impl Session {
             id_fields: l.id_fields_max,
             flags: l.flags_max,
             case_insensitive: p.syntax.verbs_case_insensitive,
-            binary: [
-                &p.capabilities.plain,
-                &p.capabilities.tls,
-                &p.capabilities.authenticated,
-            ]
-            .iter()
-            .any(|l| l.iter().any(|c| c.eq_ignore_ascii_case("BINARY"))),
+            binary: advertised("BINARY"),
+            binary_sections: p.fetch.binary_sections,
+            preview: advertised("PREVIEW"),
+            extra_ignored: p.syntax.extra_arguments_ignored.clone(),
+            aliases: p.syntax.verb_aliases.clone(),
+            empty_store: p.syntax.empty_store_accepted,
+            system_flags_only: p.syntax.system_flags_only,
+            enable_bare: p.enable.list_requested,
+            notify_empty_set: p.notify.as_ref().is_some_and(|n| n.empty_set_ok),
+            initial_any: p.auth.bad_base64_initial.is_some(),
+            id: p.syntax.id_arguments,
+            open_partials: p.syntax.open_partials,
+            empty_select_options: p.syntax.empty_select_options,
+            macros_only_alone: p.syntax.fetch_macros_only_alone,
+            item_suffix_ignored: p.syntax.fetch_item_suffix_ignored,
+            list_patterns: l.list_patterns_max,
+            within: advertised("WITHIN"),
+            savedate: advertised("SAVEDATE"),
+            fuzzy: advertised("SEARCH=FUZZY")
+                || advertised("PREVIEW=FUZZY")
+                || advertised("SNIPPET=FUZZY"),
+            sort_display: advertised("SORT=DISPLAY"),
+            replace: advertised("REPLACE"),
+            lenient_escapes: p.syntax.lenient_quoted_escapes,
+            trailing_space: p.syntax.trailing_space_ignored,
+            part_zero: p.syntax.part_zero,
+            changed_since_zero: p.syntax.changed_since_zero,
         };
         let started = Instant::now();
         let deadline = started + Duration::from_secs(l.session.max_secs);
@@ -230,8 +295,15 @@ impl Session {
             Duration::from_millis(l.session.close_grace_ms),
             l.session.close_grace_bytes,
         );
+        let full = p;
+        let p = full
+            .not_authenticated_view()
+            .map_or_else(|| Arc::clone(&full), Arc::new);
         Self {
             p,
+            full,
+            cmd_start: None,
+            waited: Duration::ZERO,
             handler,
             env,
             conn,
@@ -246,6 +318,7 @@ impl Session {
             anomalies: 0,
             enabled: Vec::new(),
             notify: None,
+            penalty_level: 0,
             profile: ClientProfile::default(),
             stats: Stats::default(),
             cur: CurCmd::default(),
@@ -258,10 +331,15 @@ impl Session {
             limits,
             condstore: false,
             qresync: false,
+            used_starttls: false,
+            asked_capability: false,
             utf8_accept: false,
             modseq_unannounced: false,
+            previewed: std::collections::HashSet::new(),
+            named_keywords: Vec::new(),
             compressed: false,
             rev2: false,
+            work: Work::default(),
         }
     }
 
@@ -300,6 +378,7 @@ impl Session {
         self.greet().await?;
         loop {
             let input = self.read_command().await?;
+            self.begin_work().await;
             // What others changed is told before the command is answered.
             let told = if matches!(input, Input::Skip) || self.stream.lost().is_some() {
                 Ok(())
@@ -311,6 +390,7 @@ impl Session {
                 return told.and(Err(End(EndReason::ClientClosed)));
             }
             told?;
+            self.begin_work().await;
             match input {
                 Input::Skip => {}
                 Input::Command { bytes, literals } => self.execute(bytes, literals).await?,
@@ -324,6 +404,13 @@ impl Session {
         }
     }
 
+    /// A command, or a look the server takes of its own, has the whole work budget; every
+    /// one costs something, so that pipelined commands give other sessions their turns.
+    async fn begin_work(&mut self) {
+        self.work.begin(self.p.limits.command_work_max);
+        self.work.turn(work::COMMAND).await;
+    }
+
     // -----------------------------------------------------------------------------------
     // Context, events, responses
     // -----------------------------------------------------------------------------------
@@ -334,7 +421,21 @@ impl Session {
             conn: &self.conn,
             hostname: &self.p.identity.hostname,
             date_format: self.p.date_format.as_ref(),
+            echo_max: self.p.limits.echo_chars_max as usize,
             values,
+        }
+    }
+
+    fn state_is_not_authenticated(&self) -> bool {
+        matches!(self.state, State::NotAuth)
+    }
+
+    /// Leaves the login phase: the whole persona applies from here on.
+    fn enter_authenticated(&mut self) {
+        self.state = State::Auth;
+        if self.full.not_authenticated.is_some() {
+            self.p = Arc::clone(&self.full);
+            self.bad = 0;
         }
     }
 
@@ -395,22 +496,27 @@ impl Session {
             return Ok(());
         };
         let folder = sel.folder.clone();
+        let opened_at = sel.highest_modseq;
         let handler = Arc::clone(&self.handler);
         let principal = self.principal();
-        let Ok(status) = handler.mail_store().status(&principal, &folder).await else {
-            return Ok(());
-        };
+        let highest = handler
+            .mail_store()
+            .status(&principal, &folder)
+            .await
+            .map_or(opened_at, |s| s.highest_modseq);
         let text = c.highest_modseq.render(&self.ctx(Values {
-            modseq: Some(status.highest_modseq),
+            modseq: Some(highest),
             ..Values::default()
         }));
         self.queue(format!("* {text}\r\n").as_bytes()).await
     }
 
-    /// Whether unsolicited FETCH responses carry the UID: a QRESYNC server once CONDSTORE is
-    /// enabled (RFC 7162 §3.2.4) and an IMAP4rev2 session (RFC 9051).
+    /// Whether unsolicited FETCH responses carry the UID: once the client has enabled QRESYNC
+    /// (RFC 7162 §3.2.4) and in an IMAP4rev2 session (RFC 9051).
     fn uid_in_updates(&self) -> bool {
-        self.rev2 || self.condstore && self.has_cap("QRESYNC")
+        let only_enabled =
+            (self.p.condstore.as_ref()).is_some_and(|c| c.uid_only_with_qresync_enabled);
+        self.rev2 || self.qresync || !only_enabled && self.condstore && self.has_cap("QRESYNC")
     }
 
     fn state_name(&self) -> &'static str {
@@ -484,10 +590,12 @@ impl Session {
         if self.stream.silent() {
             return Ok(());
         }
+        let timing = Some(self.timing_text());
         let (bytes, code) = {
             let v = Values {
                 tag: v.tag.or(Some(prefix)),
                 command: v.command.or(Some(self.cur.verb.as_str())),
+                timing: timing.as_deref(),
                 ..v
             };
             let ctx = self.ctx(v);
@@ -496,6 +604,8 @@ impl Session {
         };
         if matches!(r.status, ImapStatus::Bad) {
             self.bad = self.bad.saturating_add(1);
+        } else if prefix != "*" && self.p.errors.bad_count_resets_on_success {
+            self.bad = 0;
         }
         if matches!(r.status, ImapStatus::Bad | ImapStatus::No) {
             self.stats.errors = self.stats.errors.saturating_add(1);
@@ -516,13 +626,46 @@ impl Session {
         Ok(())
     }
 
+    /// The time taken by the current command and the part spent waiting for the client,
+    /// in the form `{timing}` renders.
+    fn timing_text(&self) -> String {
+        let millis = |d: Duration| u64::try_from(d.as_micros().div_ceil(1000)).unwrap_or(0);
+        let run = millis(self.cmd_start.map_or(Duration::ZERO, |s| s.elapsed())).max(1);
+        let wait = millis(self.waited);
+        let secs = |ms: u64| format!("{}.{:03}", ms / 1000, ms % 1000);
+        if wait == 0 {
+            format!("{} + 0.000", secs(run))
+        } else {
+            format!("{} + {} + {}", secs(run), secs(wait), secs(wait))
+        }
+    }
+
     /// Sends a response; closes when the BAD limit is reached.
     async fn send(&mut self, r: &ImapReply, prefix: &str, v: Values<'_>) -> R {
         if self.stream.silent() {
             return Ok(());
         }
-        self.send_inner(r, prefix, v).await?;
         let p = Arc::clone(&self.p);
+        // A product may answer the command that reaches the limit with the BYE alone.
+        let replaced = self.state_is_not_authenticated()
+            && self
+                .full
+                .not_authenticated
+                .as_ref()
+                .is_some_and(|n| n.bad_limit_replaces_reply)
+            && matches!(r.status, ImapStatus::Bad)
+            && p.errors
+                .bad_limit
+                .is_some_and(|l| self.bad.saturating_add(1) >= l);
+        if replaced {
+            self.bad = self.bad.saturating_add(1);
+            self.stats.errors = self.stats.errors.saturating_add(1);
+            if self.cur.tag.as_deref() == Some(prefix) {
+                self.cur.status = Some(r.status.as_str().to_owned());
+            }
+        } else {
+            self.send_inner(r, prefix, v).await?;
+        }
         if let Some(limit) = p.errors.bad_limit
             && self.bad >= limit
         {
@@ -713,20 +856,44 @@ impl Session {
         }
     }
 
-    async fn over_long(&mut self, line: &Line) -> R {
+    /// Answers a line past `limits.line_max`. `command`: the command so far, when the line
+    /// goes on after a literal of it.
+    async fn over_long(&mut self, line: &Line, command: Option<&[u8]>) -> R {
         let p = Arc::clone(&self.p);
         self.anomaly(
             AnomalyKind::OverLongLine,
             format!("line of {} bytes", line.length),
             Some(&line.content),
         );
+        let head = command.unwrap_or(&line.content);
         let tag = if p.errors.over_long_line.tagged {
-            parser::tag_of(&line.content).map(|t| lossy(&t))
+            parser::tag_of(head).map(|t| lossy(&t))
         } else {
             None
         };
+        let raw_verb = parser::raw_verb_of(head).unwrap_or_default();
+        let mut verb = self.normalise_verb(&raw_verb);
+        if verb.eq_ignore_ascii_case("UID")
+            && let Some(of) = head.split(|&b| b == b' ').nth(2)
+            && of.len() <= 16
+        {
+            verb = format!("{verb} {}", self.normalise_verb(&lossy(of)));
+        }
+        self.cur = CurCmd {
+            tag: tag.clone(),
+            verb,
+            ..CurCmd::default()
+        };
         let prefix = tag.unwrap_or_else(|| "*".to_owned());
-        self.send(&p.errors.over_long_line.reply, &prefix, Values::default())
+        // Words to the end of what was kept: it is the line which is too long, not one
+        // argument of it.
+        let kept = &line.content;
+        let many_words = kept
+            .get(kept.len() / 2..)
+            .is_some_and(|half| half.contains(&b' '));
+        let over = &p.errors.over_long_line;
+        let reply = over.many_words.as_ref().filter(|_| many_words);
+        self.send(reply.unwrap_or(&over.reply), &prefix, Values::default())
             .await
     }
 
@@ -735,12 +902,12 @@ impl Session {
         let p = Arc::clone(&self.p);
         let secs = self.command_secs();
         let state = self.state_name();
-        let line = self
-            .read_line_watching(p.limits.line_max, secs, state)
-            .await?;
+        let line = self.read_first_line(secs, state).await?;
         self.note_line(&line);
+        self.cmd_start = Some(Instant::now());
+        self.waited = Duration::ZERO;
         if line.too_long {
-            self.over_long(&line).await?;
+            self.over_long(&line, None).await?;
             return Ok(Input::Skip);
         }
         if line.content.is_empty() {
@@ -751,6 +918,9 @@ impl Session {
         }
         let mut cmd = line.content;
         let mut literals = 0u32;
+        // Read once: a tag may be as long as a line, and a command bring many literals.
+        let tag = parser::tag_of(&cmd).map(|t| lossy(&t));
+        let tag_s = tag.as_deref().unwrap_or("*").to_owned();
         loop {
             let Some((size, nonsync)) = parser::literal_marker(&cmd) else {
                 return Ok(Input::Command {
@@ -758,16 +928,29 @@ impl Session {
                     literals,
                 });
             };
-            if let Some(start) = parser::parse_append_start(&cmd, &self.limits) {
-                return Ok(Input::Append {
-                    start,
-                    prefix: cmd,
-                    literals,
-                });
+            // The message of an APPEND or REPLACE is its first literal, or its second when
+            // the mailbox name is one: later ones are not looked at for it, as each look
+            // reads the command so far.
+            if literals < 2 {
+                if p.append.judged_before_literal
+                    && self.authenticated()
+                    && let Some(head) = parser::append_head(&cmd, &self.limits)
+                    && self.judge_append(head, &cmd, size, nonsync).await?
+                {
+                    return Ok(Input::Skip);
+                }
+                if self.authenticated() && self.judge_replace(&cmd, size, nonsync).await? {
+                    return Ok(Input::Skip);
+                }
+                if let Some(start) = parser::parse_append_start(&cmd, &self.limits) {
+                    return Ok(Input::Append {
+                        start,
+                        prefix: cmd,
+                        literals,
+                    });
+                }
             }
             literals = literals.saturating_add(1);
-            let tag = parser::tag_of(&cmd).map(|t| lossy(&t));
-            let tag_s = tag.clone().unwrap_or_else(|| "*".to_owned());
             if nonsync {
                 self.profile.nonsync_literals = true;
             }
@@ -832,6 +1015,7 @@ impl Session {
                 self.continuation(text).await?;
             }
             cmd.extend_from_slice(b"\r\n");
+            let waiting = Instant::now();
             if let Err(end) = self.read_exact(size, &mut cmd).await {
                 self.partial_line(&cmd);
                 return Err(end);
@@ -843,9 +1027,10 @@ impl Session {
                     return Err(end);
                 }
             };
+            self.waited = self.waited.saturating_add(waiting.elapsed());
             self.note_line(&rest);
             if rest.too_long {
-                self.over_long(&rest).await?;
+                self.over_long(&rest, Some(&cmd)).await?;
                 return Ok(Input::Skip);
             }
             cmd.extend_from_slice(&rest.content);
@@ -922,7 +1107,7 @@ impl Session {
                 // The persona's account (default: the store's empty principal) serves a
                 // pre-authenticated session.
                 self.principal = Some(p.greeting.preauth_principal.clone());
-                self.state = State::Auth;
+                self.enter_authenticated();
             }
             ImapStatus::Bye => {
                 self.flush().await?;
@@ -936,6 +1121,93 @@ impl Session {
     // -----------------------------------------------------------------------------------
     // Command dispatch
     // -----------------------------------------------------------------------------------
+
+    fn lex_context<'a>(&self, p: &'a ImapPersona) -> lexer::Context<'a> {
+        lexer::Context {
+            pre_login: self.state_is_not_authenticated(),
+            utf8: self.utf8_accept || self.rev2,
+            commands: match self.state {
+                State::NotAuth => &p.commands.not_authenticated,
+                State::Auth => &p.commands.authenticated,
+                State::Selected(_) => &p.commands.selected,
+            },
+            case_insensitive: p.syntax.verbs_case_insensitive,
+        }
+    }
+
+    /// Answers a line refused by [`lexer::check`].
+    async fn refuse_lexical(&mut self, e: lexer::LexError, tag: &str, bytes: &[u8]) -> R {
+        let p = Arc::clone(&self.p);
+        self.anomaly(AnomalyKind::SyntaxError, e.reason(), Some(bytes));
+        // The literal was asked for before what follows its marker was read.
+        if e == (lexer::LexError::LiteralEnd { sync: true }) {
+            let text = p.literals.continuation.render(&self.ctx(Values {
+                tag: Some(tag),
+                ..Values::default()
+            }));
+            self.continuation(text).await?;
+        }
+        let r = p
+            .errors
+            .argument_errors
+            .get(e.reason())
+            .unwrap_or(&p.errors.syntax_error);
+        self.send_argument_error(e.reason(), r, tag, Values::default())
+            .await
+    }
+
+    /// Sends the reply to an argument error of `reason`, counting it toward the bad-command
+    /// limit unless the persona says otherwise.
+    async fn send_argument_error(
+        &mut self,
+        reason: &str,
+        r: &ImapReply,
+        tag: &str,
+        v: Values<'_>,
+    ) -> R {
+        let uncounted = self.state_is_not_authenticated()
+            && self
+                .full
+                .not_authenticated
+                .as_ref()
+                .is_some_and(|n| n.uncounted_errors.iter().any(|x| x == reason));
+        if uncounted {
+            let before = self.bad;
+            self.send_inner(r, tag, v).await?;
+            self.bad = before;
+            return Ok(());
+        }
+        self.send(r, tag, v).await
+    }
+
+    /// The first line of a command under the limits of the state. With
+    /// `syntax.streaming_checks` it is returned as soon as it can be refused.
+    async fn read_first_line(&mut self, secs: u64, state: &str) -> R<Line> {
+        let p = Arc::clone(&self.p);
+        let max = p.limits.line_max;
+        let pre_login = self.state_is_not_authenticated();
+        let sasl = p
+            .not_authenticated
+            .as_ref()
+            .filter(|_| pre_login)
+            .and_then(|n| n.sasl_line_max)
+            .map_or(max, |n| n.max(max));
+        let is_authenticate =
+            |line: &[u8]| lexer::split(line).1.eq_ignore_ascii_case(b"AUTHENTICATE");
+        let cx = self.lex_context(&p);
+        let early = |partial: &[u8]| {
+            partial.len() > max.saturating_add(1) && !is_authenticate(partial)
+                || lexer::check(partial, &cx).is_some()
+        };
+        let early: EarlyLine<'_> = &early;
+        let early = p.syntax.streaming_checks.then_some(early);
+        let mut line = self.read_line_watching(sasl, secs, state, early).await?;
+        if !line.too_long && line.length > max && !is_authenticate(&line.content) {
+            line.too_long = true;
+            line.content.truncate(max);
+        }
+        Ok(line)
+    }
 
     fn record_profile(&mut self, tag: Option<&str>, verb: &str, lowercase: bool) {
         if let Some(t) = tag
@@ -1305,7 +1577,16 @@ impl Session {
 
     async fn execute_inner(&mut self, bytes: &[u8], tag: Option<String>, verb: &str) -> R {
         let p = Arc::clone(&self.p);
-        let Some(tag) = tag else {
+        let tag = tag.or_else(|| {
+            let mut line = bytes;
+            while let Some(rest) = line.strip_suffix(b" ") {
+                line = rest;
+            }
+            let t = lossy(parser::bare_tag(line).filter(|_| p.syntax.bare_tag_is_missing_command)?);
+            self.cur.tag = Some(t.clone());
+            Some(t)
+        });
+        let Some(tag) = tag.filter(|t| p.syntax.tag_max.is_none_or(|max| t.len() <= max)) else {
             self.anomaly(
                 AnomalyKind::InvalidTag,
                 "command without a usable tag",
@@ -1315,12 +1596,22 @@ impl Session {
                 .send(&p.errors.missing_tag, "*", Values::default())
                 .await;
         };
+        if p.syntax.streaming_checks
+            && let Some(e) = lexer::check(bytes, &self.lex_context(&p))
+        {
+            return self.refuse_lexical(e, &tag, bytes).await;
+        }
         if verb.is_empty() {
             self.anomaly(AnomalyKind::SyntaxError, "missing command", Some(bytes));
-            return self
-                .send(&p.errors.syntax_error, &tag, Values::default())
-                .await;
+            let r = p
+                .errors
+                .argument_errors
+                .get("missing_command")
+                .unwrap_or(&p.errors.syntax_error);
+            return self.send(r, &tag, Values::default()).await;
         }
+        // A command under another name is checked and run under the one it stands for.
+        let verb = p.syntax.verb_aliases.get(verb).map_or(verb, String::as_str);
         if !self.rev2 && self.authenticated() && self.only_rev2() {
             self.rev2 = true;
         }
@@ -1330,6 +1621,11 @@ impl Session {
             return self
                 .send(&p.errors.syntax_error, &tag, Values::default())
                 .await;
+        }
+        if self.authenticated()
+            && let Some(r) = p.errors.refused_commands.get(verb)
+        {
+            return self.send(r, &tag, Values::default()).await;
         }
         let mut parsed = None;
         for check in &p.syntax.check_order {
@@ -1342,6 +1638,11 @@ impl Session {
                     }
                 }
                 ImapCheck::State => {
+                    // `UID` alone or with a command it does not take is told before the
+                    // state is looked at.
+                    if verb == "UID" && parser::uid_without_command(bytes, &self.limits) {
+                        continue;
+                    }
                     if let Some(r) = self.state_error(verb) {
                         let r = r.clone();
                         return self.send(&r, &tag, Values::default()).await;
@@ -1350,6 +1651,8 @@ impl Session {
                 ImapCheck::Arguments => {
                     // The FETCH side of BINARY is part of IMAP4rev2.
                     self.limits.binary |= self.rev2;
+                    // What differs before login is in the persona of this phase.
+                    self.limits.id = p.syntax.id_arguments;
                     parsed = Some(parser::parse_command(bytes, &self.limits));
                     if matches!(parsed, Some(Err(_))) {
                         break;
@@ -1362,6 +1665,13 @@ impl Session {
                 .send(&p.errors.syntax_error, &tag, Values::default())
                 .await;
         };
+        // What is told about a command after UID names both words.
+        if verb == "UID"
+            && parsed.is_err()
+            && let Some(sub) = parser::uid_command_of(bytes)
+        {
+            self.cur.verb = format!("UID {sub}");
+        }
         match parsed {
             Ok(cmd) => self.dispatch(cmd, &tag, bytes).await,
             Err(f) => match f.kind {
@@ -1378,6 +1688,51 @@ impl Session {
                     self.anomaly(AnomalyKind::SyntaxError, d, Some(bytes));
                     self.send(&p.errors.syntax_error, &tag, Values::default())
                         .await
+                }
+                FailKind::Named { reason, arg } => {
+                    if p.select.closes_first
+                        && matches!(f.verb.as_deref(), Some("SELECT" | "EXAMINE"))
+                        && reason != "missing_paren"
+                        && self.state_error(verb).is_none()
+                    {
+                        self.close_for_select().await?;
+                    }
+                    let kind = if reason == "unterminated_string" {
+                        "unterminated quoted string"
+                    } else {
+                        reason
+                    };
+                    self.anomaly(AnomalyKind::SyntaxError, kind, Some(bytes));
+                    let exact = format!("{}:{reason}", self.cur.verb);
+                    // Without a text of its own, a reason takes that of the wider one.
+                    let wider = match reason {
+                        "unclosed_section" => Some("invalid_section"),
+                        "unclosed_header_list" => Some("unclosed_section"),
+                        "invalid_uid_set" => Some("invalid_message_set"),
+                        "unknown_rfc822_item" => Some("unknown_fetch_item"),
+                        "no_arguments" | "missing_search_parameters" => Some("incomplete"),
+                        "missing_search_argument" => Some("missing_search_value"),
+                        _ => None,
+                    };
+                    let r = p
+                        .errors
+                        .argument_errors
+                        .get(&exact)
+                        .or_else(|| p.errors.argument_errors.get(reason))
+                        .or_else(|| {
+                            let wider = wider?;
+                            let exact = format!("{}:{wider}", self.cur.verb);
+                            p.errors
+                                .argument_errors
+                                .get(&exact)
+                                .or_else(|| p.errors.argument_errors.get(wider))
+                        })
+                        .unwrap_or(&p.errors.syntax_error);
+                    let v = Values {
+                        arg: Some(&arg),
+                        ..Values::default()
+                    };
+                    self.send_argument_error(reason, r, &tag, v).await
                 }
                 FailKind::Limit(d) => {
                     let kind = if d.contains("nested") || d.contains("deep") {
@@ -1409,6 +1764,9 @@ impl Session {
         }
         match (verb.as_str(), cmd.args) {
             ("CAPABILITY", _) => {
+                if matches!(self.state, State::NotAuth) && !self.used_starttls {
+                    self.asked_capability = true;
+                }
                 let caps = self.caps_text();
                 self.queue(format!("* CAPABILITY {caps}\r\n").as_bytes())
                     .await?;
@@ -1480,6 +1838,9 @@ impl Session {
             ) => {
                 self.cmd_list_extended(tag, &reference, &patterns, &selection, &returns, status)
                     .await
+            }
+            ("APPEND", Args::AppendHead { mailbox, bare }) => {
+                self.cmd_append_head(tag, &mailbox, bare).await
             }
             ("STATUS", Args::Status { mailbox, items }) => {
                 self.cmd_status(tag, &mailbox, &items).await
@@ -1617,6 +1978,7 @@ impl Session {
                     charset,
                     key,
                     span,
+                    ret,
                 },
             ) => {
                 if !self.has_cap("SORT") {
@@ -1624,7 +1986,12 @@ impl Session {
                         .send(&p.errors.unknown_command, tag, Values::default())
                         .await;
                 }
-                let order = mailbox::Ordering::Sort(criteria);
+                if ret.is_some() && !self.has_cap("ESORT") {
+                    return self
+                        .send(&p.errors.syntax_error, tag, Values::default())
+                        .await;
+                }
+                let order = mailbox::Ordering::Sort(criteria, ret);
                 let raw = bytes.get(span).unwrap_or(&[]).to_vec();
                 self.cmd_sort(tag, uid, order, charset, key, raw).await
             }
@@ -1646,11 +2013,15 @@ impl Session {
                 }
                 let order = match algorithm.as_str() {
                     "REFERENCES" if references => mailbox::Ordering::References,
+                    "REFS" if self.has_cap("THREAD=REFS") => mailbox::Ordering::Refs,
                     "ORDEREDSUBJECT" if subjects => mailbox::Ordering::OrderedSubject,
                     _ => {
-                        return self
-                            .send(&p.errors.syntax_error, tag, Values::default())
-                            .await;
+                        let r = p
+                            .errors
+                            .argument_errors
+                            .get("unknown_thread_algorithm")
+                            .unwrap_or(&p.errors.syntax_error);
+                        return self.send(r, tag, Values::default()).await;
                     }
                 };
                 let raw = bytes.get(span).unwrap_or(&[]).to_vec();
@@ -1702,6 +2073,7 @@ impl Session {
         let pending = self.stream.buffered();
         let mut discarded = 0u64;
         let mut carried = 0u64;
+        let mut alert: Option<Vec<u8>> = None;
         if pending > 0 {
             let ex = self.stream.excerpt();
             self.anomaly(
@@ -1710,6 +2082,10 @@ impl Session {
                 Some(&ex),
             );
             match &p.starttls.pipelined_input {
+                StartTlsPipelined::FailHandshake { bytes_hex } => {
+                    discarded = self.stream.discard_buffer() as u64;
+                    alert = Some(hex::decode(bytes_hex).unwrap_or_default());
+                }
                 StartTlsPipelined::Discard => discarded = self.stream.discard_buffer() as u64,
                 StartTlsPipelined::Process => carried = pending as u64,
                 StartTlsPipelined::Reject { reply } => {
@@ -1720,6 +2096,15 @@ impl Session {
         }
         self.send(&p.starttls.ok, tag, Values::default()).await?;
         self.flush().await?;
+        if let Some(alert) = alert {
+            let error = "bytes pipelined before the handshake".to_owned();
+            self.event(MailboxEventKind::StartTls(StartTlsOutcome::Failed {
+                error: error.clone(),
+            }));
+            self.queue(&alert).await?;
+            self.flush().await?;
+            return Err(End(EndReason::TlsFailed { error }));
+        }
         let Some(io) = self.stream.take_io() else {
             return Err(End(EndReason::Io {
                 error: "stream unavailable".into(),
@@ -1731,6 +2116,7 @@ impl Session {
             Ok(Ok((io, tls))) => {
                 self.stream.set_io(io);
                 self.conn.tls = Some(tls.clone());
+                self.used_starttls = true;
                 self.event(MailboxEventKind::StartTls(StartTlsOutcome::Upgraded {
                     tls,
                     discarded_bytes: discarded,
@@ -1790,6 +2176,91 @@ impl Session {
         Ok(())
     }
 
+    /// Serves the wait of the per-address penalty before an attempt is judged.
+    async fn penalty_wait(&mut self) -> R {
+        let p = Arc::clone(&self.p);
+        let handler = Arc::clone(&self.handler);
+        let (Some(cfg), Some(table)) = (&p.auth.penalty, handler.mail_store().login_penalties())
+        else {
+            return Ok(());
+        };
+        let (level, wait) = table.lookup(self.conn.peer.ip(), self.env.monotonic(), cfg);
+        self.penalty_level = level;
+        if !wait.is_zero() {
+            self.flush().await?;
+            let until = Instant::now() + wait;
+            tokio::time::sleep_until(until.min(self.deadline)).await;
+        }
+        Ok(())
+    }
+
+    /// Records the outcome of an attempt in the penalty table.
+    fn penalty_record(&mut self, credential: &CapturedCredential, decision: &AuthDecision) {
+        let Some(cfg) = &self.p.auth.penalty else {
+            return;
+        };
+        let Some(table) = self.handler.mail_store().login_penalties() else {
+            return;
+        };
+        let ip = self.conn.peer.ip();
+        match decision {
+            AuthDecision::Accept { .. } => table.succeeded(ip, cfg),
+            AuthDecision::Reject => table.failed(
+                ip,
+                crate::penalty::fingerprint(credential),
+                self.penalty_level,
+                self.env.monotonic(),
+                cfg,
+            ),
+        }
+    }
+
+    /// Records an attempt refused before any credential could be read from it.
+    fn penalty_record_refused(&mut self) {
+        let Some(cfg) = &self.p.auth.penalty else {
+            return;
+        };
+        let Some(table) = self.handler.mail_store().login_penalties() else {
+            return;
+        };
+        let mut nonce = [0u8; 8];
+        self.env.fill_random(&mut nonce);
+        let level = self.penalty_level;
+        table.failed_anonymous(self.conn.peer.ip(), nonce, level, self.env.monotonic(), cfg);
+    }
+
+    /// Whether the persona refuses this attempt without judging the credential.
+    fn refused_early(&self, username: &str, authzid: Option<&str>) -> bool {
+        let a = &self.p.auth;
+        (a.rejected_early.is_some() && username.is_empty())
+            || (a.foreign_authzid_refused && authzid.is_some_and(|z| z != username))
+            || a.username_chars
+                .as_ref()
+                .is_some_and(|ok| username.chars().any(|c| !ok.contains(c)))
+    }
+
+    /// Sends the answer to an attempt that [`Self::refused_early`] or the SASL layer refused.
+    async fn answer_refused(&mut self, tag: &str, v: Values<'_>) -> R {
+        let p = Arc::clone(&self.p);
+        let r = self.failure_reply(
+            p.auth
+                .rejected_early
+                .as_ref()
+                .unwrap_or(&p.auth.authenticate_failed),
+        );
+        self.send(&r, tag, v).await?;
+        self.auth_failed().await
+    }
+
+    /// A failure reply with the persona's jitter added to its delay.
+    fn failure_reply(&self, r: &ImapReply) -> ImapReply {
+        let mut r = r.clone();
+        r.delay_ms = r
+            .delay_ms
+            .saturating_add(jitter(&*self.env, self.p.auth.failure_jitter_ms));
+        r
+    }
+
     async fn finish_auth(
         &mut self,
         tag: &str,
@@ -1805,17 +2276,23 @@ impl Session {
         match decision {
             AuthDecision::Accept { principal } => {
                 self.principal = Some(principal);
-                self.state = State::Auth;
+                self.enter_authenticated();
                 let caps = self.caps_text();
-                if p.auth.untagged_capability_on_success {
+                // What a client which asked before logging in is told instead.
+                let asked = p
+                    .auth
+                    .after_capability_ok
+                    .as_ref()
+                    .filter(|_| self.asked_capability);
+                if p.auth.untagged_capability_on_success || asked.is_some() {
                     self.queue(format!("* CAPABILITY {caps}\r\n").as_bytes())
                         .await?;
                 }
-                let r = if mechanism.is_some() {
+                let r = asked.unwrap_or(if mechanism.is_some() {
                     &p.auth.authenticate_ok
                 } else {
                     &p.auth.login_ok
-                };
+                });
                 self.send(
                     r,
                     tag,
@@ -1829,13 +2306,13 @@ impl Session {
                 .await
             }
             AuthDecision::Reject => {
-                let r = if mechanism.is_some() {
+                let r = self.failure_reply(if mechanism.is_some() {
                     &p.auth.authenticate_failed
                 } else {
                     &p.auth.login_failed
-                };
+                });
                 self.send(
-                    r,
+                    &r,
                     tag,
                     Values {
                         user: Some(username),
@@ -1849,8 +2326,20 @@ impl Session {
         }
     }
 
-    async fn cmd_login(&mut self, tag: &str, user: &[u8], pass: Vec<u8>) -> R {
+    /// Answers a login attempt refused because the connection is not protected.
+    async fn refuse_cleartext(&mut self, tag: &str, v: Values<'_>) -> R {
         let p = Arc::clone(&self.p);
+        if let Some(r) = &p.auth.login_disabled_untagged
+            && !self.stream.silent()
+        {
+            // An alert, not a command error: it does not count towards the BAD limit.
+            let bytes = r.render("*", &self.ctx(Values::default()));
+            self.queue(&bytes).await?;
+        }
+        self.send(&p.auth.login_disabled, tag, v).await
+    }
+
+    async fn cmd_login(&mut self, tag: &str, user: &[u8], pass: Vec<u8>) -> R {
         let username = sasl::text(user);
         let credential = CapturedCredential {
             mechanism: "imap-login".into(),
@@ -1862,8 +2351,7 @@ impl Session {
         if self.has_cap("LOGINDISABLED") {
             self.record_credential(credential, None, AuthDecision::Reject);
             return self
-                .send(
-                    &p.auth.login_disabled,
+                .refuse_cleartext(
                     tag,
                     Values {
                         user: Some(&username),
@@ -1872,8 +2360,22 @@ impl Session {
                 )
                 .await;
         }
-        let decision = self.decide(&credential).await;
+        self.penalty_wait().await?;
+        let early = self.refused_early(&username, None);
+        let decision = if early {
+            AuthDecision::Reject
+        } else {
+            self.decide(&credential).await
+        };
+        self.penalty_record(&credential, &decision);
         self.record_credential(credential, None, decision.clone());
+        if early {
+            let v = Values {
+                user: Some(&username),
+                ..Values::default()
+            };
+            return self.answer_refused(tag, v).await;
+        }
         self.finish_auth(tag, decision, &username, None).await
     }
 
@@ -1884,6 +2386,12 @@ impl Session {
             ..Values::default()
         };
         let advertised = self.has_cap(&format!("AUTH={mech}"));
+        if !advertised
+            && self.has_cap("LOGINDISABLED")
+            && p.auth.login_disabled_mechanisms.contains(&mech)
+        {
+            return self.refuse_cleartext(tag, mv).await;
+        }
         let Some(kind) = p
             .auth
             .mechanisms
@@ -1907,7 +2415,11 @@ impl Session {
                             "initial response is not base64",
                             Some(&ir),
                         );
-                        return self.send(&p.auth.bad_base64, tag, mv).await;
+                        let r = p.auth.bad_base64_initial.as_ref();
+                        let r = r.unwrap_or(&p.auth.bad_base64);
+                        return self
+                            .send_argument_error("bad_initial_response", r, tag, mv)
+                            .await;
                     }
                 }
             }
@@ -1949,6 +2461,7 @@ impl Session {
                 Vec::new()
             },
         };
+        self.penalty_wait().await?;
         let handler = Arc::clone(&self.handler);
         let conn = self.conn.clone();
         let outcome = sasl::run(self, handler, &conn, params).await;
@@ -1959,9 +2472,24 @@ impl Session {
                 decision,
             } => {
                 let username = credential.username.clone().unwrap_or_default();
+                let early = self.refused_early(&username, authzid.as_deref());
+                let decision = if early {
+                    AuthDecision::Reject
+                } else {
+                    decision
+                };
+                self.penalty_record(&credential, &decision);
                 self.record_credential(credential, authzid, decision.clone());
                 if let Some(r) = self.pending_end.take() {
                     return Err(End(r));
+                }
+                if early {
+                    let v = Values {
+                        user: Some(&username),
+                        mechanism: Some(&mech),
+                        ..Values::default()
+                    };
+                    return self.answer_refused(tag, v).await;
                 }
                 self.finish_auth(tag, decision, &username, Some(&mech))
                     .await
@@ -1971,12 +2499,16 @@ impl Session {
                     mechanism: mech.clone(),
                     username,
                 });
-                self.send(&p.auth.cancelled, tag, mv).await
+                let r = &p.auth.cancelled;
+                self.send_argument_error("authentication_cancelled", r, tag, mv)
+                    .await
             }
             SaslOutcome::BadBase64 => self.send(&p.auth.bad_base64, tag, mv).await,
             SaslOutcome::Failed => {
-                self.send(&p.auth.authenticate_failed, tag, mv).await?;
-                self.auth_failed().await
+                if p.auth.rejected_early.is_some() {
+                    self.penalty_record_refused();
+                }
+                self.answer_refused(tag, mv).await
             }
             SaslOutcome::Unsupported => self.send(&p.auth.unsupported, tag, mv).await,
             SaslOutcome::Stopped { username } => {
@@ -2034,6 +2566,16 @@ impl Session {
 
     async fn cmd_enable(&mut self, tag: &str, requested: Vec<String>) -> R {
         let p = Arc::clone(&self.p);
+        if self.state_is_not_authenticated()
+            && self
+                .full
+                .not_authenticated
+                .as_ref()
+                .is_some_and(|n| n.enable_ok.is_some())
+        {
+            self.queue(b"* ENABLED\r\n").await?;
+            return self.send(&p.enable.ok, tag, Values::default()).await;
+        }
         let mut newly: Vec<String> = Vec::new();
         for c in &requested {
             if let Some(e) = p
@@ -2065,13 +2607,33 @@ impl Session {
         if self.profile.enabled.len() < PROFILE_CAP {
             self.profile.enabled.extend(newly.iter().cloned());
         }
+        // Some products name everything asked for that they can enable, enabled before or not.
+        let listed: Vec<&str> = if p.enable.list_requested {
+            requested
+                .iter()
+                .filter_map(|c| {
+                    p.enable
+                        .enableable
+                        .iter()
+                        .find(|e| e.eq_ignore_ascii_case(c))
+                })
+                .map(String::as_str)
+                .collect()
+        } else {
+            newly.iter().map(String::as_str).collect()
+        };
         let mut line = String::from("* ENABLED");
-        for c in &newly {
+        for c in &listed {
             line.push(' ');
             line.push_str(c);
         }
         line.push_str("\r\n");
-        self.queue(line.as_bytes()).await?;
+        if p.enable.modseq_first {
+            self.announce_modseq().await?;
+        }
+        if !p.enable.list_requested || !listed.is_empty() {
+            self.queue(line.as_bytes()).await?;
+        }
         self.announce_modseq().await?;
         self.event(MailboxEventKind::Enabled {
             requested,
@@ -2095,9 +2657,14 @@ impl Session {
             return self.send(&c.already_active, tag, Values::default()).await;
         }
         if algorithm != "DEFLATE" {
+            let known = c.unsupported.as_ref().filter(|u| {
+                u.algorithms
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(algorithm))
+            });
             return self
                 .send(
-                    &c.unknown_algorithm,
+                    known.map_or(&c.unknown_algorithm, |u| &u.reply),
                     tag,
                     Values {
                         arg: Some(algorithm),
@@ -2182,6 +2749,25 @@ impl Session {
     // IDLE
     // -----------------------------------------------------------------------------------
 
+    /// How long after IDLE starts the first keepalive goes out.
+    fn first_keepalive(&self, k: &IdleKeepalive) -> Duration {
+        let every = k.every_secs.max(1);
+        if !k.aligned {
+            return Duration::from_secs(every);
+        }
+        let digest = Sha256::digest(self.conn.peer.ip().to_string().as_bytes());
+        let phase = digest
+            .iter()
+            .take(8)
+            .fold(0u64, |a, &b| (a << 8) | u64::from(b));
+        let now = self
+            .env
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Duration::from_secs(every - now.wrapping_add(phase) % every)
+    }
+
     async fn cmd_idle(&mut self, tag: &str) -> R {
         let p = Arc::clone(&self.p);
         let text = p.idle.continuation.render(&self.ctx(Values::default()));
@@ -2199,27 +2785,43 @@ impl Session {
             .idle
             .keepalive
             .as_ref()
-            .map(|k| start + Duration::from_secs(k.every_secs));
+            .map(|k| start + self.first_keepalive(k));
         let elapsed = |s: Instant| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut watch = self.watch_changes();
+        // What happened before IDLE began is told at once.
+        self.notify_poll(true).await?;
+        self.resync().await?;
+        self.flush().await?;
         loop {
             let mut wake = idle_end.min(next_poll).min(self.deadline);
             if let Some(k) = next_keep {
                 wake = wake.min(k);
             }
+            if let Some(at) = watch.due {
+                wake = wake.min(at);
+            }
             let timeout = wake.saturating_duration_since(Instant::now());
-            match self
-                .stream
-                .read_line(p.limits.line_max, timeout, p.syntax.line_ending)
-                .await
-            {
+            let read = tokio::select! {
+                biased;
+                read = self
+                    .stream
+                    .read_line(p.limits.line_max, timeout, p.syntax.line_ending) => read,
+                () = watch.changed() => continue,
+            };
+            match read {
                 Ok(line) => {
                     self.note_line(&line);
-                    let done = !line.too_long
-                        && sasl::trim_ws(&line.content).eq_ignore_ascii_case(b"DONE");
+                    let word = if p.idle.exact_done {
+                        &line.content[..]
+                    } else {
+                        sasl::trim_ws(&line.content)
+                    };
+                    let done = !line.too_long && word.eq_ignore_ascii_case(b"DONE");
                     self.event(MailboxEventKind::Idle {
                         duration_ms: elapsed(start),
                         ended_by: if done { "done" } else { "other" }.into(),
                     });
+                    self.waited = self.waited.saturating_add(start.elapsed());
                     if done {
                         return self.send(&p.idle.done_ok, tag, Values::default()).await;
                     }
@@ -2246,11 +2848,15 @@ impl Session {
                         });
                         return Err(self.on_timeout(now >= self.deadline, "idle").await);
                     }
-                    if now >= next_poll {
+                    let pushed = watch.take_due(now);
+                    if pushed || now >= next_poll {
+                        self.begin_work().await;
                         self.notify_poll(true).await?;
-                        self.resync().await?;
+                        self.idle_resync().await?;
                         self.flush().await?;
-                        next_poll = now + poll;
+                        if now >= next_poll {
+                            next_poll = now + poll;
+                        }
                     }
                     if let (Some(k), Some(ka)) = (next_keep, &p.idle.keepalive)
                         && now >= k
@@ -2269,6 +2875,106 @@ impl Session {
                 }
             }
         }
+    }
+}
+
+impl Session {
+    /// A watch on the mail store's changes, for a command or a wait which reports them as
+    /// they happen.
+    fn watch_changes(&self) -> Watch {
+        let delay = self.p.idle.push_delay_ms.map(Duration::from_millis);
+        let changes = delay.and_then(|_| self.handler.mail_store().changes(&self.principal()));
+        Watch {
+            changes,
+            delay: delay.unwrap_or_default(),
+            due: None,
+        }
+    }
+
+    /// The look at the selected mailbox of a session in IDLE: a product which reports the
+    /// new HIGHESTMODSEQ after removals does so here in a line of its own.
+    async fn idle_resync(&mut self) -> R {
+        // A rename by another session is not noticed here, only a removal.
+        if self.selected_is_gone().await && self.selected_was_renamed().await {
+            return Ok(());
+        }
+        let before = self.selected_count();
+        let new = self.resync_with(true).await?;
+        let removed = self.selected_count() < before.saturating_add(new.len());
+        let p = Arc::clone(&self.p);
+        if removed
+            && self.qresync
+            && let Some(c) = &p.condstore
+            && c.expunge_ok.is_some()
+            && let State::Selected(sel) = &self.state
+        {
+            let folder = sel.folder.clone();
+            let handler = Arc::clone(&self.handler);
+            let principal = self.principal();
+            if let Ok(status) = handler.mail_store().status(&principal, &folder).await {
+                let text = c.highest_modseq.render(&self.ctx(Values {
+                    modseq: Some(status.highest_modseq),
+                    ..Values::default()
+                }));
+                self.queue(format!("* {text}\r\n").as_bytes()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn selected_count(&self) -> usize {
+        match &self.state {
+            State::Selected(sel) => sel.msgs.len(),
+            _ => 0,
+        }
+    }
+}
+
+/// Changes of the mail store as a waiting session hears of them: each is acted on `delay`
+/// after it is first heard of, with whatever followed it meanwhile.
+pub(crate) struct Watch {
+    changes: Option<tokio::sync::watch::Receiver<u64>>,
+    delay: Duration,
+    /// When the change heard of is to be acted on.
+    pub(crate) due: Option<Instant>,
+}
+
+impl Watch {
+    /// Completes when a change is first heard of, and sets `due`; never otherwise. Safe to
+    /// drop unfinished.
+    pub(crate) async fn changed(&mut self) {
+        match &mut self.changes {
+            Some(rx) if self.due.is_none() => {
+                if rx.changed().await.is_ok() {
+                    self.due = Some(Instant::now() + self.delay);
+                } else {
+                    self.changes = None;
+                }
+            }
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// Whether the store tells of changes at all.
+    pub(crate) fn watching(&self) -> bool {
+        self.changes.is_some()
+    }
+
+    pub(crate) fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    /// Whether the change heard of is now to be acted on. Changes made from here on are
+    /// heard of anew.
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_none_or(|at| now < at) {
+            return false;
+        }
+        self.due = None;
+        if let Some(rx) = &mut self.changes {
+            rx.mark_unchanged();
+        }
+        true
     }
 }
 
@@ -2309,7 +3015,12 @@ impl SaslHost for Session {
                     if c == b"*" {
                         return Step::Cancel;
                     }
-                    match sasl::decode_b64(c) {
+                    // Where blanks are not passed over they make the line no base64.
+                    let led = self.p.auth.continuation_untrimmed
+                        && matches!(l.content.first(), Some(b' ' | b'\t'));
+                    let c = if led { &l.content[..] } else { c };
+                    let decoded = if led { Err(()) } else { sasl::decode_b64(c) };
+                    match decoded {
                         Ok(d) => Step::Data(d),
                         Err(()) => {
                             self.anomaly(

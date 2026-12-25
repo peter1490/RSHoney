@@ -1,0 +1,1146 @@
+[
+  {
+    "scenario": "repl-logical-commands",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 5,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04systemid\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00timeline\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x14\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00xlogpos\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00dbname\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x13[masked]\\x00\\x00\\x00\\x011\\x00\\x00\\x00\\x09[masked1]\\x00\\x00\\x00\\x09northwind"
+          },
+          {
+            "tag": "C",
+            "body": "IDENTIFY_SYSTEM\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 7,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"identify_system\"\\x00P1\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 9,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01wal_level\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x07replica"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 11,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01server_version_num\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x06180007"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 13,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Munrecognized configuration parameter \"nosuch_param\"\\x00Fguc.c\\x00L1276\\x00Rfind_option\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 15,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x02filename\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00content\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not open file \"pg_wal/00000001.history\": No such file or directory\\x00Fwalsender.c\\x00L617\\x00RSendTimeLineHistory\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 17,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x03slot_type\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00restart_lsn\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00restart_tli\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x14\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x03\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff"
+          },
+          {
+            "tag": "C",
+            "body": "READ_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 19,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C55000\\x00Mlogical decoding requires \"wal_level\" >= \"logical\"\\x00Flogical.c\\x00L160\\x00RCheckLogicalDecodingRequirements\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 21,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04slot_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00consistent_point\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00snapshot_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00output_plugin\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x03rs2\\x00\\x00\\x00\\x030/0\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff"
+          },
+          {
+            "tag": "C",
+            "body": "CREATE_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 23,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 25,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mreplication slot \"nosuch\" does not exist\\x00Fslot.c\\x00L607\\x00RReplicationSlotAcquire\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 27,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C55000\\x00Mlogical decoding requires \"wal_level\" >= \"logical\"\\x00Flogical.c\\x00L160\\x00RCheckLogicalDecodingRequirements\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 29,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01pg_is_in_recovery\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x10\\x00\\x01\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x01f"
+          },
+          {
+            "tag": "C",
+            "body": "SELECT 1\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 31,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error\\x00Frepl_scanner.l\\x00L267\\x00Rreplication_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 33,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error\\x00Frepl_scanner.l\\x00L267\\x00Rreplication_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 35,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error\\x00Frepl_scanner.l\\x00L267\\x00Rreplication_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 37,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "repl-physical-commands",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00SQL_ASCII\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00SQL_ASCII\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 5,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04systemid\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00timeline\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x14\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00xlogpos\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00dbname\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x13[masked]\\x00\\x00\\x00\\x011\\x00\\x00\\x00\\x09[masked1]\\xff\\xff\\xff\\xff"
+          },
+          {
+            "tag": "C",
+            "body": "IDENTIFY_SYSTEM\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 7,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01wal_level\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x07replica"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 9,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x02filename\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00content\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C58P01\\x00Mcould not open file \"pg_wal/00000001.history\": No such file or directory\\x00Fwalsender.c\\x00L617\\x00RSendTimeLineHistory\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 11,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x03slot_type\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00restart_lsn\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00restart_tli\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x14\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x03\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff"
+          },
+          {
+            "tag": "C",
+            "body": "READ_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 13,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04slot_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00consistent_point\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00snapshot_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00output_plugin\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x03rs3\\x00\\x00\\x00\\x030/0\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff"
+          },
+          {
+            "tag": "C",
+            "body": "CREATE_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 15,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 17,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mreplication slot \"nosuch\" does not exist\\x00Fslot.c\\x00L607\\x00RReplicationSlotAcquire\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 19,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42704\\x00Mreplication slot \"nosuch\" does not exist\\x00Fslot.c\\x00L607\\x00RReplicationSlotAcquire\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 21,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C55000\\x00Mlogical decoding requires \"wal_level\" >= \"logical\"\\x00Flogical.c\\x00L160\\x00RCheckLogicalDecodingRequirements\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 23,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "repl-normal-connection",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00UTF8\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 5,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"IDENTIFY_SYSTEM\"\\x00P1\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 7,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"TIMELINE_HISTORY\"\\x00P1\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 9,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"CREATE_REPLICATION_SLOT\"\\x00P1\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 11,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"BASE_BACKUP\"\\x00P1\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 13,
+        "messages": [
+          {
+            "tag": "E",
+            "body": "SERROR\\x00VERROR\\x00C42601\\x00Msyntax error at or near \"START_REPLICATION\"\\x00P1\\x00Fscan.l\\x00L1236\\x00Rscanner_yyerror\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 15,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "repl-reporting-database",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C42501\\x00Mpermission denied to start WAL sender\\x00DOnly roles with the REPLICATION attribute may start a WAL sender process.\\x00Fpostinit.c\\x00L960\\x00RInitPostgres\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "repl-reporting-physical",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "E",
+            "body": "SFATAL\\x00VFATAL\\x00C42501\\x00Mpermission denied to start WAL sender\\x00DOnly roles with the REPLICATION attribute may start a WAL sender process.\\x00Fpostinit.c\\x00L960\\x00RInitPostgres\\x00\\x00"
+          }
+        ],
+        "end": "closed"
+      }
+    ]
+  },
+  {
+    "scenario": "repl-physical-dbname",
+    "replies": [
+      {
+        "step": 1,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0aSCRAM-SHA-256\\x00\\x00"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 2,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0br=rshlabprobeclientnonce01************************,s=************************,i=4096"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 3,
+        "messages": [
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x0cv=********************************************"
+          },
+          {
+            "tag": "R",
+            "body": "\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "in_hot_standby\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "integer_datetimes\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "TimeZone\\x00UTC\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "IntervalStyle\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "search_path\\x00\"$user\", public\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "is_superuser\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "application_name\\x00pg_receivewal\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "default_transaction_read_only\\x00off\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "scram_iterations\\x004096\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "DateStyle\\x00ISO, MDY\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "standard_conforming_strings\\x00on\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "session_authorization\\x00postgres\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "client_encoding\\x00SQL_ASCII\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_version\\x0018.7\\x00"
+          },
+          {
+            "tag": "S",
+            "body": "server_encoding\\x00SQL_ASCII\\x00"
+          },
+          {
+            "tag": "K",
+            "body": "\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 5,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01data_directory_mode\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x040700"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 7,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x01wal_segment_size\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x01\\x00\\x00\\x00\\x0416MB"
+          },
+          {
+            "tag": "C",
+            "body": "SHOW\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 9,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04systemid\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00timeline\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x14\\x00\\x08\\xff\\xff\\xff\\xff\\x00\\x00xlogpos\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00dbname\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x13[masked]\\x00\\x00\\x00\\x011\\x00\\x00\\x00\\x09[masked1]\\xff\\xff\\xff\\xff"
+          },
+          {
+            "tag": "C",
+            "body": "IDENTIFY_SYSTEM\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 11,
+        "messages": [
+          {
+            "tag": "T",
+            "body": "\\x00\\x04slot_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00consistent_point\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00snapshot_name\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00output_plugin\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00"
+          },
+          {
+            "tag": "D",
+            "body": "\\x00\\x04\\x00\\x00\\x00\\x08rsh_slot\\x00\\x00\\x00\\x030/0\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff"
+          },
+          {
+            "tag": "C",
+            "body": "CREATE_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 13,
+        "messages": [
+          {
+            "tag": "C",
+            "body": "DROP_REPLICATION_SLOT\\x00"
+          },
+          {
+            "tag": "Z",
+            "body": "I"
+          }
+        ],
+        "end": "done"
+      },
+      {
+        "step": 15,
+        "messages": [],
+        "end": "closed"
+      }
+    ]
+  }
+]

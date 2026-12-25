@@ -67,10 +67,13 @@ fn never_asked(
         cut,
         cause: "cancelled",
         answered: false,
+        status: None,
         counted: false,
         judged: false,
         credentials: Vec::new(),
         body: None,
+        trailers: Vec::new(),
+        trailers_omitted: 0,
     }
 }
 
@@ -176,6 +179,9 @@ impl HttpHandler for H1Front {
                 head_request,
                 streamed_body: None,
                 cut,
+                trailers: Vec::new(),
+                trailers_omitted: 0,
+                interim_writable: true,
                 done: Default::default(),
             })
             .await;
@@ -217,6 +223,9 @@ impl HttpHandler for H1Front {
                 head_request: head.method.as_slice().eq_ignore_ascii_case(b"HEAD"),
                 streamed_body: None,
                 cut: false,
+                trailers: Vec::new(),
+                trailers_omitted: 0,
+                interim_writable: true,
                 done: Default::default(),
             })
             .await;

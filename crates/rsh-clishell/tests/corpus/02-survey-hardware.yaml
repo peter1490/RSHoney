@@ -1,0 +1,53 @@
+# CPU, memory and disks: what a miner installer checks before it starts.
+group: survey_hardware
+cases:
+  - cat /proc/cpuinfo
+  - cat /proc/cpuinfo | grep name | wc -l
+  - cat /proc/cpuinfo | grep name | head -n 1 | awk '{print $4,$5,$6,$7,$8,$9;}'
+  - cat /proc/cpuinfo | grep model | grep name | wc -l
+  - grep -c ^processor /proc/cpuinfo
+  - grep -m1 'model name' /proc/cpuinfo
+  - 'grep ''model name'' /proc/cpuinfo | uniq | cut -d: -f2 | sed ''s/^ *//'''
+  - grep -i mhz /proc/cpuinfo | head -n 1
+  - grep -o 'avx[0-9]*' /proc/cpuinfo | sort -u
+  - cat /proc/cpuinfo | grep flags | head -1 | grep -c sse2
+  - lscpu
+  - lscpu | grep Model
+  - 'lscpu | grep "^CPU(s):"'
+  - "lscpu | awk -F: '/Model name/ {print $2}' | sed 's/^[ \t]*//'"
+  - free
+  - free -m
+  - free -h
+  - free -g
+  - free -b | head -n 2
+  - free -m | grep Mem | awk '{print $2 ,$3, $4, $5, $6, $7}'
+  - free -m | awk '/Mem:/ {print $2}'
+  - cat /proc/meminfo
+  - grep MemTotal /proc/meminfo
+  - awk '/MemTotal/ {printf "%.0f\n", $2/1024}' /proc/meminfo
+  - cat /proc/meminfo | head -n 3
+  - df
+  - df -h
+  - df -h /
+  - df -h | head -n 2 | awk 'FNR == 2 {print $2;}'
+  - df -m /tmp | tail -1 | awk '{print $4}'
+  - df -T /
+  - du -sh /etc/hostname
+  - du -s /var/log
+  - mount | head -n 3
+  - cat /proc/mounts
+  - cat /proc/mounts | grep -v proc | head
+  - cat /proc/partitions
+  - lspci
+  - lspci | grep -i vga
+  - nvidia-smi
+  - nvidia-smi --query-gpu=name --format=csv,noheader
+  - ulimit -a
+  - ulimit -n
+  - ulimit -u
+  - ulimit -s
+  - ulimit -Hn
+  - ulimit -c 0; ulimit -c
+  - ulimit -n 65535; echo $?; ulimit -n
+  - cat /proc/sys/vm/nr_hugepages
+  - cat /sys/class/dmi/id/sys_vendor

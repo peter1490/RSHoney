@@ -12,6 +12,7 @@
 //! | `Stored<Sensor>` | `sensors` | `site` = region, `address` = first address, labels `group:`/`provider:` |
 //! | `Stored<Decoy>` | `decoys` | `name` = name or id; first address; first profile binding's version row; projected once its persona row exists |
 //! | `Published` | `desired_state_documents` | one row per generation (the farm document), earlier active rows superseded |
+//! | `StoredHoneytoken` | `honeytokens` | [`super::projections::HoneytokenProjection`] plus `decoy_id`, the first of its decoys that has a `decoys` row |
 //!
 //! A row whose unique slot (a name, a generation) is held by another row is not written: the
 //! API record stays authoritative and the API write never fails on a projection conflict. API
@@ -28,10 +29,10 @@ use rsh_core::persona::Persona;
 use rsh_core::vocab::Severity;
 use rsh_store::state::model::{
     Case as CaseRow, CaseItem as ItemRow, CaseItemKind as RowItemKind, CaseStatus as RowCase,
-    Decoy as DecoyRow, DecoyStatus, DesiredStateDoc, DesiredStatus, Integration as IntegrationRow,
-    Persona as PersonaRow, ProfileStatus, ProfileVersion as ProfileRow, RuleKind,
-    SavedSearch as SearchRow, Sensor as SensorRow, SensorStatus, SuppressionRule,
-    TokenTrip as TripRow,
+    Decoy as DecoyRow, DecoyStatus, DesiredStateDoc, DesiredStatus, Honeytoken as TokenRow,
+    Integration as IntegrationRow, Persona as PersonaRow, ProfileStatus,
+    ProfileVersion as ProfileRow, RuleKind, SavedSearch as SearchRow, Sensor as SensorRow,
+    SensorStatus, SuppressionRule, TokenTrip as TripRow,
 };
 use rsh_store::state::value::{Doc, SqlValue};
 use rsh_store::state::{Cond, Entity, ListQuery as StateQuery, Op, StoredRow, TableSpec};
@@ -41,12 +42,14 @@ use uuid::Uuid;
 
 use super::clean_text;
 use super::docs::{Projection, Projector};
+use super::projections::HoneytokenProjection;
 use crate::app::Registrar;
 use crate::list::filter::FilterLimits;
 use crate::modules::admin::integrations::IntegrationRecord;
 use crate::modules::cases::model::{Case, CaseItemKind, CaseStatus};
 use crate::modules::detection::alerts::{Suppression, SuppressionKind, suppression_matcher};
 use crate::modules::fleet::model::{ProfileVersion, Published, ReleaseChannel};
+use crate::modules::honeytokens::StoredHoneytoken;
 use crate::modules::sessions::SavedSearch;
 use crate::modules::shared::Stored;
 
@@ -60,6 +63,56 @@ const STORED_FILTER: FilterLimits = FilterLimits {
     max_value_bytes: 4096,
     max_wildcards: 64,
 };
+
+/// [`super::projections::HoneytokenProjection`] with the decoy the token is planted on: the
+/// row holds one, the first of the token's decoys that has a `decoys` row (the column refers to
+/// it). A decoy projected later is named by the token's next change.
+pub struct HoneytokenDecoyProjection;
+
+impl Projection<StoredHoneytoken> for HoneytokenDecoyProjection {
+    fn ops<'a>(
+        &'a self,
+        p: &'a Projector<'a>,
+        key: &'a str,
+        value: Option<&'a StoredHoneytoken>,
+    ) -> BoxFuture<'a, R<Vec<Op>>> {
+        Box::pin(async move {
+            let mut ops = HoneytokenProjection.ops(p, key, value).await?;
+            let Some(v) = value else {
+                return Ok(ops);
+            };
+            let mut planted = None;
+            for decoy in &v.token.decoys {
+                let row = current(p, DecoyRow::TABLE, decoy.uuid()).await?;
+                if row.is_some_and(|r| r.meta.deleted_at.is_none()) {
+                    planted = Some(id_of::<rsh_core::ids::kind::Decoy>(decoy.uuid())?);
+                    break;
+                }
+            }
+            if planted.is_none() {
+                return Ok(ops);
+            }
+            for op in &mut ops {
+                let (Op::Insert {
+                    table, id, values, ..
+                }
+                | Op::Update {
+                    table, id, values, ..
+                }) = op
+                else {
+                    continue;
+                };
+                if table.name != TokenRow::TABLE.name {
+                    continue;
+                }
+                let mut row = TokenRow::from_row(id_of(*id)?, values.clone()).map_err(integrity)?;
+                row.decoy_id = planted;
+                *values = row.to_row();
+            }
+            Ok(ops)
+        })
+    }
+}
 
 /// Registers the repositories of the projected records (before the modules, which then share
 /// them), with the capacities their modules use.
@@ -105,7 +158,7 @@ fn id_of<K: IdKind>(uuid: Uuid) -> R<Id<K>> {
 
 /// A version-7 UUID with the time `at_ms` and the other bits from SHA-256 of `key`: the same
 /// record always targets the same row.
-fn derived_uuid(at_ms: i64, key: &str) -> Uuid {
+pub(crate) fn derived_uuid(at_ms: i64, key: &str) -> Uuid {
     let digest = Sha256::digest(key.as_bytes());
     let mut random = [0u8; 10];
     for (r, d) in random.iter_mut().zip(digest.iter()) {

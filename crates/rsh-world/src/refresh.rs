@@ -23,7 +23,7 @@ use crate::calendar::{DAY, MINUTE};
 use crate::catalog::Catalog;
 use crate::error::WorldError;
 use crate::freeze::{ChangeKind, Diff, EntityChange, content_hash, diff};
-use crate::generate::{Ctx, dns, evolve, files, hosts as host_gen, mail, shell};
+use crate::generate::{Ctx, device, dns, evolve, files, hosts as host_gen, mail, shell, system};
 use crate::model::{Certificate, EntryKind, HostRole, RefreshRecord, World};
 use crate::packs::Packs;
 
@@ -67,12 +67,17 @@ pub const REFRESH_MUTABLE_FIELDS: &[(&str, &[&str])] = &[
         "people",
         &["left", "disabled", "last_logon", "password_last_set"],
     ),
-    ("hosts", &["patch", "last_boot"]),
+    ("hosts", &["patch", "last_boot", "applications"]),
     ("groups", &["members"]),
     ("content.file_trees", &["entries"]),
+    ("content.device_configs", &["vpn_users"]),
     ("content.shells", &["processes"]),
     ("content.directory", &["attributes"]),
     ("content.dns_zones", &["records"]),
+    (
+        "content.host_systems",
+        &["runs", "accounts", "groups", "mail"],
+    ),
 ];
 
 fn field_change_allowed(c: &EntityChange) -> bool {
@@ -191,6 +196,78 @@ fn forward_only(old: &World, new: &World) -> Result<(), WorldError> {
         if g.patch != h.patch && g.patch.as_ref().is_none_or(|p| p.installed <= then) {
             return fail(format!("host {}: a patch was removed or backdated", h.id));
         }
+        if g.applications != h.applications {
+            let forward = g.applications.len() == h.applications.len()
+                && g.applications.iter().zip(&h.applications).all(|(n, o)| {
+                    n == o
+                        || (n.product == o.product
+                            && n.released >= o.released
+                            && n.installed > then)
+                });
+            if !forward {
+                return fail(format!(
+                    "host {}: an application was removed or backdated",
+                    h.id
+                ));
+            }
+        }
+    }
+    let systems: BTreeMap<&str, &crate::system::HostSystem> = new
+        .content
+        .host_systems
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    for s in &old.content.host_systems {
+        let Some(t) = systems.get(s.id.as_str()) else {
+            continue;
+        };
+        let kept = t.runs.starts_with(&s.runs)
+            && t.accounts.starts_with(&s.accounts)
+            && t.mail.starts_with(&s.mail)
+            && s.groups.iter().all(|g| {
+                t.groups.iter().any(|h| {
+                    h.name == g.name && h.gid == g.gid && h.members.starts_with(&g.members)
+                })
+            });
+        if !kept {
+            return fail(format!(
+                "system {}: something was removed or rewritten",
+                s.id
+            ));
+        }
+    }
+    let configs: BTreeMap<&str, &crate::model::DeviceConfig> = new
+        .content
+        .device_configs
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let left: BTreeMap<&str, Option<Timestamp>> =
+        new.people.iter().map(|p| (p.id.as_str(), p.left)).collect();
+    for c in &old.content.device_configs {
+        let Some(d) = configs.get(c.id.as_str()) else {
+            continue;
+        };
+        for u in &c.vpn_users {
+            let departed = u
+                .person
+                .as_ref()
+                .and_then(|id| left.get(id.as_str()).copied().flatten())
+                .is_some_and(|l| l > then);
+            if !departed && !d.vpn_users.contains(u) {
+                return fail(format!(
+                    "device {}: a VPN user was removed or rewritten",
+                    c.id
+                ));
+            }
+        }
+        if d.vpn_users
+            .iter()
+            .any(|u| !c.vpn_users.contains(u) && u.created <= then)
+        {
+            return fail(format!("device {}: a VPN user is backdated", c.id));
+        }
     }
     let shells: BTreeMap<&str, &crate::model::ShellState> = new
         .content
@@ -292,7 +369,8 @@ pub fn refresh(
     let staff = evolve::staff(&mut ctx, from_s, to_s, &label)?;
     let patched = evolve::maintain_hosts(&mut ctx, from_s, to_s, &label)?;
     shell::restart_processes(&mut ctx, from_s, &label)?;
-    let documents = files::add_documents(&mut ctx, from_s, to_s, &label)?;
+    let documents = files::add_documents(&mut ctx, from_s, to_s, &label)?
+        + files::grow_homes(&mut ctx, from_s, to_s, &label)?;
     // Mailboxes before the threads, so new hires take part; home directories after, so no
     // attachment can point at a file written later than the message.
     evolve::hire_mailboxes(&mut ctx, &staff.hired, to_s, &label)?;
@@ -304,8 +382,10 @@ pub fn refresh(
         &label,
     )?;
     files::hire_homes(&mut ctx, &staff.hired, to_s, &label)?;
+    system::refresh_systems(&mut ctx, from_s, to_s, &label)?;
     shell::extend_logs(&mut ctx, from_s, to_s, &label, true)?;
     renew_certificates(&mut ctx, from_s, to_s, &label)?;
+    device::refresh_configs(&mut ctx, from_s, to_s, &label)?;
     evolve::rebuild_directory(&mut ctx)?;
     if ctx.spec.content.dns_zones {
         let zones = dns::zones(ctx.w()?, &ctx.packs.naming.dns);

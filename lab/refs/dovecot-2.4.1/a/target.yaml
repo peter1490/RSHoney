@@ -1,0 +1,42 @@
+# Lab target (dovecot-2.4.1, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh dovecot-2.4.1; see lab/refs/dovecot-2.4.1/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: dovecot-2.4.1
+variant: A
+description: "dovecot 2.4.1, persona northwind (mail.northwind-trading.example)"
+product:
+  name: dovecot
+  version: "2.4.1"
+  package: "dovecot-imapd 1:2.4.1+dfsg1-6+deb13u7"
+  banner: "* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready."
+  image: "rshlab/dovecot:2.4.1-dfsg1-6-deb13u7 (local build, lab/refs/dovecot-2.4.1/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13.8 (trixie), container"
+  crypto_library: "OpenSSL 3.5.9 (libssl3t64 3.5.9-1~deb13u1)"
+  config: "Debian stock dovecot.conf with mail_driver=maildir, mail_path=%{home}/Maildir, listen=*, the persona certificate"
+  deployment:
+    compose: lab/refs/dovecot-2.4.1/compose.yaml
+    service: mail
+    # fresh_server probes (corpus format 2): the login penalty and the mailbox are reset by a restart.
+    # Settle pause: the socat gateway accepts at once (engineering value, not measured).
+    restart: [docker, restart, rshlab-dovecot-2-4-1-mail-1]
+    restart_settle_ms: 4000
+    network: rshlab-dovecot-2-4-1_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal: { imap: "mail:143", imaps: "mail:993", pop3: "mail:110", pop3s: "mail:995" }
+host: mail.northwind-trading.example
+services:
+  imap: { host: "127.0.0.1", port: 18210 }
+  imaps: { host: "127.0.0.1", port: 18211, sni: mail.northwind-trading.example }
+  pop3: { host: "127.0.0.1", port: 18212 }
+  pop3s: { host: "127.0.0.1", port: 18213, sni: mail.northwind-trading.example }
+facts:
+  hostname: mail
+  fqdn: mail.northwind-trading.example
+  domain: northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  users: [jsmith, mlopez]
+  user_gecos: ["John Smith", "Maria Lopez"]
+  addresses: { server: "10.231.21.10", client_seen_by_server: "10.231.21.2" }

@@ -1,0 +1,101 @@
+# Lab reference: MIT Kerberos 5 1.21.3 KDC and kadmind as packaged by Debian 13
+# (krb5-kdc 1.21.3-5+deb13u2), built locally from a digest-pinned debian:trixie-slim and the
+# Debian snapshot archive of 2026-11-23 (see Dockerfile). Stock kdc.conf, realm
+# NORTHWIND-TRADING.EXAMPLE (persona northwind).
+#
+# Instance a: kdc 10.231.22.10 (88/tcp and 88/udp, 464 kpasswd).
+# Variants of the same image, internal only (entrypoint.sh, KDC_VARIANT):
+#   kdc-toobig 10.231.22.11, kdc-shortskew 10.231.22.12, kdc-spake 10.231.22.13,
+#   kdc-referral 10.231.22.14
+# Published on 127.0.0.1 only, through the gateway, TCP only:
+#   18220 -> kdc:88
+# UDP is not forwarded: UDP is captured from a client container on the lab network
+# (capture/run.sh). Network "lab" is internal (no egress). Start with
+# lab/up.sh krb5-kdc-1.21.3.
+name: rshlab-krb5-kdc-1-21-3
+
+x-kdc: &kdc
+  cap_drop: [NET_RAW]
+  ulimits: { core: { soft: 1, hard: 1 } }
+  image: rshlab/krb5-kdc:1.21.3-5-deb13u2
+  restart: "no"
+  init: true
+  domainname: northwind-trading.example
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/88"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
+    start_interval: 1s
+
+services:
+  kdc:
+    <<: *kdc
+    build: .
+    hostname: kdc01
+    networks:
+      lab:
+        ipv4_address: 10.231.22.10
+        aliases: [kdc01.northwind-trading.example]
+
+  kdc-toobig:
+    <<: *kdc
+    pull_policy: never
+    hostname: kdc02
+    environment: { KDC_VARIANT: toobig }
+    networks:
+      lab: { ipv4_address: 10.231.22.11 }
+
+  kdc-shortskew:
+    <<: *kdc
+    pull_policy: never
+    hostname: kdc03
+    environment: { KDC_VARIANT: shortskew }
+    networks:
+      lab: { ipv4_address: 10.231.22.12 }
+
+  kdc-spake:
+    <<: *kdc
+    pull_policy: never
+    hostname: kdc04
+    environment: { KDC_VARIANT: spake }
+    networks:
+      lab: { ipv4_address: 10.231.22.13 }
+
+  kdc-referral:
+    <<: *kdc
+    pull_policy: never
+    hostname: kdc05
+    environment: { KDC_VARIANT: referral }
+    networks:
+      lab: { ipv4_address: 10.231.22.14 }
+
+  gateway:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18220=kdc:88"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18220:18220"
+    networks:
+      lab:
+        ipv4_address: 10.231.22.2
+      edge: {}
+    depends_on:
+      kdc: { condition: service_healthy }
+
+networks:
+  lab:
+    labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" }
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{ subnet: 10.231.22.0/24 }]
+  edge: { labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" } }

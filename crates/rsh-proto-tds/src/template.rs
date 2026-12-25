@@ -9,18 +9,38 @@
 //! | `{instance}` | `identity.instance` |
 //! | `{machine}` | `identity.machine_name` |
 //! | `{user}` | login name presented by the client (capped) |
+//! | `{user_lower}` | the same with its ASCII letters lower-cased |
 //! | `{principal}` | principal accepted by the authentication policy |
 //! | `{database}` | current database |
 //! | `{old_database}` | database before the change being reported |
 //! | `{requested_database}` | database named by the client (capped) |
+//! | `{requested_database_lower}` | the same with its ASCII letters lower-cased |
 //! | `{language}` | current language |
 //! | `{app}` | application name presented by the client (capped) |
 //! | `{client_host}` | host name presented by the client (capped) |
+//! | `{client_library}` | interface library named by the client (capped) |
 //! | `{client_ip}`, `{client_port}` | peer address |
 //! | `{local_ip}`, `{local_port}` | decoy address |
 //! | `{packet_size}`, `{old_packet_size}` | negotiated and initial packet size |
 //! | `{spid}` | session identifier |
 //! | `{rows}` | rows received by the bulk load being answered |
+//! | `{request_first_byte}` | first payload byte of the unexpected message being answered, as C prints a signed char with `%02x` |
+//! | `{requested_language}` | language named in the login record (capped) |
+//! | `{requested_packet_size}` | packet size the login record asked for |
+//! | `{procedure}` | procedure of the RPC call being answered, lower case (capped) |
+//! | `{handle}` | prepared-statement handle of the RPC call being answered |
+//! | `{trancount}` | open transactions of this session |
+//! | `{request_type}` | type of the transaction-manager request being answered |
+//! | `{param_number}`, `{param_name}`, `{param_type}` | the RPC parameter of an unknown type (the name capped) |
+//! | `{match1}`, `{match1_lower}` | first capture group of the descriptor `pattern` that matched (capped) |
+//! | `{signature}` | `name(types)` of the procedure call being answered |
+//! | `{first_word}`, `{last_word}` | first and last token of the batch or statement being answered, as written (capped) |
+//! | `{isolation_level}` | what follows `LEVEL` in a `SET TRANSACTION ISOLATION LEVEL`, as written (capped) |
+//! | `{option}` | the `SET` option that does not exist, as written (capped) |
+//! | `{isolation}` | isolation level byte of a transaction-manager begin |
+//! | `{savepoint}` | save point or transaction name of the request (capped) |
+//! | `{name_length}` | characters of a transaction name that is too long |
+//! | `{minimum}` | parameters a statement procedure needs at least |
 //! | `{unix_time}` | seconds since the epoch ([`rsh_base::Env`]) |
 //! | `{rand_hex:N}`, `{rand_digits:N}` | N random hexadecimal digits or digits (1–64) |
 
@@ -55,6 +75,7 @@ enum Var {
     Language,
     App,
     ClientHost,
+    ClientLibrary,
     ClientIp,
     ClientPort,
     LocalIp,
@@ -63,6 +84,29 @@ enum Var {
     OldPacketSize,
     Spid,
     Rows,
+    RequestFirstByte,
+    RequestedLanguage,
+    RequestedPacketSize,
+    Procedure,
+    Handle,
+    Trancount,
+    RequestType,
+    ParamNumber,
+    ParamName,
+    ParamType,
+    Match1,
+    Match1Lower,
+    Signature,
+    UserLower,
+    RequestedDatabaseLower,
+    FirstWord,
+    LastWord,
+    IsolationLevel,
+    Option,
+    Isolation,
+    Savepoint,
+    NameLength,
+    Minimum,
     UnixTime,
     RandHex(u8),
     RandDigits(u8),
@@ -74,8 +118,8 @@ enum Segment {
     Var(Var),
 }
 
-/// A parsed template; (de)serialises as its source string.
-#[derive(Clone, PartialEq, Eq)]
+/// A parsed template; (de)serialises as its source string. The default is empty.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Template {
     source: String,
     segments: Vec<Segment>,
@@ -100,6 +144,7 @@ fn parse_var(name: &str) -> Option<Var> {
         "language" => Var::Language,
         "app" => Var::App,
         "client_host" => Var::ClientHost,
+        "client_library" => Var::ClientLibrary,
         "client_ip" => Var::ClientIp,
         "client_port" => Var::ClientPort,
         "local_ip" => Var::LocalIp,
@@ -108,6 +153,29 @@ fn parse_var(name: &str) -> Option<Var> {
         "old_packet_size" => Var::OldPacketSize,
         "spid" => Var::Spid,
         "rows" => Var::Rows,
+        "request_first_byte" => Var::RequestFirstByte,
+        "requested_language" => Var::RequestedLanguage,
+        "requested_packet_size" => Var::RequestedPacketSize,
+        "procedure" => Var::Procedure,
+        "handle" => Var::Handle,
+        "trancount" => Var::Trancount,
+        "request_type" => Var::RequestType,
+        "param_number" => Var::ParamNumber,
+        "param_name" => Var::ParamName,
+        "param_type" => Var::ParamType,
+        "match1" => Var::Match1,
+        "match1_lower" => Var::Match1Lower,
+        "signature" => Var::Signature,
+        "user_lower" => Var::UserLower,
+        "requested_database_lower" => Var::RequestedDatabaseLower,
+        "first_word" => Var::FirstWord,
+        "last_word" => Var::LastWord,
+        "isolation_level" => Var::IsolationLevel,
+        "option" => Var::Option,
+        "isolation" => Var::Isolation,
+        "savepoint" => Var::Savepoint,
+        "name_length" => Var::NameLength,
+        "minimum" => Var::Minimum,
         "unix_time" => Var::UnixTime,
         other => {
             let (kind, n) = other.split_once(':')?;
@@ -248,6 +316,8 @@ pub struct Vars {
     pub app: String,
     /// `{client_host}` (attacker input).
     pub client_host: String,
+    /// `{client_library}` (attacker input).
+    pub client_library: String,
     /// `{client_ip}`.
     pub client_ip: String,
     /// `{client_port}`.
@@ -264,6 +334,46 @@ pub struct Vars {
     pub spid: String,
     /// `{rows}`.
     pub rows: String,
+    /// `{request_first_byte}`.
+    pub request_first_byte: String,
+    /// `{requested_language}` (attacker input).
+    pub requested_language: String,
+    /// `{requested_packet_size}` (decimal; empty before the login record).
+    pub requested_packet_size: String,
+    /// `{procedure}` (attacker input).
+    pub procedure: String,
+    /// `{handle}`.
+    pub handle: String,
+    /// `{trancount}`.
+    pub trancount: String,
+    /// `{request_type}`.
+    pub request_type: String,
+    /// `{param_number}`.
+    pub param_number: String,
+    /// `{param_name}` (attacker input).
+    pub param_name: String,
+    /// `{param_type}`.
+    pub param_type: String,
+    /// `{match1}` and `{match1_lower}` (attacker input).
+    pub match1: String,
+    /// `{signature}` (attacker input).
+    pub signature: String,
+    /// `{first_word}` (attacker input).
+    pub first_word: String,
+    /// `{last_word}` (attacker input).
+    pub last_word: String,
+    /// `{isolation_level}` (attacker input).
+    pub isolation_level: String,
+    /// `{option}` (attacker input).
+    pub option: String,
+    /// `{isolation}`.
+    pub isolation: String,
+    /// `{savepoint}` (attacker input).
+    pub savepoint: String,
+    /// `{name_length}`.
+    pub name_length: String,
+    /// `{minimum}`.
+    pub minimum: String,
 }
 
 impl Vars {
@@ -277,9 +387,10 @@ impl Vars {
             Var::Database => out.push_str(&cap(&self.database)),
             Var::OldDatabase => out.push_str(&cap(&self.old_database)),
             Var::RequestedDatabase => out.push_str(&cap(&self.requested_database)),
-            Var::Language => out.push_str(&self.language),
+            Var::Language => out.push_str(&cap(&self.language)),
             Var::App => out.push_str(&cap(&self.app)),
             Var::ClientHost => out.push_str(&cap(&self.client_host)),
+            Var::ClientLibrary => out.push_str(&cap(&self.client_library)),
             Var::ClientIp => out.push_str(&self.client_ip),
             Var::ClientPort => out.push_str(&self.client_port),
             Var::LocalIp => out.push_str(&self.local_ip),
@@ -288,6 +399,37 @@ impl Vars {
             Var::OldPacketSize => out.push_str(&self.old_packet_size),
             Var::Spid => out.push_str(&self.spid),
             Var::Rows => out.push_str(&self.rows),
+            Var::RequestFirstByte => out.push_str(&self.request_first_byte),
+            Var::RequestedLanguage => out.push_str(&cap(&self.requested_language)),
+            Var::RequestedPacketSize => out.push_str(&self.requested_packet_size),
+            Var::Procedure => out.push_str(&cap(&self.procedure.to_lowercase())),
+            Var::Handle => out.push_str(&self.handle),
+            Var::Trancount => out.push_str(&self.trancount),
+            Var::RequestType => out.push_str(&self.request_type),
+            Var::ParamNumber => out.push_str(&self.param_number),
+            Var::ParamName => out.push_str(&cap(&self.param_name)),
+            Var::ParamType => out.push_str(&self.param_type),
+            Var::Match1 => out.push_str(&cap(&self.match1)),
+            Var::Match1Lower => out.push_str(&cap(&self.match1.to_lowercase())),
+            Var::Signature => out.extend(
+                self.signature
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(crate::procedures::MAX_SIGNATURE),
+            ),
+            // Only ASCII letters: what the recorded server folds.
+            Var::UserLower => out.push_str(&cap(&self.user).to_ascii_lowercase()),
+            Var::RequestedDatabaseLower => {
+                out.push_str(&cap(&self.requested_database).to_ascii_lowercase());
+            }
+            Var::FirstWord => out.push_str(&cap(&self.first_word)),
+            Var::LastWord => out.push_str(&cap(&self.last_word)),
+            Var::IsolationLevel => out.push_str(&cap(&self.isolation_level)),
+            Var::Option => out.push_str(&cap(&self.option)),
+            Var::Isolation => out.push_str(&self.isolation),
+            Var::Savepoint => out.push_str(&cap(&self.savepoint)),
+            Var::NameLength => out.push_str(&self.name_length),
+            Var::Minimum => out.push_str(&self.minimum),
             Var::UnixTime => out.push_str(&rsh_base::unix_seconds(env).to_string()),
             Var::RandHex(n) => {
                 let mut b = vec![0u8; usize::from(n)];

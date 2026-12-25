@@ -14,13 +14,17 @@
 //!
 //! The decoder never fails. Malformed framing or corrupt compressed data keeps what was
 //! decoded before the error and sets [`DecodedBody::malformed`]; a cap sets
-//! [`DecodedBody::truncated`]. Time and memory are linear in the body plus `max_output` per
+//! [`DecodedBody::truncated`]. What a stage did not account for (bytes after the end of a
+//! stream, a corrupt stream, whatever follows broken framing) is kept as it was sent in
+//! [`DecodedBody::unread`], so that nothing is hidden from the extractors by a coding that
+//! does not cover it. Time and memory are linear in the body plus `max_output` per
 //! stage, and at most `max_codings` content codings are undone, so a nested "zip bomb" stops
 //! at the cap.
 
 use std::io::Read;
 use std::ops::Range;
 
+use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 use serde::{Deserialize, Serialize};
@@ -77,8 +81,12 @@ pub struct DecodedBody {
     pub truncated: bool,
     /// Framing or compressed data was invalid or incomplete (what came before is kept).
     pub malformed: bool,
+    /// What no stage decoded, as it was given to the stage, with raw origins.
+    pub unread: Vec<View>,
 }
 
+/// Most members read from one gzip stream.
+const MAX_GZIP_MEMBERS: usize = 64;
 const GZIP_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
 /// Longest chunk-size line (size, extensions) accepted.
 const MAX_CHUNK_LINE: usize = 4096;
@@ -136,6 +144,11 @@ pub fn decode_body(
         out.truncated |= d.truncated;
         out.malformed |= d.malformed;
         if d.framed {
+            // What follows the last chunk, or the point where the framing broke.
+            let rest = raw.get(d.end..field_end).unwrap_or_default();
+            if !d.truncated && !is_padding(rest) {
+                out.unread.push(View::identity(rest, d.end));
+            }
             out.view = d.view;
             out.codings.push(BodyCoding::Chunked);
         }
@@ -145,7 +158,82 @@ pub fn decode_body(
     out.truncated |= chain.len() > MAX_CODING_TOKENS;
     chain.truncate(MAX_CODING_TOKENS);
     chain.extend(te);
-    let mut undone = 0usize;
+    let d = undo_codings(&mut out.view, &chain, body, body.max_output, usize::MAX);
+    out.truncated |= d.truncated;
+    out.malformed |= d.malformed;
+    out.unread.extend(d.unread);
+    let undone = d.undone;
+    out.codings.extend(d.codings);
+    if undone == 0
+        && body.sniff_gzip
+        && out.view.bytes.starts_with(&GZIP_MAGIC)
+        && let Some(r) = gunzip(&out.view, body.max_output)
+    {
+        out.truncated |= r.truncated;
+        out.malformed |= r.malformed;
+        out.unread.extend(unread_of(&out.view, &r));
+        out.view = r.view;
+        out.codings.push(BodyCoding::SniffedGzip);
+    }
+    // Also when nothing was undone but coding names were left unread, so that the caller sees it.
+    (!out.codings.is_empty() || out.truncated).then_some(out)
+}
+
+/// What [`undo_codings`] did.
+#[derive(Default)]
+pub(crate) struct Undone {
+    /// Codings undone, in the order they were undone.
+    pub codings: Vec<BodyCoding>,
+    /// Codings attempted.
+    pub undone: usize,
+    /// A cap cut the decoding short.
+    pub truncated: bool,
+    /// Compressed data was invalid or incomplete.
+    pub malformed: bool,
+    /// Bytes produced by all stages together.
+    pub produced: usize,
+    /// What a stage did not account for, as that stage was given it.
+    pub unread: Vec<View>,
+}
+
+/// Bytes that pad a stream without saying anything.
+fn is_padding(b: &[u8]) -> bool {
+    b.iter().all(|c| *c == 0 || c.is_ascii_whitespace())
+}
+
+/// What a stage that read `input` and gave `r` leaves to be looked at as it is: all of the
+/// input when the stream was corrupt or incomplete (where it went wrong is not known), else
+/// what the decoder passed over without decoding and what follows the end of the stream.
+/// What follows is left out when a cap cut the decoding, which is reported as truncation.
+fn unread_of(input: &View, r: &Inflated) -> Vec<View> {
+    if r.malformed {
+        return vec![input.clone()];
+    }
+    let part = |range: Range<usize>| {
+        let bytes = input.bytes.get(range.clone())?;
+        (!is_padding(bytes)).then(|| View {
+            bytes: bytes.to_vec(),
+            origin: input.origin.get(range).unwrap_or_default().to_vec(),
+        })
+    };
+    let mut out: Vec<View> = r.skipped.iter().cloned().filter_map(part).collect();
+    if !r.truncated {
+        out.extend(part(r.consumed.min(input.bytes.len())..input.bytes.len()));
+    }
+    out
+}
+
+/// Undoes the content codings named by `chain` (in the order they were applied), at most
+/// `max_codings` of them, each producing at most `cap` bytes and all together at most
+/// `total`. Stops at a coding it does not know: what is underneath cannot be reached.
+pub(crate) fn undo_codings(
+    view: &mut View,
+    chain: &[String],
+    body: &BodyMarkers,
+    cap: usize,
+    total: usize,
+) -> Undone {
+    let mut out = Undone::default();
     for t in chain.iter().rev() {
         if t == "identity" {
             continue;
@@ -155,28 +243,30 @@ pub fn decode_body(
         let brotli = body.brotli.iter().any(|b| b == t);
         let zstd = body.zstd.iter().any(|z| z == t);
         if !gzip && !deflate && !brotli && !zstd {
-            // An unknown coding: what is underneath cannot be reached.
             break;
         }
-        if undone >= body.max_codings {
+        let cap = cap.min(total.saturating_sub(out.produced));
+        if out.undone >= body.max_codings || cap == 0 {
             out.truncated = true;
             break;
         }
-        undone += 1;
+        out.undone += 1;
         let step = if gzip {
-            gunzip(&out.view, body.max_output).map(|r| (r, BodyCoding::Gzip))
+            gunzip(view, cap).map(|r| (r, BodyCoding::Gzip))
         } else if deflate {
-            undeflate(&out.view, body.max_output)
+            undeflate(view, cap)
         } else if brotli {
-            unbrotli(&out.view, body.max_output).map(|r| (r, BodyCoding::Brotli))
+            unbrotli(view, cap).map(|r| (r, BodyCoding::Brotli))
         } else {
-            unzstd(&out.view, body.max_output, body.zstd_max_window).map(|r| (r, BodyCoding::Zstd))
+            unzstd(view, cap, body.zstd_max_window).map(|r| (r, BodyCoding::Zstd))
         };
         match step {
             Some((r, coding)) => {
                 out.truncated |= r.truncated;
                 out.malformed |= r.malformed;
-                out.view = r.view;
+                out.produced = out.produced.saturating_add(r.view.len());
+                out.unread.extend(unread_of(view, &r));
+                *view = r.view;
                 out.codings.push(coding);
             }
             None => {
@@ -185,18 +275,22 @@ pub fn decode_body(
             }
         }
     }
-    if undone == 0
-        && body.sniff_gzip
-        && out.view.bytes.starts_with(&GZIP_MAGIC)
-        && let Some(r) = gunzip(&out.view, body.max_output)
-    {
-        out.truncated |= r.truncated;
-        out.malformed |= r.malformed;
-        out.view = r.view;
-        out.codings.push(BodyCoding::SniffedGzip);
-    }
-    // Also when nothing was undone but coding names were left unread, so that the caller sees it.
-    (!out.codings.is_empty() || out.truncated).then_some(out)
+    out
+}
+
+/// The coding names of one header value, lower-case, at most [`MAX_CODING_TOKENS`].
+pub(crate) fn coding_names(value: &[u8]) -> Vec<String> {
+    value
+        .split(|&b| b == b',')
+        .filter_map(|t| {
+            let t = t.trim_ascii();
+            let t = t.split(|&b| b == b';').next().unwrap_or(t).trim_ascii();
+            (!t.is_empty()).then(|| {
+                String::from_utf8_lossy(t.get(..t.len().min(64)).unwrap_or(t)).to_ascii_lowercase()
+            })
+        })
+        .take(MAX_CODING_TOKENS)
+        .collect()
 }
 
 /// Result of [`dechunk`].
@@ -212,6 +306,8 @@ pub struct Dechunked {
     pub truncated: bool,
     /// The framing was invalid or the body ended early.
     pub malformed: bool,
+    /// Raw offset one past what the framing accounted for.
+    pub end: usize,
 }
 
 fn hex_val(b: u8) -> Option<u64> {
@@ -233,10 +329,14 @@ pub fn dechunk(
     max_chunks: usize,
 ) -> Dechunked {
     let end = end.min(raw.len());
-    let mut d = Dechunked::default();
+    let mut d = Dechunked {
+        end: start,
+        ..Dechunked::default()
+    };
     let mut pos = start;
     let mut chunks = 0usize;
     while pos < end {
+        d.end = pos;
         if chunks >= max_chunks {
             d.truncated = true;
             return d;
@@ -275,6 +375,7 @@ pub fn dechunk(
         chunks += 1;
         if size == 0 {
             d.complete = true;
+            d.end = data_start;
             return d;
         }
         let avail = end.saturating_sub(data_start);
@@ -289,6 +390,7 @@ pub fn dechunk(
                     .push(u32::try_from(data_start + k).unwrap_or(u32::MAX));
             }
         }
+        d.end = data_start + copy;
         if copy < take {
             d.truncated = true;
             return d;
@@ -298,6 +400,7 @@ pub fn dechunk(
             return d;
         }
         pos = data_start + take;
+        d.end = pos;
         // Chunk data is followed by CRLF (or a bare LF).
         match raw.get(pos..end) {
             Some([b'\r', b'\n', ..]) => pos += 2,
@@ -313,6 +416,7 @@ pub fn dechunk(
         }
     }
     // The body ended without the zero-size chunk.
+    d.end = pos.min(end);
     d.malformed = true;
     d
 }
@@ -326,6 +430,11 @@ pub struct Inflated {
     pub truncated: bool,
     /// Corrupt or incomplete compressed data (what came before is kept).
     pub malformed: bool,
+    /// Input bytes the stream accounted for (meaningful when it ended cleanly).
+    pub consumed: usize,
+    /// Ranges of the input that the decoder passed over without decoding (Zstandard
+    /// skippable frames, Brotli metadata blocks).
+    pub skipped: Vec<Range<usize>>,
 }
 
 /// Inflates `data` (with this framing), producing at most `cap` bytes. Returns the bytes,
@@ -416,15 +525,53 @@ fn gzip_header_len(b: &[u8]) -> Option<usize> {
     (pos <= b.len()).then_some(pos)
 }
 
-/// Inflates a gzip member (`None` when the header is invalid).
+/// Inflates a gzip stream, member after member (`None` when the first header is invalid). A
+/// member whose trailer does not give its length is reported as malformed.
 pub fn gunzip(input: &View, cap: usize) -> Option<Inflated> {
-    let hdr = gzip_header_len(&input.bytes)?;
-    let data = input.bytes.get(hdr..)?;
-    let (bytes, used, truncated, malformed) = inflate_bounded(data, DataFormat::Raw, cap);
+    let data = input.bytes.as_slice();
+    gzip_header_len(data)?;
+    let mut view = View::default();
+    let mut at = 0usize;
+    let mut members = 0usize;
+    let (mut truncated, mut malformed) = (false, false);
+    while let Some(hdr) = data.get(at..).and_then(gzip_header_len) {
+        if members >= MAX_GZIP_MEMBERS {
+            truncated = true;
+            break;
+        }
+        members += 1;
+        let from = at.saturating_add(hdr);
+        let room = cap.saturating_sub(view.len());
+        let (bytes, used, cut, bad) =
+            inflate_bounded(data.get(from..).unwrap_or_default(), DataFormat::Raw, room);
+        let length = bytes.len();
+        let member = proportional(input, from, used, bytes);
+        view.bytes.extend(member.bytes);
+        view.origin.extend(member.origin);
+        at = from.saturating_add(used);
+        truncated |= cut;
+        malformed |= bad;
+        if cut || bad {
+            break;
+        }
+        // CRC-32, then the length modulo 2^32.
+        let given = data
+            .get(at.saturating_add(4)..at.saturating_add(8))
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes);
+        // Truncating the length is the format's own rule.
+        if given != Some(length as u32) {
+            malformed = true;
+            break;
+        }
+        at = at.saturating_add(8);
+    }
     Some(Inflated {
-        view: proportional(input, hdr, used, bytes),
+        view,
         truncated,
         malformed,
+        consumed: at.min(data.len()),
+        skipped: Vec::new(),
     })
 }
 
@@ -454,6 +601,8 @@ pub fn undeflate(input: &View, cap: usize) -> Option<(Inflated, BodyCoding)> {
             view: proportional(input, 0, used, bytes),
             truncated,
             malformed,
+            consumed: used,
+            skipped: Vec::new(),
         },
         coding,
     ))
@@ -483,17 +632,94 @@ fn read_bounded(source: &mut impl Read, cap: usize, out: &mut Vec<u8>) -> (bool,
 /// Decodes a Brotli body (`None` when nothing could be decoded). The window is at most the
 /// 16 MiB of RFC 7932; the large-window extension is not enabled.
 pub fn unbrotli(input: &View, cap: usize) -> Option<Inflated> {
-    let mut source = brotli_decompressor::Decompressor::new(input.bytes.as_slice(), 4096);
+    let data = input.bytes.as_slice();
+    // The streaming call, not the reader: the reader buffers past the end of the stream and
+    // cannot say where it was.
+    let mut state = BrotliState::new(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    // One byte at a time: the decoder says only afterwards that what it took was a metadata
+    // block, and that it is one holds until the next block header.
+    let mut available_in = 0usize;
+    let mut fed = 0usize;
+    let mut consumed = 0usize;
+    let mut total = 0usize;
+    let mut buf = vec![0u8; INFLATE_CHUNK];
     let mut bytes = Vec::new();
-    let (truncated, malformed) = read_bounded(&mut source, cap, &mut bytes);
+    let (mut truncated, mut malformed) = (false, false);
+    let mut skipped: Vec<Range<usize>> = Vec::new();
+    let mut metadata_from: Option<usize> = None;
+    loop {
+        if available_in == 0 && fed < data.len() {
+            (available_in, fed) = (1, fed + 1);
+        }
+        let before = consumed;
+        let mut available_out = buf.len();
+        let mut written = 0usize;
+        let status = BrotliDecompressStream(
+            &mut available_in,
+            &mut consumed,
+            data,
+            &mut available_out,
+            &mut written,
+            &mut buf,
+            &mut total,
+            &mut state,
+        );
+        if state.is_metadata != 0 {
+            metadata_from.get_or_insert(before.saturating_sub(METADATA_HEADER));
+        } else if let Some(from) = metadata_from.take() {
+            skip(&mut skipped, from..consumed);
+        }
+        let produced = buf.get(..written).unwrap_or(&buf);
+        let room = cap.saturating_sub(bytes.len());
+        bytes.extend_from_slice(produced.get(..room).unwrap_or(produced));
+        if produced.len() > room {
+            truncated = true;
+            break;
+        }
+        match status {
+            BrotliResult::ResultSuccess => break,
+            BrotliResult::NeedsMoreInput if fed < data.len() => {
+                (available_in, fed) = (available_in + 1, fed + 1);
+            }
+            BrotliResult::NeedsMoreOutput if written > 0 => {}
+            _ => {
+                malformed = true;
+                break;
+            }
+        }
+    }
     if bytes.is_empty() && malformed {
         return None;
     }
+    let consumed = consumed.min(data.len());
+    if let Some(from) = metadata_from {
+        skip(&mut skipped, from..consumed);
+    }
     Some(Inflated {
-        view: proportional(input, 0, input.bytes.len(), bytes),
+        view: proportional(input, 0, consumed, bytes),
         truncated,
         malformed,
+        consumed,
+        skipped,
     })
+}
+
+/// Bytes before the point where a metadata block is noticed that may belong to it.
+const METADATA_HEADER: usize = 16;
+/// Most separate ranges a Brotli stage reports; the last grows to take in what follows.
+const MAX_SKIPPED: usize = 16;
+
+/// Adds `range`, which starts no earlier than those before it.
+fn skip(skipped: &mut Vec<Range<usize>>, range: Range<usize>) {
+    let full = skipped.len() >= MAX_SKIPPED;
+    match skipped.last_mut() {
+        Some(last) if full || range.start <= last.end => last.end = range.end.max(last.end),
+        _ => skipped.push(range),
+    }
 }
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
@@ -511,6 +737,7 @@ pub fn unzstd(input: &View, cap: usize, max_window: u64) -> Option<Inflated> {
         Some(u32::from_le_bytes(bytes.try_into().ok()?))
     };
     let mut bytes = Vec::new();
+    let mut skipped = Vec::new();
     let mut at = 0usize;
     let mut frames = 0usize;
     let (mut truncated, mut malformed) = (false, false);
@@ -525,7 +752,10 @@ pub fn unzstd(input: &View, cap: usize, max_window: u64) -> Option<Inflated> {
                     .and_then(|n| usize::try_from(n).ok())
                     .and_then(|n| at.checked_add(8)?.checked_add(n));
                 match next {
-                    Some(next) if next <= data.len() => at = next,
+                    Some(next) if next <= data.len() => {
+                        skipped.push(at.saturating_add(8)..next);
+                        at = next;
+                    }
                     _ => malformed = true,
                 }
             }
@@ -544,6 +774,8 @@ pub fn unzstd(input: &View, cap: usize, max_window: u64) -> Option<Inflated> {
                     .saturating_sub(rest.len())
                     .max(at.saturating_add(4));
             }
+            // What follows the frames is no frame: trailing data, not a broken stream.
+            _ if frames > 0 => break,
             _ => malformed = true,
         }
         frames += 1;
@@ -555,6 +787,8 @@ pub fn unzstd(input: &View, cap: usize, max_window: u64) -> Option<Inflated> {
         view: proportional(input, 0, at.min(data.len()), bytes),
         truncated,
         malformed,
+        consumed: at.min(data.len()),
+        skipped,
     })
 }
 

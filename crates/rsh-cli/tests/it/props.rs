@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+use rsh_cli::filter::{CatalogField, check, check_fields};
 use rsh_cli::output::json::reencode;
 use rsh_cli::output::sanitize::{is_unsafe_char, sanitize};
 use rsh_cli::output::table::Table;
@@ -47,6 +48,22 @@ proptest! {
     #[test]
     fn sanitize_never_lets_control_through(s in any::<String>()) {
         prop_assert!(no_unsafe(&sanitize(&s), false));
+    }
+
+    #[test]
+    fn catalog_checks_never_panic_and_stay_safe(
+        q in any::<String>(),
+        fields in prop::collection::vec((any::<String>(), "[a-z]{0,9}", any::<Option<Vec<String>>>()), 0..6),
+    ) {
+        let catalog: Vec<CatalogField> = fields
+            .into_iter()
+            .map(|(name, ty, values)| CatalogField { name, ty, values })
+            .collect();
+        if let Ok(summary) = check(&q) {
+            let problems = check_fields(&summary, &catalog);
+            prop_assert!(problems.len() <= 10);
+            prop_assert!(problems.iter().all(|p| no_unsafe(p, false)));
+        }
     }
 
     #[test]

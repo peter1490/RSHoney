@@ -40,9 +40,9 @@ pub(crate) const RUSTFS_IMAGE: &str =
     "rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
 pub(crate) const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server@sha256:50ed04185e5da1dde9199083a0056475842a552b92e877752330858bc7b92600";
 
-const PASSWORD: &str = "rsh-api-test";
-const S3_ACCESS: &str = "rsh-api-access";
-const S3_SECRET: &str = "rsh-api-secret-key";
+pub(crate) const PASSWORD: &str = "rsh-api-test";
+pub(crate) const S3_ACCESS: &str = "rsh-api-access";
+pub(crate) const S3_SECRET: &str = "rsh-api-secret-key";
 
 /// A running container, removed on drop.
 pub(crate) struct Container {
@@ -450,6 +450,17 @@ async fn postgres_and_rustfs() {
     drop(pg);
 }
 
+/// The open files ClickHouse asks for, as arguments of `docker run`: none where the Docker
+/// daemon may not grant that many, and the server then runs with the daemon's own limit.
+pub(crate) fn clickhouse_files() -> &'static [&'static str] {
+    const FILES: &[&str] = &["--ulimit", "nofile=262144:262144"];
+    let probe = format!("rsh-api-ulimit-{}", std::process::id());
+    let mut args = vec!["run", "--rm", "--pull", "never", "--name", &probe];
+    args.extend_from_slice(FILES);
+    args.extend_from_slice(&["--entrypoint", "true", CLICKHOUSE_IMAGE]);
+    if quiet(&args) { FILES } else { &[] }
+}
+
 /// A ClickHouse server with the events schema, or `None` with the reason on stderr. Its TTL
 /// goes by the real clock: `env` must tell the real time. Set `RSH_API_DOCKER_CLICKHOUSE=1`.
 pub(crate) async fn clickhouse(
@@ -466,6 +477,10 @@ pub(crate) async fn clickhouse(
     let mem = format!(
         "{root}/crates/rsh-store/tests/fixtures/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-api-test.xml:ro"
     );
+    let extra: Vec<&str> = ["--memory", "1g", "-v", &dev, "-v", &mem]
+        .into_iter()
+        .chain(clickhouse_files().iter().copied())
+        .collect();
     let ch = start(
         "ch",
         CLICKHOUSE_IMAGE,
@@ -475,16 +490,7 @@ pub(crate) async fn clickhouse(
             ("CLICKHOUSE_PASSWORD", PASSWORD),
             ("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1"),
         ],
-        &[
-            "--memory",
-            "1g",
-            "--ulimit",
-            "nofile=262144:262144",
-            "-v",
-            &dev,
-            "-v",
-            &mem,
-        ],
+        &extra,
         8123,
     )?;
     let cfg = ClickHouseConfig {

@@ -16,9 +16,10 @@ use bytes::Bytes;
 use common::{Harness, relaxed};
 use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
+use rsh_api::backend::StoreBackend;
 use rsh_api::modules::live::{LiveEvent, LiveHub, LiveKind};
 use rsh_api::modules::sessions::model::{MemorySessionStore, SessionStore, record_from_events};
-use rsh_base::ConnInfo;
+use rsh_base::{ConnInfo, Env, TestEnv};
 use rsh_core::event::{Dataset, Event, Url, UserAgent};
 use rsh_core::ports::ObjectStore;
 use rsh_core::ports::memory::{MemoryObjectStore, ObjectStoreLimits};
@@ -41,7 +42,7 @@ struct S {
 /// the session adapter reads.
 enum Sink {
     Memory(Arc<MemorySessionStore>),
-    Events(Arc<rsh_api::backend::StoreBackend>),
+    Events(Arc<StoreBackend>),
 }
 
 impl Sink {
@@ -727,6 +728,9 @@ async fn assistant_endpoints() {
 
     // At most 90 days per call, on every assistant operation.
     for path in [
+        // Longer than a `Duration` of nanoseconds can say (about 584 years).
+        "/api/v1/assist/addresses/203.0.113.3?from=0001-01-01T00:00:00Z",
+        "/api/v1/assist/sessions?from=1000-01-01T00:00:00Z&to=2026-01-01T00:00:00Z",
         "/api/v1/assist/addresses/203.0.113.3?from=2025-06-01T00:00:00Z&to=2026-01-01T00:00:00Z",
         "/api/v1/assist/exploits/CVE-2024-3400?from=2025-06-01T00:00:00Z",
         "/api/v1/assist/sessions?from=2025-06-01T00:00:00Z&to=2026-01-01T00:00:00Z",
@@ -781,5 +785,25 @@ async fn assistant_endpoints() {
     .zip(before)
     {
         assert_eq!(audited(op), n + 1, "{op}");
+    }
+}
+
+/// On the stores a search is bounded however long the range asked for is, also longer than
+/// a `Duration` of nanoseconds can say (about 584 years).
+#[tokio::test]
+async fn a_range_of_centuries_is_refused_by_the_store_searches() {
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 3));
+    let backend = Arc::new(StoreBackend::memory(env));
+    let h = Harness::build_on(backend, relaxed(), |b| b).await;
+    let vic = h.token("vic", &["viewer"]);
+    for path in [
+        "/api/v1/sessions?from=0001-01-01T00:00:00Z",
+        "/api/v1/sessions?q=started_at%3A%3E%3D0001-01-01T00%3A00%3A00Z",
+        "/api/v1/credentials/attempts?from=0001-01-01T00:00:00Z",
+        "/api/v1/credentials/attempts?q=at%3A%3E%3D0001-01-01T00%3A00%3A00Z",
+    ] {
+        let r = h.get(path, &vic).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.text());
+        assert_eq!(r.code(), "invalid_time_range", "{path}: {}", r.text());
     }
 }

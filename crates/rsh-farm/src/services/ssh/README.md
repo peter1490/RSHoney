@@ -91,6 +91,21 @@ filesystem:                     # required by the shell and cmd engines
   providers: { <name>: <template> }      # content providers named by the manifest
   load: { max_nodes: 4096, max_bytes: 4194304, max_snapshot_bytes: 33554432 }
   keep_secs: 604800             # expiry of a saved world in the state store; none = no expiry
+  world:                        # optional: content of the persona's generated world
+    roots: [file_trees, shells, log_streams]   # or content root names of the persona
+    home: "/home/{account}"     # where home trees go and accounts' homes are
+    share: "/srv/{name}"        # where share trees go
+    web: "/var/www/{name}"      # where web roots go
+    history: .bash_history      # required for shell histories
+    accounts:                   # account lines added to /etc/passwd and /etc/group
+      uid_base: 2000
+      shell: /bin/sh
+      gecos: "{display_name}"
+      shadow: "{account}:!:{days}:0:99999:7:::"
+    logs:                       # required for log streams
+      time: "%b %e %H:%M:%S"    # %Y %m %d %H %M %S %b %a %e %z
+      line: "{time} {host} {event}: {fields}"
+    max_file_bytes: 16777216    # also max_total_bytes, max_entries, filler: { ext: hex }
 capture:                        # not visible to the attacker; all optional
   max_file_bytes: 16777216
   max_session_bytes: 67108864
@@ -102,6 +117,11 @@ capture:                        # not visible to the attacker; all optional
 cancel_grace_ms: 2000           # time a cancelled session gets to save the actor's world
 client_gone_ms: 30000           # time a command line has once its client has left
 ```
+
+`world` (see `../../../SERVICES.md`) adds to the manifest, whose own entries win. The whole
+finished tree (the manifest's entries, the directories they imply, what the world adds and the
+special files) has to fit `load.max_nodes`: a build over it fails. `load.max_bytes` bounds what
+a session writes, not the tree, and is not checked at build time.
 
 Catalogue kinds: `ssh-persona`, `telnet-persona`, `ssh-hostkey`, `shell-dialect`, `cli-dialect`,
 `cmd-dialect`, `cli-config`, `vfs-manifest`, `shell-fs`. The shell's (and cmd's) facts are the
@@ -165,8 +185,14 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Per-actor world.** The world is keyed by `ctx.actor` and falls back to `session:<id>`. It is
   saved through the node's `StateStore` (profile `rsh-farm/vfs`, decoy scope) as a JSON snapshot cut
   into 45 000-byte base64 chunks. A corrupt or oversized saved world is ignored and the base tree is
-  used. A session works on a copy bounded by `filesystem.load`. At the end, the changes are written
-  back through rsh-vfs (quotas apply). Partial loads and saves are reported as the anomalies
+  used. A session works on a copy bounded by `filesystem.load`: it holds the names and metadata
+  of the whole tree (`max_nodes`) and the bytes of what the session creates or changes
+  (`max_bytes`); the bytes of a file of the base tree that is unchanged are shared by all
+  sessions and not copied, so a tree far larger than `max_bytes` loads whole. Appending to or
+  resizing a shared file takes its bytes into the copy and counts them. At the end, the changes are written
+  back through rsh-vfs (quotas apply). A file or directory that was moved is saved as a rename,
+  so a move costs no quota and a file larger than the quota can be moved. When a new copy of a
+  removed file cannot be saved, the old file is kept. Partial loads and saves are reported as the anomalies
   `world_partly_loaded` and `world_partly_saved`. A CLI configuration is saved per actor
   (`rsh-farm/cli`, actor scope) when `persist_config` is set; when it does not fit, the anomaly is
   `cli_config_not_saved`.
@@ -202,8 +228,12 @@ With the defaults, one connection holds at most:
   written by `cat`, a script read from the input). A command line that would hold more than is
   left is killed. SFTP and SCP uploads over it are accepted and left out of the capture;
 - 32 MiB of file content in the telemetry queue (`capture.max_queued_bytes`);
-- its copy of the actor's world (`filesystem.load.max_bytes`, plus what it writes, within the
-  filesystem's quota);
+- its copy of the actor's world: names and metadata of the tree (at most `load.max_nodes`
+  objects), and the bytes of what was changed (`filesystem.load.max_bytes`, plus what it
+  writes, within the filesystem's quota). Generated file content that was read is kept for the
+  node, at most 64 MiB (`catalog::world::content::MAX_CACHED_BYTES`);
+- the file last read over SFTP, when the session changed it (an unchanged file is shared with
+  all sessions, not copied): one file, no larger than the copy holds it;
 - the memory budget of each command line that is running (`command_line.limits.max_line_memory`,
   64 MiB), one a session channel, at most `max_channels` (10) of them.
 
@@ -248,7 +278,9 @@ shell prints for real commands is not verified here.
   `negotiation` and a `client_fingerprint` extra.
 - The state store cannot list keys, so `OverlayStore::list` returns nothing. Superseded chunks are
   overwritten with a 1-second TTL instead of being deleted.
-- A rename is saved as a delete followed by a create. Inode numbers are not kept across sessions.
+- Inode numbers are not kept across sessions. A move is recognised by the file or directory
+  that stays the same object in the session's copy; a copy followed by a removal (`cp` then
+  `rm`, or a move across the copy's own limits) is a removal and a creation.
 - Hard links persist through the shell (`ln`) and SFTP (`hardlink@openssh.com`); a broken link
   group is saved by rewriting its names as separate files.
 - The `cmd` engine reports POSIX paths of the world copy (`/c/...`) in its file events, and no `cmd`
@@ -260,4 +292,14 @@ shell prints for real commands is not verified here.
   the captured persona, as on the reference) or until the node stops. The input of an `exec` is
   reported, and the actor's world saved, only then; a node that dies meanwhile loses both.
 - Credential events carry the secret in clear, as rsh-core and the HTTP service do.
-- `rsh-world` is not used at runtime. Facts come from the persona fact tree and the descriptor.
+- Content from a generated world (`filesystem.world`, see `../../../SERVICES.md`): the account
+  lines, histories and logs are laid out as the descriptor says, not as any reference system
+  was seen to. The shell's other facts (processes, sockets, kernel) come from the persona fact
+  tree and the descriptor only.
+- A command line typed ahead of a slow command and never run, because the client left, is
+  recorded from the last 64 KiB of what was typed on the connection. It is told from the lines
+  that ran by its text: a blank Enter costs no other line, and a line changed with control keys
+  (history, completion, cursor movement) goes with the next command run while it is the oldest
+  one waiting. Input a command or a here-document read itself, with no command run after it, is
+  still reported as not executed. At most the first 32 and the last 32 such lines of a channel
+  are reported; the anomaly `typed_lines_not_reported` counts the rest.

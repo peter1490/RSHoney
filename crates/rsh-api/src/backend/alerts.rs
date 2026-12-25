@@ -23,7 +23,7 @@ use rsh_store::state::{
 };
 
 use super::audit::{actor_of, input_of};
-use super::rows::{Col, RowMap, id_codec, page};
+use super::rows::{Col, RowMap, id_codec, page, total};
 use super::{StateShared, rev_in, rev_out, store_error};
 use crate::audit::AuditUnit;
 use crate::ids::SuppressionId;
@@ -312,11 +312,9 @@ impl Repository<Alert> for AlertRepository {
                     .iter()
                     .map(|r| Self::decode(r).map(|v| (v.value.id.to_string(), v)))
                     .collect::<Result<Vec<_>, _>>()?;
-                return Ok(PageOut {
-                    items,
-                    next,
-                    total: None,
-                });
+                let total =
+                    total(self.shared.state.as_ref(), &self.map, query, RowFilter::All).await?;
+                return Ok(PageOut { items, next, total });
             }
             // Not expressible on the columns: a bounded scan, evaluated in memory.
             let all = self.scan(self.shared.limits.max_collection_scan).await?;
@@ -339,7 +337,8 @@ impl Repository<Alert> for AlertRepository {
                     .filter_map(|k| index.get(k.as_str()).map(|v| (k.clone(), (*v).clone())))
                     .collect(),
                 next: sel.next,
-                total: Some(sel.total),
+                // With the scan at its bound more may exist: the total is then not known.
+                total: (all.len() < self.shared.limits.max_collection_scan).then_some(sel.total),
             })
         })
     }

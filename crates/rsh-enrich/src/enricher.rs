@@ -1,7 +1,8 @@
 //! [`Enricher`]: turns an address into a [`SourceContext`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,10 +20,13 @@ use crate::context::{
     Depth, Provenance, ProviderFactRecord, ProviderState, ProviderStatus, RdnsStatus, ReverseDns,
     SourceContext, SourceKind,
 };
-use crate::listfmt::{ListSource, ParseLimits, load_list};
+use crate::listfmt::{
+    ListFormat, ListLine, ListSource, ParseLimits, lines_holding, load_list_and_text,
+};
 use crate::lists::{ListClass, ListEngine, ListError, ListHit, ListMatch};
 use crate::mmdb::{MmdbConfig, MmdbDatabase, MmdbError};
 use crate::prefix::PrefixTable;
+use crate::provider::quota::QuotaFile;
 use crate::provider::{
     CallOutcome, GuardedProvider, PrivacyConfig, Provider, ProviderAnswer, ProviderError,
     ProviderHealth, ProviderPolicy, SkipReason,
@@ -94,6 +98,11 @@ pub struct ProvidersConfig {
     /// Default deadline of [`Enricher::enrich_full`].
     #[serde(default = "default_deadline_ms")]
     pub deadline_ms: u64,
+    /// File that keeps what each provider with a `daily_quota` has used today, so that a
+    /// restart does not use it again. One file per process. Without it the counts are lost
+    /// with the process.
+    #[serde(default)]
+    pub quota_file: Option<PathBuf>,
     /// Generic HTTP-JSON providers.
     #[cfg(feature = "http-provider")]
     #[serde(default)]
@@ -109,6 +118,7 @@ impl Default for ProvidersConfig {
             send_non_public: false,
             send_documentation: false,
             deadline_ms: default_deadline_ms(),
+            quota_file: None,
             #[cfg(feature = "http-provider")]
             http: Vec::new(),
         }
@@ -160,7 +170,8 @@ pub struct EnrichConfig {
     pub cache: CacheConfig,
     #[serde(default)]
     pub privacy: PrivacyConfig,
-    /// Retry queue for provider requests skipped by a rate limit or a quota.
+    /// Retry queue for provider requests skipped by a rate limit, a quota or an open
+    /// circuit.
     #[serde(default)]
     pub provider_retry: RetryConfig,
 }
@@ -243,6 +254,8 @@ struct Inner {
     env: Arc<dyn Env>,
     databases: Vec<Arc<MmdbDatabase>>,
     lists: RwLock<Arc<ListEngine>>,
+    /// The text of the lists read from files or fetched, by name, for [`Enricher::list_lines`].
+    texts: RwLock<BTreeMap<String, ListText>>,
     never_send: PrefixTable<()>,
     rules: NameRuleSet,
     resolver: Option<Arc<dyn Resolver>>,
@@ -257,12 +270,20 @@ struct Inner {
     refresher: ListRefresher,
 }
 
+/// A list as its source wrote it.
+#[derive(Clone)]
+struct ListText {
+    format: ListFormat,
+    text: Arc<str>,
+}
+
 /// Builds an [`Enricher`] from configuration plus injected components.
 pub struct EnricherBuilder {
     config: EnrichConfig,
     env: Arc<dyn Env>,
     databases: Vec<Arc<MmdbDatabase>>,
     lists: Vec<crate::lists::NetList>,
+    texts: BTreeMap<String, ListText>,
     engine: Option<ListEngine>,
     resolver: Option<Arc<dyn Resolver>>,
     providers: Vec<(Arc<dyn Provider>, ProviderPolicy)>,
@@ -314,7 +335,14 @@ impl EnricherBuilder {
                 .push(Arc::new(MmdbDatabase::open(db.clone())?));
         }
         for source in &self.config.lists {
-            let (list, report) = load_list(source, &self.config.list_limits)?;
+            let (list, report, text) = load_list_and_text(source, &self.config.list_limits)?;
+            if u64::try_from(text.len()).unwrap_or(u64::MAX) <= source.keep_lines_bytes {
+                let kept = ListText {
+                    format: source.format,
+                    text: text.into(),
+                };
+                self.texts.insert(source.meta.name.clone(), kept);
+            }
             if report.issue_count > 0 {
                 tracing::warn!(list = %source.meta.name, issues = report.issue_count, "list has invalid lines");
             }
@@ -359,10 +387,26 @@ impl EnricherBuilder {
         )
         .map_err(|e| EnrichError::Config(e.to_string()))?;
         let env = self.env;
+        let quota_file = match &self.config.providers.quota_file {
+            Some(path) => Some(Arc::new(QuotaFile::open(path).map_err(|e| {
+                EnrichError::Config(format!(
+                    "provider quota file {}: {e} (delete it to count from zero)",
+                    path.display()
+                ))
+            })?)),
+            None => None,
+        };
         let providers = self
             .providers
             .into_iter()
-            .map(|(p, policy)| Arc::new(GuardedProvider::new(p, policy, Arc::clone(&env))))
+            .map(|(p, policy)| {
+                Arc::new(GuardedProvider::new(
+                    p,
+                    policy,
+                    Arc::clone(&env),
+                    quota_file.clone(),
+                ))
+            })
             .collect();
         let config = self.config;
         let refresher = ListRefresher::new(
@@ -382,6 +426,7 @@ impl EnricherBuilder {
                 env,
                 databases: self.databases,
                 lists: RwLock::new(Arc::new(engine)),
+                texts: RwLock::new(self.texts),
                 never_send,
                 rules,
                 resolver: self.resolver,
@@ -424,6 +469,7 @@ impl Enricher {
             env,
             databases: Vec::new(),
             lists: Vec::new(),
+            texts: BTreeMap::new(),
             engine: None,
             resolver: None,
             providers: Vec::new(),
@@ -441,9 +487,51 @@ impl Enricher {
         Arc::clone(&self.inner.lists.read())
     }
 
-    /// Replaces the list snapshot (after a list refresh).
+    /// Replaces the list snapshot with one the caller built. The source lines kept for the
+    /// old one are dropped.
     pub fn replace_lists(&self, engine: ListEngine) {
+        let mut texts = self.inner.texts.write();
         *self.inner.lists.write() = Arc::new(engine);
+        texts.clear();
+    }
+
+    /// The lines behind the list matches of `ip`, as the lists' sources wrote them (comments,
+    /// ranges and all), at most `max` per list. Only lists read from a file or fetched, and
+    /// no larger than their `keep_lines_bytes`, have them. Reads each matching list's text:
+    /// for an analyst looking at one address, not for every event.
+    pub fn list_lines(&self, ip: IpAddr, max: usize) -> Vec<ListLine> {
+        let asn = self.enrich_fast(ip, None).network.and_then(|n| n.asn);
+        let lists = self.lists();
+        let texts = self.inner.texts.read().clone();
+        let mut out: Vec<ListLine> = lists
+            .lookup(ip, asn)
+            .into_iter()
+            .filter_map(|hit| {
+                let kept = texts.get(&hit.list)?;
+                let wanted = match hit.matched {
+                    ListMatch::Asn { asn } => Some(asn),
+                    ListMatch::Prefix { .. } => asn,
+                };
+                let found = lines_holding(
+                    &kept.text,
+                    kept.format,
+                    &self.inner.config.list_limits,
+                    ip,
+                    wanted,
+                    max,
+                );
+                Some(found.into_iter().map(move |(line, text)| ListLine {
+                    list: hit.list.clone(),
+                    line,
+                    text,
+                }))
+            })
+            .flatten()
+            .collect();
+        // By list and line; a list matched both ways names a line once.
+        out.sort_by(|a, b| (&a.list, a.line).cmp(&(&b.list, b.line)));
+        out.dedup();
+        out
     }
 
     /// Health counters of each provider.
@@ -619,6 +707,8 @@ impl Enricher {
         let engine = self.lists();
         let done = tokio::task::spawn_blocking(move || {
             let mut lists = engine.to_lists();
+            // The text of each list that changed; `None`: it is too large to keep.
+            let mut texts: Vec<(String, Option<ListText>)> = Vec::new();
             let mut reports = Vec::new();
             let mut changed = false;
             for (name, result, random) in results {
@@ -635,6 +725,13 @@ impl Enricher {
                         if let RefreshOutcome::Updated { persisted, .. } = &mut report.outcome {
                             *persisted = ok;
                         }
+                    }
+                    if let Some(src) = inner.refresher.source(&name) {
+                        let kept = acc.text.map(|t| ListText {
+                            format: src.format,
+                            text: t.into(),
+                        });
+                        texts.push((name.clone(), kept));
                     }
                     match lists.iter_mut().find(|l| l.meta.name == name) {
                         Some(slot) => *slot = acc.list,
@@ -655,13 +752,20 @@ impl Enricher {
             } else {
                 None
             };
-            (reports, engine)
+            (reports, engine, texts)
         })
         .await;
         match done {
-            Ok((reports, engine)) => {
+            Ok((reports, engine, changed_texts)) => {
                 if let Some(e) = engine {
-                    self.replace_lists(e);
+                    let mut texts = self.inner.texts.write();
+                    *self.inner.lists.write() = Arc::new(e);
+                    for (name, kept) in changed_texts {
+                        match kept {
+                            Some(kept) => texts.insert(name, kept),
+                            None => texts.remove(&name),
+                        };
+                    }
                 }
                 for r in &reports {
                     if let RefreshOutcome::Rejected { reason } = &r.outcome {
@@ -1203,7 +1307,8 @@ impl Inner {
         }
     }
 
-    /// Queues a request skipped by a rate limit or a quota for a later retry.
+    /// Queues a request skipped by a rate limit, a quota or an open circuit for a later
+    /// retry.
     fn queue_retry(&self, idx: usize, ip: IpAddr, reason: &SkipReason) {
         let Some(p) = self.providers.get(idx) else {
             return;
@@ -1222,6 +1327,9 @@ impl Inner {
                 let secs = rsh_base::unix_seconds(self.env.as_ref());
                 Duration::from_secs(86_400u64.saturating_sub(secs % 86_400).max(1))
             }
+            // Until the circuit lets one call through; `min_delay_ms` applies while that
+            // call is out.
+            SkipReason::CircuitOpen => p.circuit_wait().unwrap_or_default(),
             _ => return,
         };
         self.retry.lock().skipped(

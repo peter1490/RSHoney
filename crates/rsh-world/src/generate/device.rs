@@ -5,15 +5,15 @@
 //! Secrets are honeytoken slots.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::calendar::{DAY, HOUR};
 use crate::error::WorldError;
 use crate::model::{
     AddressGroup, AddressObject, AddressObject6, AdminLevel, ConfigId, DeviceAdmin, DeviceConfig,
     DeviceInterface, DeviceVlan, DirectoryServer, FlowSource, Host, HostId, HostRole, IpsecTunnel,
-    Person, Policy, PolicyAction, Route, SlotContext, SlotId, SlotLocation, SnmpConfig, TokenKind,
-    TokenLedger, VpnGroup, VpnUser, World, Zone, next_number,
+    Person, Policy, PolicyAction, Route, Route6, SlotContext, SlotId, SlotLocation, SnmpConfig,
+    TokenKind, TokenLedger, VpnGroup, VpnUser, World, Zone, next_number,
 };
 use crate::net::{Ipv4Net, Ipv6Net};
 use crate::packs::ObjectNaming;
@@ -410,6 +410,55 @@ fn mirror_ipv6(
     out
 }
 
+/// The IPv6 form of the static routes: the default route and those to subnets with an IPv6
+/// network, through the IPv6 address of the same gateway (the host that has the IPv4 one, else
+/// the first address of the gateway's /64). A route with no IPv6 form is left out.
+fn mirror_routes(w: &World, routes: &[Route]) -> Vec<Route6> {
+    let gateway6 = |gateway: Ipv4Addr| -> Option<Ipv6Addr> {
+        let peer = w.hosts.iter().find_map(|h| {
+            h.addresses
+                .iter()
+                .find(|a| a.ip == gateway)
+                .and_then(|a| a.ip6)
+                .or_else(|| {
+                    (h.public_ip == Some(gateway))
+                        .then_some(h.public_ip6)
+                        .flatten()
+                })
+        });
+        peer.or_else(|| {
+            let net6 = w
+                .address_plan
+                .subnets
+                .iter()
+                .find(|s| s.gateway == gateway)?
+                .network6?;
+            Some(Ipv6Addr::from(u128::from(net6.network()).saturating_add(1)))
+        })
+    };
+    routes
+        .iter()
+        .filter_map(|r| {
+            let destination = if r.destination.prefix() == 0 {
+                Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0)?
+            } else {
+                w.address_plan
+                    .subnets
+                    .iter()
+                    .find(|s| s.network == r.destination)?
+                    .network6?
+            };
+            Some(Route6 {
+                destination,
+                gateway: gateway6(r.gateway)?,
+                interface: r.interface.clone(),
+                distance: r.distance,
+                comment: r.comment.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Configurations for the routers and switches, appended to those of the firewalls.
 pub(super) fn network_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
     let w = ctx.w()?;
@@ -521,6 +570,11 @@ pub(super) fn network_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
 
         let net_admins = network_admins(w, h);
         let admins = administrators(h, &net_admins, &trusted, now, &mut rng, &mut slots);
+        let routes6 = if ctx.spec.ipv6.as_ref().is_some_and(|v| v.device_policies) {
+            mirror_routes(w, &routes)
+        } else {
+            Vec::new()
+        };
         let dns = name_servers(&dcs, h);
         let snmp = snmp_config(w, h, &monitoring, &contact, &mut slots);
         configs.push(DeviceConfig {
@@ -546,6 +600,7 @@ pub(super) fn network_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
             addresses6: Vec::new(),
             address_groups6: Vec::new(),
             policies6: Vec::new(),
+            routes6,
         });
     }
     let wm = ctx.wm()?;
@@ -1200,6 +1255,11 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         }
 
         // Management services.
+        let routes6 = if ctx.spec.ipv6.as_ref().is_some_and(|v| v.device_policies) {
+            mirror_routes(w, &routes)
+        } else {
+            Vec::new()
+        };
         let dns = name_servers(&dcs, h);
         let snmp = snmp_config(w, h, &monitoring, &it_mail, &mut slots_out);
         let mirrored = if ctx.spec.ipv6.as_ref().is_some_and(|v| v.device_policies) {
@@ -1234,10 +1294,72 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
             addresses6: mirrored.addresses,
             address_groups6: mirrored.groups,
             policies6: mirrored.policies,
+            routes6,
         });
     }
     let wm = ctx.wm()?;
     wm.content.device_configs = configs;
     wm.tokens = tokens;
     Ok(())
+}
+
+/// What changes in the device configurations when time passes: people who left lose their
+/// remote access and the arrivals who are entitled to it get it. Everything else stays.
+/// Returns the number of configurations changed.
+pub(crate) fn refresh_configs(
+    ctx: &mut Ctx<'_>,
+    from: i64,
+    to: i64,
+    label: &str,
+) -> Result<usize, WorldError> {
+    let w = ctx.w()?;
+    let mut updates: Vec<(usize, Vec<VpnUser>)> = Vec::new();
+    for (i, config) in w.content.device_configs.iter().enumerate() {
+        if config.vpn_groups.is_empty() {
+            continue;
+        }
+        let mut users = config.vpn_users.clone();
+        users.retain(|u| {
+            u.person
+                .as_ref()
+                .and_then(|id| person(w, id))
+                .and_then(|p| p.left)
+                .is_none_or(|left| secs(left) <= from)
+        });
+        let mut rng = ctx.stream(&format!("{label}:vpn:{}", config.id));
+        for p in w.people.iter().filter(|p| {
+            p.privileges.vpn && !p.disabled && p.left.is_none() && secs(p.account_created) > from
+        }) {
+            if users.iter().any(|u| u.name == p.account) {
+                continue;
+            }
+            let created = secs(p.account_created) + rng.range_i64(1, 72) * HOUR;
+            if created >= to - HOUR {
+                continue;
+            }
+            users.push(VpnUser {
+                name: p.account.clone(),
+                person: Some(p.id.clone()),
+                group: if p.privileges.it_staff {
+                    "vpn-it"
+                } else {
+                    "vpn-staff"
+                }
+                .into(),
+                password_slot: None,
+                created: ts(created),
+            });
+        }
+        if users != config.vpn_users {
+            updates.push((i, users));
+        }
+    }
+    let changed = updates.len();
+    let wm = ctx.wm()?;
+    for (i, users) in updates {
+        if let Some(c) = wm.content.device_configs.get_mut(i) {
+            c.vpn_users = users;
+        }
+    }
+    Ok(changed)
 }

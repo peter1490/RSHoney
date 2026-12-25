@@ -570,7 +570,7 @@ async fn a_cancelled_push_is_not_a_rapid_reset() {
         ResponsePlan::Respond(resp)
     });
     let mut p = pushing(PushPlacement::BeforeHeaders);
-    p.limits.rapid_reset.max = 1;
+    p.limits.rapid_reset.as_mut().expect("fixture rate").max = 1;
     let (mut c, task) = start(p, h);
     c.handshake().await;
     get_index(&mut c, 1).await;

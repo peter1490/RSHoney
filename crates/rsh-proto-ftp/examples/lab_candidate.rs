@@ -1,5 +1,11 @@
-//! Serves the engine with the captured vsftpd 3.0.5 persona over TCP, the way the lab
-//! reference is published, so that `rsh-lab` and real FTP clients can be pointed at it.
+//! Serves the engine with a captured persona over TCP, the way the lab reference is
+//! published, so that `rsh-lab` and real FTP clients can be pointed at it. The default is
+//! vsftpd 3.0.5; `--fixtures captured-proftpd-1.3.8c` serves ProFTPD (writable tree):
+//!
+//! ```text
+//! cargo run --example lab_candidate -- --fixtures captured-proftpd-1.3.8c \
+//!     --listen 127.0.0.1:18290 --passive 18291-18294 --peer-ip 10.231.29.2
+//! ```
 //!
 //! ```text
 //! cargo run --example lab_candidate -- --listen 127.0.0.1:18140 --passive 18141-18144 \
@@ -108,7 +114,13 @@ async fn main() -> std::process::ExitCode {
     let tls = Arc::new(tls);
     // `--writable`: the reference with `write_enable=YES` (persona-writable.yaml).
     let writable = args.iter().any(|a| a == "--writable");
-    let fs: Arc<dyn FtpFileSystem> = if writable {
+    // `--fixtures NAME`: persona.yaml and fs.yaml of another directory of tests/fixtures,
+    // over a writable tree.
+    let other = arg(&args, "--fixtures").map(|n| engine::fixtures(&n));
+    let fs: Arc<dyn FtpFileSystem> = if let Some(dir) = &other {
+        let base = MemoryFs::from_seed(&engine::seed_at(&dir.join("fs.yaml"))).expect("seed");
+        Arc::new(OverlayFs::new(Arc::new(base), OverlayLimits::default()))
+    } else if writable {
         let base = MemoryFs::from_seed(&engine::writable_seed()).expect("seed builds");
         Arc::new(OverlayFs::new(Arc::new(base), OverlayLimits::default()))
     } else {
@@ -126,11 +138,14 @@ async fn main() -> std::process::ExitCode {
             }))
             .with_unix_identities(engine::identities()),
     );
-    let persona = Arc::new(engine::persona_file(if writable {
-        "persona-writable.yaml"
-    } else {
-        "persona.yaml"
-    }));
+    let persona = Arc::new(match &other {
+        Some(dir) => engine::persona_at(&dir.join("persona.yaml")),
+        None => engine::persona_file(if writable {
+            "persona-writable.yaml"
+        } else {
+            "persona.yaml"
+        }),
+    });
     let env = Arc::new(SystemEnv::new());
     let listener = TcpListener::bind(listen).await.expect("bind");
     eprintln!("serving on {listen}, passive {min}-{max}, clients seen as {peer_ip}");
@@ -139,6 +154,8 @@ async fn main() -> std::process::ExitCode {
             continue;
         };
         let _ = sock.set_nodelay(true);
+        // Kept to reset the connection where the imitated server's close would.
+        let handle = socket2::SockRef::from(&sock).try_clone().ok();
         let conn = ConnInfo {
             peer: SocketAddr::new(peer_ip, peer.port()),
             local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 21),
@@ -148,7 +165,12 @@ async fn main() -> std::process::ExitCode {
         let services = Arc::clone(&services) as Arc<dyn rsh_proto_ftp::FtpHandler>;
         let env = Arc::clone(&env) as Arc<dyn rsh_base::Env>;
         tokio::spawn(async move {
-            let _ = serve_connection(sock, conn, persona, services, env).await;
+            let summary = serve_connection(sock, conn, persona, services, env).await;
+            if let Some(h) = handle
+                && summary.is_ok_and(|s| s.reset_connection)
+            {
+                let _ = h.set_linger(Some(std::time::Duration::ZERO));
+            }
         });
     }
 }

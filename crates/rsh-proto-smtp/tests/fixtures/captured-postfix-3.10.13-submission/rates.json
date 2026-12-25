@@ -1,0 +1,666 @@
+{
+ "schema": "rsh-proto-smtp/scenarios@1",
+ "description": "anvil rate limits; run in file order against one server within one window",
+ "scenarios": [
+  {
+   "id": "rate25-rcpt",
+   "description": "recipient rate: what is counted and the refusal",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT FROM:<x@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example> FOO=1\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:bad\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "rate25-mail",
+   "description": "message rate: what is counted and the refusal",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RSET\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL TO:<a@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> FOO=1\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "RCPT TO:<jsmith@northwind-trading.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:bad\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example> FOO=1\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "rate25-auth",
+   "description": "AUTH rate where AUTH is not enabled",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABub3Bl\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABub3Bl\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABub3Bl\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABub3Bl\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-4",
+   "description": "connection 4 of the window",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-5",
+   "description": "connection 5 of the window",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-6",
+   "description": "connection 6 of the window",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "rate25-conn-7",
+   "description": "one connection too many in the window",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-auth",
+   "description": "AUTH rate on submission: before TLS, syntax errors, credentials",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH FOOBAR\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN !!!\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABub3Bl\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ==\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "AUTH LOGIN\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-2",
+   "description": "TLS session 2 of the window",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-3",
+   "description": "TLS session 3 of the window",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-4",
+   "description": "TLS session 4 of the window",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-5",
+   "description": "the TLS session that is one too many is told so after its handshake",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "starttls": true
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  },
+  {
+   "id": "sub-rate-tls-6",
+   "description": "one TLS session too many",
+   "steps": [
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "EHLO client.example\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "NOOP\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "STARTTLS\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "MAIL FROM:<a@client.example>\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    },
+    {
+     "send": "QUIT\r\n"
+    },
+    {
+     "read": 1,
+     "timeout_ms": 60000
+    }
+   ]
+  }
+ ]
+}

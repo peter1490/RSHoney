@@ -183,7 +183,7 @@ pub struct RequestRecord {
     pub realm: Option<KString>,
     /// sname.
     pub service: Option<PrincipalName>,
-    /// Encryption types, in the client's order.
+    /// Encryption types, in the client's order (the first 1024; `raw` holds all).
     pub etypes: Vec<i32>,
     /// KDC options, hex.
     pub kdc_options: Option<String>,
@@ -407,6 +407,8 @@ pub enum AnomalyKind {
     PreauthEtype,
     /// Pre-authentication value that does not decode.
     PreauthUndecodable,
+    /// Timestamps of one request beyond the number reported as credentials.
+    PreauthUnreported,
     /// The policy accepted a principal without key material.
     AcceptedWithoutKey,
     /// Request-body checksum unverifiable.

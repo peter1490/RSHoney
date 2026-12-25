@@ -388,10 +388,10 @@ fn round_trips_all_types() {
                 );
                 assert!(crypto::decrypt(&other, usage, &ct).is_err());
                 let wrong_usage = if usage == 1 { 2 } else { 1 };
-                // rc4-hmac maps 3 and 9 to 8; skip pairs that collide by design.
+                // rc4-hmac maps 3 to 8; skip the pair that collides by design.
                 if !(etype == Etype::Rc4Hmac
-                    && [3, 8, 9].contains(&usage)
-                    && [3, 8, 9].contains(&wrong_usage))
+                    && [3, 8].contains(&usage)
+                    && [3, 8].contains(&wrong_usage))
                 {
                     assert!(crypto::decrypt(&k, wrong_usage, &ct).is_err());
                 }
@@ -409,6 +409,24 @@ fn round_trips_all_types() {
         );
         assert!(crypto::checksum(12345, &k, 6, b"x").is_err());
     }
+}
+
+// RFC 4757 §3 as its errata and both deployed implementations have it: the AS-REP part
+// (usage 3) is derived as 8 and the GSS sequence usage 23 as 13. The TGS-REP part under a
+// subkey (usage 9) is its own.
+#[test]
+fn rc4_translates_only_usages_3_and_23() {
+    let env = rsh_base::TestEnv::new(1_767_225_600, 7);
+    let k = Key::random(Etype::Rc4Hmac, &env);
+    let under = |usage: u32, open: u32| {
+        let ct = crypto::encrypt_with_env(&k, usage, b"plaintext", &env)
+            .unwrap_or_else(|e| panic!("{e}"));
+        crypto::decrypt(&k, open, &ct).is_ok()
+    };
+    assert!(under(3, 8) && under(8, 3));
+    assert!(under(23, 13) && under(13, 23));
+    assert!(under(9, 9));
+    assert!(!under(9, 8) && !under(8, 9) && !under(9, 3));
 }
 
 #[test]

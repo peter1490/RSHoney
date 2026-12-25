@@ -57,6 +57,11 @@ impl Sender {
         true
     }
 
+    /// Bytes queued and not yet read.
+    pub(crate) fn queued(&self) -> usize {
+        lock(&self.0).buf.len()
+    }
+
     /// Bytes queued, and the room set aside for them.
     #[cfg(test)]
     fn held(&self) -> (usize, usize) {

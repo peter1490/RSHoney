@@ -232,3 +232,276 @@ proptest! {
         let _ = rsh_proto_postgres::types::param_display(&bin, false, oid);
     }
 }
+
+// -------------------------------------------------------------------------------------------
+// The captured persona, which has the features on: parameter checks, transaction rules,
+// cursors and server files.
+// -------------------------------------------------------------------------------------------
+
+/// The captured persona, letting every client in without a password.
+fn captured_persona() -> PgPersona {
+    let mut p: PgPersona = serde_yaml_ng::from_str(&captured("persona.yaml")).expect("persona");
+    let trust = serde_yaml_ng::from_str("{ connection: any, method: trust }").expect("rule");
+    p.auth.rules.insert(0, trust);
+    p.validate().expect("persona validates");
+    p
+}
+
+fn captured(name: &str) -> String {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/captured-postgres-18.7"
+    );
+    std::fs::read_to_string(format!("{dir}/{name}")).expect("fixture readable")
+}
+
+/// Runs statements on the captured persona: each as a `Query`, or parsed and executed.
+fn run_captured(statements: Vec<(String, bool)>) -> PgSummary {
+    static SHARED: std::sync::OnceLock<(PgPersona, Arc<rsh_proto_postgres::RecordedResponder>)> =
+        std::sync::OnceLock::new();
+    let (persona, answers) = SHARED.get_or_init(|| {
+        let answers = rsh_proto_postgres::RecordedResponder::from_yaml(&captured("exchanges.yaml"))
+            .expect("exchanges load");
+        (captured_persona(), Arc::new(answers))
+    });
+    let mut input = startup(&[("user", "postgres"), ("database", "northwind")]);
+    for (text, extended) in statements {
+        if extended {
+            input.extend(parse("", &text, &[]));
+            input.extend(describe(b'S', ""));
+            input.extend(bind("", "", &[], &[]));
+            input.extend(execute("", 0));
+            input.extend(sync());
+        } else {
+            input.extend(query(&text));
+        }
+    }
+    input.extend(terminate());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let persona = persona.clone();
+    let services = PgServices::new(answers.clone())
+        .with_observer(Arc::new(EventLog::new(64)))
+        .with_auth_policy(Arc::new(default_honey()));
+    rt.block_on(async move {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let env: Arc<dyn Env> = Arc::new(TestEnv::new(1_767_225_600, 5));
+        let task = tokio::spawn(serve_connection(
+            server,
+            ConnInfo::for_test(),
+            Arc::new(persona),
+            Arc::new(services),
+            env,
+        ));
+        let (mut rd, mut wr) = tokio::io::split(client);
+        let reader = tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let _ = rd.read_to_end(&mut sink).await;
+        });
+        let _ = wr.write_all(&input).await;
+        let _ = wr.shutdown().await;
+        drop(wr);
+        let s = tokio::time::timeout(Duration::from_secs(4 * 3600), task)
+            .await
+            .expect("connection ends")
+            .expect("no panic")
+            .expect("valid persona");
+        let _ = reader.await;
+        s
+    })
+}
+
+/// Words and punctuation the parameter, transaction, cursor, lexical and file grammars read.
+const PIECES: &[&str] = &[
+    "SET",
+    "SHOW",
+    "RESET",
+    "LOCAL",
+    "SESSION",
+    "TIME",
+    "ZONE",
+    "NAMES",
+    "SCHEMA",
+    "TO",
+    "=",
+    "DEFAULT",
+    ",",
+    ";",
+    "(",
+    ")",
+    ".",
+    "-",
+    "+",
+    "=-",
+    "*",
+    "$1",
+    "'",
+    "\"",
+    "$$",
+    "/*",
+    "*/",
+    "--",
+    "\n",
+    "E'",
+    "U&'",
+    "B'",
+    "X'",
+    "\\",
+    "0x",
+    "1e",
+    "1.5",
+    "0",
+    "-1",
+    "99999999999999999999",
+    "'1MB'",
+    "'168'",
+    "'5:30'",
+    "'a,b'",
+    "'\"x\"'",
+    "''",
+    "work_mem",
+    "timezone",
+    "search_path",
+    "DateStyle",
+    "application_name",
+    "tcp_keepalives_idle",
+    "max_stack_depth",
+    "temp_tablespaces",
+    "wal_consistency_checking",
+    "seed",
+    "client_encoding",
+    "timezone_abbreviations",
+    "xx.y",
+    "BEGIN",
+    "START",
+    "TRANSACTION",
+    "ISOLATION",
+    "LEVEL",
+    "SERIALIZABLE",
+    "READ",
+    "ONLY",
+    "WRITE",
+    "NOT",
+    "DEFERRABLE",
+    "COMMIT",
+    "ROLLBACK",
+    "AND",
+    "CHAIN",
+    "NO",
+    "PREPARED",
+    "SAVEPOINT",
+    "DECLARE",
+    "CURSOR",
+    "FOR",
+    "SCROLL",
+    "BINARY",
+    "WITH",
+    "HOLD",
+    "FETCH",
+    "MOVE",
+    "CLOSE",
+    "ALL",
+    "NEXT",
+    "PRIOR",
+    "FIRST",
+    "LAST",
+    "ABSOLUTE",
+    "RELATIVE",
+    "FORWARD",
+    "BACKWARD",
+    "c",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "CURRENT",
+    "OF",
+    "ORDER",
+    "BY",
+    "UPDATE",
+    "DELETE",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "COPY",
+    "STDOUT",
+    "STDIN",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "TABLE",
+    "pg_cursors",
+    "shipments",
+    "nextval",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "lo_import",
+    "'/etc/passwd'",
+    "'../..'",
+    "true",
+    "AS",
+    "::",
+    "text",
+];
+
+fn piece() -> impl Strategy<Value = String> {
+    prop_oneof![
+        8 => prop::sample::select(PIECES).prop_map(str::to_owned),
+        1 => "[ -~]{0,8}",
+        1 => "\\PC{0,4}",
+    ]
+}
+
+/// A statement that starts like one of the features, then any pieces.
+fn feature_statement() -> impl Strategy<Value = (String, bool)> {
+    let start = prop::sample::select(vec![
+        "SET ",
+        "SET work_mem = ",
+        "SET timezone = ",
+        "SET TIME ZONE ",
+        "BEGIN ",
+        "BEGIN READ ONLY; ",
+        "START TRANSACTION ",
+        "COMMIT ",
+        "DECLARE c CURSOR FOR ",
+        "DECLARE c SCROLL CURSOR WITH HOLD FOR SELECT * FROM shipments ",
+        "FETCH ",
+        "MOVE ",
+        "UPDATE shipments SET carrier = 'x' WHERE CURRENT OF ",
+        "SELECT * FROM pg_cursors ",
+        "SELECT pg_read_file(",
+        "SELECT pg_ls_dir(",
+        "COPY ",
+        "SHOW ",
+        "RESET ",
+        "SET search_path TO ",
+        "SET seq_page_cost = ",
+        "SELECT E'",
+        "SELECT * FROM pg_cursors WHERE name = ",
+        "DECLARE c CURSOR FOR SELECT * FROM ",
+        "",
+    ]);
+    (
+        start,
+        prop::collection::vec(piece(), 0..10),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(|(start, pieces, spaced, extended)| {
+            let rest = pieces.join(if spaced { " " } else { "" });
+            (format!("{start}{rest}").replace('\0', ""), extended)
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 192, ..ProptestConfig::default() })]
+
+    #[test]
+    fn feature_statements_never_panic(statements in prop::collection::vec(feature_statement(), 1..12)) {
+        let s = run_captured(statements);
+        prop_assert!(s.peak_buffered <= 2 * 1_048_576 + 65536, "peak {}", s.peak_buffered);
+    }
+}

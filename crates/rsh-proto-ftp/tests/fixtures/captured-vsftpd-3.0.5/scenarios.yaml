@@ -994,3 +994,112 @@ scenarios:
       - login: jsmith Northwind2026!
       - reply_within: 330000
       - eof: 5000
+  # ---------------------------------------------------------------------------------------------
+  # Added 2026-12-24
+  # ---------------------------------------------------------------------------------------------
+  - id: type-carriage-and-page
+    description: TYPE E with carriage controls, STRU P and restart markers are refused or ignored
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: TYPE E T
+      - cmd: TYPE E C
+      - cmd: TYPE E N
+      - cmd: TYPE A C
+      - cmd: STRU P
+      - cmd: MODE C
+      - cmd: REST abc
+      - cmd: REST 110 1
+      - cmd: REST -1
+      - cmd: REST 5,6
+      - quit
+  - id: site-unknown
+    description: SITE sub-commands this server does not have
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: SITE CHGRP users README.txt
+      - cmd: SITE UTIME 202001010000 README.txt
+      - cmd: SITE EXEC ls
+      - cmd: SITE IDLE 100
+      - cmd: SITE ZONE
+      - cmd: SITE WHO
+      - cmd: SITE MKDIR x
+      - cmd: SITE CPFR README.txt
+      - cmd: SITE CPTO /tmp/x
+      - quit
+  - id: list-brackets
+    description: Square brackets are not wildcards, and a directory component is not expanded
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - xfer: LIST report[s]
+      - xfer: LIST rep[o]rts
+      - xfer: LIST [r]*
+      - xfer: LIST reports/st[o]ck*
+      - xfer: LIST r*/st*
+      - xfer: "LIST {reports,x}"
+      - xfer: NLST rep[o]rts
+      - xfer: NLST reports/st[o]ck*
+      - xfer: NLST r*/st*
+      - quit
+  - id: type-spacing
+    description: TYPE takes exactly one space before its second word
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - send: 'TYPE A  N\r\n'
+      - reply
+      - send: 'TYPE  I\r\n'
+      - reply
+      - cmd: TYPE A N
+      - quit
+  - id: ascii-resume
+    description: A restart offset is refused for a download in ASCII mode
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE A
+      - cmd: REST 5
+      - xfer: RETR reports/stock-2026-02.csv
+      - cmd: REST 0
+      - xfer: RETR reports/stock-2026-02.csv
+      - quit
+  - id: tilde-arguments
+    description: A leading ~ is expanded before the command sees it, except by MDTM
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: CWD ~/reports
+      - cmd: PWD
+      - cmd: CWD ~upload
+      - cmd: CWD ~
+      - cmd: PWD
+      - cmd: SIZE ~/reports/stock-2026-02.csv
+      - cmd: MDTM ~/reports/stock-2026-02.csv
+      - xfer: LIST ~
+      - xfer: NLST ~/reports
+      - quit
+
+  # A request or a command where the TLS hello was due.
+  - id: auth-then-command
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - send: 'PBSZ 0\r\n'
+      - reply
+      - eof: 5000
+  - id: auth-then-http
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - send: 'GET / HTTP/1.1\r\n\r\n'
+      - reply
+      - eof: 5000
+  - id: auth-then-connect
+    steps:
+      - reply
+      - cmd: AUTH TLS
+      - send: 'CONNECT example.com:443 HTTP/1.1\r\n\r\n'
+      - reply
+      - eof: 5000

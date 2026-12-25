@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Every command, route, file and alert named in deploy/runbooks must exist.
+"""Every command, script, route, file and alert named in deploy/runbooks must exist.
 
 usage: check.py --bin-dir DIR [RUNBOOK_DIR]
 
 DIR holds the built binaries (rsh, rsh-farm, rsh-edge, rsh-api, rsh-workers);
 their own --help says which commands and flags exist. Routes come from
-schemas/openapi.json, playbooks, units and paths from deploy/. Only the code
-spans and code blocks of the runbooks are read. Standard library only.
+schemas/openapi.json; playbooks, units, scripts (with their subcommands),
+compose services and paths from deploy/. Links between runbooks, their anchors
+included, must resolve, and so must the paths of the repository named in the
+prose. Commands are read from the code spans and code blocks only. Standard
+library only.
 """
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -26,12 +30,28 @@ BINARIES = ("rsh", "rsh-farm", "rsh-edge", "rsh-api", "rsh-workers")
 # Command names that are not ours. A command head that is in neither list and
 # is followed by arguments is reported, so that a mistyped one does not slip by.
 EXTERNAL = {
-    "ansible", "curl", "grep", "install", "ip", "kubectl", "kustomize", "nc", "nft",
-    "ss", "tofu", "touch", "wg",
+    "ansible", "ansible-playbook", "cargo", "curl", "docker", "grep", "install", "ip",
+    "journalctl", "kubectl", "kustomize", "nats", "nc", "nft", "openssl", "python3",
+    "sh", "ss", "systemctl", "tar", "tofu", "touch", "wg",
 }
+# What a program's name looks like: not a setting (`serial: 1`), a status or a
+# piece of a document.
+PROGRAM = re.compile(r"[a-z][a-z0-9_./-]*")
+# Options of `docker compose exec|run|logs|up|…` that take a value.
+COMPOSE_VALUE_FLAGS = {
+    "--entrypoint", "-u", "--user", "-e", "--env", "-w", "--workdir", "-v", "--volume", "--name",
+    "--index", "-p", "--publish", "-l", "--label", "--since", "--until", "--tail", "-n", "--timeout",
+    "-t", "--wait-timeout", "--scale", "-s", "--signal",
+}
+# The compose file a `docker compose` without -f means here.
+DEFAULT_COMPOSE = "deploy/compose/compose.yaml"
 # Units that come with a package or are templated per host, not files of ours.
 UNIT_PACKAGES = {"tinyproxy", "nftables", "chrony", "docker", "haproxy"}
 VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+# Programs that take the script they run as their first argument.
+INTERPRETERS = {"bash", "sh", "python3"}
+# `docker compose` subcommands whose first argument names a service.
+SERVICE_COMMANDS = {"exec", "logs", "run", "stop", "start", "restart", "up", "ps", "kill"}
 SHELL_OPERATORS = {"|", "||", ";", ">", ">>", "<", "2>&1", "&"}
 
 
@@ -41,7 +61,7 @@ def snippets(text: str):
         joined = re.sub(r"\\\n\s*", " ", block)
         for line in joined.splitlines():
             line = line.split(" #")[0].strip()
-            if line:
+            if line and not line.startswith("#"):
                 yield line
     prose = re.sub(r"^```.*?^```", "", text, flags=re.M | re.S)
     for span in re.findall(r"`([^`]+)`", prose):
@@ -66,9 +86,12 @@ class Checker:
             (re.sub(r"\{[^}]*\}", "{}", path), {m.upper() for m in ops})
             for path, ops in api["paths"].items()
         ]
+        self.operations = {op["operationId"] for ops in api["paths"].values() for op in ops.values()}
         self.roles = corpus(ANSIBLE / "roles", ANSIBLE / "playbooks")
         self.k8s = corpus(DEPLOY / "k8s/base")
         self.sources = "\n".join(f.read_text(errors="replace") for f in (ROOT / "crates").glob("*/src/**/*.rs"))
+        # The variables the scripts of deploy/ read count as well.
+        self.sources += "\n".join(f.read_text(errors="replace") for f in DEPLOY.rglob("*.sh") if f.is_file())
         self.alerts = set(re.findall(r"alert:\s*(\S+)", self.k8s))
         self.checks = set(
             subprocess.run([str(DEPLOY / "validate.sh"), "--list"], capture_output=True, text=True, check=True)
@@ -175,6 +198,92 @@ class Checker:
             if not installed and probe.name not in self.roles:
                 self.fail(book, snippet, f"no role knows {path}")
 
+    def script(self, book: str, snippet: str, script: str, rest: list[str]) -> None:
+        """A script run by its path: it exists, is executable and knows the
+        subcommand given."""
+        file = ROOT / script
+        if not file.is_file():
+            return self.fail(book, snippet, f"{script} does not exist")
+        if not os.access(file, os.X_OK):
+            return self.fail(book, snippet, f"{script} is not executable")
+        text = file.read_text(errors="replace")
+        # `case "$ACTION" in a | b) ...`: the first arm lists the subcommands.
+        arms = set()
+        if m := re.search(r'^case "\$(?:1|ACTION|CMD|cmd|command)" in ([a-z0-9| -]+)\)', text, re.M):
+            arms = {a.strip() for a in m[1].split("|")}
+        for block in re.findall(r'^case "?\$\{?(?:1|ACTION|CMD|cmd|command)\}?"? in\n(.*?)^esac', text, re.M | re.S):
+            for arm in re.findall(r"^  ([a-z][a-z0-9| -]*)\)", block, re.M):
+                arms.update(a.strip() for a in arm.split("|"))
+        if arms and rest and not rest[0].startswith(("-", "<")) and rest[0] not in arms:
+            self.fail(book, snippet, f"{script} has no command {rest[0]}")
+
+    def compose(self, book: str, snippet: str, words: list[str]) -> None:
+        """`docker compose -f FILE ... COMMAND SERVICE`: the file, the profile
+        and the service exist."""
+        files, profiles, i = [], [], 0
+        while i < len(words) and words[i].startswith("-"):
+            if words[i] in ("-f", "--file") and i + 1 < len(words):
+                files.append(words[i + 1])
+            elif words[i] == "--profile" and i + 1 < len(words):
+                profiles.append(words[i + 1])
+            i += 2 if words[i] in ("-f", "--file", "--profile", "-p", "--project-name", "--env-file") else 1
+        if not files:
+            files = [DEFAULT_COMPOSE]
+        text = ""
+        for name in files:
+            if name.startswith("<"):
+                return
+            if not (ROOT / name).is_file():
+                return self.fail(book, snippet, f"{name} does not exist")
+            text += (ROOT / name).read_text()
+        services = set()
+        block = re.search(r"^services:\n((?:[ #].*\n|\n)+)", text, re.M)
+        if block:
+            services = set(re.findall(r"^  ([a-z0-9][a-z0-9_.-]*):", block[1], re.M))
+        declared = set()
+        for listed in re.findall(r"profiles: \[([^\]]*)\]", text):
+            declared.update(p.strip() for p in listed.split(","))
+        for profile in profiles:
+            if profile not in declared:
+                self.fail(book, snippet, f"no compose profile {profile}")
+        rest = words[i:]
+        if not rest or rest[0] not in SERVICE_COMMANDS:
+            return
+        command, args, j = rest[0], rest[1:], 0
+        while j < len(args) and args[j] not in SHELL_OPERATORS:
+            word = args[j]
+            j += 1
+            if word.startswith("-"):
+                j += word in COMPOSE_VALUE_FLAGS and not (command == "logs" and word == "-t")
+                continue
+            if word.startswith(("<", "$")):
+                return
+            if word not in services:
+                return self.fail(book, snippet, f"no compose service {word}")
+            if command in ("exec", "run"):
+                # What follows is the command inside the service.
+                if command == "exec" and j < len(args) and word in self.distroless(text):
+                    self.inside(book, snippet, word, args[j])
+                return
+
+    def distroless(self, compose: str) -> set[str]:
+        """The services that run RSHoney's own image: it has no shell and no tools."""
+        blocks = re.split(r"^  (?=[a-z0-9][a-z0-9_.-]*:$)", compose, flags=re.M)
+        return {b.split(":", 1)[0] for b in blocks if "\n    <<: *rsh\n" in b}
+
+    def inside(self, book: str, snippet: str, where: str, program: str) -> None:
+        if not program.startswith("-") and program.rsplit("/", 1)[-1] not in BINARIES:
+            self.fail(book, snippet, f"the image of {where} has RSHoney's binaries only, no {program}")
+
+    def anchors(self, book: pathlib.Path) -> set[str]:
+        """The heading anchors of a runbook, as GitHub writes them."""
+        text = re.sub(r"^```.*?^```", "", book.read_text(), flags=re.M | re.S)
+        out = set()
+        for heading in re.findall(r"^#{1,6} (.+?)\s*$", text, re.M):
+            slug = re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-")
+            out.add(slug)
+        return out
+
     def command(self, book: str, snippet: str) -> None:
         for part in re.split(r"\s+&&\s+", snippet):
             self.one(book, snippet, part)
@@ -206,6 +315,38 @@ class Checker:
         if not words:
             return
         head, rest = words[0], words[1:]
+        # A file of the repository named anywhere in a command must exist.
+        # `deploy/rsh-…` after kubectl names a Deployment, and the .env files are
+        # made at set-up.
+        for word in words if head != "kubectl" else []:
+            if (re.fullmatch(r"(deploy|crates|schemas)/[\w./-]+", word) and not word.endswith("/.env")
+                    and not (ROOT / word).exists()):
+                self.fail(book, snippet, f"{word} does not exist")
+        if head in INTERPRETERS and rest and rest[0].endswith((".py", ".sh")):
+            # `python3 deploy/zones/zonectl.py check`: the script must exist;
+            # its own arguments are checked as if it were called directly.
+            script = rest[0]
+            if script.startswith("deploy/") and not (ROOT / script).is_file():
+                return self.fail(book, snippet, f"{script} does not exist")
+            head, rest = script, rest[1:]
+            if head.endswith("zonectl.py"):
+                head = "zonectl.py"
+        elif head.startswith(("deploy/", "./deploy/")) and head.endswith((".sh", ".py")):
+            self.seen += 1
+            self.script(book, snippet, head.removeprefix("./"), rest)
+            if not head.endswith("validate.sh"):
+                return
+        if head.endswith((".yml", ".yaml")) and "/" not in head and rest:
+            self.seen += 1
+            if not (ANSIBLE / "playbooks" / head).is_file():
+                self.fail(book, snippet, f"no playbook {head}")
+            return
+        if head == "docker" and rest[:1] == ["compose"]:
+            self.seen += 1
+            return self.compose(book, snippet, rest[1:])
+        if head == "rsh" and rest[:1] == ["api"] and len(rest) > 1 and not rest[1].startswith(("-", "<")):
+            if rest[1] not in self.operations:
+                self.fail(book, snippet, f"the contract has no operation {rest[1]}")
         if head in BINARIES and rest:
             self.seen += 1
             self.binary(book, snippet, words)
@@ -238,19 +379,35 @@ class Checker:
                 m = re.match(r"(?:deploy|sts|svc)/(\S+)", word)
                 if m and f"name: {m[1]}" not in self.k8s:
                     self.fail(book, snippet, f"no object {m[1]} in k8s/base")
+            if "exec" in rest and "--" in rest[:-1] and any("rsh-" in w for w in rest[: rest.index("--")]):
+                self.inside(book, snippet, "an rsh pod", rest[rest.index("--") + 1])
         elif re.match(r"(rsh|rsh-[a-z-]+)$", head) and rest and head not in BINARIES:
             if not re.search(rf"(?<![\w-]){re.escape(head)}(?![\w-])", self.roles):
                 self.fail(book, snippet, f"unknown command {head}")
+        elif (rest and PROGRAM.fullmatch(head) and head not in EXTERNAL
+                and not head.startswith("deploy/") and not head.endswith((".py", ".sh"))):
+            self.fail(book, snippet, f"unknown command {head}")
 
     def run(self) -> int:
         books = sorted(self.books.glob("*.md"))
         for book in books:
             text = book.read_text()
-            for link in re.findall(r"\]\(([^)#\s]+\.md)(?:#[^)]*)?\)", text):
-                if not (book.parent / link).is_file():
+            for link, anchor in re.findall(r"\]\(([^)#\s]*\.md)?(?:#([^)\s]*))?\)", text):
+                if not link and not anchor:
+                    continue
+                target = book.parent / link if link else book
+                if not target.is_file():
                     self.fail(book.name, link, "link to a runbook that does not exist")
+                elif anchor and anchor not in self.anchors(target):
+                    self.fail(book.name, f"{link}#{anchor}", "no such heading")
             for snippet in snippets(text):
                 self.command(book.name, snippet)
+            prose = re.sub(r"^```.*?^```|`[^`]*`|\]\([^)]*\)", " ", text, flags=re.M | re.S)
+            for path in re.findall(r"(?<![\w/.-])(?:deploy|crates|schemas)/[\w./-]*[\w/]", prose):
+                self.seen += 1
+                if not path.endswith("/.env") and not (ROOT / path).exists():
+                    self.fail(book.name, path, "no such file or directory")
+        self.bad = list(dict.fromkeys(self.bad))
         for line in self.bad:
             print(f"FAIL {line}")
         print(f"{len(books)} runbooks, {self.seen} commands, routes and alerts checked, {len(self.bad)} problems")

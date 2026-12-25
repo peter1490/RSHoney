@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rsh_base::{BoxFuture, ConnInfo};
+use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo};
 use rsh_core::event::{ArtifactOrigin, DatabaseDetail};
 use rsh_proto_postgres::{
     EncryptionRequest, ParamValue, PgEvent, PgEventKind, SinkError, StatementOutcome, UploadMeta,
@@ -39,14 +39,21 @@ use super::sqlcommon::{
 use crate::events::Basis;
 use crate::services::SessionCtx;
 use crate::shared::access;
-use crate::shared::redact::{SQL_TOKENS, Written, mark_left_in};
+use crate::shared::redact::{
+    SQL_TOKENS, Written, all_connection_passwords, mark_left_in, past_reader_limit,
+    past_reader_limit_of_value,
+};
 use crate::shared::text::bounded_json;
+use rsh_proto_mysql::secrets::Secret;
 
 /// `system` of the database events and service of the credential events (the engine's
 /// [`rsh_proto_postgres::SERVICE`]: persona accounts list it).
 pub const SYSTEM: &str = rsh_proto_postgres::SERVICE;
 /// Longest JSON of a SCRAM channel-binding flag (the binding name is client input).
 const MAX_FLAG_JSON: usize = 256;
+/// Most passwords of one request reported past the engine's reader, and the bytes of each.
+const MAX_PAST_LIMIT: usize = 256;
+const MAX_PAST_LIMIT_BYTES: usize = 4096;
 
 /// Stored uploads waiting for the engine event that reports them, by upload index.
 #[derive(Debug, Default)]
@@ -138,6 +145,8 @@ pub struct Translator {
     sequence: u64,
     /// The engine said that what follows is not served.
     unanswered: bool,
+    /// Longest statement or value of an engine event (the persona's `max_event_bytes`).
+    text_limit: usize,
 }
 
 fn db(command: &str) -> DatabaseDetail {
@@ -188,7 +197,15 @@ impl Translator {
             sasl: Map::new(),
             sequence: 0,
             unanswered: false,
+            text_limit: usize::MAX,
         }
+    }
+
+    /// Where the engine cuts the statements and values of its events.
+    #[must_use]
+    pub fn engine_text_limit(mut self, bytes: usize) -> Self {
+        self.text_limit = bytes;
+        self
     }
 
     /// Runs until the queue closes.
@@ -214,6 +231,46 @@ impl Translator {
             .filter(|t| t.kind == TokenKind::String)
             .map(|t| (t.span, t.value));
         self.guard.scrub_sql(&sql, literals).unwrap_or(sql)
+    }
+
+    /// Reports the passwords the engine's connection-string reader does not reach (it stops
+    /// at 64 per string), one credential each, as the engine reports the others: they are
+    /// then cut from the events like them.
+    async fn report_past_limit(&mut self, text: &[u8], found: Vec<Secret>) {
+        // A text the engine cut may end inside a password: that one is not reported.
+        let cut = text.len().saturating_add(4) > self.text_limit;
+        for s in found
+            .into_iter()
+            .filter(|s| !(cut && s.at.iter().any(|r| r.end >= text.len())))
+            .filter(|s| s.is_written() && !s.value.is_empty())
+            .take(MAX_PAST_LIMIT)
+        {
+            let mut value = s.value;
+            value.truncate(MAX_PAST_LIMIT_BYTES);
+            let secret = match (s.scheme, String::from_utf8(value)) {
+                (Some(scheme), v) => CapturedSecret::Hash {
+                    scheme,
+                    value: v.unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                },
+                (None, Ok(password)) => CapturedSecret::Plaintext { password },
+                (None, Err(e)) => CapturedSecret::PlaintextBytes {
+                    password: e.into_bytes(),
+                },
+            };
+            let credential = CapturedCredential {
+                mechanism: "postgres_statement".into(),
+                username: s.account.map(|a| cap(&a, 256)),
+                domain: None,
+                workstation: None,
+                secret,
+            };
+            let mut extra = Map::new();
+            extra.insert("past_reader_limit".into(), json!(true));
+            let ev =
+                self.guard
+                    .event_with(&self.ctx, &credential, Some(&AuthDecision::Reject), extra);
+            self.ctx.emitter.emit(ev).await;
+        }
     }
 
     async fn emit_db(&self, d: DatabaseDetail) {
@@ -256,19 +313,24 @@ impl Translator {
                 if let Some(enc) = get("client_encoding") {
                     d.extra.insert("client_encoding".into(), json!(enc));
                 }
+                // The packet has no field for a password; what a client typed into another
+                // one is marked, as a SQL Server login record is.
+                let holds = guard.auth().contains_password(&raw)
+                    || !all_connection_passwords(&raw).0.secrets.is_empty();
                 if let Some(s) = store_bytes(
                     &self.ctx,
                     BodyRole::Other,
-                    "postgres-startup-packet",
+                    &access::label("postgres-startup-packet", holds),
                     "application/octet-stream",
                     &raw,
                 )
                 .await
                 {
-                    d.extra.insert(
-                        "startup_packet".into(),
-                        serde_json::to_value(s.object_ref()).unwrap_or(Value::Null),
-                    );
+                    let mut object = serde_json::to_value(s.object_ref()).unwrap_or(Value::Null);
+                    if holds && let Some(o) = object.as_object_mut() {
+                        o.insert("access".into(), "credential".into());
+                    }
+                    d.extra.insert("startup_packet".into(), object);
                 }
                 self.emit_db(d).await;
             }
@@ -377,7 +439,23 @@ impl Translator {
                 count_request(&self.ctx);
                 let (basis, route) = basis_of(&outcome);
                 let basis = (!matches!(outcome, StatementOutcome::NotRun)).then_some(basis);
-                let raw = lossy(&raw);
+                let past = past_reader_limit(&rsh_proto_mysql::sqltok::Dialect::POSTGRES, &raw);
+                let past_the_limit = !past.is_empty();
+                self.report_past_limit(&raw, past).await;
+                let mut raw = lossy(&raw);
+                let mut normalized = normalized;
+                let mut classification = classification;
+                if past_the_limit {
+                    // The engine cut what it reported itself; the rest is cut here.
+                    let dialect = &rsh_proto_mysql::sqltok::Dialect::POSTGRES;
+                    let written = Written::in_statement(dialect, raw.as_bytes(), SQL_TOKENS);
+                    let reported = self.ctx.emitter.reported();
+                    for target in &mut classification.targets {
+                        *target = written.value(target, reported).into_owned();
+                    }
+                    normalized = written.statement(&normalized, reported).into_owned();
+                    raw = written.statement(&raw, reported).into_owned();
+                }
                 let raw = self.scrub(raw);
                 let normalized = self.scrub(normalized);
                 let mut extra = Map::new();
@@ -443,9 +521,22 @@ impl Translator {
             PgEventKind::Bound {
                 portal,
                 statement,
-                params,
+                mut params,
                 result_formats,
             } => {
+                for param in &mut params {
+                    let Some(value) = &param.value else { continue };
+                    let past = past_reader_limit_of_value(value);
+                    if past.is_empty() {
+                        continue;
+                    }
+                    self.report_past_limit(value, past).await;
+                    let cut = all_connection_passwords(value)
+                        .0
+                        .redact(value, self.ctx.emitter.reported());
+                    param.display = Some(String::from_utf8_lossy(&cut).into_owned());
+                    param.value = Some(cut);
+                }
                 if params.is_empty() {
                     return;
                 }

@@ -185,11 +185,13 @@ export function GlobalSearch() {
         type="button"
         className={styles.searchTrigger}
         onClick={() => setOpen(true)}
-        aria-label="Search (Control K or slash)"
+        aria-keyshortcuts="Control+K Meta+K /"
       >
         <Search size={14} aria-hidden="true" />
-        <span>Search sessions, addresses, actors, CVEs…</span>
-        <kbd className={styles.kbd}>⌘K</kbd>
+        <span className={styles.searchLabel}>Search sessions, addresses, actors, CVEs…</span>
+        <kbd className={styles.kbd} aria-hidden="true">
+          ⌘K
+        </kbd>
       </button>
       <Dialog open={open} onClose={close} title="Search" size="lg">
         <div className={styles.palette}>

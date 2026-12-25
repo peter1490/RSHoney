@@ -420,11 +420,27 @@ impl<'a> Ctx<'a> {
             for e in &r.encode {
                 expr.filters.push(resolve_filter(e, names)?);
             }
+            let only = match &r.only {
+                Some(p) => Some(
+                    regex::bytes::RegexBuilder::new(&format!("\\A(?:{p})\\z"))
+                        .size_limit(self.regex_limit)
+                        .dfa_size_limit(self.regex_limit)
+                        .build()
+                        .map_err(|e| format!("invalid `reflect.only`: {e}"))?,
+                ),
+                None => None,
+            };
+            let otherwise = match &r.otherwise {
+                Some(t) => Some(compile_template(t, names)?),
+                None => None,
+            };
             return Ok((
                 Gen::Reflect {
                     expr,
                     max_len: r.max_len,
                     default: r.default.0.clone(),
+                    only,
+                    otherwise,
                 },
                 scope,
             ));
@@ -497,6 +513,7 @@ impl<'a> Ctx<'a> {
                             scope,
                             deps,
                             location: vloc,
+                            reference: spec.reference.as_ref().map(|b| b.0.clone()),
                         });
                     }
                 }
@@ -512,7 +529,21 @@ impl<'a> Ctx<'a> {
         seeded: Option<(usize, &HashMap<String, usize>)>,
         loc: &Location,
     ) -> Option<CompiledBody> {
-        let body = self.compile_body_source(spec, names, seeded, loc)?;
+        let mut body = self.compile_body_source(spec, names, seeded, loc)?;
+        if let Some(slice) = &spec.range {
+            if slice.header.0.is_empty() || slice.unit.is_empty() || spec.encode.is_some() {
+                self.diags.err(
+                    loc.child("range"),
+                    "`range` needs a header and a unit, and a body that is not content-coded",
+                );
+                return None;
+            }
+            body = CompiledBody::Sliced {
+                inner: Box::new(body),
+                header: slice.header.0.to_ascii_lowercase(),
+                unit: slice.unit.clone(),
+            };
+        }
         let Some(enc) = &spec.encode else {
             return Some(body);
         };
@@ -1204,6 +1235,12 @@ fn limits_from(spec: &crate::spec::LimitsSpec, diags: &mut Diags, loc: &Location
             spec.max_handler_state_bytes,
             d.max_handler_state_bytes,
             "max_handler_state_bytes",
+            diags,
+        ),
+        max_session_held_bytes: pick(
+            spec.max_session_held_bytes,
+            d.max_session_held_bytes,
+            "max_session_held_bytes",
             diags,
         ),
     }
@@ -2513,6 +2550,10 @@ pub(crate) fn compile(
         Some(fb) => resolve_fallback(fb, root.child("miss").child("fallback"), &mut cx.diags),
         None => None,
     };
+    let miss_tls_fallback = match &p.miss.tls_fallback {
+        Some(fb) => resolve_fallback(fb, root.child("miss").child("tls_fallback"), &mut cx.diags),
+        None => None,
+    };
 
     // --- Texts ---------------------------------------------------------------------------------
     let mut texts_raw: IndexMap<String, Template> = IndexMap::new();
@@ -2809,7 +2850,9 @@ pub(crate) fn compile(
             default_latency,
             texts,
             miss_fallback,
+            miss_tls_fallback,
             head_as_get: p.head_as_get,
+            canonical: p.canonical.clone(),
             fact_refs,
             limits,
             count_scopes,

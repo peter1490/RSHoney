@@ -114,14 +114,34 @@ pub fn civil_from_unix(secs: i64) -> Civil {
     }
 }
 
+/// The ISO 8601 year and week: weeks begin on a Monday and belong to the year that holds
+/// their Thursday.
+fn iso_week(c: &Civil) -> (i64, u32) {
+    let length = |year: i64| {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        if leap { 366 } else { 365 }
+    };
+    // The day of the year on which this week's Thursday falls (from 1).
+    let thursday = i64::from(c.yday) - i64::from((c.weekday + 6) % 7) + 3;
+    let (year, day) = if thursday < 1 {
+        let year = c.year.saturating_sub(1);
+        (year, thursday + length(year))
+    } else if thursday > length(c.year) {
+        (c.year.saturating_add(1), thursday - length(c.year))
+    } else {
+        (c.year, thursday)
+    };
+    (year, u32::try_from((day - 1) / 7 + 1).unwrap_or(1))
+}
+
 fn name(list: &[String], idx: u32) -> &str {
     list.get(idx as usize).map(String::as_str).unwrap_or("?")
 }
 
 /// Formats `unix_secs` with `fmt`, at UTC offset `tz_offset_secs`, naming the zone `tz_name`.
 ///
-/// Supported: `%a %A %b %h %B %c %d %e %H %I %j %k %l %m %M %n %p %S %s %t %T %D %F %R %u %w
-/// %y %Y %z %Z %%`. Unknown conversions are copied literally. Output is bounded by the
+/// Supported: `%a %A %b %h %B %c %C %d %e %g %G %H %I %j %k %l %m %M %n %p %P %r %S %s %t
+/// %T %D %F %R %u %U %V %w %W %x %X %y %Y %z %Z %%`. Unknown conversions are copied literally. Output is bounded by the
 /// format's length (each conversion expands to at most a few dozen bytes).
 pub fn strftime(
     unix_secs: i64,
@@ -186,6 +206,27 @@ fn strftime_depth(
                 &locale.am_pm[1]
             }),
             'S' => out.push_str(&format!("{:02}", c.second)),
+            'C' => out.push_str(&format!("{:02}", c.year.div_euclid(100))),
+            'P' => out.push_str(&locale.am_pm[usize::from(c.hour >= 12)].to_ascii_lowercase()),
+            'r' => out.push_str(&format!(
+                "{hour12:02}:{:02}:{:02} {}",
+                c.minute,
+                c.second,
+                locale.am_pm[usize::from(c.hour >= 12)]
+            )),
+            'x' => out.push_str(&format!(
+                "{:02}/{:02}/{:02}",
+                c.month,
+                c.day,
+                c.year.rem_euclid(100)
+            )),
+            'X' => out.push_str(&format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second)),
+            // Weeks that begin on a Sunday, and on a Monday.
+            'U' => out.push_str(&format!("{:02}", (c.yday + 6 - c.weekday.min(6)) / 7)),
+            'W' => out.push_str(&format!("{:02}", (c.yday + 6 - (c.weekday + 6) % 7) / 7)),
+            'V' => out.push_str(&format!("{:02}", iso_week(&c).1)),
+            'G' => out.push_str(&iso_week(&c).0.to_string()),
+            'g' => out.push_str(&format!("{:02}", iso_week(&c).0.rem_euclid(100))),
             's' => out.push_str(&unix_secs.to_string()),
             't' => out.push('\t'),
             'T' => out.push_str(&format!("{:02}:{:02}:{:02}", c.hour, c.minute, c.second)),
@@ -207,6 +248,13 @@ fn strftime_depth(
                 out.push_str(&format!("{sign}{:02}{:02}", a / 3600, (a % 3600) / 60));
             }
             'Z' => out.push_str(tz_name),
+            // GNU's `%:z`.
+            ':' if chars.clone().next() == Some('z') => {
+                chars.next();
+                let sign = if tz_offset_secs < 0 { '-' } else { '+' };
+                let a = tz_offset_secs.unsigned_abs();
+                out.push_str(&format!("{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60));
+            }
             '%' => out.push('%'),
             other => {
                 out.push('%');

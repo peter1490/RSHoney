@@ -10,13 +10,13 @@ from `rsh_base::Env`.
 
 | Module | What it holds |
 |---|---|
-| `ids` | Typed, prefixed, time-sortable IDs (`dcy_`, `prs_`, `sns_`, `ses_`, `txn_`, `act_`, `cmp_`, `art_`, `tok_`, `alr_`, `cas_`); `IdGenerator` for strictly increasing IDs |
+| `ids` | Typed, prefixed, time-sortable IDs (`dcy_`, `prs_`, `sns_`, `ses_`, `txn_`, `act_`, `cmp_`, `art_`, `tok_`, `alr_`, `cas_`), ordered within a millisecond by the clock's fraction; `IdGenerator` for strictly increasing IDs |
 | `event` | The event envelope (ECS names plus `rshoney.*`), typed per-dataset payloads, the flat projection |
 | `schema` | JSON Schema generation (`schemas/event.schema.json`) and field-path listing |
-| `persona` | Typed persona fact sheet, YAML loading with precise errors, dotted-path facts, consistency checker |
+| `persona` | Typed persona fact sheet, YAML loading with precise errors, dotted-path facts, consistency checker and consistency rules given as data |
 | `fleet` | Desired state (decoys, sensors, farm nodes, twin pools), validation, the kill list, ed25519 signing |
 | `ports` | Object-safe async traits `EventSink`, `ObjectStore`, `ActorStateStore` (with optional revisions and compare-and-swap), `SecretBox`, plus in-memory doubles |
-| `ocsf` | OCSF exporter driven by the mapping table (`schemas/ocsf-mapping.yaml`, bundled as `data/ocsf-mapping.yaml`) |
+| `ocsf` | OCSF exporter driven by the mapping table (`schemas/ocsf-mapping.yaml`; `data/ocsf-mapping.yaml` is generated from it) |
 | `vocab` | `Severity` (docs/05 §6), `SourceClass` (docs/06 §4.4), `ResponseSource`, `Fidelity`, `AttackStage`, `ExposureClass` |
 | `timestamp`, `digest`, `profile_ref` | `Timestamp` (UTC, canonical RFC 3339), `Sha256Digest`, `ProfileRef` (`name@version`) |
 
@@ -24,7 +24,7 @@ from `rsh_base::Env`.
 
 ```rust
 // IDs: `<prefix>_<26 lower-case Crockford base32 chars>`, a UUIDv7 in TypeID layout.
-let decoy = DecoyId::generate(env);              // time from env.now(), randomness from env
+let decoy = DecoyId::generate(env);              // time (to ~244 ns) from env.now(), randomness from env
 let parsed: DecoyId = "dcy_01h455vb4pex5vsknk084sn02q".parse()?;  // strict: prefix, v7, variant
 let any: AnyId = text.parse()?;                  // any of the 11 kinds
 decoy.created_at(); decoy.uuid(); decoy.cast::<kind::Persona>();
@@ -326,6 +326,41 @@ OS release, patch, certificate validity, account creation), certificate names th
 the host, NetBIOS / domain / forest mismatches, duplicate accounts (case-insensitive),
 certificates or addresses, and honey accounts without a password or a service.
 
+### Consistency rules
+
+What one product fact implies about another (a build and its version, a serial number's format
+and the model, a release date) is not in the code. A rule set says it, as data that comes with a
+captured profile; `persona::check_rules(&persona, &rules, now)` returns a `rule_violated`
+finding for each requirement of a broken rule.
+
+```yaml
+rules:
+  - id: build-of-version
+    severity: error          # or warning; error by default
+    message: the build does not ship with this version
+    when:                    # all must hold; none: always
+      - { path: facts.appliance.version, equals: "9.9.1" }
+    require:
+      - { path: facts.appliance.build, one_of: ["0101", "0102"] }
+      - { path: os.release_date, not_after: now }
+```
+
+A condition names a dotted path (`*` is every element of an array or map; the condition must
+hold for each) and one or more tests, which must all hold: `exists`, `equals`, `one_of`, `like`
+(`*`, `?`), `same_as` (another path), `at_least`, `at_most`, `version_at_least`,
+`version_at_most` (runs of digits compared in turn), `not_before`, `not_after` (an RFC 3339
+time, `now` or `@path`). A value that is not there fails every test but `exists: false`; a
+`*` path over an empty array holds. The tree is
+`Persona::facts()`, derived values such as `host.fqdn` included. A finding quotes the offending
+value, never a password, a secret or a key: a path naming one, and any field so named inside a
+quoted object or list (a rule on `accounts`, say), read `(not shown)`.
+`ConsistencyRules::from_yaml_str` refuses a document it cannot apply (bounded: 1 MiB, 2 000
+rules, 64 conditions a list). `tests/fixtures/illustrative-consistency-rules.yaml` shows every
+test; its product facts are invented, not captured.
+
+No catalogue, loader or API route reads a rule set yet: a caller parses the file and calls
+`check_rules` itself.
+
 ## Fleet
 
 `DesiredState {generation, issued_at, decoys, sensors, farm_nodes, twin_pools, internal_ranges}` is what the admin
@@ -455,29 +490,26 @@ not apply, or could not keep, what it was given.
 
 ## Known gaps
 
-- Revisions and compare-and-swap on `ActorStateStore` are opt-in: only
-  `MemoryActorStateStore` implements them here; a store adapter that does not override them
-  refuses with `REVISIONS_UNSUPPORTED` (no non-atomic emulation). `put` stays last-write-wins.
-- `Id::generate` is unchanged (random tail): only IDs drawn from one `IdGenerator` are ordered
-  within a millisecond.
-- The OCSF exporter reads its table from `data/ocsf-mapping.yaml`, a copy of
-  `schemas/ocsf-mapping.yaml` that must be refreshed when the published table changes.
+- Revisions and compare-and-swap on `ActorStateStore` are optional in the trait: an
+  implementation that does not override them refuses with `REVISIONS_UNSUPPORTED` (no
+  non-atomic emulation). `MemoryActorStateStore` here and rsh-store's PostgreSQL and in-memory
+  adapters implement them; rsh-vfs's in-memory actor state and test doubles do not. `put` stays
+  last-write-wins.
+- `Id::generate` orders IDs of one process by the clock it is given, to about 244 ns; IDs of
+  the same instant, or after the clock steps back, are in no particular order. Only IDs of one
+  `IdGenerator` are strictly increasing. Under `TestEnv` at a whole millisecond the fraction is
+  zero.
 - `rsh_base::CapturedSecret` has no `JsonSchema`, so the schema uses a hand-written mirror
   (`CapturedSecretSchema`); a change to that enum in `rsh-base` must be mirrored here.
-- Persona checks cover dates, names and duplicates; product-specific consistency (for example a
-  FortiOS build against its release date) belongs to profile descriptors.
-- The client SYN now has a typed home, `rshoney.connection.client_syn`
-  (`ConnectionDetail::client_syn`, `ClientSynDetail`, wire-compatible with the farm's former
-  `extra` entry), and `TunnelAction::HubRestarted` (`hub_restarted`) exists; both are in
-  `schemas/event.schema.json`. The SYN has no flat (ClickHouse) column yet; its fields reach
-  storage only through the JSON document.
+- Persona checks built into `check` cover dates, names and duplicates. Product-specific ones
+  need a rule set written from captures; none ships.
 
 ## Tests
 
 ```sh
 cd crates/rsh-core
 cargo test                                         # all suites
-RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh    # regenerate schemas/event.schema.json
+RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh    # regenerate event.schema.json and data/ocsf-mapping.yaml
 RSH_UPDATE_README=1 cargo test --test readme           # regenerate the tables above
 PROPTEST_CASES=100000 cargo test --release --test proptests
 ```

@@ -258,6 +258,8 @@ pub fn all_specs() -> Vec<KindSpec> {
             line_width: None,
             bits: None,
             comment: None,
+            passphrase: None,
+            kdf_rounds: None,
         }),
         single(
             "conn-pg",

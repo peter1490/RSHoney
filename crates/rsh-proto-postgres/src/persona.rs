@@ -70,6 +70,14 @@ pub struct PgPersona {
     /// `SET` and the startup packet (otherwise: `setting_unknown`).
     #[serde(default)]
     pub custom_settings: bool,
+    /// The settings `SET name TO a, b` gives a list of values to. Every other one refuses a
+    /// second value with `too_many_values_error`.
+    #[serde(default)]
+    pub list_settings: Vec<String>,
+    /// Error key of a list given to a setting not in `list_settings` (`{name}`). `None`: no
+    /// check.
+    #[serde(default)]
+    pub too_many_values_error: Option<String>,
     /// SQL cursors (`DECLARE`, `FETCH`, `MOVE`, `CLOSE`) kept by the engine. `None`: those
     /// statements go to the responder like any other.
     #[serde(default)]
@@ -77,6 +85,29 @@ pub struct PgPersona {
     /// Settings that follow `SET ROLE` and `SET SESSION AUTHORIZATION`.
     #[serde(default)]
     pub roles: RoleConfig,
+    /// Transaction characteristics, and what a read-only transaction or a block refuses.
+    #[serde(default)]
+    pub transactions: Option<crate::txmodes::TransactionConfig>,
+    /// The server's connection limit, enforced by the engine over every connection served
+    /// with this persona. `None`: admission is the handler's alone.
+    #[serde(default)]
+    pub connection_slots: Option<ConnectionSlots>,
+    #[serde(skip)]
+    pub(crate) slots: crate::slots::SlotCounter,
+}
+
+/// Connection slots. The numbers are the persona's own `max_connections` and
+/// `superuser_reserved_connections` settings, so `SHOW` and the refusals agree. A slot is
+/// taken by the startup packet of a connection that is not a replication one (those have
+/// their own pool) and held until the connection ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionSlots {
+    /// Error key sent before authentication when every slot is held.
+    pub full_error: String,
+    /// Error key sent after authentication to a role that is not a superuser when only the
+    /// reserved slots are free.
+    pub reserved_error: String,
 }
 
 /// SQL cursors. The engine asks the responder for the cursor's query at `DECLARE`, keeps the
@@ -94,9 +125,14 @@ pub struct CursorConfig {
     pub close_tag: String,
     /// Tag of `CLOSE ALL`.
     pub close_all_tag: String,
-    /// A cursor declared with neither `SCROLL` nor `NO SCROLL` may move backwards.
+    /// A cursor declared with neither `SCROLL` nor `NO SCROLL` may move backwards, when its
+    /// query is one a plain scan answers.
     #[serde(default)]
     pub scroll_by_default: bool,
+    /// Views (`schema.name`) whose plan cannot be read backwards: a cursor over one, unsorted
+    /// and without `SCROLL`, only goes forward.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_only_views: Vec<String>,
     /// Error key: the cursor does not exist.
     pub missing_error: String,
     /// Error key: `CLOSE` of a cursor that does not exist. `None`: `missing_error`.
@@ -120,6 +156,81 @@ pub struct CursorConfig {
     /// Most cursors open at once (further `DECLARE`s fail with `too_many_prepared`).
     #[serde(default = "default_max_cursors")]
     pub max_cursors: usize,
+    /// `UPDATE` / `DELETE … WHERE CURRENT OF`, answered for superusers (`None`: from the
+    /// responder, like any statement).
+    #[serde(default)]
+    pub current_of: Option<CurrentOfConfig>,
+    /// The `pg_cursors` view (`None`: from the responder).
+    #[serde(default)]
+    pub view: Option<CursorView>,
+}
+
+/// Positioned updates and deletes. Error variables: `name` (cursor), `table`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentOfConfig {
+    /// Tag of an `UPDATE` of the current row.
+    pub update_tag: String,
+    /// Tag of a `DELETE` of the current row.
+    pub delete_tag: String,
+    /// Tag of an `UPDATE` of a row the transaction has deleted. `None`: `update_tag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_update_tag: Option<String>,
+    /// Tag of a `DELETE` of a row the transaction has deleted. `None`: `delete_tag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_delete_tag: Option<String>,
+    /// Error key: no cursor of that name.
+    pub missing_error: String,
+    /// Error key: the cursor is before the first or after the last row.
+    pub not_positioned_error: String,
+    /// Error key: the cursor's query is not a plain scan of the table.
+    pub not_updatable_error: String,
+    /// Columns a query may be sorted by and stay updatable (indexed ones), by table.
+    #[serde(default)]
+    pub indexed: BTreeMap<String, Vec<String>>,
+    /// The user tables, with their columns. A statement that names another relation (not in a
+    /// system schema) or another column is refused with the errors below, before the cursor is
+    /// looked at. Empty: no check.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relations: BTreeMap<String, Vec<String>>,
+    /// Error key of an unknown relation named without a schema (`{name}`, `{position}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_relation_error: Option<String>,
+    /// Error key of an unknown relation named with a schema (`{name}`, `{position}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_qualified_relation_error: Option<String>,
+    /// Error key of an unknown column (`{name}`, `{table}`, `{position}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_column_error: Option<String>,
+    /// Error key of a cursor held over from a finished transaction (`{name}`). `None`: such a
+    /// cursor is treated like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_error: Option<String>,
+}
+
+/// The columns of the `pg_cursors` view: `name`, `statement`, `is_holdable`, `is_binary`,
+/// `is_scrollable` and `creation_time`, as the product describes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorView {
+    /// OID of the view.
+    pub table_oid: u32,
+    /// Columns in attribute order.
+    pub columns: Vec<ViewColumn>,
+    /// `creation_time` as text (a `time` format description).
+    pub time_format: String,
+}
+
+/// One column of a view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewColumn {
+    /// Column name.
+    pub name: String,
+    /// Type OID.
+    pub type_oid: u32,
+    /// Type size.
+    pub type_size: i16,
 }
 
 fn default_max_cursors() -> usize {
@@ -303,6 +414,10 @@ pub struct ReplicationConfig {
     /// have it).
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Values settings start with on a physical connection, which has no database
+    /// (name → value).
+    #[serde(default)]
+    pub physical_settings: BTreeMap<String, String>,
 }
 
 /// One `ParameterStatus` entry.
@@ -614,6 +729,9 @@ pub struct Setting {
     /// Keyword grammar of the value: canonical spelling and invalid values.
     #[serde(default)]
     pub keywords: Option<KeywordValue>,
+    /// Type, range and accepted names of the value (checked when `keywords` is `None`).
+    #[serde(default)]
+    pub check: Option<crate::guc::ValueCheck>,
 }
 
 /// A value made of keywords, each filling one slot (`DateStyle`: style, order), or a single
@@ -673,7 +791,16 @@ impl KeywordValue {
     /// Canonical form of `value`, given the current canonical value.
     pub fn canonical(&self, value: &str, current: &str) -> Result<String, KeywordError> {
         let elements: Vec<&str> = match self.split {
-            Some(c) => value.split(c).map(str::trim).collect(),
+            // An empty list sets nothing, and its names may be quoted.
+            Some(_) if value.trim().is_empty() => Vec::new(),
+            Some(c) => value
+                .split(c)
+                .map(str::trim)
+                .map(|e| {
+                    let inner = e.strip_prefix('"').and_then(|e| e.strip_suffix('"'));
+                    inner.filter(|e| !e.contains('"')).unwrap_or(e)
+                })
+                .collect(),
             None => vec![value.trim()],
         };
         let mut explicit: BTreeMap<usize, &str> = BTreeMap::new();
@@ -923,6 +1050,35 @@ pub const REQUIRED_ERRORS: &[&str] = &[
 /// Error keys the engine uses when the persona defines them, with the key it falls back to
 /// otherwise (`None`: nothing is sent, or the behaviour described).
 pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
+    ("setting_value", "miss"),
+    ("setting_value_real", "miss"),
+    ("setting_value_check", "miss"),
+    ("setting_value_bool", "miss"),
+    ("setting_value_enum", "miss (`hint`)"),
+    ("setting_value_memory_unit", "miss"),
+    ("setting_value_time_unit", "miss"),
+    ("setting_value_overflow", "miss"),
+    ("setting_range", "miss (`value`, `min`, `max`)"),
+    ("setting_range_real", "miss (`value`, `min`, `max`)"),
+    ("setting_one_argument", "miss"),
+    ("commit_chain_outside_block", "miss"),
+    ("rollback_chain_outside_block", "miss"),
+    // What the parser refuses before anything runs (absent: not reported).
+    ("lex_unterminated_string", "not reported"),
+    ("lex_unterminated_identifier", "not reported"),
+    ("lex_unterminated_comment", "not reported"),
+    ("lex_unterminated_dollar", "not reported"),
+    ("lex_unterminated_hex", "not reported"),
+    ("lex_unterminated_bit", "not reported"),
+    ("lex_zero_length_identifier", "not reported"),
+    ("lex_trailing_junk", "not reported"),
+    ("lex_trailing_junk_parameter", "not reported"),
+    ("lex_invalid_hex", "not reported"),
+    ("lex_invalid_octal", "not reported"),
+    ("lex_invalid_binary", "not reported"),
+    ("lex_invalid_unicode_escape", "not reported"),
+    ("lex_invalid_surrogate", "not reported"),
+    ("lex_invalid_byte", "not reported"),
     ("oauth_auth_failed", "auth_failed"),
     (
         "unsupported_protocol_legacy",
@@ -948,6 +1104,8 @@ pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
     ),
     ("portal_missing_execute", "portal_missing (`Execute`)"),
     ("multiple_commands_in_prepared", "miss"),
+    ("syntax_error", "miss"),
+    ("syntax_error_end", "miss"),
     ("copy_protocol_violation", "copy_fail"),
     ("invalid_startup_layout", "protocol_violation"),
     ("invalid_startup_packet", "protocol_violation"),
@@ -1000,6 +1158,10 @@ const PERSONA_PLACEHOLDERS: &[&str] = &[
     "current_user",
     "session_user",
     "position",
+    "command",
+    "min",
+    "max",
+    "hint",
 ];
 const PERSONA_PREFIXES: &[&str] = &["fact.", "startup.", "setting."];
 
@@ -1103,6 +1265,9 @@ impl PgPersona {
                 }
             }
         }
+        if let Some(k) = &self.too_many_values_error {
+            need("too_many_values_error", k)?;
+        }
         if let Some(c) = &self.cursors {
             for (field, k) in [
                 ("missing_error", Some(&c.missing_error)),
@@ -1119,6 +1284,61 @@ impl PgPersona {
             }
             if c.max_cursors == 0 {
                 return Err(perr("cursors.max_cursors", "must be positive"));
+            }
+            if let Some(u) = &c.current_of {
+                for (field, k) in [
+                    ("missing_error", &u.missing_error),
+                    ("not_positioned_error", &u.not_positioned_error),
+                    ("not_updatable_error", &u.not_updatable_error),
+                ] {
+                    need(&format!("cursors.current_of.{field}"), k)?;
+                }
+                for (field, k) in [
+                    ("no_relation_error", &u.no_relation_error),
+                    (
+                        "no_qualified_relation_error",
+                        &u.no_qualified_relation_error,
+                    ),
+                    ("no_column_error", &u.no_column_error),
+                    ("held_error", &u.held_error),
+                ] {
+                    if let Some(k) = k {
+                        need(&format!("cursors.current_of.{field}"), k)?;
+                    }
+                }
+            }
+            if let Some(v) = &c.view {
+                check_time_format(&v.time_format)
+                    .map_err(|r| perr("cursors.view.time_format", r))?;
+            }
+        }
+        if let Some(t) = &self.transactions {
+            for (field, k) in [
+                ("isolation_after_query", Some(&t.isolation_after_query)),
+                ("read_write_after_query", Some(&t.read_write_after_query)),
+                ("deferrable_after_query", Some(&t.deferrable_after_query)),
+                ("no_block_notice", t.no_block_notice.as_ref()),
+                ("read_only_error", t.read_only_error.as_ref()),
+                ("in_block_error", t.in_block_error.as_ref()),
+            ] {
+                if let Some(k) = k {
+                    need(&format!("transactions.{field}"), k)?;
+                }
+            }
+        }
+        if let Some(c) = &self.connection_slots {
+            need("connection_slots.full_error", &c.full_error)?;
+            need("connection_slots.reserved_error", &c.reserved_error)?;
+            if self.setting("max_connections").is_none() {
+                return Err(perr(
+                    "connection_slots",
+                    "setting `max_connections` is not defined",
+                ));
+            }
+        }
+        for s in &self.settings {
+            if let Some(k) = s.check.as_ref().and_then(|c| c.error.as_ref()) {
+                need(&format!("settings.{}.check.error", s.name), k)?;
             }
         }
         for (path, name) in [

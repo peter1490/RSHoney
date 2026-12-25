@@ -16,29 +16,32 @@ RSH_CONSOLE_TIMING=1 npm test   # the same, with the time limits of three tests 
 npm run build        # type-check, then Vite production build into dist/ (refuses mock or dev sign-in)
 npm run format:check # Prettier
 npm run coverage     # write COVERAGE.md: each API operation and the page that calls it
+npm run a11y         # axe-core on every route and dialog of the mock, in a real browser
+npm run layout       # every route of the mock at four window sizes, in a real browser
 npm run check:module -- <module>   # tests, lint and type errors of one module folder
 ```
 
 Node 22 or later. Runtime dependencies: React 19, React Router, TanStack Query, Recharts and
-lucide-react. Dev dependencies add Ajv (JSON Schema validation of the mock, never shipped).
+lucide-react. Dev dependencies add Ajv (JSON Schema validation of the mock) and axe-core
+(accessibility rules, MPL-2.0; tests and check scripts only). Neither is in the bundle.
 
 ## Layout
 
-| Path                 | What                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/api/generated/` | Generated from the contract (committed): schema types, operation types, the `OPERATIONS` table, role matrix, `contract.json` for validation                                                                                                                                                                                                                                                                                                |
-| `src/api/`           | `ApiError`, the transport interface, the HTTP transport, TanStack Query hooks, access decisions, downloads, secrets, session-expiry signal                                                                                                                                                                                                                                                                                                 |
-| `src/api/mock/`      | Mock transport (same interface, contract-validated), the seeded world (`world/`, cross-module records in `world/shared.ts`), the object store and `downloadObject` handler (`objects.ts`), hostile fixtures, `system` handlers; module handlers live in `src/modules/<id>/mock.ts`                                                                                                                                                         |
-| `src/app/`           | Shell (sidebar, top bar, global search, time-range picker, user menu), routes built from module folders, runtime selection, sign-in and status pages, `paths.ts` (every URL of every module, `entityPath`), `apiLinks.ts` (API `href` → page)                                                                                                                                                                                              |
-| `src/auth/`          | `AuthProvider` (`whoAmI`, `usePermission`, `useOperationAccess`, `restore`), OIDC PKCE adapter (pop-up sign-in; silent renewal by refresh token or a hidden `prompt=none` frame), development adapter, `RequireAuth`                                                                                                                                                                                                                       |
-| `src/design/`        | Tokens (light and dark), global CSS, `ThemeProvider`                                                                                                                                                                                                                                                                                                                                                                                       |
-| `src/components/`    | Button, ActionLink, TextInput, Textarea, Field, Select, Checkbox, Tabs, Dialog, MenuButton, Toast, Badge family, Card, StatTile, EmptyState, ErrorState, Skeleton, Pagination, Page, CopyButton, Banner, ConfirmDialog, ReasonDialog, ChangeError, FieldErrors, KeyValues, When, Stepper, LoadMore, ListEditor, `useOperation`; `access.tsx` (Gate, GatedButton) and `approval.tsx` (the shared two-person presentation), imported by path |
-| `src/investigation/` | DataTable, QueryBar, ListView (with `useListUrlState`), RawBytesViewer, ByteDiffViewer, HttpExchangeView (and replay frame pairing), SessionTimeline, TerminalReplay, JsonTree, TimeSeriesChart, BarList, AttackMatrix (and `attackMatrixOf`), EntityLink, HuntDialog / HuntButton (SIEM hunt written here) and ApiHuntButton (written by the API, `buildHuntQuery`), FidelityGate                                                         |
-| `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, bounded body decompression (`decompress.ts`), byte diff, VT terminal, query language, formatting, time ranges, CSV export, indicators (`indicators.ts`), SIEM hunt queries (`hunt.ts`), hooks                                                                                                                                                                                               |
-| `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob; a registry module without pages fails at start-up), one folder per module                                                                                                                                                                                                                                                                                     |
-| `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `scripts/`           | `gen-api.mjs` (the generator; a `application/…+json` request body, e.g. TAXII, keeps its media type as `bodyMediaType`), `module-check.mjs`, `coverage.mjs` (writes [COVERAGE.md](COVERAGE.md)), `live-sweep.mjs` and `live-flows.mjs` (the console in Chrome against a running API, see below; `live-browser.mjs` and `live-app.mjs` are their shared parts)                                                                              |
-| `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`, the link crawler and reference walker (`crawl.ts`, `references.ts`, `linkTargets.ts`)                                                                                                                                                                                                                                                                                     |
+| Path                 | What                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/api/generated/` | Generated from the contract (committed): schema types, operation types, the `OPERATIONS` table, role matrix, `contract.json` for validation                                                                                                                                                                                                                                                                                                              |
+| `src/api/`           | `ApiError`, the transport interface, the HTTP transport, TanStack Query hooks, access decisions, downloads, secrets, session-expiry signal                                                                                                                                                                                                                                                                                                               |
+| `src/api/mock/`      | Mock transport (same interface, contract-validated), the seeded world (`world/`, cross-module records in `world/shared.ts`), the object store and `downloadObject` handler (`objects.ts`), hostile fixtures, `system` handlers; module handlers live in `src/modules/<id>/mock.ts`                                                                                                                                                                       |
+| `src/app/`           | Shell (sidebar, top bar, global search, time-range picker, user menu), routes built from module folders, runtime selection, sign-in and status pages, `paths.ts` (every URL of every module, `entityPath`), `apiLinks.ts` (API `href` → page)                                                                                                                                                                                                            |
+| `src/auth/`          | `AuthProvider` (`whoAmI`, `usePermission`, `useOperationAccess`, `restore`), OIDC PKCE adapter (pop-up sign-in; silent renewal by refresh token or a hidden `prompt=none` frame), development adapter, `RequireAuth`                                                                                                                                                                                                                                     |
+| `src/design/`        | Tokens (light and dark), global CSS, `ThemeProvider`                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `src/components/`    | Button, ActionLink, TextInput, Textarea, Field, Select, Checkbox, Tabs, Dialog, MenuButton, Toast, Badge family, Card, StatTile, EmptyState, ErrorState, Skeleton, Pagination, Page, CopyButton, Banner, ConfirmDialog, ReasonDialog, ChangeError, FieldErrors, KeyValues, When, Stepper, LoadMore, ListEditor, `useOperation`; `access.tsx` (Gate, GatedButton) and `approval.tsx` (the shared two-person presentation), imported by path               |
+| `src/investigation/` | DataTable, QueryBar, ListView (with `useListUrlState`), RawBytesViewer, ByteDiffViewer, HttpExchangeView (and replay frame pairing), SessionTimeline, TerminalReplay, JsonTree, TimeSeriesChart, BarList, AttackMatrix (and `attackMatrixOf`), EntityLink, HuntDialog / HuntButton (SIEM hunt written here) and ApiHuntButton (written by the API, `buildHuntQuery`), FidelityGate                                                                       |
+| `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, bounded body decompression (`decompress.ts`), byte diff, VT terminal, query language, formatting, time ranges, CSV export, indicators (`indicators.ts`), SIEM hunt queries (`hunt.ts`), hooks                                                                                                                                                                                                             |
+| `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob; a registry module without pages fails at start-up), one folder per module                                                                                                                                                                                                                                                                                                   |
+| `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `scripts/`           | `gen-api.mjs` (the generator; a `application/…+json` request body, e.g. TAXII, keeps its media type as `bodyMediaType`), `module-check.mjs`, `coverage.mjs` (writes [COVERAGE.md](COVERAGE.md)), `live-sweep.mjs` and `live-flows.mjs` (the console in Chrome against a running API, see below; `live-browser.mjs` and `live-app.mjs` are their shared parts), `a11y.mjs` and `layout.mjs` (the console on its mock in Chrome; `mock-app.mjs` starts it) |
+| `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`, the link crawler and reference walker (`crawl.ts`, `references.ts`, `linkTargets.ts`), the records of every route (`pages.ts`), the dialogs (`dialogs.ts`), the axe run (`axe.ts`, `a11ySweep.tsx`), a changed mock answer (`answers.ts`)                                                                                                                                               |
 
 ## Public API sketch (what module pages use)
 
@@ -175,6 +178,50 @@ development and tests, `createMockTransportFrom({ unconfigured })` takes capabil
 (`src/api/mock/capabilities.ts`); a test compares its table with the server's
 `crates/rsh-api/src/inventory.rs`.
 
+## Accessibility
+
+Checked with axe-core, two ways:
+
+- In the unit tests (jsdom): every route with its tabs (`src/app/a11y.*.test.tsx`), and the
+  dialogs of `src/test/dialogs.ts` (`src/app/a11y.dialogs.test.tsx`: the rules, the focus inside,
+  the cancel event, the focus back on the button). jsdom has no layout, so colour contrast,
+  scroll containers and target sizes are not judged there.
+- In a real browser, both themes (`npm run a11y`): every route and tab, the same dialogs opened
+  with Enter, kept by Tab and closed with Escape, and by keyboard alone the skip link, engaging
+  a kill switch, opening a table row and moving between tabs.
+
+The dialog list is kept by hand: it has the dialogs a button of a page or of one of its tabs
+opens on the mock's first records. A dialog behind a row's menu, a selection or an earlier step
+(the result shown after a change, undo, execute) is mostly not in it.
+
+A page change moves the focus to the new page when it was lost with the old one, and says the new
+title to a screen reader. **No screen reader was used**: what axe cannot judge (whether a name
+says enough, whether the order of reading makes sense) has been checked by nobody.
+
+`npm run layout` opens every route and tab at 1440×900, 1280×720, 1024×768 and 768×1024 and
+reports what spills out of the window, is cut without an ellipsis, is squeezed to nothing or
+overlaps in the top bar, and at the narrowest and the lowest size opens every dialog. Under
+900 px the sidebar shows its icons only until it is opened. `--shots=<dir>` keeps a picture of
+each. Phones are not a target (docs/05).
+
+Both scripts need a Chrome or Chromium (`RSH_SWEEP_CHROME`; `RSH_SWEEP_CHROME_FLAGS` for what a
+machine needs besides, such as `--no-sandbox` as root) and no running server: they start Vite on
+the mock. Nothing runs them in CI.
+A load that a change of the machine's network cut short (Chrome's `net::ERR_NETWORK_CHANGED`,
+as when containers start or stop elsewhere) is done again and said; any other load that does not
+finish is a finding, with what failed.
+
+## Fields a server may not send
+
+Some fields are optional in the contract: a server without the part behind them leaves them out,
+and the page then shows nothing in their place. Shown when present: why retention is not enforced
+(`not_enforced`), a decoy's rotation advice (`rotation` of its health entry), the campaign that
+took an absorbed one in (`merged_into`), a node's lag behind the published generation and its
+sessions in progress, why a version could not be compared (`version_unknown_reason`), where a
+kill switch's notification is (queued is not delivered), and why a miss cannot be replayed
+(`not_replayable`). Routes, suppressions, known scanners and maintenance windows say whether the
+running engines act on them (`enforced`).
+
 ## When the answer to a change is lost
 
 A change that gets no answer, a success that cannot be read or a server error may have been made.
@@ -184,6 +231,11 @@ and `not_configured` changed nothing and read as before. A change is any operati
 GET, except the POSTs that only read: `checkPersona`, `revealCredentialSecret` and
 `revealHoneytokenValue` (a list kept by hand). The console never sends a change again by itself,
 and its network message asks to retry a read only.
+
+A change with no answer after 35 s says so, whichever control sent it: a notice above the page
+(or in the open dialog) names the change, says the outcome is unknown and what to check first.
+The control stays busy, since the request is still under way; if the answer arrives after all, a
+message says what it was (`src/api/overdue.ts`).
 
 The console assumes the API's default request timeout, 30 s (`RSH_API_REQUEST_TIMEOUT_SECS`). It
 does not read the setting. Set it higher and the console gives up first: a release still being
@@ -212,6 +264,18 @@ Verified by tests in this directory:
 - Mutations never retried; secrets held in memory only and dropped on navigation; the secret
   operation list matches the contract.
 - Downloads only through `downloadObject`, as inert attachments; no blob URL while viewing bytes.
+- Every change that gets no answer says so, and says it was answered when it is.
+- Every detail route of the route table with a record of the mock: it shows the record, every
+  tab opens without a failure or an unmocked call, and an identifier that names nothing says not
+  found (`src/app/detailPages.test.tsx`). The records are invented.
+- The session custody card and Lab replay tab, the API hunt dialogs, queued clustering requests,
+  route rate limits and digests, window calendars and severity caps, structured revealed secrets
+  and candidate `session_ids`, on mocks written from the contract and the handlers.
+- Accessibility rules and keyboard paths, as described above.
+- Honeypot tags (record, import, clear, the roles that may not) and the asset inventory (JSON and
+  CSV upload, delete, the product mapping with its entity tag, a save over a change not seen),
+  on mocks written from the handlers.
+- What the pages say for optional fields that are present or absent, and for `enforced`.
 - Hostile fixtures (markup, `javascript:` URLs, traversal, bidi file names, injections, terminal
   escapes) render as text in every session tab and in search results; pivots quote values.
 - Production guard (`tooling/productionGuard.test.ts`) and a clean production bundle.
@@ -244,6 +308,8 @@ Verified against a running API (the local demo, one farm node and the workers, 2
 by the live contract check and the two scripts above:
 
 - Every list operation the modules call answers within the contract.
+  (The contract has grown since: the honeypot tag and asset inventory pages were not part of
+  this run.)
 - Every route opens for an admin, an analyst, a viewer and an auditor; what a role may not read
   is said on the page and not asked for.
 - Sign-in through Dex (discovery, pop-up, PKCE code exchange).
@@ -268,11 +334,8 @@ captured from a reference system`). Documentation address ranges only, `.example
   brotli only where the browser offers it) and has no test of its own.
 - SIEM hunt queries (KQL, Lucene) assume ECS field names in the organisation's SIEM (the API's
   text for one session, artifact or directory match is shown as it comes).
-- Written without tests (code-only change, 2026-12-17): the session custody card and Lab replay
-  tab, the API hunt dialogs, queued clustering requests on the actor
-  page, route rate limits and digests, window calendars and severity caps, structured revealed
-  secrets, candidate `session_ids`. Their mock handlers (sessions: custody, lab evidence, hunt)
-  are illustrative.
+- Custody, lab evidence, API hunt text, queued clustering, route limits and calendars: tested on
+  mocks only, not against a running server. Their mock handlers are illustrative.
 - Computed by the console for information, while the server decides: what a kill-switch release
   puts back, whether an address makes a decoy Internet-facing, and the template preview.
 - `COVERAGE.md` is read from the source, not from a browser. A call inside a shared hook counts
@@ -282,21 +345,30 @@ captured from a reference system`). Documentation address ranges only, `.example
 - Node content reports, leaving nodes, refused configurations, the lab's jobs, keys and
   results: tested on mocks written from the handlers, not against a running server, farm node or
   lab worker. The demo has no lab, twin farm, case tool, notification channel, cases of the CTI
-  platforms or published intelligence: those pages were opened empty or as not configured.
-- The live run used one browser (Chrome) at one window size.
-- **Accessibility:** no automated run (axe), and the browser scripts do not check it. The
-  kill-switch flow is tested by roles, names and keyboard in jsdom only.
+  platforms or published intelligence: against the running API those pages were opened empty or
+  as not configured; with records they have been opened on the mock only.
+- The live run used one browser (Chrome) at one window size. The accessibility and layout checks
+  used one browser engine (Chromium) on the mock; Firefox and Safari were not tried.
+- No screen reader, no magnifier and no high-contrast mode were tried.
+- Honeypot tags, the asset inventory and the optional fields above: seen on the mock and on
+  altered mock answers only, never from a running server. The honeypot and inventory mocks are
+  written from `fleet/tags.rs`, `exploits/imports.rs` and `csv.rs`; the CSV parser of the mock is
+  not the server's.
+- The file limits of the uploads (8 MB for an asset export, 1 MB for findings) are the console's
+  own; the server's body limit was not read.
 
 ## Known gaps
 
-- The server does not say why retention is not enforced (only its log does), nor who accepted a
-  break of the audit log outside the audit records: the console shows what it can read.
+- A server that does not send `not_enforced` leaves the retention page with what the console
+  can infer. Who accepted a break of the audit log is only in the audit records.
 - Silent renewal after a reload needs the deployed CSP to allow it: `frame-src` for the
   identity provider's origin, and `frame-ancestors 'self'` on `/oidc-callback.html`
   (`deploy/docker/console/sws.toml` sends `default-src 'none'` and `frame-ancestors 'none'`).
   Until then a reload falls back to one click on "Sign in" (a pop-up, usually without a prompt).
   Within a page's life, tokens are renewed with the refresh token when the provider issues one.
 - No list of attribution reasons beyond the events' attribution blocks and matched routes.
+- The product mapping is edited as one JSON text; there is no editor line by line, and the page
+  shows its first 200 lines. The honeypot tag form lists the first 500 decoys.
 - The session's lab evidence is read only: the lab replay is started from the session actions
   (`replay_in_lab`), and the reference bytes are compared with the decoy's HTTP answer of the same
   transaction only (other protocols show the reference bytes alone).
@@ -304,13 +376,12 @@ captured from a reference system`). Documentation address ranges only, `.example
   for one subject; the directory page still writes the hunt over every loaded match itself), and
   the EDR pivot is copy buttons, not links.
 - Requests queued for the clustering engine (merge, split, pins and their undo) are reachable
-  only by identifier (`getClusterOperation`): the actor page follows those made in the view (in
-  the URL, `requests`), not those made elsewhere; the actors mock answers them at once (200).
-- Only reads are timed out. A change that never answers leaves its control busy until the
-  browser gives up. Engaging a kill switch and the two-person decisions say after 35 s that no
-  answer came; session actions and other forms stay busy without saying it.
+  only by identifier (`getClusterOperation`): the contract has no list of them. The actor page
+  follows those made in the view (in the URL, `requests`), says that requests made elsewhere are
+  not listed, and links to their audit records for a role that reads the audit log.
+- A change with no answer is not given up: its control stays busy until the browser gives up.
 - After a lost answer, only the kill switch, approval, alert and pin views and the saved
   searches read again by themselves. Elsewhere, reload the page to see what was done.
-- The browser scripts need a running demo and Google Chrome: nothing runs them in CI, and they
+- The live scripts need a running demo and Google Chrome: nothing runs them in CI, and they
   cover the flows listed above only (no honeytoken, sharing, world, profile or administration
   change is driven).

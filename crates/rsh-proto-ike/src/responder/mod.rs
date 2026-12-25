@@ -25,7 +25,7 @@ use rsh_base::{AuthDecision, AuthPolicy, CapturedCredential, ConnInfo, Env, Tran
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::codec::{self, Anomaly, Body, CodecLimits, IkeVersion, Message, Port4500};
+use crate::codec::{self, Anomaly, Body, CodecLimits, IkeVersion, Message, Payload, Port4500};
 use crate::crypto::HashAlg;
 use crate::event::{
     AmplificationEvent, AnomalyDetail, AnomalyEvent, ClientOffer, CloseReason, Counters,
@@ -357,29 +357,53 @@ impl Responder {
             return Vec::new();
         }
         src.requests = src.requests.saturating_add(1);
-        let parsed = match codec::parse(ike, &self.config.limits.codec) {
-            Ok(p) => p,
-            Err(a) => {
-                let reason = match a.kind {
-                    codec::AnomalyKind::TooLong { .. } => DropReason::TooLong,
-                    _ => DropReason::TooShort,
-                };
-                self.counters.drop(reason);
-                let conn = self.conn(peer, local, &[0; 8]);
-                self.anomaly(&conn, None, AnomalyDetail::Codec(a));
-                self.exchange_event(
-                    &conn,
-                    None,
-                    bytes,
-                    nat_t_port,
-                    &Out {
-                        outcome: "dropped:unparsable".into(),
-                        ..Out::default()
-                    },
-                );
-                return Vec::new();
-            }
-        };
+        if self
+            .persona
+            .max_message_bytes
+            .is_some_and(|m| ike.len() > m)
+        {
+            self.counters.drop(DropReason::TooLong);
+            let conn = self.conn(peer, local, &[0; 8]);
+            self.exchange_event(
+                &conn,
+                None,
+                bytes,
+                nat_t_port,
+                &Out {
+                    outcome: "dropped:longer_than_receive_buffer".into(),
+                    ..Out::default()
+                },
+            );
+            return Vec::new();
+        }
+        // Only a first message (no responder SPI yet) may have its length field overlooked.
+        let relaxed = (self.persona.ignore_header_length && ike.get(8..16) == Some(&[0u8; 8]))
+            .then(|| with_true_length(ike))
+            .flatten();
+        let parsed =
+            match codec::parse(relaxed.as_deref().unwrap_or(ike), &self.config.limits.codec) {
+                Ok(p) => p,
+                Err(a) => {
+                    let reason = match a.kind {
+                        codec::AnomalyKind::TooLong { .. } => DropReason::TooLong,
+                        _ => DropReason::TooShort,
+                    };
+                    self.counters.drop(reason);
+                    let conn = self.conn(peer, local, &[0; 8]);
+                    self.anomaly(&conn, None, AnomalyDetail::Codec(a));
+                    self.exchange_event(
+                        &conn,
+                        None,
+                        bytes,
+                        nat_t_port,
+                        &Out {
+                            outcome: "dropped:unparsable".into(),
+                            ..Out::default()
+                        },
+                    );
+                    return Vec::new();
+                }
+            };
         let msg = parsed.message;
         let version = msg.header.ike_version();
         let conn = self.conn(peer, local, &msg.header.initiator_spi);
@@ -400,13 +424,21 @@ impl Responder {
         match version {
             None => {
                 self.note_version(&req, versions::OTHER);
-                self.react(
-                    &req,
-                    &mut out,
-                    &persona.reactions.unknown_major_version,
-                    "unknown_major_version",
-                    ReactExtras::default(),
-                );
+                let answered = persona
+                    .version_reply_exchanges
+                    .as_ref()
+                    .is_none_or(|l| l.contains(&msg.header.exchange_type));
+                if !answered {
+                    out.outcome = "dropped:unknown_version".into();
+                } else {
+                    self.react(
+                        &req,
+                        &mut out,
+                        &persona.reactions.unknown_major_version,
+                        "unknown_major_version",
+                        ReactExtras::default(),
+                    );
+                }
             }
             Some(IkeVersion::V1) => {
                 self.note_version(&req, versions::V1);
@@ -464,10 +496,7 @@ impl Responder {
         let mut out = Out::default();
         let keep = match key.version {
             IkeVersion::V1 => self.v1_finish(now, &mut sa, accepted, &mut out),
-            IkeVersion::V2 => {
-                self.v2_finish(now, &mut sa, accepted, &mut out);
-                false
-            }
+            IkeVersion::V2 => self.v2_finish(now, &mut sa, accepted, &mut out),
         };
         let conn = self.sa_conn(&sa);
         self.emit(IkeEvent::Exchange(ExchangeEvent {
@@ -803,6 +832,31 @@ impl Responder {
         v
     }
 
+    /// [`Responder::lookup_psk`] for an identity of a known type: entries that name another
+    /// type do not match. `identity` is its text, `raw` its bytes; entries are compared with
+    /// the bytes, except for addresses and distinguished names, which have a text form.
+    pub(crate) fn lookup_psk_typed(
+        &self,
+        cfg: &PskConfig,
+        identity: &str,
+        raw: &[u8],
+        id_type: u8,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        if let Some(p) = self.auth.known_password(SERVICE, identity, None) {
+            return Some(Zeroizing::new(p.into_bytes()));
+        }
+        let name = if matches!(id_type, 1 | 5 | 9) {
+            identity.as_bytes()
+        } else {
+            raw
+        };
+        cfg.per_identity
+            .iter()
+            .find(|e| e.covers(name, Some(id_type)))
+            .map(|e| Zeroizing::new(e.psk.bytes()))
+            .or_else(|| cfg.default.as_ref().map(|d| Zeroizing::new(d.bytes())))
+    }
+
     /// Pre-shared key for `identity`: the farm's honey account first, then the persona.
     pub(crate) fn lookup_psk(&self, cfg: &PskConfig, identity: &str) -> Option<Zeroizing<Vec<u8>>> {
         if let Some(p) = self.auth.known_password(SERVICE, identity, None) {
@@ -810,7 +864,7 @@ impl Responder {
         }
         cfg.per_identity
             .iter()
-            .find(|e| e.identity == identity)
+            .find(|e| e.covers(identity.as_bytes(), None))
             .map(|e| Zeroizing::new(e.psk.bytes()))
             .or_else(|| cfg.default.as_ref().map(|d| Zeroizing::new(d.bytes())))
     }
@@ -1005,12 +1059,21 @@ impl Responder {
                         crate::persona::SpiChoice::Generated => generated,
                         crate::persona::SpiChoice::Zero => [0; 8],
                         crate::persona::SpiChoice::Echo => h.responder_spi,
+                        crate::persona::SpiChoice::EchoOrGenerated => {
+                            if h.responder_spi == [0; 8] {
+                                generated
+                            } else {
+                                h.responder_spi
+                            }
+                        }
                     },
                     ..ctx
                 };
                 build::v2_notify_parts(spec, h, generated, &ctx, self.env.as_ref())
                     .and_then(|(hdr, p)| build::plain(hdr, vec![p]))
             }
+            // Needs the phase-1 keys of an exchange: nothing to send without one.
+            Reaction::DeleteV1(_) => None,
         };
         match bytes {
             None => out.outcome = format!("reaction:{label}:silence"),
@@ -1063,6 +1126,18 @@ impl Responder {
         self.push_timer(expires, TimerKind::Expire(key));
     }
 
+    /// Whether `peer` is below the persona's per-source block limit.
+    pub(crate) fn source_not_blocked(&mut self, peer: SocketAddr) -> bool {
+        let blocked = self
+            .persona
+            .block_half_open_per_source
+            .is_some_and(|n| self.sas.source_count(peer.ip()) >= n);
+        if blocked {
+            self.counters.drop(DropReason::SourceHalfOpenCap);
+        }
+        !blocked
+    }
+
     /// Whether `peer` may open another exchange.
     pub(crate) fn source_may_open(&mut self, peer: SocketAddr) -> bool {
         if self.sas.source_count(peer.ip()) >= self.config.limits.max_half_open_per_source {
@@ -1078,10 +1153,20 @@ impl Responder {
     }
 
     /// Starts the retransmission schedule of `sa`'s last response, sent at `sent_at`.
-    pub(crate) fn arm_retransmit(&mut self, sa: &mut Sa, sent_at: Duration) {
+    pub(crate) fn arm_retransmit(&mut self, sa: &mut Sa, sent_at: Duration, kind: ResponseKind) {
         sa.generation = sa.generation.wrapping_add(1);
         sa.retransmits_sent = 0;
         sa.retransmit_due = None;
+        if sa.key.version == IkeVersion::V1
+            && self
+                .persona
+                .retransmission
+                .v1_kinds
+                .as_ref()
+                .is_some_and(|k| !k.contains(&kind))
+        {
+            return;
+        }
         let schedule = match sa.key.version {
             IkeVersion::V1 => &self.persona.retransmission.v1,
             IkeVersion::V2 => &self.persona.retransmission.v2,
@@ -1127,7 +1212,10 @@ impl Responder {
         if !current || sa.expires <= now {
             return;
         }
-        let all = sa.last_responses();
+        let mut all = sa.last_responses();
+        if key.version == IkeVersion::V1 && self.persona.retransmission.v1_last_datagram_only {
+            all = all.split_off(all.len().saturating_sub(1));
+        }
         if all.is_empty() {
             return;
         }
@@ -1290,7 +1378,7 @@ impl Responder {
     ) -> Sa {
         Sa {
             key,
-            init: Self::init_key(req, key.version),
+            init: self.init_key(req, key.version),
             peer: req.peer,
             local: req.local,
             nat_t_port: req.nat_t_port,
@@ -1302,6 +1390,8 @@ impl Responder {
             last_request: req.ike.to_vec(),
             last_response: None,
             last_extra: Vec::new(),
+            initiated: 0,
+            answered: false,
             retransmits_sent: 0,
             retransmit_due: None,
             generation: 0,
@@ -1312,18 +1402,36 @@ impl Responder {
             ticket: None,
             v1: None,
             v2: None,
+            established: false,
         }
     }
 
     /// Refreshes an existing exchange's per-request bookkeeping.
     pub(crate) fn refresh(&self, sa: &mut Sa, req: &Req<'_>) {
         sa.requests = sa.requests.saturating_add(1);
-        sa.expires = req.now.saturating_add(self.lifetime());
+        let lifetime = match sa.key.version {
+            IkeVersion::V2 => self
+                .persona
+                .ikev2
+                .as_ref()
+                .and_then(|p| p.auth.established_lifetime_ms),
+            IkeVersion::V1 => self
+                .persona
+                .ikev1
+                .as_ref()
+                .and_then(|p| p.established_lifetime_ms),
+        }
+        .filter(|_| sa.established)
+        .map_or_else(|| self.lifetime(), Duration::from_millis);
+        sa.expires = req.now.saturating_add(lifetime);
         sa.amp = Amp {
             request_len: req.wire.len(),
             sent: 0,
         };
         sa.last_request = req.ike.to_vec();
+        // Until this request is answered, a repeat of it gets nothing: the stored datagrams
+        // answered an earlier one (they are still what a retransmission timer sends).
+        sa.answered = false;
     }
 
     /// Answers a repeated request per the persona's duplicate policy.
@@ -1334,7 +1442,13 @@ impl Responder {
                 out.outcome = "duplicate:ignored".into();
             }
             crate::persona::DuplicatePolicy::ResendLastResponse => {
-                let all = sa.last_responses();
+                // What answered the repeated message; datagrams the responder sent of its own
+                // accord with it (an XAUTH request) are only retransmitted on their timer.
+                let mut all = sa.last_responses();
+                all.truncate(all.len().saturating_sub(sa.initiated));
+                if !sa.answered {
+                    all.clear();
+                }
                 if all.is_empty() {
                     out.outcome = "duplicate:nothing_to_resend".into();
                     return;
@@ -1353,12 +1467,27 @@ impl Responder {
                     out.outcome = "duplicate:withheld".into();
                     return;
                 }
+                // A repeated first message may come from another port of the same host.
+                let any_port = match sa.key.version {
+                    IkeVersion::V1 => self
+                        .persona
+                        .ikev1
+                        .as_ref()
+                        .and_then(|p| p.duplicate_first_any_port),
+                    IkeVersion::V2 => None,
+                }
+                .unwrap_or(self.persona.duplicate_first_any_port);
+                let peer = if any_port && sa.peer.ip() == req.peer.ip() {
+                    req.peer
+                } else {
+                    sa.peer
+                };
                 for last in all {
                     self.count_sent(last.len());
                     out.responses.push(last.clone());
                     out.actions.push(Action::Send(Datagram {
                         local: sa.local,
-                        peer: sa.peer,
+                        peer,
                         bytes: last,
                     }));
                 }
@@ -1396,18 +1525,33 @@ impl Responder {
         self.sas.remove(&key);
     }
 
-    pub(crate) fn init_key(req: &Req<'_>, version: IkeVersion) -> InitKey {
+    pub(crate) fn init_key(&self, req: &Req<'_>, version: IkeVersion) -> InitKey {
         let mut message = [0u8; 32];
         for (dst, src) in message.iter_mut().zip(HashAlg::Sha256.digest(&[req.ike])) {
             *dst = src;
         }
+        let mut peer = req.peer;
+        if self.persona.duplicate_first_any_port {
+            peer.set_port(0);
+        }
         InitKey {
-            peer: req.peer,
+            peer,
             version,
             i_spi: req.msg.header.initiator_spi,
             message,
         }
     }
+}
+
+/// A copy of the message whose header length is the length it has, when that differs.
+fn with_true_length(ike: &[u8]) -> Option<Vec<u8>> {
+    let actual = u32::try_from(ike.len()).ok()?.to_be_bytes();
+    if ike.get(24..28)? == actual {
+        return None;
+    }
+    let mut copy = ike.to_vec();
+    copy.get_mut(24..28)?.copy_from_slice(&actual);
+    Some(copy)
 }
 
 /// Vendor identifiers of a message, in wire order.
@@ -1441,7 +1585,12 @@ pub(crate) fn has_certreq(msg: &Message) -> bool {
 
 /// A first unknown payload with the critical bit (IKEv2).
 pub(crate) fn critical_unknown(msg: &Message) -> Option<u8> {
-    msg.payloads.iter().find_map(|p| {
+    critical_unknown_in(&msg.payloads)
+}
+
+/// [`critical_unknown`] for a payload list.
+pub(crate) fn critical_unknown_in(payloads: &[Payload]) -> Option<u8> {
+    payloads.iter().find_map(|p| {
         (p.critical()
             && matches!(p.body, Body::Raw { .. })
             && !codec::is_known_payload_type(IkeVersion::V2, p.payload_type))

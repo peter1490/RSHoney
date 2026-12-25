@@ -11,7 +11,7 @@ use crate::conn::Fail;
 use crate::crypto::{HashAlg, ct_eq, derive_secret, hkdf_expand_label, hkdf_extract, hmac};
 use crate::error::TlsErrorKind;
 use crate::hello::ClientHelloInfo;
-use crate::persona::{TicketUse, TlsPersona};
+use crate::persona::{SessionRules, TicketUse, TlsPersona};
 use crate::session::{SessionCache, SessionKey};
 use crate::suites::{self, SuiteInfo};
 
@@ -106,6 +106,28 @@ pub(crate) fn binder(hash: HashAlg, psk: &[u8], truncated_hash: &[u8]) -> Vec<u8
     hmac(hash, &finished_key, &[truncated_hash])
 }
 
+/// Seconds a chain of resumptions may span, counted from its full handshake (0: no limit).
+fn chain_lifetime(rules: &SessionRules) -> u64 {
+    u64::from(
+        rules
+            .tls13_session_lifetime
+            .unwrap_or_else(|| rules.tls13_ticket_lifetime.min(MAX_LIFETIME_SECS)),
+    )
+}
+
+/// The `ticket_lifetime` of a ticket issued at `now_ms` in a chain begun at `origin_ms`: what
+/// is left of the chain, in whole seconds elapsed, never more than a first ticket gets.
+pub(crate) fn remaining_lifetime(rules: &SessionRules, origin_ms: u64, now_ms: u64) -> u32 {
+    let chain = chain_lifetime(rules);
+    if chain == 0 {
+        return rules.tls13_ticket_lifetime;
+    }
+    let left = chain.saturating_sub(now_ms.saturating_sub(origin_ms) / 1000);
+    u32::try_from(left)
+        .unwrap_or(u32::MAX)
+        .min(rules.tls13_ticket_lifetime)
+}
+
 /// Milliseconds since the Unix epoch as the environment sees it.
 pub(crate) fn unix_millis(env: &dyn Env) -> u64 {
     env.now()
@@ -121,6 +143,8 @@ pub(crate) struct Accepted {
     pub psk: Vec<u8>,
     /// When the full handshake behind this ticket was, Unix milliseconds.
     pub origin_ms: u64,
+    /// The `max_fragment_length` code of the session the ticket stands for.
+    pub max_fragment: Option<u8>,
 }
 
 /// What [`select`] looks at.
@@ -135,6 +159,29 @@ pub(crate) struct Offer<'a> {
     pub transcript: &'a [u8],
     /// The cipher suite chosen for this handshake.
     pub suite: &'static SuiteInfo,
+}
+
+/// What a hello offering a pre-shared key must hold, whether or not the key is then used
+/// (RFC 8446 §4.2.9 and §4.2.11): `pre_shared_key` last, and `psk_key_exchange_modes`.
+pub(crate) fn check_offer_shape(persona: &TlsPersona, hello: &ClientHelloInfo) -> Result<(), Fail> {
+    if !hello.has_extension(ext::PRE_SHARED_KEY) {
+        return Ok(());
+    }
+    if hello.extensions.last().map(|e| e.ext_type.0) != Some(ext::PRE_SHARED_KEY) {
+        return Err(Fail::react(
+            TlsErrorKind::BadPreSharedKey,
+            &persona.reactions.bad_psk,
+        ));
+    }
+    if !hello.has_extension(ext::PSK_KEY_EXCHANGE_MODES) {
+        return Err(Fail::react(
+            TlsErrorKind::MissingExtension {
+                ext_type: crate::codes::ExtensionType(ext::PSK_KEY_EXCHANGE_MODES),
+            },
+            &persona.reactions.missing_extension,
+        ));
+    }
+    Ok(())
 }
 
 /// Looks at a hello that may offer PSKs. `Ok(None)`: continue with a full handshake. The
@@ -153,18 +200,7 @@ pub(crate) fn select(offer: &Offer<'_>) -> Result<Option<Accepted>, Fail> {
         return Ok(None);
     };
     let bad = || Fail::react(TlsErrorKind::BadPreSharedKey, &persona.reactions.bad_psk);
-    // RFC 8446 §4.2.11 and §4.2.9.
-    if hello.extensions.last().map(|e| e.ext_type.0) != Some(ext::PRE_SHARED_KEY) {
-        return Err(bad());
-    }
-    if !hello.has_extension(ext::PSK_KEY_EXCHANGE_MODES) {
-        return Err(Fail::react(
-            TlsErrorKind::MissingExtension {
-                ext_type: crate::codes::ExtensionType(ext::PSK_KEY_EXCHANGE_MODES),
-            },
-            &persona.reactions.missing_extension,
-        ));
-    }
+    check_offer_shape(persona, hello)?;
     let offered = parse_offered(body).ok_or_else(bad)?;
     let Some(cache) = cache else {
         return Ok(None);
@@ -174,12 +210,7 @@ pub(crate) fn select(offer: &Offer<'_>) -> Result<Option<Accepted>, Fail> {
     }
     let rules = &persona.sessions;
     let lifetime = u64::from(rules.tls13_ticket_lifetime.min(MAX_LIFETIME_SECS));
-    // What a chain of resumptions may span, counted from its full handshake (0: no limit).
-    let chain = u64::from(
-        rules
-            .tls13_session_lifetime
-            .unwrap_or_else(|| rules.tls13_ticket_lifetime.min(MAX_LIFETIME_SECS)),
-    );
+    let chain = chain_lifetime(rules);
     let now_ms = unix_millis(env);
     for (index, identity) in offered.identities.iter().enumerate() {
         let key = SessionKey::Ticket13(identity.identity);
@@ -236,6 +267,7 @@ pub(crate) fn select(offer: &Offer<'_>) -> Result<Option<Accepted>, Fail> {
             index: u16::try_from(index).map_err(|_| bad())?,
             psk: session.master,
             origin_ms: ticket.origin_ms,
+            max_fragment: session.max_fragment,
         }));
     }
     Ok(None)

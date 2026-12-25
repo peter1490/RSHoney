@@ -1,0 +1,112 @@
+# File operations run on a real Linux file system (by capture.sh) and on rsh-vfs
+# (by tests/reference_fs.rs). One scenario per line:
+#
+#     name | setup | operations
+#
+# Setup: `file PATH CONTENT`, `dir PATH`, `sym TARGET PATH`, `hard EXISTING PATH`.
+# Every operation gives one result: `ok`, `ok:DATA`, a number, `moved`/`same` or an errno.
+# Paths are relative to the scenario's own empty directory. A name that starts with `ro_`
+# runs its operations on a file system remounted read-only.
+
+# --- hard links ------------------------------------------------------------------------
+link_ok            | file a one            | link a b ; nlink a ; nlink b ; same a b ; cat b
+link_missing       |                       | link nothing b
+link_exists        | file a one ; file b two | link a b ; cat b
+link_to_dir        | file a one ; dir d    | link a d ; nlink a
+link_of_dir        | dir d                 | link d e
+link_of_dir_exists | dir d ; file f x      | link d f
+link_missing_parent | file a one           | link a nodir/b
+link_parent_is_file | file a one ; file f x | link a f/b
+link_source_in_file | file f x             | link f/a b
+link_new_slash     | file a one            | link a b/ ; nlink a
+link_new_dot       | file a one ; dir d    | link a d/.
+link_self          | file a one            | link a a
+link_long_name     | file a one            | link a xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+link_missing_source_and_dest_exists | file b two | link nothing b
+link_symlink       | file a one ; sym a l  | link l h ; nlink a ; nlink h ; readlink h
+link_dangling      | sym nothing l         | link l h ; readlink h
+link_unlink_first  | file a one            | link a b ; unlink a ; nlink b ; cat b
+link_write_through | file a one            | link a b ; open h a w ; write h two ; close h ; cat b
+link_truncate      | file a one            | link a b ; truncate b 1 ; cat a
+rename_same_file   | file a one ; hard a b | rename a b ; nlink a ; cat a ; cat b
+rename_over_link   | file a one ; hard a b ; file c three | rename c b ; nlink a ; cat a ; cat b
+rename_link        | file a one ; hard a b | rename a c ; nlink b ; cat c ; cat a
+
+# --- removal and rename errors ----------------------------------------------------------
+unlink_missing     |                       | unlink nothing
+unlink_dir         | dir d                 | unlink d
+unlink_slash       | file a one            | unlink a/
+rmdir_file         | file a one            | rmdir a
+rmdir_missing      |                       | rmdir nothing
+rmdir_full         | dir d ; file d/f x    | rmdir d
+rmdir_dot          | dir d                 | rmdir d/.
+rmdir_symlink      | dir d ; sym d l       | rmdir l
+mkdir_exists       | dir d ; file a one    | mkdir d ; mkdir a
+mkdir_in_file      | file a one            | mkdir a/b
+rename_missing     |                       | rename nothing b
+rename_dir_over_full | dir d ; dir e ; file e/f x | rename d e
+rename_dir_over_empty | dir d ; dir e      | rename d e ; rmdir e
+rename_file_over_dir | file a one ; dir d  | rename a d
+rename_dir_over_file | dir d ; file a one  | rename d a
+rename_into_self   | dir d                 | rename d d/e
+rename_slash       | file a one            | rename a/ b
+symlink_exists     | file a one            | symlink x a
+
+# --- opening ----------------------------------------------------------------------------
+open_missing       |                       | open h nothing r
+open_in_file       | file a one            | open h a/b r
+open_excl_exists   | file a one            | open h a wcx
+open_excl_dangling | sym nothing l         | open h l wcx
+open_dir_write     | dir d                 | open h d w
+open_missing_parent |                      | open h no/f wc
+open_loop          | sym l l               | open h l r
+open_create        |                       | open h f wc ; nlink f ; write h x ; close h ; cat f
+open_trunc         | file a one            | open h a wt ; cat a
+
+# --- handles ----------------------------------------------------------------------------
+read_write_only    | file a one            | open h a w ; read h 3
+write_read_only    | file a one            | open h a r ; write h x ; cat a
+ftrunc_read_only   | file a one            | open h a r ; ftrunc h 0 ; cat a
+read_after_close   | file a one            | open h a r ; close h ; read h 1
+write_after_close  | file a one            | open h a w ; close h ; write h x
+close_twice        | file a one            | open h a r ; close h ; close h
+read_past_end      | file a one            | open h a r ; read h 10 ; read h 10
+pwrite_past_end    | file a ab             | open h a w ; pwrite h 4 cd ; size a
+append_ignores_offset | file a ab          | open h a a ; write h cd ; cat a
+unlinked_read      | file a one            | open h a r ; unlink a ; read h 3 ; fnlink h ; open g a r
+unlinked_write     | file a one            | open h a rw ; unlink a ; write h x ; fnlink h ; cat a
+renamed_read       | file a one            | open h a r ; rename a b ; read h 3 ; fnlink h
+replaced_read      | file a one ; file b two | open h a r ; rename b a ; read h 3 ; cat a ; fnlink h
+written_seen       | file a one            | open h a r ; open g a w ; write g two ; read h 3
+link_of_open       | file a one            | open h a r ; link a b ; unlink a ; fnlink h ; cat b
+truncate_under_read | file a onetwo        | open h a r ; truncate a 3 ; read h 6
+
+# --- read only ----------------------------------------------------------------------------
+ro_link            | file a one            | link a b
+ro_link_exists     | file a one ; file b two | link a b
+ro_link_missing    |                       | link nothing b
+ro_unlink          | file a one            | unlink a
+ro_unlink_missing  |                       | unlink nothing
+ro_mkdir           |                       | mkdir d
+ro_mkdir_exists    | dir d                 | mkdir d
+ro_open_write      | file a one            | open h a w
+ro_open_create     |                       | open h f wc
+ro_read            | file a one            | cat a
+ro_truncate        | file a one            | truncate a 0
+ro_rename          | file a one            | rename a b
+
+# --- access times -------------------------------------------------------------------------
+atime_read         | file a one            | old a ; sleep ; mark a ; cat a ; moved a
+atime_read_again   | file a one            | old a ; sleep ; cat a ; mark a ; sleep ; cat a ; moved a
+atime_after_write  | file a one            | old a ; sleep ; cat a ; sleep ; open h a w ; write h two ; close h ; mark a ; sleep ; cat a ; moved a
+atime_stat         | file a one            | old a ; sleep ; mark a ; size a ; nlink a ; moved a
+atime_open_only    | file a one            | old a ; sleep ; mark a ; open h a r ; close h ; moved a
+atime_handle_read  | file a one            | old a ; sleep ; mark a ; open h a r ; read h 3 ; moved a ; close h
+atime_empty_read   | file a one            | old a ; sleep ; mark a ; open h a r ; read h 0 ; moved a ; close h
+atime_past_end     | file a one            | old a ; sleep ; open h a r ; read h 3 ; old a ; sleep ; mark a ; read h 3 ; moved a
+atime_readdir      | dir d ; file d/f x    | old d ; sleep ; mark d ; ls d ; moved d
+atime_readdir_again | dir d                | old d ; sleep ; ls d ; mark d ; sleep ; ls d ; moved d
+atime_lookup_dir   | dir d ; file d/f x    | old d ; sleep ; mark d ; cat d/f ; moved d
+atime_readlink     | file a one ; sym a l  | sleep ; mark l ; readlink l ; moved l
+atime_follow       | file a one ; sym a l  | sleep ; mark l ; cat l ; moved l
+atime_new_file     |                       | open h f wc ; write h x ; close h ; sleep ; mark f ; cat f ; moved f

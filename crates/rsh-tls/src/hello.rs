@@ -1,5 +1,7 @@
 //! ClientHello parsing. Every field is kept in wire order; nothing is normalised away.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{Reader, u16_list};
@@ -55,7 +57,14 @@ pub enum HelloAnomaly {
     },
 }
 
-/// A parsed ClientHello. Everything an attacker sent, in the order they sent it.
+/// Entries of one list a client chooses the length of that are copied into the parsed fields
+/// ([`ClientHelloInfo::alpn`], [`ClientHelloInfo::key_shares`]). A copy costs many times what
+/// an entry takes on the wire; real clients send a handful.
+pub const MAX_LISTED_ENTRIES: usize = 64;
+
+/// A parsed ClientHello: what the client sent, in the order it sent it. `extensions` has every
+/// extension whole; of the lists read out of their bodies, `alpn` and `key_shares` stop after
+/// [`MAX_LISTED_ENTRIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHelloInfo {
     /// Version in the header of the first record.
@@ -88,9 +97,10 @@ pub struct ClientHelloInfo {
     pub signature_algorithms_cert: Vec<SignatureScheme>,
     /// First `host_name` of `server_name`, when it is valid UTF-8.
     pub sni: Option<String>,
-    /// ALPN protocol names (lossy UTF-8; raw bytes are in `extensions`).
+    /// ALPN protocol names (lossy UTF-8; raw bytes are in `extensions`), the first
+    /// [`MAX_LISTED_ENTRIES`] of them.
     pub alpn: Vec<String>,
-    /// TLS 1.3 key shares in wire order.
+    /// TLS 1.3 key shares in wire order, the first [`MAX_LISTED_ENTRIES`] of them.
     pub key_shares: Vec<KeyShareEntry>,
     /// `psk_key_exchange_modes` in wire order.
     #[serde(with = "hexser::bytes")]
@@ -99,12 +109,56 @@ pub struct ClientHelloInfo {
     pub max_fragment_length: Option<u8>,
     /// Oddities that did not prevent parsing.
     pub anomalies: Vec<HelloAnomaly>,
-    /// ALPN protocol names as raw bytes (not serialised: in `extensions`).
-    #[serde(skip)]
-    pub(crate) alpn_raw: Vec<Vec<u8>>,
     /// The hello had an extensions block, possibly an empty one.
     #[serde(skip)]
     pub(crate) has_extension_block: bool,
+    /// What a strict server may refuse although it parses.
+    #[serde(skip)]
+    pub(crate) oddities: Oddities,
+}
+
+/// A hello that did not parse.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refused {
+    pub reason: HelloError,
+    /// The message had been taken apart: its framing held, and the fault is in what one of its
+    /// parts says. A server that has not come that far does not know the hello's version.
+    pub taken_apart: bool,
+}
+
+impl Refused {
+    fn unread(reason: HelloError) -> Self {
+        Self {
+            reason,
+            taken_apart: false,
+        }
+    }
+
+    fn read(reason: HelloError) -> Self {
+        Self {
+            reason,
+            taken_apart: true,
+        }
+    }
+}
+
+/// Well-formed oddities of a ClientHello that some servers refuse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Oddities {
+    /// `supported_groups` or `signature_algorithms` with an empty list.
+    pub empty_list: bool,
+    /// A `server_name` list with an entry that is no host name, or with two entries.
+    pub sni_list: bool,
+    /// A host name with a NUL byte or longer than 255 bytes.
+    pub sni_value: bool,
+    /// A host name entry of no bytes.
+    pub sni_empty: bool,
+    /// The first host name is not all printable ASCII (a space is not), and has no NUL.
+    pub sni_unprintable: bool,
+    /// A `server_name` extension with no body.
+    pub sni_no_body: bool,
+    /// A `status_request` body that does not parse as RFC 6066 §8 defines it.
+    pub bad_status_request: bool,
 }
 
 /// Why a ClientHello was rejected as malformed.
@@ -145,6 +199,21 @@ impl ClientHelloInfo {
             .map(|e| e.data.as_slice())
     }
 
+    /// Every ALPN protocol name as sent, read from the extension: what is negotiated from a
+    /// list of any length costs no memory beyond the bytes of the hello.
+    pub(crate) fn alpn_names(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        let mut extension = Reader::new(self.extension(ext::ALPN).unwrap_or(&[]));
+        let mut names = Reader::new(extension.vec16().unwrap_or(&[]));
+        std::iter::from_fn(move || names.vec8())
+    }
+
+    /// Every key share as sent, group and public key, read from the extension.
+    pub(crate) fn offered_shares(&self) -> impl Iterator<Item = (u16, &[u8])> + '_ {
+        let mut extension = Reader::new(self.extension(ext::KEY_SHARE).unwrap_or(&[]));
+        let mut shares = Reader::new(extension.vec16().unwrap_or(&[]));
+        std::iter::from_fn(move || Some((shares.u16()?, shares.vec16()?)))
+    }
+
     pub(crate) fn offers_suite(&self, s: u16) -> bool {
         self.cipher_suites.iter().any(|c| c.0 == s)
     }
@@ -156,8 +225,8 @@ impl ClientHelloInfo {
 
     /// Parses an SSL 2.0-compatible ClientHello (RFC 5246 Appendix E.2): `message` is what
     /// follows the two-byte record header, from the message type through the challenge.
-    pub(crate) fn parse_sslv2(message: &[u8]) -> Result<Self, HelloError> {
-        let short = || HelloError::Truncated;
+    pub(crate) fn parse_sslv2(message: &[u8]) -> Result<Self, Refused> {
+        let short = || Refused::unread(HelloError::Truncated);
         let mut r = Reader::new(message);
         if r.u8().ok_or_else(short)? != 1 {
             return Err(short());
@@ -169,11 +238,14 @@ impl ClientHelloInfo {
         let specs = r.take(specs_len).ok_or_else(short)?;
         let session_id = r.take(session_len).ok_or_else(short)?;
         let challenge = r.take(challenge_len).ok_or_else(short)?;
-        if !r.is_empty() || specs.len() % 3 != 0 || session_id.len() > 32 {
+        if !r.is_empty() || session_id.len() > 32 {
             return Err(short());
         }
+        if specs.len() % 3 != 0 {
+            return Err(Refused::read(HelloError::Truncated));
+        }
         if specs.is_empty() {
-            return Err(HelloError::EmptyList);
+            return Err(Refused::read(HelloError::EmptyList));
         }
         // A TLS suite is a three-byte spec that begins with zero.
         let cipher_suites = specs
@@ -212,29 +284,40 @@ impl ClientHelloInfo {
             psk_key_exchange_modes: Vec::new(),
             max_fragment_length: None,
             anomalies: vec![HelloAnomaly::Sslv2Framing],
-            alpn_raw: Vec::new(),
             has_extension_block: false,
+            oddities: Oddities::default(),
         })
     }
 
     /// Parses a ClientHello body (the handshake message without its four-byte header).
     pub fn parse(body: &[u8], record_version: u16) -> Result<Self, HelloError> {
+        Self::parse_with(body, record_version, None).map_err(|refused| refused.reason)
+    }
+
+    /// [`Self::parse`], accepting a second occurrence of an extension type that is not among
+    /// `recognised`, where that is given.
+    pub(crate) fn parse_with(
+        body: &[u8],
+        record_version: u16,
+        recognised: Option<&[ExtensionType]>,
+    ) -> Result<Self, Refused> {
+        let cut = || Refused::unread(HelloError::Truncated);
         let mut r = Reader::new(body);
-        let legacy_version = r.u16().ok_or(HelloError::Truncated)?;
-        let random = r.take(32).ok_or(HelloError::Truncated)?.to_vec();
-        let session_id = r.vec8().ok_or(HelloError::Truncated)?;
+        let legacy_version = r.u16().ok_or_else(cut)?;
+        let random = r.take(32).ok_or_else(cut)?.to_vec();
+        let session_id = r.vec8().ok_or_else(cut)?;
         if session_id.len() > 32 {
-            return Err(HelloError::Truncated);
+            return Err(cut());
         }
-        let suites = r.vec16().ok_or(HelloError::Truncated)?;
+        let suites = r.vec16().ok_or_else(cut)?;
         let cipher_suites: Vec<CipherSuite> = u16_list(suites)
-            .ok_or(HelloError::Truncated)?
+            .ok_or_else(|| Refused::read(HelloError::Truncated))?
             .into_iter()
             .map(CipherSuite)
             .collect();
-        let compression = r.vec8().ok_or(HelloError::Truncated)?;
+        let compression = r.vec8().ok_or_else(cut)?;
         if cipher_suites.is_empty() || compression.is_empty() {
-            return Err(HelloError::EmptyList);
+            return Err(Refused::read(HelloError::EmptyList));
         }
         let mut hello = ClientHelloInfo {
             record_version: ProtocolVersion(record_version),
@@ -255,8 +338,8 @@ impl ClientHelloInfo {
             psk_key_exchange_modes: Vec::new(),
             max_fragment_length: None,
             anomalies: Vec::new(),
-            alpn_raw: Vec::new(),
             has_extension_block: false,
+            oddities: Oddities::default(),
         };
         if !(0x0300..=0x0304).contains(&record_version) {
             hello.anomalies.push(HelloAnomaly::UnusualRecordVersion {
@@ -266,27 +349,39 @@ impl ClientHelloInfo {
         if r.is_empty() {
             return Ok(hello);
         }
-        let exts = r.vec16().ok_or(HelloError::Truncated)?;
+        let exts = r.vec16().ok_or_else(cut)?;
         hello.has_extension_block = true;
         if !r.is_empty() {
             hello.anomalies.push(HelloAnomaly::TrailingBytes {
                 count: r.remaining(),
             });
         }
+        // The whole block is taken apart before any body is read, as OpenSSL does: a type
+        // sent twice is found before what is wrong inside either copy.
         let mut er = Reader::new(exts);
+        let mut first_copies = Vec::new();
+        // The client chooses how many there are: looking through them again for each would
+        // cost their square.
+        let mut seen = HashSet::new();
         while !er.is_empty() {
-            let t = er.u16().ok_or(HelloError::Truncated)?;
-            let data = er.vec16().ok_or(HelloError::Truncated)?;
-            if hello.has_extension(t) {
-                return Err(HelloError::DuplicateExtension {
+            let t = er.u16().ok_or_else(cut)?;
+            let data = er.vec16().ok_or_else(cut)?;
+            let repeated = !seen.insert(t);
+            if repeated && recognised.is_none_or(|known| known.contains(&ExtensionType(t))) {
+                return Err(Refused::unread(HelloError::DuplicateExtension {
                     ext_type: ExtensionType(t),
-                });
+                }));
             }
             hello.extensions.push(RawExtension {
                 ext_type: ExtensionType(t),
                 data: data.to_vec(),
             });
-            hello.parse_extension(t, data)?;
+            if !repeated {
+                first_copies.push((t, data));
+            }
+        }
+        for (t, data) in first_copies {
+            hello.parse_extension(t, data).map_err(Refused::read)?;
         }
         if let Some(pos) = hello
             .extensions
@@ -299,6 +394,13 @@ impl ClientHelloInfo {
         Ok(hello)
     }
 
+    /// Records an oddity once, however often the hello shows it: the list stays short.
+    fn note(&mut self, anomaly: HelloAnomaly) {
+        if !self.anomalies.contains(&anomaly) {
+            self.anomalies.push(anomaly);
+        }
+    }
+
     fn parse_extension(&mut self, t: u16, data: &[u8]) -> Result<(), HelloError> {
         let bad = || HelloError::MalformedExtension {
             ext_type: ExtensionType(t),
@@ -307,7 +409,9 @@ impl ClientHelloInfo {
         match t {
             ext::SERVER_NAME => {
                 if data.is_empty() {
-                    // Allowed in a ServerHello; tolerated in a ClientHello as "no name".
+                    // Allowed in a ServerHello; tolerated in a ClientHello as "no name",
+                    // unless the persona refuses it.
+                    self.oddities.sni_no_body = true;
                     return Ok(());
                 }
                 let list = r.vec16().ok_or_else(bad)?;
@@ -315,15 +419,28 @@ impl ClientHelloInfo {
                     return Err(bad());
                 }
                 let mut lr = Reader::new(list);
+                let mut entries = 0usize;
                 while !lr.is_empty() {
                     let name_type = lr.u8().ok_or_else(bad)?;
                     let name = lr.vec16().ok_or_else(bad)?;
+                    entries = entries.saturating_add(1);
+                    if name_type != 0 || entries > 1 {
+                        self.oddities.sni_list = true;
+                    }
+                    self.oddities.sni_empty |= name_type == 0 && name.is_empty();
+                    if name_type == 0 && (name.len() > 255 || name.contains(&0)) {
+                        self.oddities.sni_value = true;
+                    }
                     if name_type == 0 && self.sni.is_none() {
                         match std::str::from_utf8(name) {
                             Ok(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()) => {
                                 self.sni = Some(s.to_owned());
                             }
-                            _ => self.anomalies.push(HelloAnomaly::InvalidServerName),
+                            _ => {
+                                self.oddities.sni_unprintable |=
+                                    !name.is_empty() && !name.contains(&0);
+                                self.note(HelloAnomaly::InvalidServerName);
+                            }
                         }
                     }
                 }
@@ -333,6 +450,7 @@ impl ClientHelloInfo {
                 if !r.is_empty() {
                     return Err(bad());
                 }
+                self.oddities.empty_list |= list.is_empty();
                 self.supported_groups = u16_list(list)
                     .ok_or_else(bad)?
                     .into_iter()
@@ -351,6 +469,7 @@ impl ClientHelloInfo {
                 if !r.is_empty() {
                     return Err(bad());
                 }
+                self.oddities.empty_list |= list.is_empty();
                 let v: Vec<SignatureScheme> = u16_list(list)
                     .ok_or_else(bad)?
                     .into_iter()
@@ -373,13 +492,12 @@ impl ClientHelloInfo {
                     if p.is_empty() {
                         return Err(bad());
                     }
-                    if std::str::from_utf8(p).is_err()
-                        && !self.anomalies.contains(&HelloAnomaly::NonUtf8Alpn)
-                    {
-                        self.anomalies.push(HelloAnomaly::NonUtf8Alpn);
+                    if std::str::from_utf8(p).is_err() {
+                        self.note(HelloAnomaly::NonUtf8Alpn);
                     }
-                    self.alpn.push(String::from_utf8_lossy(p).into_owned());
-                    self.alpn_raw.push(p.to_vec());
+                    if self.alpn.len() < MAX_LISTED_ENTRIES {
+                        self.alpn.push(String::from_utf8_lossy(p).into_owned());
+                    }
                 }
             }
             ext::SUPPORTED_VERSIONS => {
@@ -405,10 +523,12 @@ impl ClientHelloInfo {
                     if key.is_empty() {
                         return Err(bad());
                     }
-                    self.key_shares.push(KeyShareEntry {
-                        group: NamedGroup(group),
-                        key_exchange: key.to_vec(),
-                    });
+                    if self.key_shares.len() < MAX_LISTED_ENTRIES {
+                        self.key_shares.push(KeyShareEntry {
+                            group: NamedGroup(group),
+                            key_exchange: key.to_vec(),
+                        });
+                    }
                 }
             }
             ext::PSK_KEY_EXCHANGE_MODES => {
@@ -431,8 +551,17 @@ impl ClientHelloInfo {
                     return Err(bad());
                 }
                 if !inner.is_empty() {
-                    self.anomalies.push(HelloAnomaly::NonEmptyRenegotiationInfo);
+                    self.note(HelloAnomaly::NonEmptyRenegotiationInfo);
                 }
+            }
+            ext::STATUS_REQUEST => {
+                // Only `ocsp` (1) is defined; a request of another type is left alone.
+                let well_formed = match r.u8() {
+                    Some(1) => r.vec16().is_some() && r.vec16().is_some() && r.is_empty(),
+                    Some(_) => true,
+                    None => false,
+                };
+                self.oddities.bad_status_request = !well_formed;
             }
             ext::EXTENDED_MASTER_SECRET if !data.is_empty() => return Err(bad()),
             _ => {}

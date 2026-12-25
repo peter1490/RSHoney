@@ -37,6 +37,8 @@ const MAX_DATA: u32 = 1024 * 1024;
 struct Text {
     value: String,
     room: u16,
+    /// Whether any character, a terminator included, was sent.
+    sent: bool,
 }
 
 impl NdrIn<'_> {
@@ -50,8 +52,13 @@ impl NdrIn<'_> {
 
     /// The buffer of an `RPC_UNICODE_STRING`, without its terminator.
     fn text_body(&mut self, present: bool) -> Option<String> {
+        self.text_counted(present).map(|(s, _)| s)
+    }
+
+    /// [`NdrIn::text_body`] with the number of characters sent, a terminator included.
+    fn text_counted(&mut self, present: bool) -> Option<(String, usize)> {
         if !present {
-            return Some(String::new());
+            return Some((String::new(), 0));
         }
         let _max = self.u32()?;
         let offset = self.u32()?;
@@ -63,15 +70,17 @@ impl NdrIn<'_> {
         if s.ends_with('\0') {
             s.pop();
         }
-        Some(s)
+        Some((s, actual))
     }
 
     /// An `RPC_UNICODE_STRING` parameter.
     fn unicode(&mut self) -> Option<Text> {
         let (room, present) = self.text_head()?;
+        let (value, characters) = self.text_counted(present)?;
         Some(Text {
-            value: self.text_body(present)?,
+            value,
             room,
+            sent: characters > 0,
         })
     }
 
@@ -135,6 +144,23 @@ impl NdrOut {
         self.u32(u32::try_from(units.len()).unwrap_or(0));
         for u in units {
             self.b.put_u16(u);
+        }
+    }
+
+    /// An `RPC_UNICODE_STRING` as it was sent.
+    fn echo_unicode(&mut self, text: &Text) {
+        let value = (text.sent).then_some(text.value.as_str());
+        match value {
+            Some(v) => self.unicode(Some(v), text.room, true),
+            None => {
+                self.b.pad_to(4);
+                self.b.put_u16(0);
+                self.b.put_u16(text.room);
+                self.ptr();
+                self.u32(u32::from(text.room / 2));
+                self.u32(0);
+                self.u32(0);
+            }
         }
     }
 
@@ -629,6 +655,25 @@ impl RpcPipe {
                 } else {
                     Some((n.u32()?, n.u32()?))
                 };
+                if class.is_none() {
+                    // smbd wants a class buffer: without one the arguments come back as
+                    // they were sent, with `ERROR_INVALID_PARAMETER`.
+                    let mut o = call.out(n);
+                    o.echo_unicode(&name);
+                    o.u32(0);
+                    match time {
+                        Some((low, high)) => {
+                            o.ptr();
+                            o.u32(low);
+                            o.u32(high);
+                        }
+                        None => o.u32(0),
+                    }
+                    let status = p.codes.invalid_parameter;
+                    o.u32(status);
+                    let detail = format!("key={} index={index}", handle.path);
+                    return Some(reply(o, "BaseRegEnumKey", detail, status));
+                }
                 let found = call.key(&handle, ENUMERATE_SUB_KEYS).and_then(|k| {
                     k.subkeys
                         .into_iter()

@@ -6,7 +6,7 @@
 //! `rules` each piece remembers the range it arrived as (its origin), pieces are split where a
 //! newer arrival wins part of them, and nothing is merged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::persona::{OverlapPolicy, OverlapWinner};
 
@@ -15,7 +15,30 @@ struct Piece {
     end: u64,
     /// Range of the arrival these bytes came from.
     origin: (u64, u64),
-    data: Vec<u8>,
+    /// A queue, so that a merged range grows at either end without moving what it holds.
+    data: VecDeque<u8>,
+}
+
+/// Overwrites the bytes of `buf` from `at` with `bytes`; what would reach past its end is
+/// left out.
+fn overwrite(buf: &mut VecDeque<u8>, at: usize, bytes: &[u8]) {
+    let (front, back) = buf.as_mut_slices();
+    let in_front = front.len().saturating_sub(at).min(bytes.len());
+    let (head, tail) = bytes.split_at(in_front);
+    if let Some(dst) = front.get_mut(at..at.saturating_add(in_front)) {
+        dst.copy_from_slice(head);
+    }
+    let at = at.saturating_sub(front.len()).saturating_add(0);
+    let n = back.len().saturating_sub(at).min(tail.len());
+    if let (Some(dst), Some(src)) = (back.get_mut(at..at.saturating_add(n)), tail.get(..n)) {
+        dst.copy_from_slice(src);
+    }
+}
+
+/// The bytes `from..to` of `buf`, as far as it has them.
+fn copy_of(buf: &VecDeque<u8>, from: usize, to: usize) -> VecDeque<u8> {
+    let to = to.min(buf.len());
+    buf.range(from.min(to)..to).copied().collect()
 }
 
 /// What an insertion did.
@@ -31,12 +54,34 @@ pub(crate) struct InsertOutcome {
     pub discarded: bool,
 }
 
+/// A range of the result of a split insertion: of the piece at `of`, or of the arrival.
+struct Part {
+    from: u64,
+    to: u64,
+    origin: (u64, u64),
+    of: Option<u64>,
+}
+
+impl Part {
+    fn fresh(from: u64, to: u64, origin: (u64, u64)) -> Part {
+        Part {
+            from,
+            to,
+            origin,
+            of: None,
+        }
+    }
+}
+
 /// Out-of-order data keyed by offset.
 #[derive(Debug, Default)]
 pub(crate) struct Reassembler {
     pieces: BTreeMap<u64, Piece>,
     bytes: usize,
     policy: OverlapPolicy,
+    /// Bytes written into the buffers of pieces, to bound the work of merging.
+    #[cfg(test)]
+    moved: u64,
 }
 
 fn len64(n: usize) -> u64 {
@@ -54,8 +99,18 @@ impl Reassembler {
             pieces: BTreeMap::new(),
             bytes: 0,
             policy,
+            #[cfg(test)]
+            moved: 0,
         }
     }
+
+    #[cfg(test)]
+    fn count(&mut self, n: usize) {
+        self.moved = self.moved.saturating_add(len64(n));
+    }
+
+    #[cfg(not(test))]
+    fn count(&mut self, _: usize) {}
 
     /// Bytes held.
     pub(crate) fn bytes(&self) -> usize {
@@ -125,13 +180,17 @@ impl Reassembler {
             return;
         }
         o.overlapped = true;
-        let old = p.data.get(idx(os - start)..idx(oe - start));
-        let new = data.get(idx(os - off)..idx(oe - off));
-        if old != new {
+        let to = idx(oe - start).min(p.data.len());
+        let old = p.data.range(idx(os - start).min(to)..to);
+        let new = data.get(idx(os - off)..idx(oe - off)).unwrap_or(&[]);
+        if !old.eq(new.iter()) {
             o.conflict = true;
         }
     }
 
+    /// The longest piece touched keeps its buffer and the rest is written around it. A byte
+    /// already held moves again only into a range at least twice the one it was in, so the
+    /// work of a stream does not grow with the number of segments times the bytes held.
     fn insert_merged(
         &mut self,
         off: u64,
@@ -145,12 +204,16 @@ impl Reassembler {
         let mut start = off;
         let mut stop = end;
         let mut old_len = 0usize;
+        let mut longest: Option<(u64, usize)> = None;
         for k in &keys {
             if let Some(p) = self.pieces.get(k) {
                 Self::compare(*k, p, off, end, data, o);
                 start = start.min(*k);
                 stop = stop.max(p.end);
                 old_len = old_len.saturating_add(p.data.len());
+                if longest.is_none_or(|(_, n)| p.data.len() > n) {
+                    longest = Some((*k, p.data.len()));
+                }
             }
         }
         let new_len = idx(stop - start);
@@ -159,24 +222,45 @@ impl Reassembler {
         if growth > headroom || new_count > max_pieces {
             return;
         }
-        let mut merged = vec![0u8; new_len];
-        let put = |merged: &mut Vec<u8>, at: u64, bytes: &[u8]| {
-            let r = idx(at - start);
-            if let Some(dst) = merged.get_mut(r..r.saturating_add(bytes.len())) {
-                dst.copy_from_slice(bytes);
-            }
+        let base = longest.and_then(|(k, _)| Some((k, self.pieces.remove(&k)?)));
+        let (at, kept_end, mut merged) = match base {
+            Some((k, p)) => (k, p.end, p.data),
+            None => (off, off, VecDeque::new()),
         };
+        let before = idx(at.saturating_sub(start));
+        for _ in 0..before {
+            merged.push_front(0);
+        }
+        let after = new_len.saturating_sub(merged.len());
+        merged.resize(new_len, 0);
+        self.count(before.saturating_add(after));
         let new_wins = self.policy == OverlapPolicy::Last;
         if !new_wins {
-            put(&mut merged, off, data);
+            // Around the bytes of the base, which stay.
+            if off < at {
+                let n = idx(at.min(end) - off);
+                overwrite(&mut merged, idx(off - start), data.get(..n).unwrap_or(&[]));
+                self.count(n);
+            }
+            if end > kept_end {
+                let from = kept_end.max(off);
+                let tail = data.get(idx(from - off)..).unwrap_or(&[]);
+                overwrite(&mut merged, idx(from - start), tail);
+                self.count(tail.len());
+            }
         }
         for k in &keys {
             if let Some(p) = self.pieces.remove(k) {
-                put(&mut merged, *k, &p.data);
+                let (head, tail) = p.data.as_slices();
+                let r = idx(*k - start);
+                overwrite(&mut merged, r, head);
+                overwrite(&mut merged, r.saturating_add(head.len()), tail);
+                self.count(p.data.len());
             }
         }
         if new_wins {
-            put(&mut merged, off, data);
+            overwrite(&mut merged, idx(off - start), data);
+            self.count(data.len());
         }
         self.bytes = self.bytes.saturating_sub(old_len).saturating_add(new_len);
         self.pieces.insert(
@@ -221,7 +305,7 @@ impl Reassembler {
         let count = self.pieces.len();
         match self.pieces.iter_mut().next_back() {
             Some((_, tail)) if tail.end == off => {
-                tail.data.extend_from_slice(data);
+                tail.data.extend(data);
                 tail.end = end;
             }
             _ => {
@@ -233,11 +317,12 @@ impl Reassembler {
                     Piece {
                         end,
                         origin: (off, end),
-                        data: data.to_vec(),
+                        data: data.iter().copied().collect(),
                     },
                 );
             }
         }
+        self.count(data.len());
         self.bytes = self.bytes.saturating_add(data.len());
         o.stored = true;
     }
@@ -261,12 +346,9 @@ impl Reassembler {
             o.discarded = true;
             return;
         }
-        let fresh = |s: u64, e: u64| Piece {
-            end: e,
-            origin: (off, end),
-            data: data.get(idx(s - off)..idx(e - off)).unwrap_or(&[]).to_vec(),
-        };
-        let mut parts: Vec<(u64, Piece)> = Vec::new();
+        // The parts the result consists of, as ranges first: nothing is copied for an
+        // arrival that the limits refuse.
+        let mut parts: Vec<Part> = Vec::new();
         let mut cursor = off;
         let mut old_len = 0usize;
         for k in &keys {
@@ -275,59 +357,66 @@ impl Reassembler {
             };
             let start = *k;
             old_len = old_len.saturating_add(p.data.len());
-            let slice = |s: u64, e: u64| p.data.get(idx(s - start)..idx(e - start)).unwrap_or(&[]);
+            let kept = |from: u64, to: u64| Part {
+                from,
+                to,
+                origin: p.origin,
+                of: Some(start),
+            };
             if start < off {
-                parts.push((
-                    start,
-                    Piece {
-                        end: off,
-                        origin: p.origin,
-                        data: slice(start, off).to_vec(),
-                    },
-                ));
+                parts.push(kept(start, off));
             }
             let os = start.max(off);
             let oe = p.end.min(end);
             if cursor < os {
-                parts.push((cursor, fresh(cursor, os)));
+                parts.push(Part::fresh(cursor, os, (off, end)));
             }
-            let piece = match self.policy.winner((off, end), p.origin) {
-                OverlapWinner::New => fresh(os, oe),
-                OverlapWinner::Old => Piece {
-                    end: oe,
-                    origin: p.origin,
-                    data: slice(os, oe).to_vec(),
-                },
-            };
-            parts.push((os, piece));
+            parts.push(match self.policy.winner((off, end), p.origin) {
+                OverlapWinner::New => Part::fresh(os, oe, (off, end)),
+                OverlapWinner::Old => kept(os, oe),
+            });
             if p.end > end {
-                parts.push((
-                    end,
-                    Piece {
-                        end: p.end,
-                        origin: p.origin,
-                        data: slice(end, p.end).to_vec(),
-                    },
-                ));
+                parts.push(kept(end, p.end));
             }
             cursor = cursor.max(oe);
         }
         if cursor < end {
-            parts.push((cursor, fresh(cursor, end)));
+            parts.push(Part::fresh(cursor, end, (off, end)));
         }
-        let new_len: usize = parts.iter().map(|(_, p)| p.data.len()).sum();
+        parts.retain(|part| part.to > part.from);
+        let new_len: usize = parts.iter().map(|p| idx(p.to - p.from)).sum();
         let growth = new_len.saturating_sub(old_len);
         let new_count = (self.pieces.len() + parts.len()).saturating_sub(keys.len());
         if growth > headroom || new_count > max_pieces {
             return;
         }
+        let built: Vec<(u64, Piece)> = parts
+            .iter()
+            .map(|part| {
+                let held = part.of.and_then(|k| Some((k, self.pieces.get(&k)?)));
+                let bytes = match held {
+                    Some((k, p)) => copy_of(&p.data, idx(part.from - k), idx(part.to - k)),
+                    None => data
+                        .get(idx(part.from - off)..idx(part.to - off))
+                        .unwrap_or(&[])
+                        .iter()
+                        .copied()
+                        .collect(),
+                };
+                let piece = Piece {
+                    end: part.to,
+                    origin: part.origin,
+                    data: bytes,
+                };
+                (part.from, piece)
+            })
+            .collect();
         for k in &keys {
             self.pieces.remove(k);
         }
-        for (s, p) in parts {
-            if !p.data.is_empty() {
-                self.pieces.insert(s, p);
-            }
+        for (s, p) in built {
+            self.count(p.data.len());
+            self.pieces.insert(s, p);
         }
         self.bytes = self.bytes.saturating_sub(old_len).saturating_add(new_len);
         o.stored = true;
@@ -352,9 +441,15 @@ impl Reassembler {
             if end <= at {
                 continue;
             }
-            let skip = idx(at - k);
-            out.get_or_insert_with(Vec::new)
-                .extend_from_slice(p.data.get(skip..).unwrap_or(&[]));
+            let skip = idx(at - k).min(p.data.len());
+            match &mut out {
+                None => {
+                    let mut data = p.data;
+                    data.drain(..skip);
+                    out = Some(Vec::from(data));
+                }
+                Some(out) => out.extend(p.data.range(skip..)),
+            }
             at = end;
         }
     }
@@ -400,6 +495,7 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persona::OverlapRules;
 
     #[test]
     fn merges_and_first_wins() {
@@ -427,6 +523,58 @@ mod tests {
         assert!(!r.insert(20, &[0; 20], 8, 10).stored);
         assert!(r.insert(1, b"x", 2, 10).stored);
         assert_eq!(r.len(), 2);
+    }
+
+    /// A hole left open and then one byte at a time behind it, forwards and backwards: what
+    /// is written stays in proportion to what arrives, not to the arrivals times what is held.
+    #[test]
+    fn small_segments_behind_a_hole_do_not_move_what_is_held() {
+        const N: u64 = 40_000;
+        for policy in [OverlapPolicy::First, OverlapPolicy::Last] {
+            for backwards in [false, true] {
+                let mut r = Reassembler::with_policy(policy);
+                for i in 0..N {
+                    let at = if backwards { N - i } else { i + 1 };
+                    assert!(r.insert(at, &[at as u8], 64, usize::MAX).stored);
+                }
+                assert_eq!(r.len(), 1);
+                assert!(r.moved <= 4 * N, "{policy:?} {backwards}: {}", r.moved);
+                // A repetition of a byte writes no more than itself.
+                let before = r.moved;
+                assert!(r.insert(N / 2, &[0], 64, 0).stored);
+                assert!(r.moved - before <= 1);
+                let got = r.take_from(1).expect("contiguous");
+                assert_eq!(got.len() as u64, N);
+                let at_half = if policy == OverlapPolicy::Last {
+                    0
+                } else {
+                    (N / 2) as u8
+                };
+                assert_eq!(got.get((N / 2) as usize - 1), Some(&at_half));
+                assert_eq!(got.first(), Some(&1));
+                assert_eq!(got.last(), Some(&(N as u8)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_that_the_limits_refuse_copies_nothing() {
+        // Bytes held always win, as a table: the pieces are split, not merged.
+        let old = OverlapWinner::Old;
+        let mut r = Reassembler::with_policy(OverlapPolicy::Rules(OverlapRules {
+            new_starts_before: old,
+            same_start_new_longer: old,
+            same_start_new_not_longer: old,
+            new_starts_after: old,
+        }));
+        let big = vec![7u8; 30_000];
+        assert!(r.insert(10, &big, 1, usize::MAX).stored);
+        let before = r.moved;
+        for i in 0..1_000u64 {
+            assert!(!r.insert(20 + i, b"x", 1, usize::MAX).stored);
+        }
+        assert_eq!(r.moved, before);
+        assert_eq!(r.bytes(), big.len());
     }
 
     #[test]

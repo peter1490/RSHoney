@@ -1,0 +1,1 @@
+{"body": "", "head": "GET /login HTTP/1.1\r\nHost: 10.237.77.10\r\nUser-Agent: Fuzz Faster U Fool v2.1.0-dev\r\nAccept-Encoding: gzip\r\n\r\n", "kind": "http", "run": "ffuf-a", "t_ms": 0}

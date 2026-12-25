@@ -412,6 +412,8 @@ pub(crate) fn agent_script(
     if cfg.udp_upstream.is_some() {
         s.push_str(&udp_relay_script(cfg, plan));
     }
+    // Every rule is in: the driver starts the twin when it sees this.
+    s.push_str(": > /tmp/rules-ready; ");
     let _ = write!(
         s,
         "( dnsmasq -k --no-ident --no-resolv --no-hosts --cache-size=0 --user=dnsmasq \
@@ -533,8 +535,14 @@ pub(crate) fn gateway_args(
     a
 }
 
-/// `docker create` arguments of the egress agent, sharing `twin_container`'s network
-/// namespace.
+/// The restrictions of the holder of a twin's network namespace: those of a helper, with no
+/// capability at all.
+pub(crate) fn holder_flags() -> Vec<OsString> {
+    helper_flags(16, &[])
+}
+
+/// `docker create` arguments of the egress agent, sharing the network namespace of
+/// `twin_container` (the namespace's holder).
 pub(crate) fn agent_args(
     name: &str,
     labels: Vec<OsString>,

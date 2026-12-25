@@ -3,13 +3,22 @@
 Each directory `profiles/<product>/<version>/` holds a profile bundle compiled by `rsh-lab`
 from captures of a real reference instance (a pinned container image run by `lab/up.sh`),
 together with everything needed to judge it: the compiler configuration, the reports of every
-lab run, and the gate result. Nothing here is written by hand except `compiler.yaml`.
+lab run, and the gate result. Nothing in a bundle or a report is written by hand;
+`compiler.yaml` and the README files are.
+
+`h2/`, `tls/` and `tcpip/` hold protocol personas, not bundles ([`h2/README.md`](h2/README.md),
+"TLS behaviour" below, [`tcpip/README.md`](tcpip/README.md)).
+
+[`phpmyadmin/5.2.3`](phpmyadmin/5.2.3/README.md) and [`tomcat/11.0.30`](tomcat/11.0.30/README.md)
+are unfinished work, **not for deployment**: their gates fail, and work on them stopped before
+their reviews were closed.
+Each has its own README with its numbers; the tables below do not cover them.
 
 ## What a profile directory contains
 
 | path | what |
 |---|---|
-| `compiler.yaml` | compiler configuration (`rsh-lab compile --config`, crates/rsh-lab/FORMATS.md §6): product identity the target definition lacks, the TLS persona and the miss rule. The only hand-written file |
+| `compiler.yaml` | compiler configuration (`rsh-lab compile --config`, crates/rsh-lab/FORMATS.md §6): product identity the target definition lacks, the TLS persona and the miss rule. Written by hand |
 | `bundle/` | the compiled `rsh-profile/1` bundle, as written by `rsh-lab compile` and then by `rsh-lab build`: `profile.yaml` (with `fidelity_gate.measured`), `routes/`, `flows/`, `interim/`, `blobs/`, `manifest.yaml` (SHA-256 of every file), `coverage.yaml` |
 | `bundle/.lab/` | compiler sidecar: `provenance.json` (where every response byte comes from: literal, generator, fact, computed), `compile.json`, `coverage.json`, `sources.json` (analyses, captures and configuration used, paths relative to the checkout root), `persona-illustrative.yaml` (the replay persona) |
 | `reports/capture-<id>.manifest.json` | manifest of each reference capture: target definition, corpus set, version and SHA-256, repetitions. The held-out capture is one of them |
@@ -75,14 +84,22 @@ the identity only.
 
 | bundle | compiler |
 |---|---|
-| nginx 1.30.9, nginx 1.28.3, Apache httpd 2.4.72 | `crates/rsh-lab` as in this tree: compiled and measured by one binary |
-| WordPress 7.2.0 | measured with the build before the last change of the compiler; compiled again with the one in this tree, its routes are the same |
+| nginx 1.30.9, nginx 1.28.3, Apache httpd 2.4.72 | `crates/rsh-lab` of 2026-12-23: compiled and measured by one binary |
+| WordPress 7.2.0 | measured with the build before the last change of the compiler of that day; compiled again with it, its routes are the same |
+
+`crates/rsh-lab` has changed since, and these bundles were not compiled or gated again.
 
 ## Recorded measurements
 
 `build` writes what it measured into `bundle/profile.yaml` (`fidelity_gate.measured`,
 rsh-profile FORMAT.md §3), bound to the SHA-256 of the content. Every bundle here carries it.
 `rsh-lab verdict --bundle <dir>` reads it back.
+
+**The results below are those of 2026-12-23, with the TLS personas observed on 2026-12-22**
+(their SHA-256 is in each bundle's `fidelity_gate.measured.tls_personas`). The personas in
+`tls/` were taken again on 2026-12-24 and the gate was not run with them. A farm says so
+when the TLS persona it serves is not the document a bundle's gate was measured with (a
+warning, or a refusal where the gate is required).
 
 **Every release gate fails.** A farm that requires the gate still refuses these bundles.
 
@@ -109,8 +126,10 @@ nginx 1.28.3), 53 held out; WordPress
 
 ### What fails, and why
 
-- **JARM.** One of JARM's ten hellos (TLS 1.3, middle-out order) offers a key share for a
-  group it does not list. The references refuse or answer it in a way `rsh-tls` does not.
+- **JARM, as measured then.** One of JARM's ten hellos (TLS 1.3, middle-out order) offers a
+  key share for a group it does not list, which the references answered in a way `rsh-tls`
+  did not. The personas in `tls/` now answer JARM as recorded: no `check.json` lists a JARM
+  difference. The gate results above were not repeated.
 - **Held-out requests, nginx** (1.30.9: 18 of 53; 1.28.3: 19): HTTP/1.0 (4), another method
   on a known path (3; 4 with `OPTIONS` on 1.28.3), a directory without its final slash (4), a
   path written another way (4), `Expect` on another request (2), an IP `Host` (1). The replica
@@ -202,7 +221,8 @@ Proved, for every probe of the compiled sets, TLS ones included:
   counter order, randomness across runs, computed lengths). Over TLS the application bytes
   are compared. Plain bytes sent to a TLS port are compared by the shape of the answer.
 - **Fingerprints**: per TLS probe, JA3S, certificate shape, session behaviour and HTTP
-  header order; per TLS service, JARM. JA4S is not computed and TCP/IP fingerprints are not compared.
+  header order; per TLS service, JARM. JA4S is not computed and TCP/IP fingerprints are not compared
+  (a captured stack persona is under `tcpip/`; the gate does not use it).
 - **Consistency**: relations the references keep between HTTP and HTTPS (`Server` header,
   `Location` hosts, certificate names).
 - **Provenance and persona separation**: every response byte is accounted for, and no value
@@ -231,7 +251,7 @@ appear are the lab's own: loopback ports of the gateway, the lab's internal netw
 
 Profile bundles are HTTP only. The captured behaviour of the other references is kept as
 engine personas beside the engines, each written and tested by its protocol crate; nothing is
-duplicated here. Under `crates/<crate>/tests/fixtures/captured-<reference>/`:
+duplicated here. Under `crates/<crate>/tests/fixtures/captured-<reference>/`, among others:
 
 | lab reference | crate | where each value comes from |
 |---|---|---|
@@ -246,37 +266,44 @@ duplicated here. Under `crates/<crate>/tests/fixtures/captured-<reference>/`:
 ## TLS behaviour (`tls/`)
 
 `tls/<product>/<version>/` holds the TLS behaviour of a lab reference, taken with
-`rsh-lab tls` against variant A through the gateway on 2026-12-22 (crates/rsh-lab/README.md,
-"TLS behaviour of a server"): `observation.json` (what the server did), `persona.yaml` (the
-`rsh_tls` persona compiled from it), `provenance.json` (where each value comes from),
-`check.json` (what still differs when the persona is served and observed again) and
-`source.yaml` (reference, image, date). These are personas, not bundles: no gate result comes
-with them, and handshake timing was not measured.
+`rsh-lab tls` against variant A (crates/rsh-lab/README.md, "TLS behaviour of a server"):
+`observation.json` (what the server did), `persona.yaml` (the `rsh_tls` persona compiled from
+it), `provenance.json` (where each value comes from), `check.json` (what still differs when the
+persona is served and observed again) and `source.yaml` (reference, image, date, and what
+changed against earlier captures). The files are those of 2026-12-24, on x86_64. These are
+personas, not bundles: no gate result comes with them. The time limits of a handshake were
+measured, its latency was not.
 
-| reference | how TLS starts | differences left besides the certificate |
+| reference | how TLS starts | fields `check.json` lists |
 |---|---|---|
-| nginx 1.30.9 | direct | 7 |
-| nginx 1.28.3 | direct | 7 |
-| apache-httpd 2.4.72 | direct | 10 |
-| wordpress 7.2.0 (the lab's Apache 2.4.71 image) | direct | 9 |
-| vsftpd 3.0.5 | `AUTH TLS` | 6 |
-| postfix 3.10.13 | `STARTTLS` | 8 |
-| openldap 2.6.10 | StartTLS | 11 |
+| nginx 1.30.9 | direct | none |
+| nginx 1.28.3 | direct | none |
+| apache-httpd 2.4.72 | direct | none |
+| wordpress 7.2.0 (the lab's Apache 2.4.71 image) | direct | none |
+| phpmyadmin 5.2.3 (Apache; its HTTPS host is added by the lab) | direct | none |
+| vsftpd 3.0.5 | `AUTH TLS` | 1: the `CertificateRequest` it sends |
+| postfix 3.10.13 | `STARTTLS` | none |
+| openldap 2.6.10 | StartTLS | none |
+| tomcat 11.0.30 (JSSE) | direct | 39, among them ClientHellos the server answers and the persona refuses; taken with an earlier observer, not taken again |
 
-`check.json` names each difference. All of them are things rsh-tls cannot express yet:
+The certificate's own key and values differ, as they must, and are not listed. `check.json`
+covers what the observer asks. A wider set of scripted hellos and records, not part of it, found more
+(crates/rsh-tls/README.md, "Differences from the lab's references"). Among them:
 
-- refusing a hello without extensions (nginx, Apache, WordPress, OpenLDAP);
-- a TLS 1.2 ticket length that differs from the TLS 1.3 one;
-- an alert for a record of unknown type (rsh-tls just closes);
-- the groups secp521r1 and x448, and some TLS 1.2 suites (OpenLDAP, Postfix);
-- answering an SSLv2-framed hello with a TLS 1.0 ServerHello (Postfix);
-- the `500 OOPS` line for bytes that are not TLS (vsftpd).
+- `rsh-tls` cannot send a `CertificateRequest` (vsftpd);
+- nginx reads a plain request on a TLS port whole before it answers, and picks other pages for
+  some requests; the persona answers earlier;
+- Postfix answers a client that offers raw public keys with one; the persona sends the X.509
+  chain;
+- some rare hellos are served by the persona and refused by the references;
+- broken first messages, resumption offers, and records around and after the handshake draw
+  other alerts in several cases, or are accepted on one side only;
+- vsftpd's `500 OOPS` lines differ in some cases, the end of stream during a handshake among
+  them.
 
 A decoy using these personas can be told apart by each of them. vsftpd also refuses any ALPN
-name but `ftp` with `no_application_protocol`; the persona reproduces that.
-
-PostgreSQL (`ssl off` in the lab reference), Samba, Redis (no TLS in the lab reference) and
-OpenSSH have no TLS observation.
+name but `ftp` with `no_application_protocol`; the persona reproduces that. No other reference
+has a TLS observation here.
 
 ## What a visitor notices
 
@@ -293,21 +320,25 @@ OpenSSH have no TLS observation.
 - **nginx 1.30.9, `OPTIONS`**: an unknown path of one segment is answered 405 (a rule
   learned from the files of the root), a deeper one 404. The reference was not asked either.
 - **WordPress**: `/?a=1` (a query nothing asked) is a 404; WordPress answers its front page.
-- **nginx over HTTPS: no HTTP/2.** The reference serves `h2` and the TLS persona offers it.
-  No HTTP/2 persona has been captured. A farm refuses the HTTPS service until one is
-  configured for the profile (`h2_by_profile`). The lab replica negotiates `h2` and does not
-  answer it: use `curl --http1.1`.
+- **HTTP/2.** The nginx TLS personas offer `h2`, as their references do; the other TLS
+  personas do not. HTTP/2 personas for nginx 1.30.9, nginx 1.28.3 and Apache 2.4.72 are under
+  `h2/`. A farm gets one with `catalog.h2_personas` (name to file) and
+  `catalog.h2_by_profile` (profile to name; `crates/rsh-farm`), and refuses an HTTPS service whose TLS persona offers `h2` while
+  none is configured. No bundle was captured over HTTP/2: read the warning in
+  [`h2/README.md`](h2/README.md) before serving it. The lab replica negotiates `h2` and does
+  not answer it: use `curl --http1.1`.
 - A timer the engine does not have gives no answer of the kind: an unfinished body waits.
-- No release gate passes: `tools`, `detectors` and `timing` are not measured, and held-out
-  requests and JARM differ (above).
+- No release gate passes: `tools`, `detectors` and `timing` are not measured, held-out
+  requests differ, and JARM differed when it was measured (above).
 - Every bundle is compiled from one instance (variant A): persona bindings are `unconfirmed`.
   A short persona value inside other text can be bound by coincidence. WordPress accepts the
   page slugs `about` and `contact` as literals for that reason: a decoy with other slugs still
   answers these paths and writes some of these words.
 - A chunked page has one chunk that grows with what is echoed into it; a second varying chunk
   keeps its captured size, so it ends at another place in the page than the product's would.
-- The TLS persona's handshake timeout is not observed (engine default, 15 s). Apache keeps a
-  silent connection open longer, so the set's `tls-idle` differs.
+- The gate ran with the engine's default handshake timeout of 15 s, so the set's `tls-idle`
+  differed for Apache. The personas in `tls/` now carry the measured time limits
+  (crates/rsh-tls/README.md); the set was not replayed with them.
 - The engine sends `100 Continue` to every request that asks for it (above).
 - nginx's `keepalive_requests` is not reached by any probe: the engine default applies.
 - A value echoed from inside a request part has no expression (WordPress XML-RPC).

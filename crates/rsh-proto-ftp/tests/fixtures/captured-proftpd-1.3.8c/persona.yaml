@@ -1,0 +1,844 @@
+# ProFTPD 1.3.8c as packaged by Debian 13 (proftpd-core 1.3.8.c+dfsg-4+deb13u5), lab
+# reference `proftpd-1.3.8c`, with mod_copy, mod_site_misc and mod_tls.
+#
+# Every value a client can observe was read from captures of the reference (see PROVENANCE.md
+# beside this file: where each field was observed, and which fields are operational bounds or
+# unreachable placeholders). The reference runs Debian's configuration plus PassivePorts,
+# MasqueradeAddress, explicit TLS (TLSRequired off) and the local users jsmith and upload.
+identity:
+  hostname: nwt-ftp01.northwind-trading.example
+error_texts:
+  not_found: "No such file or directory"
+  permission_denied: "Permission denied"
+  not_a_directory: "Not a directory"
+  is_directory: "Is a directory"
+  exists: "File exists"
+  not_empty: "Directory not empty"
+  busy: "Device or resource busy"
+  invalid_argument: "Invalid argument"
+  name_too_long: "File name too long"
+  # Unreachable in the captures (the filesystem keeps nothing else to fail with).
+  other: "Operation not permitted"
+# A line of another protocol closes the connection with no reply (exact case).
+silent_close:
+  verbs: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, CONNECT, HELO, EHLO, MAIL, RCPT, DATA, RSET]
+  prefixes: ["SSH-"]
+# Debian's `DenyFilter \*.*/`.
+argument_filter:
+  contains_in_order: ["*", "/"]
+  reply: { code: 550, text: "{arg}: Forbidden command argument" }
+  drops_data: true
+wire:
+  verbs_case_insensitive: true
+  line_ending: crlf_only
+  reply_line_ending: crlf
+  # WILL/WONT are answered DONT, DO/DONT are answered WONT; IP and DM are dropped.
+  telnet: negotiate
+  nul_truncates: true
+  # Both keep the spaces and tabs at their end, so a password with one is wrong.
+  untrimmed_verbs: [USER, PASS, CWD, XCWD, SIZE, MDTM, MFMT, MFF, DELE, MKD, XMKD, RMD, XRMD, RNFR, RNTO, RETR, STOR, STOU, APPE, LIST, NLST, MLST, MLSD, STAT, EPRT]
+  tab_separates: true
+  skip_extra_spaces: false
+  trim_trailing_whitespace: true
+  strip_trailing_crs: false
+  echo_stops_at_newline: true
+  # Replies carry the whole argument (4096 bytes observed).
+  echo_max_bytes: 4200
+  leading_space_is_empty_line: true
+  pipelining:
+    extra_input: process
+    flush: each_reply
+greeting:
+  reply: { code: 220, text: "ProFTPD Server (Debian) [{local_ip}]" }
+limits:
+  # Content of 4100 bytes is served, 4101 is dropped unanswered; 12308 bytes on the wire and
+  # more close the connection.
+  line_max: 4100
+  line_max_includes_terminator: false
+  over_long_line: { action: discard, close_above: 12305 }
+  argument_anomaly_len: 512
+  max_failed_logins: 3
+  max_session_input_bytes: 16777216
+  max_session_secs: 86400
+  write_timeout_secs: 300
+  max_upload_bytes: 10485760
+  max_listing_entries: 10000
+  data_chunk_bytes: 65536
+  # Longer than the longest line, so that a long name is looked for (and not found).
+  max_path_bytes: 8192
+timeouts:
+  # Unreachable in the captures: the login and no-transfer limits come first.
+  idle_secs: 1200
+  login_secs: 300
+  data_connect_secs: 600
+  no_transfer_secs: 600
+  data_stall_secs: 600
+  tls_handshake_secs: 300
+replies:
+  unknown_command: { code: 500, text: "{command} not understood" }
+  not_implemented: { code: 502, text: "{command} command not implemented" }
+  syntax_error: { code: 504, text: "AUTH requires at least one argument" }
+  empty_line: { code: 500, text: "Invalid command: try being more creative" }
+  # Unreachable: local sessions are writable; Unix permissions refuse.
+  permission_denied: { code: 550, text: "{arg}: Permission denied" }
+  login_timeout: { code: 421, text: "Login timeout (300 seconds): closing control connection", close: true }
+  no_transfer_timeout: { code: 421, text: "No transfer timeout (600 seconds): closing control connection", close: true }
+pre_login:
+  allowed: [QUIT, SYST, FEAT, HELP, NOOP, TYPE, OPTS, HOST, LANG, SITE, AUTH, PBSZ, PROT]
+  plain_only: []
+  reply: { code: 530, text: "Please login with USER and PASS" }
+  unknown: { code: 500, text: "{command} not understood" }
+login:
+  user_ok: { code: 331, text: "Password required for {user}" }
+  user_echo_first_word: true
+  logged_in: { code: 230, text: "User {user} logged in" }
+  failed: { code: 530, text: "Login incorrect." }
+  pass_without_user: { code: 503, text: "Login with USER first" }
+  already_logged_in: { code: 503, text: "You are already logged in" }
+  user_after_login: { code: 501, text: "Reauthentication not supported" }
+  max_user_bytes: 256
+  user_too_long: { code: 501, text: "Login incorrect." }
+  same_user_after_login: { code: 230, text: "User {user} logged in" }
+  user_without_argument: { code: 500, text: "USER: command requires a parameter" }
+  umask: 18 # 022
+  check_delay: { min_ms: 50, max_ms: 300 }
+  failed_delay: { min_ms: 1500, max_ms: 2950, draws: 3 }
+  # A name without a system account, or one in /etc/ftpusers, is refused at once: only a
+  # real account's wrong password waits for PAM.
+  account_check: { accounts_file: /etc/passwd, denied_file: /etc/ftpusers }
+  home: "/home/{user}"
+  chroot: false
+  writable: true
+tls:
+  mechanisms: [TLS, TLS-C, SSL, TLS-P]
+  ssl_implies_private: false
+  private_mechanisms: []
+  auth_ok: { code: 234, text: "AUTH {arg} successful" }
+  auth_unknown: { code: 500, text: "AUTH not understood" }
+  already_active: { code: 503, text: "Unwilling to accept second AUTH" }
+  # Unreachable: the lab and the farm always provide an upgrader.
+  unavailable: { code: 500, text: "AUTH not understood" }
+  auth_after_login: { code: 534, text: "Unwilling to accept security parameters" }
+  pbsz_ok: { code: 200, text: "PBSZ {arg} successful" }
+  pbsz_nonzero: { code: 200, text: "PBSZ=0 successful" }
+  pbsz_missing: { code: 501, text: "Invalid number of parameters" }
+  prot_missing: { code: 501, text: "Invalid number of parameters" }
+  pbsz_before_auth: { code: 500, text: "PBSZ not understood" }
+  prot_clear: { code: 200, text: "Protection set to Clear" }
+  prot_private: { code: 200, text: "Protection set to Private" }
+  prot_unsupported: { code: 536, text: "PROT {arg} unsupported" }
+  prot_unknown: { code: 504, text: "PROT {arg} unsupported" }
+  prot_before_pbsz: { code: 500, text: "PROT not understood" }
+  prot_requires_pbsz: false
+  require_before_login: false
+  anonymous_exempt: false
+  # Unreachable: require_before_login is false.
+  login_requires_tls: { code: 530, text: "Please login with USER and PASS" }
+  require_private_data: false
+  # Unreachable: require_private_data is false.
+  data_requires_private: { code: 522, text: "PROT P required" }
+  data_tls_failed: { code: 425, text: "Unable to build data connection: Operation not permitted" }
+  data_tls_failed_close: false
+  data_handshake_after_mark: true
+  data_not_resumed: { code: 425, text: "Unable to build data connection: Operation not permitted" }
+  # The engine cannot take TLS off again: it ends its side (close_notify) and drops what the
+  # client goes on to send. A client that goes on in TLS sees what the capture shows; one
+  # that goes on in clear text gets no answers (a gap).
+  ccc: { code: 200, text: "Clearing control channel protection", close: true }
+  ccc_without_tls: { code: 500, text: "CCC not understood" }
+  # Not captured (nothing was pipelined behind AUTH).
+  pipelined_after_auth: discard
+  bad_hello:
+    reply: { code: 421, text: "TLS handshake failed" }
+  implicit_private: false
+  close_notify: true
+paths:
+  backslash_separator: false
+  empty_argument: current_directory
+  dotdot_above_root: clamp
+  tilde_home: true
+  # `~name` for the accounts of the host; MLST, MLSD and STAT take `~` as a name, and only
+  # LIST and NLST expand a `~name` with nothing after it.
+  tilde:
+    users: { jsmith: /home/jsmith, upload: /home/upload, root: /root }
+    ignored_by: [MLST, MLSD, STAT]
+    bare_user_expanded_by: [LIST, NLST]
+listing:
+  line: "{mode} {nlink:>3} {owner:<8} {group:<8} {size:>8} {mtime} {name}{link}"
+  recent_date: "[month repr:short] [day padding:space] [hour]:[minute]"
+  old_date: "[month repr:short] [day padding:space]  [year]"
+  # Not captured: six months.
+  recent_window_secs: 15552000
+  future_tolerance_secs: 3600
+  utc_offset_minutes: 0
+  line_ending: crlf
+  sort: name
+  hidden: with_all_flag
+  dot_entries: true
+  flags: honour
+  honoured_flags: "aAdRltSrFnhL"
+  almost_all_without_dots: true
+  # Sizes from 1000 bytes up take one decimal; the units are powers of 1024.
+  human_sizes: { integer_below: 1000, units: ["", "k", "M", "G", "T", "P"] }
+  link_argument_from_cwd: true
+  recursive_dot_is_bare: true
+  nlst_skips_dangling_links: true
+  nlst_drops_dot_slash: true
+  nlst_ignores_directory_flag: true
+  hidden_names_need_all: true
+  argument: path
+  dir_size_text: "4096"
+  link_arrow: " -> "
+  nlst_prefix: true
+  nlst_directory_order: true
+  recursive: true
+  unreadable_is_empty: true
+  missing: { code: 450, text: "{operand}: {reason}" }
+  missing_after_data: { code: 450, text: "{operand}: {reason}" }
+  glob:
+    braces: false
+    brackets: true
+    directories: true
+    expand_directories: false
+    nlst_dot_patterns: true
+    dot_files_need_dot: true
+    backslash_escapes: true
+    nlst_reverse_order: true
+    nlst_no_match: { code: 450, text: "No files found" }
+mlst:
+  links_as_links: true
+  facts:
+    - { fact: modify, name: modify, default: true }
+    - { fact: perm, name: perm, default: true }
+    - { fact: size, name: size, default: true }
+    - { fact: type, name: type, default: true }
+    - { fact: unique, name: unique, default: true }
+    - { fact: unix.gid, name: UNIX.group, default: true }
+    - { fact: unix.group, name: UNIX.groupname, default: true }
+    - { fact: unix.mode, name: UNIX.mode, default: true }
+    - { fact: unix.uid, name: UNIX.owner, default: true }
+    - { fact: unix.owner, name: UNIX.ownername, default: true }
+  type_values: { file: file, dir: dir, cdir: cdir, pdir: pdir, link: "OS.unix=symlink" }
+  modify_format: "[year][month][day][hour][minute][second]"
+  perm:
+    file: "adfr"
+    file_writable: "adfrw"
+    dir: "fle"
+    dir_writable: "flcdmpe"
+    file_unreadable: "dfr"
+    dir_unreadable: ""
+  mlsd_cdir: true
+  mlsd_pdir: true
+  mlst_code: 250
+  mlst_first: "Start of list for {operand}"
+  mlst_last: "End of list"
+  mlst_path: absolute
+  not_found: { code: 550, text: "'{arg}' cannot be listed" }
+  opts_facts_terminated: true
+  mlsd_not_found: { code: 550, text: "{operand}: {reason}" }
+  mlsd_not_dir: { code: 550, text: "'{operand}' is not a directory" }
+  mlsd:
+    opening_ascii: { code: 150, text: "Opening ASCII mode data connection for MLSD" }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for MLSD" }
+    complete: { code: 226, text: "Transfer complete" }
+  opts_ok: { code: 200, text: "MLST OPTS {facts}" }
+  opts_ok_none: { code: 200, text: "MLST OPTS" }
+  directory_order: true
+  unique_device: 57 # 0x39
+  session_user_names: true
+  mode_leading_zero: true
+  opts_in_client_order: true
+  opts_extra_words: { code: 501, text: "'OPTS MLST' not understood" }
+passive:
+  pasv: { code: 227, text: "Entering Passive Mode ({pasv})." }
+  epsv: { code: 229, text: "Entering Extended Passive Mode (|||{port}|)" }
+  announce: { kind: fixed, address: "127.0.0.1" }
+  port_range: { min: 18291, max: 18294 }
+  # Unobservable: the lab control connection is IPv4.
+  pasv_on_ipv6: { code: 522, text: "Network protocol not supported, use (2)" }
+  epsv_bad_argument: { code: 501, text: "EPSV: unknown network protocol" }
+  # `EPSV` with two words or more is a plain `EPSV`.
+  epsv_ignores_extra_words: true
+  epsv_bad_protocol: { code: 522, text: "Network protocol not supported, use (1)" }
+  epsv_all: { code: 200, text: "EPSV ALL command successful" }
+  after_epsv_all: { code: 500, text: "Illegal PASV command, EPSV ALL in effect" }
+  epsv_all_allows_eprt: false
+  # Unobservable: a listener that cannot open.
+  unavailable: { code: 425, text: "Unable to build data connection: Connection refused" }
+  check_peer: true
+  bad_peer: { code: 425, text: "Unable to build data connection: Operation not permitted" }
+active:
+  port: { code: 200, text: "PORT command successful" }
+  eprt: { code: 200, text: "EPRT command successful" }
+  bad_syntax: { code: 501, text: "Illegal PORT command" }
+  eprt_parse: protocol_first
+  eprt_bad_syntax: { code: 501, text: "Illegal EPRT command" }
+  eprt_bad_protocol: { code: 522, text: "Network protocol not supported, use (1)" }
+  refuse_foreign: { code: 500, text: "Illegal PORT command" }
+  refuse_privileged: { code: 500, text: "Illegal PORT command" }
+  eprt_refused: { code: 500, text: "Illegal EPRT command" }
+  after_epsv_all: { code: 500, text: "Illegal PORT command, EPSV ALL in effect" }
+  eprt_after_epsv_all: { code: 500, text: "Illegal EPRT command, EPSV ALL in effect" }
+  port_zero: { code: 501, text: "Illegal PORT command" }
+transfer:
+  refusal_closes_data: true
+  list:
+    opening_ascii: { code: 150, text: "Opening ASCII mode data connection for file list" }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for file list" }
+    complete: { code: 226, text: "Transfer complete" }
+  retr:
+    opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg} ({remaining} bytes)" }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg} ({remaining} bytes)" }
+    complete: { code: 226, text: "Transfer complete" }
+    one_byte:
+      opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg} (1 byte)" }
+      opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg} (1 byte)" }
+    no_bytes:
+      opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg}" }
+      opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg}" }
+  stor:
+    opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg}" }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg}" }
+    complete: { code: 226, text: "Transfer complete" }
+  appe:
+    opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg}" }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg}" }
+    complete: { code: 226, text: "Transfer complete" }
+  stou:
+    opening_ascii: { code: 150, text: "FILE: {name}" }
+    opening_binary: { code: 150, text: "FILE: {name}" }
+    complete: { code: 226, text: "Transfer complete" }
+  stou_name: "ftp{rand_alnum:6}"
+  mark_before_connect: false
+  no_data_connection: { code: 425, text: "Unable to build data connection: Connection refused" }
+  cant_open: { code: 425, text: "Unable to build data connection: Connection refused" }
+  connect_timeout_closes: true
+  # The client closed the data connection during a download.
+  aborted: { code: 426, text: "Transfer aborted. Data connection closed" }
+  not_found: { code: 550, text: "{arg}: {reason}" }
+  is_directory: { code: 550, text: "{arg}: Not a regular file" }
+  upload_denied: { code: 550, text: "{arg}: {reason}" }
+  append_restart_denied: { code: 451, text: "{arg}: Append/Restart not permitted, try again" }
+  # An offset past the end of the file; STOR and APPE create the file first.
+  restart_beyond_end: { code: 554, text: "REST: invalid {arg} argument" }
+  stou_after_restart: { code: 550, text: "STOU incompatible with REST" }
+  upload_onto_directory: { code: 550, text: "{arg}: Not a regular file" }
+  # Nothing left to send: the size is not named.
+  retr_nothing_left:
+    opening_ascii: { code: 150, text: "Opening ASCII mode data connection for {arg}" }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg}" }
+    complete: { code: 226, text: "Transfer complete" }
+  over_cap: { action: truncate }
+  ascii_download: lf_to_crlf
+  ascii_upload: crlf_to_lf
+  watch_abor: true
+  # TimeoutLinger: the 226 waits for the client to close its side of the data connection.
+  linger_secs: 10
+  # ProFTPD reads the control connection while it moves data itself (ASCII, TLS, uploads). A
+  # plain binary download goes to sendfile(), and the next command is read when it is done.
+  during:
+    not_plain_binary_downloads: true
+    refuse: [PASV, PORT, EPRT, EPSV, LIST, NLST, MLSD, RETR, STOR, APPE, STOU, RNFR, RNTO]
+    refused: { code: 450, text: "{command}: data transfer in progress" }
+    replies:
+      NOOP: { code: 200, text: "NOOP: data transfer in progress" }
+      AUTH: { code: 534, text: "Unwilling to accept security parameters" }
+      CCC: { code: 500, text: "CCC not understood" }
+    # Over PROT P the ABOR handler answers before the transfer notices it was stopped.
+    abort_protected:
+      first: { code: 226, text: "Abort successful" }
+      then: { code: 426, text: "Transfer aborted. Data connection closed" }
+commands:
+  syst: { code: 215, text: "UNIX Type: L8" }
+  feat:
+    plain:
+      code: 211
+      continuation: bare
+      text:
+        - "Features:"
+        - " AUTH TLS"
+        - " CCC"
+        - " CLNT"
+        - " CSID"
+        - " EPRT"
+        - " EPSV"
+        - " HOST"
+        - " LANG en-US*"
+        - " MDTM"
+        - " MFF modify;UNIX.group;UNIX.mode;"
+        - " MFMT"
+        - " MLST {facts}"
+        - " PBSZ"
+        - " PROT"
+        - " RANG STREAM"
+        - " REST STREAM"
+        - " SITE COPY"
+        - " SITE MKDIR"
+        - " SITE RMDIR"
+        - " SITE SYMLINK"
+        - " SITE UTIME"
+        - " SIZE"
+        - " SSCN"
+        - " TVFS"
+        - " UTF8"
+        - "End"
+  help:
+    general:
+      code: 214
+      continuation: bare
+      text:
+        - "The following commands are recognized (* =>'s unimplemented):"
+        - " CWD     XCWD    CDUP    XCUP    SMNT*   QUIT    PORT    PASV    "
+        - " EPRT    EPSV    ALLO    RNFR    RNTO    DELE    MDTM    RMD     "
+        - " XRMD    MKD     XMKD    PWD     XPWD    SIZE    SYST    HELP    "
+        - " NOOP    FEAT    OPTS    HOST    CLNT    AUTH    CCC*    CONF*   "
+        - " ENC*    MIC*    PBSZ    PROT    USER    PASS    ACCT*   REIN*   "
+        - " SITE    MLSD    MLST    LIST    NLST    STAT    TYPE    STRU    "
+        - " MODE    RETR    STOR    STOU    APPE    REST    ABOR    RANG    "
+        - "Direct comments to root@{hostname}"
+    command: { code: 502, text: "Unknown command '{command}'" }
+    first_word: true
+    site_with_more: { code: 502, text: "Unknown command 'SITE {arg}'" }
+    topics:
+      ABOR: { code: 214, text: "Syntax: ABOR (abort current operation)" }
+      ACCT: { code: 214, text: "Syntax: ACCT is not implemented" }
+      ALLO: { code: 214, text: "Syntax: ALLO <sp> size" }
+      APPE: { code: 214, text: "Syntax: APPE <sp> pathname" }
+      AUTH: { code: 214, text: "Syntax: AUTH <sp> base64-data" }
+      CCC: { code: 214, text: "Syntax: CCC (clears protection level)" }
+      CDUP: { code: 214, text: "Syntax: CDUP (up one directory)" }
+      CLNT: { code: 214, text: "Syntax: CLNT <cp> client-info" }
+      CONF: { code: 214, text: "Syntax: CONF <sp> base64-data" }
+      CWD: { code: 214, text: "Syntax: CWD <sp> pathname" }
+      DELE: { code: 214, text: "Syntax: DELE <sp> pathname" }
+      ENC: { code: 214, text: "Syntax: ENC <sp> base64-data" }
+      EPRT: { code: 214, text: "Syntax: EPRT <sp> |proto|addr|port|" }
+      EPSV: { code: 214, text: "Syntax: EPSV (returns port |||port|)" }
+      FEAT: { code: 214, text: "Syntax: FEAT (returns feature list)" }
+      HELP: { code: 214, text: "Syntax: HELP [<sp> command]" }
+      HOST: { code: 214, text: "Syntax: HOST <cp> hostname" }
+      LIST: { code: 214, text: "Syntax: LIST [<sp> pathname]" }
+      MDTM: { code: 214, text: "Syntax: MDTM <sp> pathname" }
+      MIC: { code: 214, text: "Syntax: MIC <sp> base64-data" }
+      MKD: { code: 214, text: "Syntax: MKD <sp> pathname" }
+      MLSD: { code: 214, text: "Syntax: MLSD [<sp> pathname]" }
+      MLST: { code: 214, text: "Syntax: MLST [<sp> pathname]" }
+      MODE: { code: 214, text: "Syntax: MODE is not implemented (always S)" }
+      NLST: { code: 214, text: "Syntax: NLST [<sp> (pathname)]" }
+      NOOP: { code: 214, text: "Syntax: NOOP (no operation)" }
+      OPTS: { code: 214, text: "Syntax: OPTS <sp> command [<sp> options]" }
+      PASS: { code: 214, text: "Syntax: PASS <sp> password" }
+      PASV: { code: 214, text: "Syntax: PASV (returns address/port)" }
+      PBSZ: { code: 214, text: "Syntax: PBSZ <sp> protection buffer size" }
+      PORT: { code: 214, text: "Syntax: PORT <sp> h1,h2,h3,h4,p1,p2" }
+      PROT: { code: 214, text: "Syntax: PROT <sp> protection code" }
+      PWD: { code: 214, text: "Syntax: PWD (returns current working directory)" }
+      QUIT: { code: 214, text: "Syntax: QUIT (close control connection)" }
+      RANG: { code: 214, text: "Syntax: RANG <sp> start-point <sp> end-point" }
+      REIN: { code: 214, text: "Syntax: REIN is not implemented" }
+      REST: { code: 214, text: "Syntax: REST <sp> byte-count" }
+      RETR: { code: 214, text: "Syntax: RETR <sp> pathname" }
+      RMD: { code: 214, text: "Syntax: RMD <sp> pathname" }
+      RNFR: { code: 214, text: "Syntax: RNFR <sp> pathname" }
+      RNTO: { code: 214, text: "Syntax: RNTO <sp> pathname" }
+      SITE:
+        code: 214
+        continuation: bare
+        text: ["HELP", " CHGRP", "CHMOD"]
+      SIZE: { code: 214, text: "Syntax: SIZE <sp> pathname" }
+      SMNT: { code: 214, text: "Syntax: SMNT is not implemented" }
+      STAT: { code: 214, text: "Syntax: STAT [<sp> pathname]" }
+      STOR: { code: 214, text: "Syntax: STOR <sp> pathname" }
+      STOU: { code: 214, text: "Syntax: STOU (store unique filename)" }
+      STRU: { code: 214, text: "Syntax: STRU is not implemented (always F)" }
+      SYST: { code: 214, text: "Syntax: SYST (returns system type)" }
+      TYPE: { code: 214, text: "Syntax: TYPE <sp> type-code (A, I, L 7, L 8)" }
+      USER: { code: 214, text: "Syntax: USER <sp> username" }
+      XCUP: { code: 214, text: "Syntax: XCUP (up one directory)" }
+      XCWD: { code: 214, text: "Syntax: XCWD <sp> pathname" }
+      XMKD: { code: 214, text: "Syntax: XMKD <sp> pathname" }
+      XPWD: { code: 214, text: "Syntax: XPWD (returns current working directory)" }
+      XRMD: { code: 214, text: "Syntax: XRMD <sp> pathname" }
+  noop: { code: 200, text: "NOOP command successful" }
+  quit: { code: 221, text: "Goodbye." }
+  stat:
+    ignores_directory_flag: true
+    general:
+      code: 211
+      continuation: bare
+      text:
+        - "Status of 'Debian'"
+        - " Connected from {client_ip} ({client_ip})"
+        - " Logged in as {user}"
+        - " TYPE: {type_word}, STRUcture: File, Mode: Stream"
+        - " No data connection"
+        - "End of status"
+    general_after_transfer:
+      code: 211
+      continuation: bare
+      text:
+        - "Status of 'Debian'"
+        - " Connected from {client_ip} ({client_ip})"
+        - " Logged in as {user}"
+        - " TYPE: {type_word}, STRUcture: File, Mode: Stream"
+        - " Total bytes transferred for session: {session_bytes}"
+        - " No data connection"
+        - "End of status"
+    during_transfer:
+      code: 211
+      continuation: bare
+      text:
+        - "Status of 'Debian'"
+        - " Connected from {client_ip} ({client_ip})"
+        - " Logged in as {user}"
+        - " TYPE: {type_word}, STRUcture: File, Mode: Stream"
+        - " Total bytes transferred for session: {session_bytes}"
+        - " {transfer_word} {data_ip} port {data_port}"
+        - " {transfer_command} {path} ({size}/{bytes})"
+        - "End of status"
+    during_upload:
+      code: 211
+      continuation: bare
+      text:
+        - "Status of 'Debian'"
+        - " Connected from {client_ip} ({client_ip})"
+        - " Logged in as {user}"
+        - " TYPE: {type_word}, STRUcture: File, Mode: Stream"
+        - " Total bytes transferred for session: {session_bytes}"
+        - " {transfer_word} {data_ip} port {data_port}"
+        - " {transfer_command} {path} ({bytes})"
+        - "End of status"
+    words:
+      ascii: ASCII
+      binary: BINARY
+      control_plain: plain
+      control_tls: tls
+      data_clear: plain
+      data_private: tls
+      # The wording, mistakes included, is the server's.
+      passive_transfer: "Passive data transfer from from"
+      active_transfer: "Active data transfer to from"
+    path_code: 212
+    file_code: 213
+    path_first: "Status of {arg}:"
+    path_last: "End of status"
+    path_line_prefix: " "
+    path_all: true
+    operand_arg: true
+    not_found: { code: 450, text: "{arg}: {reason}" }
+  site:
+    commands:
+      HELP:
+        code: 214
+        continuation: bare
+        text:
+          - "The following SITE commands are recognized (* =>'s unimplemented)"
+          - " CPFR <sp> pathname"
+          - " CPTO <sp> pathname"
+          - " UTIME <sp> YYYYMMDDhhmm[ss] <sp> path"
+          - " SYMLINK <sp> source <sp> destination"
+          - " RMDIR <sp> path"
+          - " MKDIR <sp> path"
+          - " The following SITE extensions are recognized:"
+          - " RATIO -- show all ratios in effect"
+          - " QUOTA"
+          - " HELP"
+          - " CHGRP"
+          - " CHMOD"
+          - "Direct comments to root@{hostname}"
+      QUOTA: { code: 202, text: "No quotas in effect" }
+      RATIO: { code: 214, text: "Current Ratio: ( -0/0 +0/0 (0 0 0 0) = 0/0 )" }
+    # Only the first word, in capitals.
+    unknown: { code: 500, text: "'SITE {command}' not understood" }
+    symlink_absolute: true
+    utime_utc_form: true
+    utime_normalises: true
+    groups: { root: 0, daemon: 1, bin: 2, sys: 3, adm: 4, tty: 5, disk: 6, lp: 7, mail: 8, news: 9, uucp: 10, man: 12, proxy: 13, kmem: 15, dialout: 20, fax: 21, voice: 22, cdrom: 24, floppy: 25, tape: 26, sudo: 27, audio: 29, dip: 30, www-data: 33, backup: 34, operator: 37, list: 38, irc: 39, src: 40, shadow: 42, utmp: 43, video: 44, sasl: 45, plugdev: 46, staff: 50, games: 60, users: 100, nogroup: 65534, ssl-cert: 101, jsmith: 1000, upload: 1001 }
+    copy_command:
+      ok: { code: 200, text: "SITE COPY command successful" }
+      fail: { code: 550, text: "COPY: {reason}" }
+      usage: { code: 500, text: "'SITE COPY' not understood" }
+      single_space_words: true
+    missing_arg: { code: 500, text: "'SITE' requires parameters" }
+    help_with_argument: { code: 502, text: "Unknown command 'SITE {site_arg}'" }
+    help_topics:
+      CHGRP:
+        code: 214
+        continuation: bare
+        text:
+          - "The following SITE commands are recognized (* =>'s unimplemented)"
+          - " CPFR <sp> pathname"
+          - " CPTO <sp> pathname"
+          - " UTIME <sp> YYYYMMDDhhmm[ss] <sp> path"
+          - " SYMLINK <sp> source <sp> destination"
+          - " RMDIR <sp> path"
+          - " MKDIR <sp> path"
+          - " The following SITE extensions are recognized:"
+          - " RATIO -- show all ratios in effect"
+          - " QUOTA"
+          - " Syntax: SITE CHGRP <sp> group <sp> pathname"
+          - "Direct comments to root@{hostname}"
+      CHMOD:
+        code: 214
+        continuation: bare
+        text:
+          - "The following SITE commands are recognized (* =>'s unimplemented)"
+          - " CPFR <sp> pathname"
+          - " CPTO <sp> pathname"
+          - " UTIME <sp> YYYYMMDDhhmm[ss] <sp> path"
+          - " SYMLINK <sp> source <sp> destination"
+          - " RMDIR <sp> path"
+          - " MKDIR <sp> path"
+          - " The following SITE extensions are recognized:"
+          - " RATIO -- show all ratios in effect"
+          - " QUOTA"
+          - " Syntax: SITE CHMOD <sp> mode <sp> pathname"
+          - "Direct comments to root@{hostname}"
+      HELP:
+        code: 214
+        continuation: bare
+        text:
+          - "The following SITE commands are recognized (* =>'s unimplemented)"
+          - " CPFR <sp> pathname"
+          - " CPTO <sp> pathname"
+          - " UTIME <sp> YYYYMMDDhhmm[ss] <sp> path"
+          - " SYMLINK <sp> source <sp> destination"
+          - " RMDIR <sp> path"
+          - " MKDIR <sp> path"
+          - " The following SITE extensions are recognized:"
+          - " RATIO -- show all ratios in effect"
+          - " QUOTA"
+          - " Syntax: SITE HELP [<sp> site-command]"
+          - "Direct comments to root@{hostname}"
+    before_login:
+      CHGRP: { code: 530, raw: "530 Please login with USER and PASS\r\n530 Please login with USER and PASS\r\n" }
+      CHMOD: { code: 530, raw: "530 Please login with USER and PASS\r\n530 Please login with USER and PASS\r\n" }
+      CPFR: { code: 530, text: "Please login with USER and PASS" }
+      COPY: { code: 530, text: "Please login with USER and PASS" }
+      CPTO: { code: 503, text: ["Bad sequence of commands", "Bad sequence of commands"] }
+      MKDIR: { code: 530, text: "Please login with USER and PASS" }
+      QUOTA: { code: 530, text: "Please login with USER and PASS" }
+      RMDIR: { code: 530, text: "Please login with USER and PASS" }
+      SYMLINK: { code: 530, text: "Please login with USER and PASS" }
+      UTIME: { code: 530, text: "Please login with USER and PASS" }
+    chmod:
+      ok: { code: 200, text: "SITE CHMOD command successful" }
+      fail: { code: 550, text: "{operand}: {reason}" }
+      denied: { code: 550, text: "{site_arg}: Operation not permitted" }
+      bad_argument: { code: 550, text: "'{arg}': invalid mode" }
+      missing_path: { code: 500, raw: "500-'SITE {site_arg}' not understood\r\n500 SITE not understood\r\n" }
+      lenient_mode: false
+      # Also one clause such as `u+x`, and any number of octal digits.
+      symbolic: true
+    chgrp:
+      ok: { code: 200, text: "SITE CHGRP command successful" }
+      fail: { code: 550, text: "{operand}: {reason}" }
+      denied: { code: 550, text: "{operand}: Operation not permitted" }
+      bad_argument: { code: 500, raw: "500-'SITE {site_arg}' not understood\r\n500 SITE not understood\r\n" }
+    utime:
+      ok: { code: 200, text: "SITE UTIME command successful" }
+      fail: { code: 550, text: "{site_arg}: {reason}" }
+      bad_argument: { code: 500, text: "'SITE UTIME' not understood" }
+      bad_value: { code: 500, text: "{site_arg}: Invalid argument" }
+    mkdir:
+      ok: { code: 200, text: "SITE MKDIR command successful" }
+      fail: { code: 550, text: "MKDIR {operand}: {reason}" }
+      bad_argument: { code: 500, text: "'SITE {site_arg}' not understood" }
+    rmdir:
+      ok: { code: 200, text: "SITE RMDIR command successful" }
+      fail: { code: 550, text: "RMDIR {operand}: {reason}" }
+      bad_argument: { code: 500, text: "'SITE {site_arg}' not understood" }
+    symlink:
+      ok: { code: 200, text: "SITE SYMLINK command successful" }
+      fail: { code: 550, text: "{site_arg}: {reason}" }
+      bad_argument: { code: 500, text: "'SITE SYMLINK' not understood" }
+    copy:
+      cpfr_ok: { code: 350, text: "File or directory exists, ready for destination name" }
+      cpfr_fail: { code: 550, text: "{path}: {reason}" }
+      cpto_ok: { code: 250, text: "Copy successful" }
+      cpto_fail: { code: 550, text: "SITE CPTO: {reason}" }
+      cpto_without_cpfr: { code: 503, text: ["Bad sequence of commands", "Bad sequence of commands"] }
+      bare_cpfr: { code: 500, text: "'SITE CPFR' not understood" }
+      bare_cpto: { code: 500, raw: "500 'SITE CPTO' not understood\r\n503 Bad sequence of commands\r\n" }
+      max_bytes: 10485760
+      cpfr_checks_read: false
+      first_cpfr_wins: true
+      merges_directories: true
+      copies_links: true
+      keeps_mode: true
+      invalid_sources: [/dev/null, /dev/zero]
+      skips_extra_spaces: true
+      directory_denied_reason: "Success"
+      unreadable_directory_reason: "No such file or directory"
+      bare_cpto_pending: { code: 500, text: "'SITE CPTO' not understood" }
+      directories: true
+  pwd: { code: 257, text: "\"{cwd_quoted}\" is the current directory" }
+  cwd:
+    ok: { code: 250, text: "{command} command successful" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+  cdup:
+    ok: { code: 250, text: "{command} command successful" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+  mkd:
+    ok: { code: 257, text: "\"{path_quoted}\" - Directory successfully created" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+  rmd:
+    ok: { code: 250, text: "{command} command successful" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+  dele:
+    ok: { code: 250, text: "DELE command successful" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+  rnfr:
+    ok: { code: 350, text: "File or directory exists, ready for destination name" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+  rnto:
+    ok: { code: 250, text: "Rename successful" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+    without_rnfr: { code: 503, text: "Bad sequence of commands" }
+    file_onto_directory_reason: "Operation not permitted"
+  rnfr_persists: true
+  # While a name is held only RNTO and a few commands run; a transfer or listing command
+  # also gives the name up.
+  rnfr_pending:
+    reply: { code: 501, text: "Bad sequence of commands" }
+    allowed: [RNTO, NOOP, HELP, STAT, QUIT]
+    ends: [STOR, STOU, APPE, RETR, LIST, NLST, MLSD]
+  rmd_resolves_dots: true
+  dele_checks_directory_first: true
+  cwd_resolves_links: true
+  # Paths are resolved first; these verbs call an unresolvable one missing.
+  walk_errors:
+    missing_for_not_a_directory: [CWD, XCWD, SIZE, MDTM, CHMOD, CHGRP]
+    missing_for_denied: [CWD, XCWD]
+  size:
+    ok: { code: 213, text: "{size}" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+    is_directory: { code: 550, text: "{arg}: not a regular file" }
+    ascii_refused: { code: 550, text: "SIZE not allowed in ASCII mode" }
+  mdtm:
+    ok: { code: 213, text: "{mtime}" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+    is_directory: { code: 550, text: "{arg}: not a plain file" }
+    format: "[year][month][day][hour][minute][second]"
+    utc_offset_minutes: 0
+  mfmt:
+    ok: { code: 213, text: "Modify={mtime}; {arg}" }
+    bad_argument: { code: 501, text: "Invalid number of parameters" }
+    bad_time: { code: 501, text: "{arg}: Invalid argument" }
+    bad_date: { code: 501, text: "{arg}: Invalid argument" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+    fail_other: { code: 501, text: "{arg}: {reason}" }
+    denied: { code: 501, text: "{arg}: Operation not permitted" }
+    format: "[year][month][day][hour][minute][second]"
+    loose_values: true
+  mff:
+    ok: { code: 213, text: "{arg}" }
+    bad_argument: { code: 501, text: "Invalid number of parameters" }
+    bad_value: { code: 501, text: "{arg}: Invalid argument" }
+    unknown_fact: { code: 504, text: "Cannot modify fact '{arg}'" }
+    fail: { code: 550, text: "{arg}: {reason}" }
+    fail_other: { code: 501, text: "{arg}: {reason}" }
+    # Not captured: the wording of MFMT's refusal for another user's file.
+    denied: { code: 501, text: "{arg}: Operation not permitted" }
+    loose_values: true
+  rest:
+    ok: { code: 350, text: "Restarting at {offset}. Send STORE or RETRIEVE to initiate transfer" }
+    bad: { code: 501, text: "REST requires a value greater than or equal to 0" }
+    ascii_refused: { code: 501, text: "REST: Resuming transfers not allowed in ASCII mode" }
+    like_strtoull: true
+    extra_words: { code: 500, text: "'REST {arg}' not understood" }
+  type:
+    any_second_word: true
+    ascii: { code: 200, text: "Type set to {word}" }
+    image: { code: 200, text: "Type set to {word}" }
+    local8: { code: 200, text: "Type set to {word}" }
+    values:
+      L 7: { code: 200, text: "Type set to {word}" }
+    unknown: { code: 504, text: "TYPE not implemented for '{word}' parameter" }
+  mode:
+    accepted: { code: 200, text: "Mode set to S" }
+    values:
+      B: { code: 504, text: "'MODE {arg}' unsupported transfer mode" }
+      C: { code: 504, text: "'MODE {arg}' unsupported transfer mode" }
+    other: { code: 501, text: "'MODE {arg}' unrecognized transfer mode" }
+  stru:
+    accepted: { code: 200, text: "Structure set to F" }
+    values:
+      R: { code: 504, text: "'STRU {arg}' unsupported structure type" }
+      P: { code: 504, text: "'STRU {arg}' unsupported structure type" }
+    other: { code: 501, text: "'STRU {arg}' unrecognized structure type" }
+  allo: { code: 200, text: "ALLO command successful" }
+  allo_bad: { code: 504, text: "{arg}: Invalid ALLO argument" }
+  abor:
+    idle: { code: 226, text: "Abort successful" }
+    idle_keeps_data: false
+    aborted: { code: 426, text: "Transfer aborted. Data connection closed." }
+    success: { code: 226, text: "Abort successful" }
+  lang:
+    languages: [en-US]
+    ok: { code: 200, text: "Using language {arg}" }
+    unsupported: { code: 504, text: "Language {arg} not supported" }
+  opts:
+    utf8_on: { code: 200, text: "UTF8 set to on" }
+    utf8_off: { code: 200, text: "UTF8 set to off" }
+    utf8_missing: { code: 501, text: "'OPTS UTF8' not understood" }
+    utf8_on_words: ["ON", "1", "TRUE", "YES"]
+    utf8_off_words: ["OFF", "0", "FALSE", "NO"]
+    unknown: { code: 500, text: "OPTS {word} not understood" }
+  host: { code: 504, text: "{arg}: Unknown hostname provided" }
+  without_argument:
+    PORT: { code: 501, text: "Invalid number of parameters" }
+    EPRT: { code: 501, text: "Invalid number of parameters" }
+    AUTH: { code: 504, text: "AUTH requires at least one argument" }
+    CWD: { code: 501, text: "Invalid number of parameters" }
+    DELE: { code: 501, text: "Invalid number of parameters" }
+    HOST: { code: 500, text: "'HOST' not understood" }
+    LANG: { code: 200, text: "Using default language en_US" }
+    MDTM: { code: 501, text: "Invalid number of parameters" }
+    MKD: { code: 501, text: "Invalid number of parameters" }
+    MODE: { code: 501, text: "'MODE' not understood" }
+    OPTS: { code: 501, text: "Invalid number of parameters" }
+    ALLO: { code: 504, text: "'ALLO' not understood" }
+    APPE: { code: 500, text: "'APPE' not understood" }
+    REST: { code: 500, text: "'REST' not understood" }
+    RETR: { code: 500, text: "'RETR' not understood" }
+    RMD: { code: 501, text: "Invalid number of parameters" }
+    RNFR: { code: 501, text: "Invalid number of parameters" }
+    RNTO: { code: 501, text: "Invalid number of parameters" }
+    SIZE: { code: 501, text: "Invalid number of parameters" }
+    STOR: { code: 500, text: "'STOR' not understood" }
+    STRU: { code: 501, text: "'STRU' not understood" }
+    TYPE: { code: 500, text: "'TYPE' not understood" }
+  with_argument:
+    ABOR: { code: 500, text: "'ABOR {arg}' not understood" }
+    CDUP: { code: 501, text: "Invalid number of parameters" }
+    FEAT: { code: 501, text: "Invalid number of parameters" }
+    PASV: { code: 501, text: "Invalid number of parameters" }
+    PWD: { code: 501, text: "Invalid number of parameters" }
+  after_login:
+    HOST: { code: 503, text: "Bad sequence of commands" }
+    LANG: { code: 500, text: "Unable to handle command" }
+  after_login_without_argument:
+    HOST: { code: 500, text: "'HOST' not understood" }
+aliases:
+  XPWD: PWD
+  XCWD: CWD
+  XCUP: CDUP
+  XMKD: MKD
+  XRMD: RMD
+custom_commands:
+  ACCT: { code: 502, text: "ACCT command not implemented" }
+  CLNT: { code: 200, text: "OK" }
+  CONF: { code: 500, text: "CONF not understood" }
+  ENC: { code: 500, text: "ENC not understood" }
+  MIC: { code: 500, text: "MIC not understood" }
+  REIN: { code: 502, text: "REIN command not implemented" }
+  SMNT: { code: 502, text: "SMNT command not implemented" }
+# Commands that need a login first, then answer with a fixed line.
+gated_commands:
+  CSID: { code: 200, text: "name=ProFTPD;version=1.3.8c;casesensitive=1;" }
+  # Only the ASCII refusal is captured: a range in binary mode is not implemented.
+  RANG: { code: 551, text: "RANG: Transfer ranges not allowed in ASCII mode" }
+  SSCN: { code: 500, text: "SSCN not understood" }
+unix_permissions: true
+unix_writes: true

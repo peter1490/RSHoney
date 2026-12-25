@@ -1,0 +1,786 @@
+{
+ "product": "nginx",
+ "captured_utc": "2026-12-24T04:27:24Z",
+ "cases": [
+  {
+   "id": "open-http-3",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-2",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-10",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/10"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "open-http-x",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/x"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-1-x",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.x"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-02",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/02"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-junk",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3 junk"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-2-0-tab",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2.0\t"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-http-2-sp-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2 0"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-lower-name",
+   "send": [
+    [
+     0,
+     [
+      "GET / hTTP/2"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-double-space",
+   "send": [
+    [
+     0,
+     [
+      "GET  /"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "open-tab-after-method",
+   "send": [
+    [
+     0,
+     [
+      "GET\t/"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-tab-after-target",
+   "send": [
+    [
+     0,
+     [
+      "GET /\t"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-trailing-tab",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\t"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-lower-method",
+   "send": [
+    [
+     0,
+     [
+      "get /"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-paren-method",
+   "send": [
+    [
+     0,
+     [
+      "G(T"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-leading-space",
+   "send": [
+    [
+     0,
+     [
+      " GET"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-ctl-target",
+   "send": [
+    [
+     0,
+     [
+      "GET /\u0001"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-digit-method",
+   "send": [
+    [
+     0,
+     [
+      "G1T /"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-bang-method",
+   "send": [
+    [
+     0,
+     [
+      "G!T /"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "open-ok",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-http-3",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-x",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/x\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-1-dot",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-dot-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/.1\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-1-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-http-2-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2.0\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-9-9",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/9.9\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-0-9",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/0.9\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:18 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-1-01",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.01\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-http-1-10",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.10\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-http-1-99",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.99\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-http-1-999",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.999\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-http-1-1000",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1000\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-http-1-000001",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.000001\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-lower-method",
+   "send": [
+    [
+     0,
+     [
+      "get / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-bang-method",
+   "send": [
+    [
+     0,
+     [
+      "G!T / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-digit-method",
+   "send": [
+    [
+     0,
+     [
+      "G1T / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-underscore-method",
+   "send": [
+    [
+     0,
+     [
+      "G_T / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-dash-method",
+   "send": [
+    [
+     0,
+     [
+      "G-T / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-double-space",
+   "send": [
+    [
+     0,
+     [
+      "GET  / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-tab-after-method",
+   "send": [
+    [
+     0,
+     [
+      "GET\t/ HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-trailing-tab",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\t\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-lf-http-3",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-bare-lf",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "line-bare-lf-first",
+   "send": [
+    [
+     0,
+     [
+      "\nGET / HTTP/1.1\r\n"
+     ]
+    ]
+   ],
+   "end": "open",
+   "end_ms": null,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-open-http-3-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3.0\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "head-open-http-2",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 04:27:21 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-method-only",
+   "send": [
+    [
+     0,
+     [
+      "GET\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 12:22:54 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "line-method-space",
+   "send": [
+    [
+     0,
+     [
+      "GET \r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 0,
+   "first_rx_ms": 0,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Thu, 24 Dec 2026 12:22:54 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  }
+ ]
+}

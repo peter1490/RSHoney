@@ -7,7 +7,7 @@ use rsh_base::Env;
 
 use crate::codec::{
     AuthV2, Body, CertLike, Header, IdV1, IdV2, KeV2, Message, Notify, Payload, SaV1, SaV2, Writer,
-    pt,
+    flags, pt,
 };
 use crate::crypto::HashAlg;
 use crate::persona::{
@@ -26,6 +26,15 @@ pub(crate) struct ElemCtx<'a> {
     pub client_vids: &'a [Vec<u8>],
     pub client_notifies: &'a [u16],
     pub client_certreq: bool,
+    pub child_sa: bool,
+    /// Notification types of the `IKE_AUTH` request.
+    pub auth_notifies: &'a [u16],
+    /// Attribute types of the configuration request of the `IKE_AUTH` request.
+    pub config_request: &'a [u16],
+    /// Hash algorithms the client announced for signatures.
+    pub hash_algorithms: &'a [u16],
+    /// IKEv1: the chosen transform's authentication method, as the client wrote it.
+    pub auth_method: Option<u64>,
     pub nat_t: bool,
     pub sa_v1: Option<&'a SaV1>,
     pub sa_v2: Option<&'a SaV2>,
@@ -52,9 +61,24 @@ pub(crate) fn eval(c: Option<&Condition>, ctx: &ElemCtx<'_>) -> bool {
         None => true,
         Some(Condition::NatT) => ctx.nat_t,
         Some(Condition::ClientVendorId(v)) => ctx.client_vids.iter().any(|x| x == v),
+        Some(Condition::ClientVendorIdPrefix(v)) => {
+            !v.is_empty() && ctx.client_vids.iter().any(|x| x.starts_with(v))
+        }
         Some(Condition::ClientNotify(t)) => ctx.client_notifies.contains(t),
         Some(Condition::ClientCertReq) => ctx.client_certreq,
+        Some(Condition::ChildSaRequested) => ctx.child_sa,
+        Some(Condition::AuthNotify(t)) => ctx.auth_notifies.contains(t),
+        Some(Condition::ConfigRequest(wanted)) => {
+            wanted.iter().any(|a| ctx.config_request.contains(a))
+        }
+        Some(Condition::ClientHashAlgorithm(wanted)) => {
+            wanted.iter().any(|a| ctx.hash_algorithms.contains(a))
+        }
+        Some(Condition::AuthMethod(methods)) => {
+            ctx.auth_method.is_some_and(|m| methods.contains(&m))
+        }
         Some(Condition::Not(inner)) => !eval(Some(inner), ctx),
+        Some(Condition::NoneOf(list)) => !list.iter().any(|c| eval(Some(c), ctx)),
         Some(Condition::All(list)) => list.iter().all(|c| eval(Some(c), ctx)),
         Some(Condition::Any(list)) => list.iter().any(|c| eval(Some(c), ctx)),
     }
@@ -359,7 +383,11 @@ pub(crate) fn v1_plaintext(
         }
         out.extend_from_slice(&pad);
     } else {
-        let min = if rem == 0 { 0 } else { b.saturating_sub(rem) };
+        let min = if rem == 0 && !rule.v1_pad_when_aligned {
+            0
+        } else {
+            b.saturating_sub(rem)
+        };
         out.extend_from_slice(&padding(rule, min, b, env));
     }
     out
@@ -410,6 +438,10 @@ pub(crate) fn responder_spi(
 }
 
 /// RFC 7296 §2.6 cookie: `<version id> | Hash(<inputs> | <secret>)`, truncated.
+///
+/// With a time prefix the leading four bytes are `made_at` (little-endian), which is hashed
+/// too, instead of the version of the secret.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cookie(
     policy: &CookiePolicy,
     version: u32,
@@ -418,6 +450,7 @@ pub(crate) fn cookie(
     peer: SocketAddr,
     local: SocketAddr,
     i_spi: &[u8; 8],
+    made_at: Option<u32>,
 ) -> Vec<u8> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
     for i in &policy.inputs {
@@ -429,11 +462,14 @@ pub(crate) fn cookie(
             CookieInput::LocalAddress => ip_bytes(local.ip()),
         });
     }
+    if let Some(t) = made_at {
+        parts.push(t.to_le_bytes().to_vec());
+    }
     parts.push(secret.to_vec());
     let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
     let digest = policy.hash.digest(&refs);
     let vlen = usize::from(policy.version_id_len);
-    let vbytes = version.to_be_bytes();
+    let vbytes = made_at.map_or(version.to_be_bytes(), u32::to_le_bytes);
     let mut out: Vec<u8> = vbytes
         .get(4usize.saturating_sub(vlen)..)
         .unwrap_or(&[])
@@ -448,6 +484,8 @@ fn header_spi(choice: SpiChoice, req: &Header, generated: [u8; 8]) -> [u8; 8] {
         SpiChoice::Zero => [0; 8],
         SpiChoice::Echo => req.responder_spi,
         SpiChoice::Generated => generated,
+        SpiChoice::EchoOrGenerated if req.responder_spi == [0; 8] => generated,
+        SpiChoice::EchoOrGenerated => req.responder_spi,
     }
 }
 
@@ -489,14 +527,21 @@ pub(crate) fn v1_notify(
         message_id: message_id(spec.message_id, req, env),
         length: 0,
     };
-    plain(
-        header,
-        vec![Payload::new(
-            pt::V1_N,
+    let notify = Payload::new(pt::V1_N, spec.payload_header_byte, Body::Notify(n));
+    let mut payloads = Vec::new();
+    if spec.random_hash
+        && let Some(data) = ctx.hash_v1
+    {
+        payloads.push(Payload::new(
+            pt::V1_HASH,
             spec.payload_header_byte,
-            Body::Notify(n),
-        )],
-    )
+            Body::Hash {
+                data: data.to_vec(),
+            },
+        ));
+    }
+    payloads.push(notify);
+    plain(header, payloads)
 }
 
 /// The header and notification payload of an IKEv2 notification message.
@@ -523,7 +568,11 @@ pub(crate) fn v2_notify_parts(
             crate::persona::NumberRule::Echo => req.exchange_type,
             crate::persona::NumberRule::Fixed(x) => x,
         },
-        flags: spec.flags,
+        flags: if spec.mirror_initiator_flag && req.flags & flags::V2_INITIATOR == 0 {
+            spec.flags | flags::V2_INITIATOR
+        } else {
+            spec.flags
+        },
         message_id: message_id(spec.message_id, req, env),
         length: 0,
     };

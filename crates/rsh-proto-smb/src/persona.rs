@@ -33,6 +33,21 @@ impl<'de> Deserialize<'de> for HexBytes {
     }
 }
 
+/// How the responses to a compound are put together.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompoundPersona {
+    /// The last response of a compound is padded to eight bytes like the others.
+    #[serde(default)]
+    pub pads_last_response: bool,
+    /// A response carries the related flag of its request even when it begins the compound.
+    #[serde(default)]
+    pub related_flag_echoed: bool,
+    /// A related request after one that uses no tree (`ECHO`) finds no tree.
+    #[serde(default)]
+    pub only_tree_commands_carry_the_tree: bool,
+}
+
 /// Everything the SMB engine needs to know to impersonate one server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +70,9 @@ pub struct SmbPersona {
     /// Zero copies nothing.
     #[serde(default)]
     pub echo_request_flags: u32,
+    /// Responses to compounds.
+    #[serde(default)]
+    pub compound: CompoundPersona,
     /// The per-user home share (Samba `[homes]`), listed and served under the session's user
     /// name. `None` serves no home share.
     #[serde(default)]
@@ -213,6 +231,12 @@ pub struct Smb1Legacy {
     pub dialect: String,
     pub flags: u8,
     pub flags2: u16,
+    /// `NativeOS` of the `SESSION_SETUP_ANDX` response. `None`: `identity.native_os`.
+    #[serde(default)]
+    pub native_os: Option<String>,
+    /// `Flags2` of the `NEGOTIATE` response. `None`: `flags2`.
+    #[serde(default)]
+    pub negotiate_flags2: Option<u16>,
     pub security_mode: u8,
     pub max_mpx_count: u16,
     pub max_number_vcs: u16,
@@ -224,8 +248,18 @@ pub struct Smb1Legacy {
     pub server_time_zone: i16,
     /// SMB1 `UID` assigned on session setup.
     pub uid: u16,
+    /// Bits of the `UID` chosen at random for each connection, OR-ed with `uid`.
+    #[serde(default)]
+    pub uid_random_mask: u16,
     /// `Action` field of a successful session setup for a guest session.
     pub guest_action: u16,
+    /// Status of a `SESSION_SETUP_ANDX` that is not one with extended security. `None`:
+    /// `unsupported_status`.
+    #[serde(default)]
+    pub bad_session_setup_status: Option<u32>,
+    /// `Flags2` bits added to the responses of the commands named.
+    #[serde(default)]
+    pub command_flags2: BTreeMap<u8, u16>,
     /// Status for every SMB1 command this engine does not serve (and for `ECHO` and
     /// `TREE_CONNECT_ANDX` when the fields below leave them off).
     pub unsupported_status: u32,
@@ -252,6 +286,14 @@ pub struct Smb1Legacy {
     /// chain is served (the earlier behaviour).
     #[serde(default)]
     pub andx_chains: bool,
+    /// `AndXOffset` of an answer that names no command after it (on its own, or last in a
+    /// chain) is 0. Off: it is the length of the message.
+    #[serde(default)]
+    pub andx_offset_zero: bool,
+    /// In a chain, the block of a `TREE_CONNECT_ANDX` that another follows is followed by as
+    /// many zero bytes as it has data, and one more.
+    #[serde(default)]
+    pub chain_tree_connect_padded: bool,
 }
 
 /// SMB1 file and named-pipe commands (MS-CIFS 2.2.4 and 2.2.6). Access, dispositions,
@@ -315,6 +357,83 @@ pub struct Smb1FilesPersona {
     /// earlier behaviour).
     #[serde(default)]
     pub locking: bool,
+    /// Serve find levels 0x105 and 0x106 (the directory classes with file IDs, MS-SMB).
+    #[serde(default)]
+    pub id_find_levels: bool,
+    /// Serve find levels 1 and 2 (`SMB_INFO_STANDARD`, `SMB_INFO_QUERY_EA_SIZE`).
+    #[serde(default)]
+    pub dos_find_levels: bool,
+    /// The last entry of a find response is padded to `find_entry_alignment` too, and its
+    /// `NextEntryOffset` says so.
+    #[serde(default)]
+    pub find_pad_last: bool,
+    /// `LastNameOffset` is the offset of the last entry, not of its file name.
+    #[serde(default)]
+    pub find_last_name_is_entry: bool,
+    /// The end of a search is reported only once reading past the last entry was tried: a
+    /// response with exactly as many entries as asked for does not report it, and the
+    /// `FIND_NEXT2` after it succeeds with no entry and reports the end.
+    #[serde(default)]
+    pub find_late_end: bool,
+    /// Status of `FIND_NEXT2` on a search handle that is not open. `None`: `bad_fid_status`.
+    #[serde(default)]
+    pub find_next_unknown_status: Option<u32>,
+    /// `FIND_CLOSE2` of a search handle that is not open succeeds.
+    #[serde(default)]
+    pub find_close_unknown_succeeds: bool,
+    /// Bytes of `SMB_QUERY_FILE_BASIC_INFO`. `None`: 40, as MS-CIFS lays it out.
+    #[serde(default)]
+    pub basic_info_bytes: Option<u8>,
+    /// Bytes of `SMB_QUERY_FILE_STANDARD_INFO`. `None`: 22.
+    #[serde(default)]
+    pub standard_info_bytes: Option<u8>,
+    /// Pass-through `FileAllInformation` is answered in the `SMB_QUERY_FILE_ALL_INFO` layout.
+    #[serde(default)]
+    pub passthrough_all_as_cifs: bool,
+    /// A transaction response without data carries data offset 0 and no padding after its
+    /// parameters.
+    #[serde(default)]
+    pub trim_empty_trans_data: bool,
+    /// `Available` of a `WRITE_ANDX` response for a file. `None`: 0xFFFF.
+    #[serde(default)]
+    pub file_write_available: Option<u16>,
+    /// Status of `CHECK_DIRECTORY` on a file. `None`: `status.object_path_not_found`.
+    #[serde(default)]
+    pub check_directory_file_status: Option<u32>,
+    /// `AndXOffset` of the `LOCKING_ANDX` response is 0.
+    #[serde(default)]
+    pub lock_andx_offset_zero: bool,
+    /// The four times of a named-pipe open in `NT_CREATE_ANDX`. `None`:
+    /// `files.pipe_open.time`.
+    #[serde(default)]
+    pub pipe_time: Option<u64>,
+    /// `ShareAccess` of the open `DELETE` makes of the file: it fails with
+    /// `status.sharing_violation` while another open does not allow that. `None`: read,
+    /// write and delete are shared.
+    #[serde(default)]
+    pub delete_share_access: Option<u32>,
+    /// Status of a `DELETE` whose name holds a wildcard. `None`: the files that match are
+    /// deleted.
+    #[serde(default)]
+    pub delete_wildcard_status: Option<u32>,
+    /// `FIND_FIRST2` lists hidden files, system files and directories only when its
+    /// `SearchAttributes` ask for them.
+    #[serde(default)]
+    pub find_search_attributes: bool,
+    /// Status of `TRANS2_QUERY_FILE_INFORMATION` on a named pipe. `None`: answered from the
+    /// pipe's metadata.
+    #[serde(default)]
+    pub pipe_query_status: Option<u32>,
+    /// Status of a file-system query whose answer does not fit: the answer is cut to the
+    /// space offered. `None`: `status.info_length_mismatch` and no data.
+    #[serde(default)]
+    pub fs_overflow_status: Option<u32>,
+    /// Serve file-system level 2 (`SMB_INFO_VOLUME`).
+    #[serde(default)]
+    pub volume_label_level: bool,
+    /// Data of file-system level 0x200 (`SMB_QUERY_CIFS_UNIX_INFO`). `None`: not served.
+    #[serde(default)]
+    pub unix_info: Option<HexBytes>,
 }
 
 /// Status of one SMB1 command code.
@@ -330,6 +449,19 @@ pub struct Smb1CommandStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Smb1TreePersona {
+    /// Status for a tree connect whose service names another kind of share than the one
+    /// asked for. `None`: the service is not looked at.
+    #[serde(default)]
+    pub wrong_service_status: Option<u32>,
+    /// Maximal access of the pipe share, when SMB1 gives another than SMB2.
+    #[serde(default)]
+    pub ipc_maximal_access: Option<u32>,
+    /// `GuestMaximalShareAccessRights` of a disk share. `None`: the share's guest access.
+    #[serde(default)]
+    pub disk_guest_access: Option<u32>,
+    /// Status of a file command on a tree that is not connected. `None`: `bad_tid_status`.
+    #[serde(default)]
+    pub bad_tid_file_status: Option<u32>,
     /// `TID` of the trees connected, in order.
     pub tid: IdScheme,
     /// `OptionalSupport` of the response.
@@ -531,6 +663,28 @@ pub struct SessionPersona {
     /// sessions). `None` ignores the signature.
     #[serde(default)]
     pub signed_request_without_key_status: Option<u32>,
+    /// Anonymous and guest sessions have signing keys derived from an all-zero session key
+    /// (Samba smbd): a signed request on such a session is verified with them and answered
+    /// signed, unsigned requests stay allowed.
+    #[serde(default)]
+    pub unauthenticated_zero_key: bool,
+    /// A request refused because its signature is wrong, or missing on a session that requires
+    /// signing, is answered signed with the session's key.
+    #[serde(default)]
+    pub sign_signature_errors: bool,
+    /// `ECHO` naming a session is subject to that session's signature checks, like any other
+    /// request of the session.
+    #[serde(default)]
+    pub echo_checks_signing: bool,
+    /// From this dialect on, an unsigned and unencrypted `TREE_CONNECT` of an authenticated
+    /// session is refused with `status.access_denied`, even when the session does not require
+    /// signing (SMB 3.1.1 in Samba smbd).
+    #[serde(default)]
+    pub tree_connect_signed_min_dialect: Option<u16>,
+    /// A signed request naming a session the server does not have is refused with the signed
+    /// flag set over the request's own signature (Samba smbd).
+    #[serde(default)]
+    pub unknown_session_echoes_signature: bool,
     /// How the `Nonce` of an encrypted response is chosen (SMB 3.x encryption).
     #[serde(default)]
     pub encryption_nonce: EncryptionNonce,
@@ -684,6 +838,29 @@ pub struct HomesPersona {
     /// Share security descriptor for `NetrShareGetInfo` level 502.
     #[serde(default)]
     pub share_security_descriptor: HexBytes,
+    /// What the home of another account answers. `None`: like any name that is no share.
+    #[serde(default)]
+    pub other_accounts: Option<HomesOthers>,
+    /// The account of `files.security` whose home `root_security_descriptor` was taken from.
+    /// For another account of that list, the engine puts its SID and its first (primary) group
+    /// where this one's stand. `None`: every home has the descriptor as it is.
+    #[serde(default)]
+    pub root_descriptor_account: Option<String>,
+    /// A share name that connects the session's home besides the user's own name (Samba's
+    /// `[homes]` section answers to `homes`).
+    #[serde(default)]
+    pub section_name: Option<String>,
+}
+
+/// The homes a session may not connect (Samba `valid users = %S`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomesOthers {
+    /// Status of the tree connect.
+    pub status: u32,
+    /// Accounts of the server beyond those the handler knows (system accounts).
+    #[serde(default)]
+    pub names: Vec<String>,
 }
 
 /// Maximal access granted per session kind; `None` denies the tree connect.
@@ -759,6 +936,11 @@ pub struct FilePersona {
     pub dot_entries: bool,
     /// Include them at the root of a share too.
     pub dot_entries_at_root: bool,
+    /// The server makes a new directory under a temporary name and renames it: a watch of the
+    /// directory that holds it is told of the temporary name, and the temporary name counts
+    /// against `path_limits.max_name_bytes`.
+    #[serde(default)]
+    pub directory_temporary_name: Option<TemporaryNamePersona>,
     /// `OplockLevel` granted on every open.
     pub oplock_level: u8,
     /// Answer the `MxAc` create context.
@@ -820,6 +1002,133 @@ pub struct FilePersona {
     /// types get the engine's usual statuses.
     #[serde(default)]
     pub set_info: Option<SetInfoPersona>,
+    /// Renaming a directory to a name directly inside itself. A name further down, and either
+    /// without this value, is refused `access_denied`.
+    #[serde(default)]
+    pub rename_into_child_status: Option<u32>,
+    /// The order a `CREATE` response lists its contexts in, by name, whatever order the request
+    /// had them in; a name the request repeats is answered once. Names not listed follow. Empty:
+    /// every context is answered where the request had it, as often as it had it.
+    #[serde(default)]
+    pub create_context_order: Vec<String>,
+    /// Extended attributes kept on files and directories (`SET_INFO` and `QUERY_INFO`
+    /// classes 15 and 7, the `ExtA` create context). `None`: a set is refused and no file
+    /// has any.
+    #[serde(default)]
+    pub extended_attributes: Option<EaPersona>,
+    /// `FileLinkInformation` on a filesystem that keeps hard links. `None`: refused.
+    #[serde(default)]
+    pub hard_links: Option<HardLinkPersona>,
+    /// Security descriptors a client sets and what they allow, mapped as a server with POSIX
+    /// permissions maps them. `None`: `SET_INFO` of a descriptor is refused and access is
+    /// decided by the tree connect and the attributes alone.
+    #[serde(default)]
+    pub security: Option<SecurityPersona>,
+    /// `FLUSH` needs write or append access.
+    #[serde(default)]
+    pub flush_needs_write: bool,
+    /// The answer to `FLUSH` on a named pipe. Absent: success.
+    #[serde(default)]
+    pub pipe_flush_status: Option<u32>,
+    /// The answer to a `WRITE` on a directory by an open that may write; without write access
+    /// it is access denied. Absent: `status.invalid_device_request` whatever the access. A
+    /// `READ` is `status.invalid_device_request` in both, and with this set, before access is
+    /// looked at.
+    #[serde(default)]
+    pub directory_write_status: Option<u32>,
+}
+
+/// Extended attributes as a server keeps them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EaPersona {
+    /// The largest list of one file, counted as `list_overhead` plus, per attribute,
+    /// `entry_overhead` and the name and the value each rounded up to four bytes.
+    pub max_list_bytes: u32,
+    pub list_overhead: u32,
+    pub entry_overhead: u32,
+    /// Longer names are cut to this many bytes.
+    pub max_name_bytes: u16,
+    /// Characters no name may hold, besides the control characters.
+    pub invalid_name_chars: String,
+    /// Names the server keeps for itself (case-insensitive).
+    #[serde(default)]
+    pub protected_names: Vec<String>,
+    /// Prefixes of such names (case-insensitive).
+    #[serde(default)]
+    pub protected_prefixes: Vec<String>,
+    /// The list holds the attribute set first, then the others by name length and name.
+    /// `false`: in the order they were added.
+    pub sort_by_name_after_first: bool,
+    /// What a byte of 0x80 or more in a name counts for in the length the names are sorted
+    /// by: a server that keeps names in UTF-8 counts 2. Zero stands for 1.
+    #[serde(default)]
+    pub high_byte_sort_length: u8,
+    /// The answer to a name with a character it may not hold.
+    pub bad_name_status: u32,
+    /// The answer to a set that would pass `max_list_bytes`.
+    pub list_too_large_status: u32,
+    /// The answer to a query of the list of a file that has none.
+    pub none_status: u32,
+    /// The least a file that has attributes is said to occupy (`AllocationSize`).
+    #[serde(default)]
+    pub allocation_bytes: u64,
+}
+
+/// `FileLinkInformation`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardLinkPersona {
+    /// Replacing a name whose file is open, the linked file itself included.
+    pub open_target_status: u32,
+    /// Replacing a name whose file is read-only.
+    pub read_only_target_status: u32,
+    /// Linking a directory, or replacing one.
+    pub directory_status: u32,
+    /// A target that leaves the share through `..`.
+    pub dot_dot_status: u32,
+    /// Renaming one name of a file onto another name of it with replacement.
+    pub rename_onto_link_status: u32,
+}
+
+/// Security descriptors and the identities they speak of.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityPersona {
+    /// The `SecD` context of a `CREATE` is applied to the file it makes, and one that cannot
+    /// be read refuses the `CREATE` with this status, whether it would make a file or not.
+    /// Absent: the context is ignored.
+    #[serde(default)]
+    pub create_descriptor_invalid_status: Option<u32>,
+    /// Accounts by user name (compared without case).
+    #[serde(default)]
+    pub accounts: BTreeMap<String, SecurityAccount>,
+    /// The answer to a descriptor that ends before what it says it holds.
+    pub malformed_descriptor_status: u32,
+    /// The answer to an owner or group that could not own an object.
+    pub invalid_owner_status: u32,
+    /// An open of a directory also holds `FILE_READ_ATTRIBUTES`.
+    pub directory_read_attributes: bool,
+    /// Rights a share that refuses writes takes from the maximal access of an object.
+    pub read_only_share_strips: u32,
+    /// Rights the read-only attribute takes from it.
+    pub read_only_attribute_strips: u32,
+    /// A DACL without entries changes nothing.
+    #[serde(default)]
+    pub empty_dacl_keeps: bool,
+}
+
+/// One account: its SID and the SIDs of its groups, in the `S-1-...` form, the primary group
+/// first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityAccount {
+    pub sid: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// The Unix user id of the account: an entry naming `S-1-22-1-<uid>` speaks of it.
+    #[serde(default)]
+    pub uid: Option<u32>,
 }
 
 /// The limits of the filesystem behind a POSIX server, in bytes of UTF-8. They come on top of
@@ -834,10 +1143,50 @@ pub struct PathLimitsPersona {
     pub max_parent_bytes: u32,
 }
 
+/// The answers to a rename over a directory: one that is empty is replaced by a directory.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameOntoDirectory {
+    /// A directory onto a directory that has entries.
+    pub not_empty: u32,
+    /// A directory onto a file, or a file onto a directory.
+    pub kind_mismatch: u32,
+}
+
+/// Statuses of `FSCTL_VALIDATE_NEGOTIATE_INFO` requests that cannot be checked.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateNegotiateErrors {
+    /// A `FileId` other than all ones.
+    pub file_id: u32,
+    /// An input that is too short for what it says it holds.
+    pub malformed: u32,
+    /// An output buffer too small for the answer.
+    pub output_too_small: u32,
+}
+
+/// `FILE_NOTIFY_CHANGE_*` bits by the field of `FileBasicInformation` that changed.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicFilters {
+    pub attributes: u32,
+    pub creation_time: u32,
+    pub last_access_time: u32,
+    pub last_write_time: u32,
+}
+
 /// Statuses of `SET_INFO` requests that change nothing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetInfoPersona {
+    /// The `FileModeInformation` bits that are accepted; any other is `bad_buffer_status`.
+    /// Absent: the bits MS-FSA 2.1.5.15.6 names.
+    #[serde(default)]
+    pub mode_bits: Option<u32>,
+    /// `FilePositionInformation` is kept for each open: what was set, or where the last
+    /// `READ` ended, is what queries report.
+    #[serde(default)]
+    pub keeps_position: bool,
     /// A buffer too short for its class (basic, end of file, allocation, disposition,
     /// position, mode), a mode with unknown bits, and an empty rename target.
     pub bad_buffer_status: u32,
@@ -848,6 +1197,38 @@ pub struct SetInfoPersona {
     pub file_system_status: u32,
     /// Quota information and unknown information types.
     pub other_type_status: u32,
+    /// A mark for deletion is cleared through any open of the name, one without `DELETE`
+    /// included.
+    #[serde(default)]
+    pub unmark_without_delete: bool,
+    /// A directory marked for deletion reports no links.
+    #[serde(default)]
+    pub pending_directory_has_no_links: bool,
+    /// A rename answers for its target (the name itself, a name already there, a missing
+    /// parent) before it looks at the access of the open.
+    #[serde(default)]
+    pub rename_checks_names_first: bool,
+    /// The status of a rename to a new name on a share that refuses writes. Absent: as other
+    /// writes.
+    #[serde(default)]
+    pub read_only_rename_status: Option<u32>,
+    /// What a rename over a directory answers. Absent: access denied, and nothing is
+    /// replaced.
+    #[serde(default)]
+    pub rename_onto_directory: Option<RenameOntoDirectory>,
+    /// Attributes the first `WRITE` of an open adds to the file.
+    #[serde(default)]
+    pub first_write_adds_attributes: u32,
+    /// Attributes a rename adds to a file (not to a directory).
+    #[serde(default)]
+    pub rename_adds_attributes: u32,
+    /// A time beyond the sign bit that is neither -1 nor -2 is stored as the latest time, not
+    /// refused.
+    #[serde(default)]
+    pub negative_times_are_latest: bool,
+    /// The directory attribute named for a file is dropped, not refused.
+    #[serde(default)]
+    pub directory_bit_on_file_ignored: bool,
 }
 
 /// Where a server's `QUERY_DIRECTORY` differs from the pattern rules of MS-FSA.
@@ -864,6 +1245,14 @@ pub struct SearchPersona {
     pub dot_patterns_match_nothing: bool,
     /// A pattern also finds a name by its generated 8.3 name (`files.alternate_name`).
     pub short_names_match: bool,
+    /// A search keeps its whole listing and each request filters it by its own pattern; a
+    /// search whose first pattern has no wildcard holds that name alone, and only the request
+    /// that starts a search can answer "no such file".
+    #[serde(default)]
+    pub pattern_per_request: bool,
+    /// The answer to a pattern that holds a NUL character. Absent: it is part of the name.
+    #[serde(default)]
+    pub nul_status: Option<u32>,
 }
 
 /// The changes a server reports to watches of a directory.
@@ -876,8 +1265,16 @@ pub struct NotifyPersona {
     pub delete_pending: u32,
     pub file_created: ChangeReport,
     pub directory_created: ChangeReport,
+    /// `FileLinkInformation`: the new name.
+    #[serde(default)]
+    pub file_linked: ChangeReport,
     /// A `WRITE` with data.
     pub file_written: ChangeReport,
+    /// How long after the first `WRITE` of a handle the write time is told again, and with it
+    /// every write so far (a handle that wrote nothing since is closed without a report).
+    /// Zero: never.
+    #[serde(default)]
+    pub delayed_write_ms: u64,
     /// The `CLOSE` of a handle that wrote.
     pub file_write_closed: ChangeReport,
     /// A `CREATE` that replaced a file.
@@ -886,6 +1283,12 @@ pub struct NotifyPersona {
     pub file_truncated: ChangeReport,
     /// `FileBasicInformation`.
     pub attributes_set: ChangeReport,
+    /// `FileFullEaInformation` that sets a value or removes an attribute the file has.
+    #[serde(default)]
+    pub ea_changed: ChangeReport,
+    /// A security descriptor set with a DACL.
+    #[serde(default)]
+    pub security_changed: ChangeReport,
     /// A rename within a directory.
     pub file_renamed: ChangeReport,
     pub directory_renamed: ChangeReport,
@@ -897,6 +1300,26 @@ pub struct NotifyPersona {
     pub directory_moved_to: ChangeReport,
     pub file_deleted: ChangeReport,
     pub directory_deleted: ChangeReport,
+    /// What changes nothing (basic information already held, an end of file or a sparse state
+    /// the file has, a change time alone) is not reported.
+    #[serde(default)]
+    pub unchanged_silent: bool,
+    /// `FSCTL_SET_SPARSE` that changes the file.
+    #[serde(default)]
+    pub sparse_changed: ChangeReport,
+    /// `FileAllocationInformation` at or above the end of the file.
+    #[serde(default)]
+    pub allocation_set: ChangeReport,
+    /// `FileAllocationInformation` below the end of the file, which truncates it.
+    #[serde(default)]
+    pub allocation_shrunk: ChangeReport,
+    /// Told after `attributes_set` when the creation time changes.
+    #[serde(default)]
+    pub creation_time_set: ChangeReport,
+    /// The filters `FileBasicInformation` is reported with to watches of a tree above, by what
+    /// it changed. Absent: `attributes_set.below` as it is.
+    #[serde(default)]
+    pub basic_below: Option<BasicFilters>,
 }
 
 /// What one operation tells: steps in order, each a list of `[action, filter]` records, where
@@ -912,6 +1335,19 @@ pub struct ChangeReport {
     /// To watches of a tree above that directory.
     #[serde(default)]
     pub below: Vec<Vec<(u32, u32)>>,
+}
+
+/// The name a new directory has before it gets its own.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemporaryNamePersona {
+    /// The name, with `{pid}` (a number of this connection in `pid_min..=pid_max`), `{unique}`
+    /// (a 64-bit number of this connection) and `{name}` (the directory's own name).
+    pub template: String,
+    /// Smallest `{pid}`.
+    pub pid_min: u32,
+    /// Largest `{pid}`.
+    pub pid_max: u32,
 }
 
 /// Generated 8.3 names for `FileAlternateNameInformation`.
@@ -942,6 +1378,16 @@ pub enum ShortNameScheme {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryPersona {
+    /// Bytes of the output buffer of a `QUERY_DIRECTORY` that entries may not use; a buffer
+    /// of no more than these is `invalid_parameter`. Zero: all of it is for entries.
+    #[serde(default)]
+    pub directory_buffer_overhead: u32,
+    /// Directory information classes answered with a fixed status.
+    #[serde(default)]
+    pub directory_class_status: BTreeMap<u8, u32>,
+    /// File information classes a named pipe answers with a fixed status.
+    #[serde(default)]
+    pub pipe_class_status: BTreeMap<u8, u32>,
     /// Access a file information class needs, by class: any one of the bits of the mask.
     #[serde(default)]
     pub file_class_access: BTreeMap<u8, u32>,
@@ -958,6 +1404,10 @@ pub struct QueryPersona {
     pub keep_dacl_protected: bool,
     /// Answer `FileNameInformation` (9) with the path from the share root.
     pub name_information: bool,
+    /// A `FileNameInformation` buffer too small for the name alone (the length field not
+    /// counted) is answered as for an empty name.
+    #[serde(default)]
+    pub omit_unfitting_name: bool,
     /// Answer `FileDispositionInformation` (13), `FileAllocationInformation` (19) and
     /// `FileEndOfFileInformation` (20), classes that otherwise only set.
     pub set_classes_readable: bool,
@@ -1016,6 +1466,35 @@ pub struct CreatePersona {
     pub replace_must_repeat: u32,
     /// Request bits that the answer of a `CREATE` making a file reports without storing them.
     pub echoed_attributes: u32,
+    /// Attribute bits with which a `CREATE` of a directory is `invalid_parameter`.
+    #[serde(default)]
+    pub directory_refused_attributes: u32,
+    /// The answer to a name that ends in a separator, asked for with
+    /// `NON_DIRECTORY_FILE`. Absent: the name is taken without it.
+    #[serde(default)]
+    pub trailing_separator_status: Option<u32>,
+    /// The `AllocationSize` asked for with `AlSi` is what the open reports for a file it
+    /// makes or replaces, until the file needs more. Absent: the context is ignored.
+    #[serde(default)]
+    pub allocation_size_reported: bool,
+    /// The `ExtA` context also sets the attributes of a file that a disposition replaces.
+    #[serde(default)]
+    pub replace_applies_eas: bool,
+    /// `FILE_CREATE` with `NON_DIRECTORY_FILE` on a directory is `file_is_a_directory`, not a
+    /// name collision.
+    #[serde(default)]
+    pub type_before_collision: bool,
+    /// A share that gives less than asked is looked at after the name is found (a missing
+    /// parent, a collision and a missing target are told first), and a disposition that would
+    /// make a file on a share that refuses writes finds no name.
+    #[serde(default)]
+    pub share_access_after_lookup: bool,
+    /// `FILE_SUPERSEDE` need not repeat the attributes of `replace_must_repeat`.
+    #[serde(default)]
+    pub supersede_replaces_attributes: bool,
+    /// A name that begins with `.` is reported with the hidden attribute.
+    #[serde(default)]
+    pub dot_files_hidden: bool,
 }
 
 /// Byte-range locks: kept per file, shared by the connections of a caching scope, enforced on
@@ -1074,6 +1553,35 @@ pub struct OplockPersona {
     /// in its frame or last of a compound waits.
     #[serde(default)]
     pub ack_timeout_ms: u32,
+    /// A granted lease state keeps the bits outside read, handle and write caching that the
+    /// request carried (`file_lease_states` still bounds those three).
+    #[serde(default)]
+    pub keep_unknown_lease_bits: bool,
+    /// A version 1 lease request on a directory is granted too.
+    #[serde(default)]
+    pub directory_leases_for_v1: bool,
+    /// Directory leases are granted without `SMB2_GLOBAL_CAP_DIRECTORY_LEASING` in the
+    /// negotiated capabilities.
+    #[serde(default)]
+    pub directory_leases_unadvertised: bool,
+    /// An open for attributes only gets no oplock, even when it is the only open (it can
+    /// still get a lease).
+    #[serde(default)]
+    pub no_oplock_for_attribute_opens: bool,
+    /// Oplocks and handle-caching leases do not mix: a lease requested beside another open's
+    /// oplock gets read caching only, and an oplock requested beside a handle-caching lease
+    /// gets none.
+    #[serde(default)]
+    pub handle_leases_exclude_oplocks: bool,
+    /// Status of an acknowledgement that names an oplock level other than none or Level II;
+    /// the break stays pending. Unset: the break ends with nothing left and the request gets
+    /// `status.invalid_oplock_protocol` (MS-SMB2 3.3.5.22.1).
+    #[serde(default)]
+    pub bad_ack_level_status: Option<u32>,
+    /// A 52-byte (version 2) lease request on a 2.x dialect grants nothing instead of being
+    /// read as a version 1 request.
+    #[serde(default)]
+    pub lease_v2_needs_smb3: bool,
 }
 
 /// Durable handle policy (MS-SMB2 3.3.5.9.6 to 3.3.5.9.12). A durable request is granted only
@@ -1089,10 +1597,28 @@ pub struct DurablePersona {
     pub default_timeout_ms: u32,
     /// Largest `Timeout` granted.
     pub max_timeout_ms: u32,
-    /// Status of a reconnect request (`DHnC`, `DH2C`): no durable open survives a connection
-    /// here (default `status.object_name_not_found`).
+    /// Status of a reconnect request (`DHnC`, `DH2C`) that finds nothing to reconnect to
+    /// (default `status.object_name_not_found`).
     #[serde(default)]
     pub reconnect_status: Option<u32>,
+    /// A durable open of a connection that ends is kept (in the connections'
+    /// [`crate::CachingScope`]) until it times out, another open of the file disturbs it, or a
+    /// `DHnC` or `DH2C` takes it up again. Without it, and without a scope, a connection's
+    /// opens end with it.
+    #[serde(default)]
+    pub reconnect: bool,
+    /// A `DH2Q` whose `CreateGuid` an open of the same client (by `ClientGuid`, on any
+    /// connection of the scope) was asked with is refused with this status, whether that open
+    /// was made durable or not. Absent: the `CreateGuid` is not looked at.
+    #[serde(default)]
+    pub duplicate_create_guid_status: Option<u32>,
+    /// The status of a reconnect by another user than the open's. Absent: access denied
+    /// (MS-SMB2 3.3.5.9.7).
+    #[serde(default)]
+    pub other_user_status: Option<u32>,
+    /// An open that holds byte-range locks is not kept when its connection ends.
+    #[serde(default)]
+    pub drops_locked_opens: bool,
 }
 
 /// Create response fields of a named-pipe open.
@@ -1193,10 +1719,48 @@ pub struct RpcInterface {
     pub version_minor: u16,
 }
 
+/// How an enumeration that never has entries answers: an empty list and a status.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyEnum {
+    /// `WERROR` returned.
+    pub status: u32,
+    /// Levels whose status differs.
+    #[serde(default)]
+    pub levels: BTreeMap<u32, u32>,
+}
+
+/// What `NetrRemoteTOD` reports besides the clock (MS-SRVS 2.2.4.105).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteTod {
+    /// `tod_timezone`, minutes west of UTC.
+    pub timezone: i32,
+    /// `tod_tinterval`, ten-thousandths of a second per clock tick.
+    pub tinterval: u32,
+}
+
+/// The `SERVER_INFO_102` members that level 101 does not have (MS-SRVS 2.2.4.42).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerInfo102 {
+    pub users: u32,
+    pub disc: u32,
+    pub hidden: bool,
+    pub announce: u32,
+    pub anndelta: u32,
+    pub licenses: u32,
+    pub userpath: String,
+}
+
 /// DCE/RPC over named pipes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RpcPersona {
+    /// Body of the `bind_nak` that answers a `bind` on a pipe that already has a bound
+    /// context. `None`: the bind is processed like the first.
+    #[serde(default)]
+    pub rebind_nak: Option<HexBytes>,
     /// Upper bound of `max_xmit_frag` in a bind acknowledgement.
     pub max_xmit_frag: u16,
     /// Upper bound of `max_recv_frag` in a bind acknowledgement.
@@ -1237,6 +1801,33 @@ pub struct RpcPersona {
     pub werr_net_name_not_found: u32,
     /// Share-enumeration and server-info levels restricted to authenticated sessions.
     pub admin_levels: Vec<u32>,
+    /// What `NetrServerGetInfo` level 102 adds to level 101. Absent: level 102 is an
+    /// unknown level.
+    #[serde(default)]
+    pub server_info_102: Option<ServerInfo102>,
+    /// `NetrServerGetInfo` of an unknown level answers the level and the status alone,
+    /// with no union pointer.
+    #[serde(default)]
+    pub server_info_unknown_level_bare: bool,
+    /// `WERROR` of `NetrSessionEnum`, which answers an empty list. Absent: unimplemented.
+    #[serde(default)]
+    pub session_enum_status: Option<u32>,
+    /// Drives of `NetrServerDiskEnum` (`C:`). Empty: the operation is unimplemented.
+    #[serde(default)]
+    pub server_disks: Vec<String>,
+    /// `NetrConnectionEnum`, which answers an empty list. Absent: unimplemented.
+    #[serde(default)]
+    pub connection_enum: Option<EmptyEnum>,
+    /// `NetrFileEnum`, which answers an empty list. Absent: unimplemented.
+    #[serde(default)]
+    pub file_enum: Option<EmptyEnum>,
+    /// `NetrWkstaUserEnum`, which answers an empty list. Absent: unimplemented.
+    #[serde(default)]
+    pub wksta_user_enum: Option<EmptyEnum>,
+    /// `NetrRemoteTOD`, which tells the time of the [`rsh_base::Env`] clock. Absent:
+    /// unimplemented.
+    #[serde(default)]
+    pub remote_tod: Option<RemoteTod>,
     /// Which `FSCTL_PIPE_TRANSCEIVE` requests are answered with an interim `STATUS_PENDING`
     /// response (`AsyncId` = `MessageId`, `CreditCharge` 0) followed by the result as an
     /// asynchronous response granting no credit.
@@ -1248,6 +1839,9 @@ pub struct RpcPersona {
     /// Report share paths and permissions in `NetrShareEnum` level 2 answers.
     #[serde(default)]
     pub share_level_2: bool,
+    /// Share enumeration beyond `NetrShareEnum` levels 0 to 2 without a resume handle.
+    #[serde(default)]
+    pub share_enum: Option<ShareEnumPersona>,
     /// NDR referent ids of a response continue the count of non-NULL pointers the request
     /// carried (`referent_base + referent_step * n`) instead of starting at `referent_base`.
     #[serde(default)]
@@ -1279,6 +1873,28 @@ pub struct RpcPersona {
     /// Bounds of what clients may add to the overlay of services and keys.
     #[serde(default)]
     pub host_limits: HostLimits,
+}
+
+/// What `NetrShareEnum`, `NetrShareEnumSticky` and level 501 do.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareEnumPersona {
+    /// `NetrShareEnumSticky` is served: it leaves out shares whose name ends in `$` and returns
+    /// the number of shares it lists as the resume handle.
+    pub sticky: bool,
+    /// The resume handle is honoured: entries before it are skipped and the total counts the
+    /// rest. One past the end is returned unchanged with no entry.
+    pub resume: bool,
+    /// Level 501 (name, type, remark, client-side caching flags) is answered, by
+    /// `NetrShareGetInfo` too.
+    pub level_501: bool,
+    /// Level 502 is enumerated too, with this `current_uses`; absent: refused.
+    #[serde(default)]
+    pub level_502_uses: Option<u32>,
+    /// `NetrShareGetInfo` level 501 of a share that does not exist (`ERROR_INVALID_NAME`);
+    /// absent: `werr_net_name_not_found`, as for the other levels.
+    #[serde(default)]
+    pub level_501_missing_werror: Option<u32>,
 }
 
 /// A security identifier, written `S-1-5-21-…` in a persona.
@@ -1378,6 +1994,9 @@ impl From<Sid> for String {
 #[serde(deny_unknown_fields)]
 pub struct DirectoryDomain {
     pub name: String,
+    /// The name LSA lookups give the domain, when they spell it otherwise than `samr` does.
+    #[serde(default)]
+    pub lsa_name: Option<String>,
     /// Absent for a workgroup (LSA primary domain of a server that is not joined).
     #[serde(default)]
     pub sid: Option<Sid>,
@@ -1438,6 +2057,9 @@ pub struct DirectoryAccount {
     pub home_directory: String,
     #[serde(default)]
     pub home_drive: String,
+    /// The home drive is no string at all (a null pointer), not an empty one.
+    #[serde(default)]
+    pub null_home_drive: bool,
     #[serde(default)]
     pub script_path: String,
     #[serde(default)]
@@ -1455,6 +2077,15 @@ pub struct DirectoryAccount {
     /// Members of an alias: any SIDs.
     #[serde(default)]
     pub member_sids: Vec<Sid>,
+    /// Left out of enumerations, display information and counts; lookups still find it.
+    #[serde(default)]
+    pub unlisted: bool,
+    /// The `SamrOpen*` calls do not find it.
+    #[serde(default)]
+    pub unopenable: bool,
+    /// LSA and SAMR name lookups do not find it (its SID is still translated).
+    #[serde(default)]
+    pub unnamed: bool,
 }
 
 /// Group and alias membership.
@@ -1486,6 +2117,81 @@ pub struct WellKnownSid {
     /// Referenced domain the lookup names, and its SID.
     pub domain: String,
     pub domain_sid: Sid,
+    /// The domain name a lookup by name gives, when it differs from `domain`.
+    #[serde(default)]
+    pub name_lookup_domain: Option<String>,
+}
+
+/// A domain whose SIDs are always translated: one that `well_known` does not name is named by
+/// its last sub-authority (smbd's `Unix User` and `Unix Group`, `S-1-22-1-99999` being
+/// `99999`). Names are not looked up backwards.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumberedSidDomain {
+    /// The domain's SID, e.g. `S-1-22-1`.
+    pub sid: Sid,
+    pub name: String,
+    /// `SID_NAME_USE` of its members.
+    pub sid_type: u16,
+}
+
+/// The privileges and LSA accounts of the server.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivilegePersona {
+    /// Every privilege the server knows, in its order (`LsarLookupPrivilegeValue`,
+    /// `LsarLookupPrivilegeDisplayName`; names are matched without regard to case).
+    pub list: Vec<Privilege>,
+    /// How many of `list`, from the first, `LsarEnumeratePrivileges` returns. A resume context
+    /// inside that range leaves the entries before it zeroed, as smbd does; one past it is
+    /// answered `STATUS_NO_MORE_ENTRIES`.
+    pub enumerated: usize,
+    /// The accounts the server knows, with their privileges. `LsarEnumerateAccountRights` and
+    /// the calls on an account handle answer `object_name_not_found` for any other SID
+    /// (`LsarOpenAccount` itself opens any).
+    #[serde(default)]
+    pub accounts: Vec<PrivilegeAccount>,
+    /// `LsarGetSystemAccessAccount` of a known account.
+    pub system_access: u32,
+    /// The rights `LsarOpenAccount` may ask for, as `directory.policy_access` for policies.
+    #[serde(default)]
+    pub account_access: Option<u32>,
+    /// The descriptor `LsarQuerySecurityObject` returns, whatever information is asked.
+    pub policy_security: PolicySecurityPersona,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Privilege {
+    pub name: String,
+    /// The low part of the LUID; the high part is 0.
+    pub luid: u32,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivilegeAccount {
+    pub sid: Sid,
+    /// Names from [`PrivilegePersona::list`], in the order the server returns them.
+    #[serde(default)]
+    pub privileges: Vec<String>,
+}
+
+/// A self-relative descriptor with an owner and access-allowed entries. `{domain}` in a SID
+/// stands for the account domain's SID.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySecurityPersona {
+    pub owner: String,
+    pub aces: Vec<PolicyAce>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyAce {
+    pub sid: String,
+    pub mask: u32,
 }
 
 /// Name an LSA lookup gives a SID it cannot translate.
@@ -1520,6 +2226,10 @@ pub struct DomainInfoPersona {
     pub server_state: u32,
     pub server_role: u32,
     pub uas_compatibility_required: bool,
+    /// The modification count (sequence number) is the server's clock in seconds, as smbd's
+    /// default account database gives it, not `modified_count`.
+    #[serde(default)]
+    pub modified_count_is_time: bool,
     pub lockout_duration: i64,
     pub lockout_observation_window: i64,
     pub lockout_threshold: u16,
@@ -1540,6 +2250,12 @@ pub struct DirectoryStatus {
     pub more_entries: u32,
     pub no_such_group: u32,
     pub no_such_alias: u32,
+    /// `STATUS_OBJECT_NAME_NOT_FOUND`: an LSA account the server does not have.
+    pub object_name_not_found: u32,
+    /// `STATUS_NO_SUCH_PRIVILEGE`.
+    pub no_such_privilege: u32,
+    /// `STATUS_PRIVILEGE_NOT_HELD`: `ACCESS_SYSTEM_SECURITY` asked for.
+    pub privilege_not_held: u32,
 }
 
 impl Default for DirectoryStatus {
@@ -1557,6 +2273,9 @@ impl Default for DirectoryStatus {
             more_entries: 0x0000_0105,
             no_such_group: 0xC000_0066,
             no_such_alias: 0xC000_0151,
+            object_name_not_found: 0xC000_0034,
+            no_such_privilege: 0xC000_0060,
+            privilege_not_held: 0xC000_0061,
         }
     }
 }
@@ -1583,6 +2302,8 @@ pub struct DirectoryPersona {
     pub builtin_aliases: Vec<DirectoryAccount>,
     #[serde(default)]
     pub well_known: Vec<WellKnownSid>,
+    #[serde(default)]
+    pub numbered_sid_domains: Vec<NumberedSidDomain>,
     pub domain_info: DomainInfoPersona,
     /// Primary group of users that name none.
     pub default_primary_group: u32,
@@ -1637,6 +2358,81 @@ pub struct DirectoryPersona {
     /// secure channel this engine does not offer: how they are refused. Absent: unimplemented.
     #[serde(default)]
     pub netlogon_lookups: Option<RpcRefusal>,
+    /// Empty strings of answers carry a buffer (a non-NULL pointer to nothing).
+    #[serde(default)]
+    pub empty_strings_have_buffers: bool,
+    /// `MaximumLength` of the domain names `lsarpc` answers (referenced domain lists and
+    /// policy information), and of the OEM names of `samr` display information, counts a
+    /// terminating null.
+    #[serde(default)]
+    pub strings_count_nul: bool,
+    /// A handle that is known but of another kind is answered with `status.invalid_handle`,
+    /// and only an unknown one with `bad_handle_fault`.
+    #[serde(default)]
+    pub wrong_kind_handle_status: bool,
+    /// `SamrEnumerateDomainsInSamServer` numbers its entries instead of giving each RID 0.
+    #[serde(default)]
+    pub domain_enum_rids_are_indexes: bool,
+    /// An empty referenced domain list reports `MaxEntries` 0 whatever
+    /// `referenced_domains_max_entries` says.
+    #[serde(default)]
+    pub empty_domain_list_max_zero: bool,
+    /// `LsarLookupNames3` gives an unmapped name the SID `S-0-0` rather than a NULL one.
+    #[serde(default)]
+    pub unmapped_name_zero_sid: bool,
+    /// RID `SamrLookupNamesInDomain` reports for a name it does not find.
+    #[serde(default)]
+    pub unmapped_rid: u32,
+    /// `TotalAvailableBytes` and `TotalReturnedBytes` of display information with entries.
+    #[serde(default)]
+    pub display_sizes: Option<(u32, u32)>,
+    /// `SamrEnumerateDomainsInSamServer` answers with enumeration context 0.
+    #[serde(default)]
+    pub domain_enum_context_zero: bool,
+    /// `SamrLookupDomainInSamServer` of an unknown domain returns an empty SID rather than a
+    /// NULL one.
+    #[serde(default)]
+    pub domain_miss_empty_sid: bool,
+    /// Domain name of `SamrQueryInformationDomain` levels 2 and 11. `None`: the domain's.
+    #[serde(default)]
+    pub general_domain_name: Option<String>,
+    /// Name of level 5 (`DomainNameInformation`) for every domain. `None`: the domain's.
+    #[serde(default)]
+    pub name_info_domain_name: Option<String>,
+    /// The fault of an undecodable stub. `None`: `rpc.fault_bad_stub`.
+    #[serde(default)]
+    pub bad_stub_fault: Option<u32>,
+    /// Operations of `lsarpc` faulted as unimplemented although this engine has them.
+    #[serde(default)]
+    pub lsarpc_unimplemented: Vec<u16>,
+    /// The same for `samr`.
+    #[serde(default)]
+    pub samr_unimplemented: Vec<u16>,
+    /// Answer stubs of `lsarpc` calls taken from the reference, keyed `"opnum"` or, for
+    /// `LsarQueryInformationPolicy`, `"opnum/level"`. They need a valid policy handle.
+    #[serde(default)]
+    pub lsarpc_answers: BTreeMap<String, HexBytes>,
+    /// SIDs `LsarEnumerateAccounts` lists. `None`: unimplemented.
+    #[serde(default)]
+    pub lsa_accounts: Option<Vec<Sid>>,
+    /// Privilege and account calls of `lsarpc`; absent: not served.
+    #[serde(default)]
+    pub privileges: Option<PrivilegePersona>,
+    /// The rights a `LsarOpenPolicy` or `LsarOpenPolicy2` may ask for: one outside them is
+    /// refused (`ACCESS_SYSTEM_SECURITY` as a privilege not held). Absent: any are granted.
+    #[serde(default)]
+    pub policy_access: Option<u32>,
+    /// `SamrCreateUser2InDomain` and `SamrSetInformationUser2` are refused with this status,
+    /// the name asked for recorded; absent: not served.
+    #[serde(default)]
+    pub samr_write_refusal: Option<u32>,
+    /// An unmapped SID still adds its domain (the SID without its last sub-authority), with
+    /// an empty name when unknown, to the referenced domains, and reports no domain index.
+    #[serde(default)]
+    pub unmapped_sid_references_domain: bool,
+    /// A lookup of the account domain's own SID gives it an empty name.
+    #[serde(default)]
+    pub account_domain_sid_unnamed: bool,
 }
 
 fn default_max_lookup() -> u32 {
@@ -1673,6 +2469,9 @@ pub struct IoctlPersona {
     pub statuses: Vec<IoctlStatus>,
     /// Status for any other control code.
     pub default_status: u32,
+    /// The same on a named pipe. `None`: `default_status`.
+    #[serde(default)]
+    pub pipe_default_status: Option<u32>,
     /// Answer `FSCTL_VALIDATE_NEGOTIATE_INFO` even on a request with no session.
     #[serde(default)]
     pub validate_negotiate_without_session: bool,
@@ -1684,6 +2483,10 @@ pub struct IoctlPersona {
     /// client reached.
     #[serde(default)]
     pub network_interface: Option<NetworkInterfacePersona>,
+    /// What `FSCTL_VALIDATE_NEGOTIATE_INFO` answers to requests it cannot check, the
+    /// connection staying open. Absent: the connection ends.
+    #[serde(default)]
+    pub validate_negotiate_errors: Option<ValidateNegotiateErrors>,
 }
 
 /// Control codes served on open files.
@@ -1706,9 +2509,33 @@ pub struct FileIoctlPersona {
     /// `FSCTL_GET_COMPRESSION`: nothing is compressed.
     #[serde(default)]
     pub compression: bool,
+    /// `FSCTL_SET_COMPRESSION`: "no compression" is accepted, any other format refused as
+    /// not supported.
+    #[serde(default)]
+    pub set_compression: bool,
+    /// `FSCTL_SET`, `GET` and `DELETE_REPARSE_POINT` on a file keep the data a client gives.
+    /// Nothing follows it.
+    #[serde(default)]
+    pub reparse_points: bool,
+    /// The object id, resume key and compression of a named pipe are answered too, with the
+    /// volume object id given here.
+    #[serde(default)]
+    pub on_pipes: Option<HexBytes>,
     /// `FSCTL_SRV_REQUEST_RESUME_KEY` and `FSCTL_SRV_COPYCHUNK` (`_WRITE`), with their limits.
     #[serde(default)]
     pub copy_chunk: Option<CopyChunkPersona>,
+    /// `FSCTL_QUERY_ALLOCATED_RANGES` on a directory, or from a negative offset, finds no
+    /// ranges. Without it both are invalid.
+    #[serde(default)]
+    pub ranges_answer_empty: bool,
+    /// `FSCTL_SET_REPARSE_POINT`, `FSCTL_DELETE_REPARSE_POINT` and `FSCTL_SET_COMPRESSION`
+    /// look at the access of the open before what they are given.
+    #[serde(default)]
+    pub access_checked_first: bool,
+    /// The status of `FSCTL_SET_SPARSE` on a share that refuses writes. Absent: as other
+    /// writes.
+    #[serde(default)]
+    pub read_only_sparse_status: Option<u32>,
 }
 
 /// Limits of a server-side copy, told to a client that goes over them.
@@ -1747,7 +2574,25 @@ pub enum ValidateNegotiatePolicy {
 #[serde(deny_unknown_fields)]
 pub struct IoctlStatus {
     pub ctl_code: u32,
+    /// On an open file, and wherever no other field says otherwise.
     pub status: u32,
+    /// On an open directory.
+    #[serde(default)]
+    pub directory: Option<u32>,
+    /// On a named pipe.
+    #[serde(default)]
+    pub pipe: Option<u32>,
+    /// A code that names no file, sent with the all-ones `FileId`.
+    #[serde(default)]
+    pub no_file: Option<u32>,
+    /// Without input, on an open the other fields do not speak of.
+    #[serde(default)]
+    pub no_input: Option<u32>,
+    /// An output buffer smaller than this gets `short_status`, before the code is served.
+    #[serde(default)]
+    pub min_output: u32,
+    #[serde(default)]
+    pub short_status: Option<u32>,
 }
 
 /// Credit granting.
@@ -1874,6 +2719,11 @@ pub struct StatusTable {
     /// `invalid_oplock_protocol`).
     #[serde(default)]
     pub lease_not_breaking: Option<u32>,
+    /// `CREATE` of a file that is marked for deletion and still open. With it set, a file
+    /// marked for deletion goes when its last open closes, and `QUERY_INFO` says it is pending
+    /// on every open; without it, it goes when the open that marked it closes.
+    #[serde(default)]
+    pub delete_pending: Option<u32>,
     /// Final status of a pending pipe `READ` whose open is closed (default `pipe_empty`).
     #[serde(default)]
     pub pending_read_closed: Option<u32>,
@@ -1935,6 +2785,13 @@ pub struct SmbLimits {
     /// (see `files.oplocks.ack_timeout_ms`); further ones do not wait.
     #[serde(default = "default_max_waiting_creates")]
     pub max_waiting_creates: u32,
+    /// Disconnected durable opens a [`crate::CachingScope`] keeps; a further one makes the
+    /// oldest go.
+    #[serde(default = "default_max_durable_opens")]
+    pub max_durable_opens: u32,
+    /// Files whose extended attributes or security descriptor the server keeps.
+    #[serde(default = "default_max_kept_files")]
+    pub max_kept_files: u32,
     /// Records queued on one watched handle before its changes count as lost.
     #[serde(default = "default_max_notify_records")]
     pub max_notify_records: u32,
@@ -1974,6 +2831,14 @@ fn default_max_pending_reads() -> u32 {
 
 fn default_max_waiting_creates() -> u32 {
     32
+}
+
+fn default_max_durable_opens() -> u32 {
+    128
+}
+
+fn default_max_kept_files() -> u32 {
+    1024
 }
 
 fn default_max_notify_records() -> u32 {
@@ -2051,6 +2916,11 @@ impl SmbPersona {
             if f.max_search_entries == 0 || f.max_searches == 0 {
                 return err("smb1 legacy files search limits must be positive".into());
             }
+        }
+        if let Some(t) = &self.files.directory_temporary_name
+            && (t.pid_min > t.pid_max || !t.template.contains("{name}") || t.template.len() > 256)
+        {
+            return err("directory_temporary_name needs {name} and pid_min <= pid_max".into());
         }
         for c in &self.negotiate.contexts {
             match c {

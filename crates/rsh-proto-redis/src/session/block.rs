@@ -1,5 +1,5 @@
 //! Blocking commands (`data_types.blocking`): `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`,
-//! `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP` and `XREAD BLOCK`. A blocked command is queued
+//! `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD BLOCK` and `XREADGROUP BLOCK`. A blocked command is queued
 //! on each of its keys; the connection that writes a key serves those waiting on it, the one
 //! that has waited longest first. A blocked connection buffers what the client sends
 //! meanwhile and is not idle-timed out. Inside `EXEC` nothing waits.
@@ -20,7 +20,7 @@ use crate::events::{AnomalyKind, EndReason, Outcome};
 use crate::handler::RedisHandler;
 use crate::keyspace::{Stored, View};
 use crate::resp::Value;
-use crate::values::parse_score;
+use crate::values::{parse_bound, parse_score};
 pub(super) use crate::waiting::BlockOp;
 use crate::waiting::{Job, Waiter};
 
@@ -39,7 +39,7 @@ pub(super) struct Blocked {
 impl Session {
     /// Parks the command. Inside `EXEC` it answers as if its timeout had passed.
     pub(super) fn block(&mut self, op: BlockOp, timeout_ms: Option<u64>, args: &[Bytes]) -> Done {
-        if self.exec_queue.is_some() {
+        if self.exec_queue.is_some() || self.in_script {
             self.prop = Prop::Nothing;
             return Done::reply(match op {
                 BlockOp::Move { .. } => null(),
@@ -70,7 +70,7 @@ impl Session {
         canon: &str,
         args: &[Bytes],
     ) -> Result<Option<u64>, Done> {
-        let Some(secs) = parse_score(value) else {
+        let Some(secs) = parse_bound(value) else {
             return Err(Done::reply(self.err(&spec.timeout_invalid, canon, args)));
         };
         let ms = (secs * 1000.0).ceil();
@@ -88,7 +88,10 @@ impl Session {
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let ms = ms as u64;
-        Ok((ms > 0).then_some(ms))
+        // The reference reads a long double, which still holds what is nothing as a double:
+        // a positive timeout too small for one is a millisecond, not for ever.
+        let tiny = ms == 0 && !value.starts_with(b"-") && parse_score(value).is_none();
+        Ok((ms > 0 || tiny).then_some(ms.max(1)))
     }
 
     /// The blocking commands; `None`: not one of them, or the persona has no block for the
@@ -330,6 +333,24 @@ impl Session {
                     }
                 }
             },
+            BlockOp::XReadGroup { keys, read } => {
+                let streams: Vec<_> = keys.iter().map(|k| (k.clone(), None)).collect();
+                match self.group_read(read, &streams) {
+                    Ok(v) => Ok(v.map(Reply::V)),
+                    Err(e) => {
+                        let p = Arc::clone(&self.p);
+                        match p
+                            .data_types
+                            .streams
+                            .as_ref()
+                            .and_then(|s| s.groups.as_deref())
+                        {
+                            Some(g) => Err(self.read_error(g, e, &read.group, canon, args)),
+                            None => Ok(None),
+                        }
+                    }
+                }
+            }
             BlockOp::XRead { streams, limit } => match self.xread_reply(streams, *limit) {
                 Ok(v) => Ok(v.map(Reply::V)),
                 Err(e) if !waiting => Err(Done::reply(self.kerr(e, canon, args))),
@@ -356,10 +377,10 @@ impl Session {
         let prop = std::mem::replace(&mut self.prop, Prop::AsSent);
         while let Some(key) = self.view(|v| v.waiting().next_ready()) {
             for id in self.view(|v| v.waiting().queued(&key)) {
-                if !self.view(|v| v.exists(key.0, &key.1)) {
-                    break;
-                }
-                if let Some(job) = self.view(|v| v.waiting().job(id)) {
+                let Some(job) = self.view(|v| v.waiting().job(id)) else {
+                    continue;
+                };
+                if job.op.wakes_without_key() || self.view(|v| v.exists(key.0, &key.1)) {
                     self.serve_one(id, &job);
                 }
             }
@@ -370,12 +391,22 @@ impl Session {
     /// Runs a queued command for the connection that waits for it, if it can be answered now.
     fn serve_one(&mut self, id: u64, job: &Job) {
         (self.db, self.proto, self.prop) = (job.db, job.proto, Prop::AsSent);
-        let replies = match self.attempt(&job.op, &job.args, &job.canon, true) {
-            Ok(Some(reply)) => vec![reply],
-            Ok(None) => return,
-            Err(d) => d.replies,
+        // The command is run again as its connection's user, who may have lost the right to
+        // it meanwhile: nothing is taken then.
+        let denied = self.acl_denial_of(job.user.as_deref(), &job.name, &job.flags, &job.args);
+        let replies = if let Some((user, denied)) = denied {
+            self.stat_reject(&job.name);
+            self.acl_log_denial(&user, &job.name, &denied, |w| &w.toplevel);
+            vec![self.acl_refusal(&user, &job.name, &denied)]
+        } else {
+            let replies = match self.attempt(&job.op, &job.args, &job.canon, true) {
+                Ok(Some(reply)) => vec![reply],
+                Ok(None) => return,
+                Err(d) => d.replies,
+            };
+            self.served(&job.name, &job.flags, &job.args, &replies);
+            replies
         };
-        self.served(&job.name, &job.flags, &job.args, &replies);
         if let Some(waiter) = self.view(|v| v.waiting().remove(id)) {
             // A connection that has gone loses the data, as with a real server.
             let _ = waiter.tx.send(replies);
@@ -420,6 +451,7 @@ impl Session {
                 flags: b.flags,
                 op: b.op,
                 args: b.args,
+                user: self.user.clone(),
                 db: self.db,
                 proto: self.proto,
                 client: self.client_id,

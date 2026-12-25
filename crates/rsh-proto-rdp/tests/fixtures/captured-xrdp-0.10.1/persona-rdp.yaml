@@ -1,0 +1,314 @@
+# Captured from the lab reference xrdp-0.10.1 (Debian 13 package xrdp 0.10.1-3.1+deb13u2).
+# See PROVENANCE.md; written by make_fixtures.py. security_layer=rdp, or negotiate without a readable TLS key.
+# The RSA key is the lab reference's own, generated when its image was built. Never deploy it.
+descriptor: captured-xrdp-0.10.1-3.1+deb13u2-rdp
+
+framing: { mode: first_byte, max_length: 32768, silent_once_active: true }
+
+x224:
+  confirm_dst_ref: { mode: fixed, value: 0 }
+  confirm_src_ref: 0x1234
+  confirm_class_option: 0
+  request_scan:
+    negotiation_flags: [0, 1, 8]
+    max_requested_protocols: 11
+
+negotiation:
+  response_flags: 0x01
+  failure_flags: 0
+  rules: []
+  otherwise: { action: select, protocol: rdp }
+  without_negotiation_request: { action: select, protocol: rdp }
+  after_failure: 3
+  bare_confirm_on_failure_without_request: true
+
+# xrdp has no CredSSP and no RDSTLS: no rule selects them, so this section and the next are
+# never used.
+credssp:
+  server_version: 6
+  reply_version: server
+  min_client_version: 2
+  accept_raw_ntlm: true
+  accept_spnego: true
+  error_code_client_versions: []
+  encoding: { length_form: minimal, error_code: signed }
+  on_unsupported_version: { error_code: null }
+  on_unsupported_mechanism: { error_code: null }
+  on_rejected_account: { error_code: null }
+  on_token_failure: { error_code: null }
+  on_binding_failure: { error_code: null }
+  on_bad_credentials: { error_code: null }
+
+early_user_authorization:
+  accepted_result: 0
+
+mcs:
+  result: 0
+  called_connect_id: 0
+  domain_parameters:
+    max_channel_ids: 22
+    max_user_ids: 3
+    max_token_ids: 0
+    num_priorities: 1
+    min_throughput: 0
+    max_height: 1
+    max_mcs_pdu_size: 65528
+    protocol_version: 2
+  ber_length_form: short_or_long2
+  gcc:
+    node_id: 31219
+    tag: 1
+    result: 0
+    h221_key: McDn
+    connect_pdu_length: 42
+    two_octet_user_data_length: true
+  block_order: [core, network, security]
+  core:
+    version: 0x00080004
+    echo_requested_protocols: true
+    echo_only_if_negotiated: true
+    early_capability_flags: null
+  security: { encryption_method: 0, encryption_level: 0 }
+  network:
+    io_channel_id: 1003
+    pad_odd_channel_count: true
+    max_static_channels: 31
+  message_channel: false
+  multitransport_flags: null
+  user_channel: { mode: after_channels }
+  user_channel_without_client_network: 1002
+  server_initiator: 1002
+  indications_from_user_channel: true
+  attach_user_result: 0
+  join_unknown_channel_result: 0
+  reading:
+    ignore_x224_eot: true
+    ignore_send_data_length: true
+    opaque_erect_domain: true
+    option_octets_set_user_id: true
+    skip_domain_parameters: true
+    max_user_data_len: 16384
+  share:
+    share_id: 0x000103ea
+    pdu_source: 1002
+    pad1: 0
+    stream_id: 1
+    uncompressed_length: { mode: total_length }
+  client_data:
+    require_h221_key: false
+    require_core: false
+    check_selected_protocol: false
+    lenient_connect_initial: true
+    gcc_header_skip: { bytes: 23, min_length: 23 }
+    min_length_after_domain: 87
+    require_terminated_channel_names: true
+    refuse_excess_channels: true
+    by_offset:
+      core_min_length: 128
+      security_min_length: 4
+      last_color_depth_wins: true
+      monitors: { count_limit: 16, min_desktop: 200, max_desktop: 32766, attribute_size: 20 }
+  domain_sequence:
+    ordered: true
+    refuse_trailing_bytes: true
+    exact_joins: true
+    confirm_assigned_initiator: true
+    exact_join_length: true
+
+# Before the Client Info PDU the reference runs its general receive loop.
+before_client_info:
+  ignored_exchange_lengths: [72, 264]
+  ignore_encrypt_flag: true
+
+client_info:
+  required_flags: 0x33
+  max_field_bytes: 512
+  strings: { max_utf8_bytes: 512, check_terminators: true }
+  extended:
+    flag: 0x0100
+    max_client_address_len: 80
+    max_client_dir_len: 512
+    fixed_len: 180
+
+client_disconnect_reply: 3
+
+licensing:
+  mode: error_alert
+  security_flags: 0x0280
+  security_flags_hi: 0
+  preamble_flags: 3
+  error_code: 7
+  state_transition: 2
+  blob_type: 4
+
+# The login window stays up: the server says nothing more (activation.hold).
+endings:
+  accepted: { error_info: null, disconnect_reason: null }
+  rejected: { error_info: null, disconnect_reason: null }
+
+# The reference had not closed an idle connection after 330 s at any stage (clients.json).
+# These bounds are longer; they are the honeypot's, not observed values.
+timeouts:
+  connection_request_ms: 600000
+  tls_handshake_ms: 600000
+  credssp_message_ms: 600000
+  mcs_message_ms: 600000
+  session_total_ms: 900000
+  hang_ms: 600000
+  shutdown_ms: 2000
+
+limits:
+  max_credssp_message_len: 65536
+  max_credssp_rounds: 8
+  max_mcs_pdus: 64
+
+violations:
+  not_tpkt: { action: mcs_disconnect, reason: 3 }
+  bad_tpkt_length: { action: mcs_disconnect, reason: 3 }
+  bad_connection_request: { action: mcs_disconnect, reason: 3 }
+  bad_negotiation_request: { action: mcs_disconnect, reason: 3 }
+  unexpected_tpdu: { action: mcs_disconnect, reason: 3 }
+  bad_credssp_message: { action: close }
+  bad_mcs_connect_initial: { action: mcs_disconnect, reason: 3 }
+  selected_protocol_mismatch: { action: close }
+  bad_mcs_domain_pdu: { action: mcs_disconnect, reason: 3 }
+  unexpected_mcs_pdu: { action: mcs_disconnect, reason: 3 }
+  bad_client_info: { action: mcs_disconnect, reason: 3 }
+  limit_exceeded: { action: mcs_disconnect, reason: 3 }
+  no_common_encryption_method: { action: close }
+  bad_security_exchange: { action: mcs_disconnect, reason: 3 }
+  bad_encrypted_pdu: { action: mcs_disconnect, reason: 3 }
+  bad_activation_pdu: { action: mcs_disconnect, reason: 3 }
+  not_tls_handshake: { action: mcs_disconnect, reason: 3 }
+
+standard_security:
+  method_preference: [2]
+  encryption_level: 3
+  announce_without_common_method: true
+  client_mac_unsalted: true
+  tolerate_unencrypted_client: true
+  secure_checksum: false
+  low_level_server_header: null
+  license_encryption: never
+  server_certificate: "01000000010000000100000006001c01525341310801000000080000ff00000001000100c10c1936ceaa3af08d18086d8238eb0576fa59f50819dc01dde8dec22fe79b01b2aba70363ea0a98fa0dce7d166991ecbdd0976c03d173c6e23522f2f6b3125fdf646974bddcaa9b9a4edb6815a2539b46583e7e8664954ad352af3e5dfa47a96aadaaa01cbc21f41013ed3c43c35d699dc7ff41c262d5f3010973520a4b156713e6ef0de6e9e337835bf9dcd1a4eeef537d1767fb9bd64f6d895cfeee83ea5456133f677784ada9286cb4ea2d96aa3a93a0c449a6c156a1690da06fefc2ca06e17adad7984b381ca0c34e178011e715a6d9829495b60bba26cbcedc86ef000005400387151b02b004aa689e447a154c8dcfa24a1904c013769f55a129ac8cbf000000000000000008004800da3a6964d2d67fea738490602dccb5e28f7c505c2ca006edc548c9e7f70937dce69ce0e98d36830f6f24fe4c684851500cf60fee1c3868197d6b41c4fe3d49430000000000000000"
+  private_key:
+    modulus: "bf8cac29a1559f7613c004194aa2cf8d4c157a449e68aa04b0021b15870340050000ef86dccecb26ba0bb6959482d9a615e71180174ec3a01c384b98d7da7ae106cac2ef6fa00d69a156c1a649c4a0933aaa962deab46c28a9ad8477673f135654ea83eefe5c896d4fd69bfb67177d53efeea4d1dcf95b8337e3e9e60defe61367154b0a52730901f3d562c241ffc79d695dc3433ced1310f421bc1ca0aaad6aa947fa5d3eaf52d34a9564867e3e58469b53a21568db4e9a9baadcbd746964df5f12b3f6f22235e2c673d1036c97d0bdec9169167dce0dfa980aea6303a7abb2019be72fc2dee8dd01dc1908f559fa7605eb38826d08188df03aaace36190cc1"
+    private_exponent: "161bca363edf1759e5532d15ef39a5fb90cbccd235376ee23e1f6c195abd3b0b28b232f34db2979b976f292a901adf3cae7bfe56dab9d655f953dd13dddc23812c0bc49ea6b36240ee248992e4224c075a46dcb11d8d280bb473e8dd703f05401a6a7c025e7cf746b4e79816d7120cbedeab5c7e35835976e681499aaa42a57b25f30c0c0722faae98d752a6ba119d59db1ff389b79e7a58508d86db1100fb274eeb5dfc898ab69aa81a4388b9134be28af5e59b3e3a21301e0802b86c7516fd4c73432eb5ac58dcaef314f139d1c2398aa3fe7b2a8a9adb6880a06a4d647153fa690298f40fc0e8de9d355f9970406c944407837907c9dd76f2b0cd42f12e71"
+
+activation:
+  only_when_accepted: false
+  share_id: 0x000103ea
+  pdu_source: 1002
+  source_descriptor: "52445000"
+  pad2_octets: 0
+  source_is_user_channel: true
+  compressed_length_is_total: true
+  deny_shutdown_requests: true
+  font_list_flags: 0x0002
+  capture_typed_credentials: true
+  session_id: 0
+  monitor_layout: { client_early_capability_flag: 0x0040, pdu_type2: 0x37, pdu_source: 0 }
+  fast_path_compression_flag: 0x0080
+  reading:
+    ignore_unknown_channels: true
+    several_share_pdus: true
+    ignore_bad_pdus: true
+    font_list_values: [2, 3]
+    any_first_octet_is_fast_path: true
+    zero_events_min_len: 8
+    assume_fast_path_output: true
+    fast_path_min_len_before_activation: 4
+    deaf_after_bad_pdu_before_activation: true
+    channel_zero_is_io: true
+    # The minimum data lengths are those of the packaged source (libxrdp/xrdp_caps.c); the
+    # captured probes show that a set below its minimum ends the reading.
+    capability_reading:
+      minimum_data:
+        - { capability_type: 1, length: 12 }
+        - { capability_type: 2, length: 16 }
+        - { capability_type: 3, length: 84 }
+        - { capability_type: 4, length: 36 }
+        - { capability_type: 6, length: 1 }
+        - { capability_type: 8, length: 6 }
+        - { capability_type: 13, length: 2 }
+        - { capability_type: 15, length: 4 }
+        - { capability_type: 16, length: 48 }
+        - { capability_type: 17, length: 8 }
+        - { capability_type: 19, length: 16 }
+        - { capability_type: 23, length: 4 }
+        - { capability_type: 24, length: 7 }
+        - { capability_type: 26, length: 4 }
+        - { capability_type: 27, length: 2 }
+        - { capability_type: 28, length: 8 }
+        - { capability_type: 29, length: 1 }
+        - { capability_type: 30, length: 4 }
+  capability_sets:
+    - capability_type: 9
+      data: "ee03b5e2"
+      patches:
+        - { offset: 0, value: { from: user_channel } }
+    - capability_type: 1
+      data: "0100030000020000000001040000000000000101"
+    - capability_type: 2
+      data: "100001000100010000040003000001000100000000000000"
+      patches:
+        - { offset: 0, value: { from: color_depth, max: 32 } }
+        - { offset: 8, value: { from: desktop_width } }
+        - { offset: 10, value: { from: desktop_height } }
+    - capability_type: 14
+      data: ""
+    - capability_type: 3
+      data: "0000000000000000000000000000000040420f0001001400000001002f0022000101010100000000010001000000000000000100000000000000000100000000a106020040420f0040420f000100000000000000"
+    - capability_type: 29
+      data: "04b91b8dca0f004f15589fae2d1a87e2d6010300010103122f777672bd6344afb3b73c9c6f788600040000000000d4cc44278a9d744e803c0ecbeea19c5400040000000000e64caf1bed9e0c43869acb8b37b662370001004b"
+    - capability_type: 10
+      data: "06000000"
+    - capability_type: 8
+      data: "010019001900"
+    - capability_type: 13
+      data: "3d0100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    - capability_type: 23
+      data: "03000000"
+      client_info_flags: 0x8000
+    - capability_type: 24
+      data: "02000000030c00"
+      client_info_flags: 0x8000
+    - capability_type: 6
+      data: "00"
+    - capability_type: 26
+      data: "00403000"
+      patches:
+        - { offset: 0, value: { from: tiled_screen_bytes, tile: 64, bytes_per_tile: 16384, extra_bytes: 16384, tile_limit: 262142, beyond_value: 1207975936 } }
+    - capability_type: 27
+      data: "0100"
+    - capability_type: 30
+      data: "02000000"
+    - capability_type: 28
+      data: "5200000000000000"
+  finalisation:
+    - after: control_request_control
+      send: { pdu: synchronize, message_type: 1, target_user: { mode: server_initiator } }
+    - after: control_request_control
+      send: { pdu: control, action: 4, grant_id: { mode: fixed, value: 0 }, control_id: { mode: server_initiator } }
+    - after: control_request_control
+      send: { pdu: control, action: 2, grant_id: { mode: fixed, value: 0 }, control_id: { mode: server_initiator } }
+    - after: font_list
+      send: { pdu: font_map, number_entries: 0, total_num_entries: 0, map_flags: 3, entry_size: 4 }
+    - after: font_list
+      send: { pdu: update_synchronize }
+    - after: font_list
+      send: { pdu: static_channel, channel: drdynvc, flags: 3, data: "500002000000000000000000", once: true }
+  dynamic_channels:
+    static_channel: drdynvc
+    capability_versions: [2, 3]
+    channels:
+      - { name: "Microsoft::Windows::RDS::Graphics", client_early_capability_flag: 0x0100, min_color_depth: 32 }
+      - { name: "Microsoft::Windows::RDS::DisplayControl", data_on_open: "0500000014000000100000000010000000080000" }
+  repeated_client_info: { end_after_font_list: 3 }
+  complete_after: font_list
+  max_client_pdus: 64
+  hold:
+    idle_ms: 600000
+    max_client_pdus: 100000
+    # Escape is Cancel at the login window.
+    end_key: { scancode: 1, disconnect_reason: 3, inert_with_info_flags: 0x0008, inert_after_enter: true }

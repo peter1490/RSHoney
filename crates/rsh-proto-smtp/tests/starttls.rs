@@ -193,3 +193,69 @@ async fn implicit_tls_connection_uses_tls_list() {
     c.expect("221 2.0.0 Bye\r\n").await;
     h.finish().await;
 }
+
+fn captured_postfix() -> rsh_proto_smtp::SmtpPersona {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/captured-postfix-3.10.13/persona.yaml"
+    ))
+    .expect("persona");
+    let p: rsh_proto_smtp::SmtpPersona = serde_yaml_ng::from_str(&text).expect("parses");
+    p.validate().expect("validates");
+    p
+}
+
+/// What follows STARTTLS is held only while one record is waited for: a client that goes on
+/// sending bytes that are no hello is cut off with the captured alert, or without a word,
+/// instead of being buffered until the handshake timeout.
+#[tokio::test]
+async fn bytes_that_are_no_hello_are_not_held_back_without_end() {
+    let cases: [(&[u8], &[u8]); 4] = [
+        // High bit set, third byte no message type: no TLS record, no alert.
+        (&[0x80; 5], b""),
+        // An SSLv2 form of a hello that announces more than a record holds.
+        (b"\xff\xff\x01\x00\x02", b"\x15\x03\x03\x00\x02\x02\x16"),
+        // One that announces the most a record holds, of version 2.
+        (b"\xc0\x00\x01\x00\x02", b"\x15\x03\x03\x00\x02\x02\x46"),
+        // A record of an unknown type and the largest length.
+        (b"\x19\x03\x01\x40\x00", b"\x15\x03\x01\x00\x02\x02\x0a"),
+    ];
+    for (head, alert) in cases {
+        let mut h = start(captured_postfix());
+        let c = &mut h.client;
+        c.read_reply().await;
+        c.send("EHLO c.test\r\n").await;
+        c.read_reply().await;
+        c.send("STARTTLS\r\n").await;
+        c.expect("220 2.0.0 Ready to start TLS\r\n").await;
+        c.send_bytes(head).await;
+        // What the client still sends is refused long before the session input limit.
+        let chunk = vec![0x41u8; 4096];
+        let mut taken = head.len();
+        while taken < 8 << 20 {
+            let write = tokio::io::AsyncWriteExt::write_all(&mut c.io, &chunk);
+            match tokio::time::timeout(std::time::Duration::from_secs(10), write).await {
+                Ok(Ok(())) => taken += chunk.len(),
+                _ => break,
+            }
+        }
+        assert!(taken < 256 << 10, "{head:02x?}: {taken} bytes taken");
+        assert_eq!(c.drain_until_closed().await, alert, "{head:02x?}");
+        let (summary, events, _) = h.finish().await;
+        assert!(
+            matches!(summary.end_reason, EndReason::TlsFailed { .. }),
+            "{:?}",
+            summary.end_reason
+        );
+        assert!(
+            !kinds(&events, |k| matches!(
+                k,
+                SmtpEventKind::Anomaly {
+                    kind: AnomalyKind::InvalidTlsHello,
+                    ..
+                }
+            ))
+            .is_empty()
+        );
+    }
+}

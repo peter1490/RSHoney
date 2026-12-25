@@ -20,7 +20,10 @@ pub mod check;
 pub mod error;
 pub mod freeze;
 pub mod generate;
+pub mod hostfs;
+pub mod image;
 pub mod imported;
+pub mod logfmt;
 pub mod model;
 pub mod naming;
 pub mod net;
@@ -29,6 +32,7 @@ pub mod persona;
 pub mod refresh;
 pub mod rng;
 pub mod spec;
+pub mod system;
 pub mod text;
 pub mod tokens;
 

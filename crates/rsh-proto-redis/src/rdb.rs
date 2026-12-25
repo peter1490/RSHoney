@@ -316,10 +316,58 @@ fn intset(mut values: Vec<i64>) -> Vec<u8> {
     out
 }
 
-/// Bytes a quicklist node may hold for a negative `list-max-listpack-size`.
-fn node_bytes(fill: i64) -> usize {
-    let class = fill.saturating_neg().clamp(1, 5);
-    4096usize << (class - 1)
+/// The nodes of a list built by pushing at its tail, under `list-max-listpack-size` `fill`:
+/// a count limit when positive, else a size class. An element too large for a node is one of
+/// its own, held as it is (`true`), not packed.
+pub(crate) fn list_nodes<'a>(
+    items: impl Iterator<Item = &'a [u8]>,
+    fill: i64,
+) -> Vec<(bool, Vec<&'a [u8]>)> {
+    let (limit, count_limit) = match usize::try_from(fill) {
+        Ok(n) if n > 0 => (8192usize, n),
+        _ => (
+            4096usize << (fill.saturating_neg().clamp(1, 5) - 1),
+            usize::MAX,
+        ),
+    };
+    // Bytes of an empty listpack.
+    const EMPTY: usize = 7;
+    let mut nodes: Vec<(bool, Vec<&[u8]>)> = Vec::new();
+    // Bytes of the node being filled; none after an element held by itself.
+    let mut open: Option<usize> = None;
+    for item in items {
+        if item.len() > limit {
+            nodes.push((true, vec![item]));
+            open = None;
+            continue;
+        }
+        let entry = listpack(std::iter::once(item)).len().saturating_sub(EMPTY);
+        // The first node is the listpack the list was converted from, which took elements
+        // while its bytes and theirs fitted; later nodes also leave the server's margin.
+        let margin = if nodes.len() > 1 { 8 } else { 0 };
+        match (open, nodes.last_mut()) {
+            (Some(bytes), Some((_, node)))
+                if bytes.saturating_add(item.len()).saturating_add(margin) <= limit
+                    && node.len() < count_limit =>
+            {
+                node.push(item);
+                open = Some(bytes.saturating_add(entry));
+            }
+            _ => {
+                nodes.push((false, vec![item]));
+                open = Some(EMPTY.saturating_add(entry));
+            }
+        }
+    }
+    nodes
+}
+
+/// A type byte, then the key when the value goes into a dump of the keyspace.
+fn head(o: &mut Out<'_>, kind: u8, key: Option<&[u8]>) {
+    o.bytes(&[kind]);
+    if let Some(key) = key {
+        o.string(key);
+    }
 }
 
 /// Writes a sorted set as a listpack (type 17) of member and score pairs, lowest first, when
@@ -327,7 +375,7 @@ fn node_bytes(fill: i64) -> usize {
 fn write_zset_compact(
     o: &mut Out<'_>,
     (entries, value): (usize, usize),
-    key: &[u8],
+    key: Option<&[u8]>,
     z: &ZSet,
 ) -> bool {
     if z.is_empty() || z.len() > entries || z.longest() > value {
@@ -342,27 +390,36 @@ fn write_zset_compact(
             .iter()
             .flat_map(|(m, score)| [&m[..], score.as_bytes()]),
     );
-    o.bytes(&[17]);
-    o.string(key);
+    head(o, 17, key);
     o.string(&lp);
     true
 }
 
 /// Writes `key` with a compact type when its value fits one; false: use a generic type.
-fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Stored) -> bool {
+fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: Option<&[u8]>, data: &Stored) -> bool {
     match data {
         Stored::Hash(kv) => {
-            if kv.is_empty()
-                || kv.len() > c.hash_max_entries
-                || kv
-                    .iter()
-                    .any(|(f, v)| f.len() > c.hash_max_value || v.len() > c.hash_max_value)
-            {
+            if kv.is_empty() || !kv.fits(c.hash_max_entries, c.hash_max_value) {
                 return false;
             }
+            if kv.has_times() {
+                // The earliest time, then the pairs each with its time (0: none).
+                let times: Vec<String> = kv
+                    .iter()
+                    .map(|(f, _)| kv.expiry(f).unwrap_or(0).to_string())
+                    .collect();
+                let lp = listpack(
+                    kv.iter()
+                        .zip(&times)
+                        .flat_map(|((f, v), t)| [&f[..], &v[..], t.as_bytes()]),
+                );
+                head(o, 25, key);
+                o.bytes(&kv.next_expiry().unwrap_or(0).to_le_bytes());
+                o.string(&lp);
+                return true;
+            }
             let lp = listpack(kv.iter().flat_map(|(f, v)| [&f[..], &v[..]]));
-            o.bytes(&[16]);
-            o.string(key);
+            head(o, 16, key);
             o.string(&lp);
             true
         }
@@ -374,8 +431,7 @@ fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Stored) 
             if let Some(ints) = ints
                 && m.len() <= c.set_max_intset_entries
             {
-                o.bytes(&[11]);
-                o.string(key);
+                head(o, 11, key);
                 o.string(&intset(ints));
                 return true;
             }
@@ -385,8 +441,7 @@ fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Stored) 
                 return false;
             }
             let lp = listpack(m.iter().map(|x| &x[..]));
-            o.bytes(&[20]);
-            o.string(key);
+            head(o, 20, key);
             o.string(&lp);
             true
         }
@@ -394,38 +449,145 @@ fn write_compact(o: &mut Out<'_>, c: &CompactLimits, key: &[u8], data: &Stored) 
             if items.is_empty() {
                 return false;
             }
-            // Nodes filled from the head: by entry count, or by listpack size.
-            let mut nodes: Vec<Vec<&[u8]>> = Vec::new();
-            let mut cur: Vec<&[u8]> = Vec::new();
-            let mut cur_bytes = 7usize;
-            for x in items {
-                let entry = x.len().saturating_add(11);
-                let full = if c.list_max_listpack_size > 0 {
-                    i64::try_from(cur.len()).unwrap_or(i64::MAX) >= c.list_max_listpack_size
-                } else {
-                    cur_bytes.saturating_add(entry) > node_bytes(c.list_max_listpack_size)
-                };
-                if full && !cur.is_empty() {
-                    nodes.push(std::mem::take(&mut cur));
-                    cur_bytes = 7;
-                }
-                cur.push(&x[..]);
-                cur_bytes = cur_bytes.saturating_add(entry);
-            }
-            if !cur.is_empty() {
-                nodes.push(cur);
-            }
-            o.bytes(&[18]);
-            o.string(key);
+            let nodes = list_nodes(items.iter().map(|x| &x[..]), c.list_max_listpack_size);
+            head(o, 18, key);
             o.usize_len(nodes.len());
-            for n in nodes {
-                // Container 2: a packed listpack node.
-                o.len(2);
-                o.string(&listpack(n.into_iter()));
+            for (plain, n) in nodes {
+                if plain {
+                    // Container 1: the element itself.
+                    o.len(1);
+                    for x in n {
+                        o.string(x);
+                    }
+                } else {
+                    // Container 2: a packed listpack node.
+                    o.len(2);
+                    o.string(&listpack(n.into_iter()));
+                }
             }
             true
         }
         Stored::Str(_) | Stored::ZSet(_) | Stored::Stream(_) => false,
+    }
+}
+
+/// Writes a value: its type byte, `key` if any, and its content, with a compact type when
+/// `enc` allows one. False for a stream, which only `DUMP` writes.
+fn write_value(
+    o: &mut Out<'_>,
+    enc: &Encoding,
+    zset: Option<(usize, usize)>,
+    key: Option<&[u8]>,
+    data: &Stored,
+) -> bool {
+    let compact = match (data, zset) {
+        (Stored::ZSet(z), Some(limits)) => write_zset_compact(o, limits, key, z),
+        _ => enc
+            .compact
+            .as_ref()
+            .is_some_and(|c| write_compact(o, c, key, data)),
+    };
+    if compact {
+        return true;
+    }
+    match data {
+        Stored::Str(v) => {
+            head(o, 0, key);
+            o.string(v);
+        }
+        Stored::List(items) => {
+            head(o, 1, key);
+            o.usize_len(items.len());
+            for x in items {
+                o.string(x);
+            }
+        }
+        Stored::Set(items) => {
+            head(o, 2, key);
+            o.usize_len(items.len());
+            for x in items {
+                o.string(x);
+            }
+        }
+        Stored::Hash(kv) if kv.expiring() > 0 => {
+            // The earliest time, then each field with its time as the distance from it,
+            // one added (0: none).
+            let first = kv.next_expiry().unwrap_or(0);
+            head(o, 24, key);
+            o.bytes(&first.to_le_bytes());
+            o.usize_len(kv.len());
+            for (f, v) in kv.iter() {
+                let time = kv
+                    .expiry(f)
+                    .map_or(0, |t| t.saturating_sub(first).saturating_add(1));
+                o.len(time);
+                o.string(f);
+                o.string(v);
+            }
+        }
+        Stored::Hash(kv) => {
+            head(o, 4, key);
+            o.usize_len(kv.len());
+            for (f, v) in kv.iter() {
+                o.string(f);
+                o.string(v);
+            }
+        }
+        Stored::ZSet(z) => {
+            // Type 5: members from the highest score, each with a binary double.
+            head(o, 5, key);
+            o.usize_len(z.len());
+            for (m, score) in z.iter().rev() {
+                o.string(m);
+                o.bytes(&score.to_le_bytes());
+            }
+        }
+        Stored::Stream(_) => return false,
+    }
+    true
+}
+
+/// Runs `f` on a writer and returns what it wrote.
+pub(crate) fn serialised(lzf: bool, f: impl FnOnce(&mut Writer<'_, '_>)) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut sink = |c: &[u8]| out.extend_from_slice(c);
+        let mut o = Out {
+            sink: &mut sink,
+            buf: Vec::new(),
+            crc: 0,
+            lzf,
+        };
+        f(&mut Writer(&mut o));
+        o.flush();
+    }
+    out
+}
+
+/// The parts of the RDB format a `DUMP` payload is put together from.
+pub(crate) struct Writer<'o, 's>(&'o mut Out<'s>);
+
+impl Writer<'_, '_> {
+    pub(crate) fn raw(&mut self, b: &[u8]) {
+        self.0.bytes(b);
+    }
+
+    pub(crate) fn len(&mut self, n: u64) {
+        self.0.len(n);
+    }
+
+    pub(crate) fn string(&mut self, s: &[u8]) {
+        self.0.string(s);
+    }
+
+    /// See [`write_value`].
+    pub(crate) fn value(
+        &mut self,
+        enc: &Encoding,
+        zset: Option<(usize, usize)>,
+        data: &Stored,
+    ) -> bool {
+        write_value(self.0, enc, zset, None, data)
     }
 }
 
@@ -635,61 +797,9 @@ pub(crate) fn write_slots(
                 o.bytes(&[0xFC]);
                 o.bytes(&ms.to_le_bytes());
             }
-            let compact = match (&e.data, zset) {
-                (Stored::ZSet(z), Some(limits)) => write_zset_compact(&mut o, limits, key, z),
-                _ => enc
-                    .compact
-                    .as_ref()
-                    .is_some_and(|c| write_compact(&mut o, c, key, &e.data)),
-            };
-            if compact {
+            if write_value(&mut o, enc, zset, Some(key), &e.data) {
                 keys = keys.saturating_add(1);
-                continue;
             }
-            match &e.data {
-                Stored::Str(v) => {
-                    o.bytes(&[0]);
-                    o.string(key);
-                    o.string(v);
-                }
-                Stored::List(items) => {
-                    o.bytes(&[1]);
-                    o.string(key);
-                    o.usize_len(items.len());
-                    for x in items {
-                        o.string(x);
-                    }
-                }
-                Stored::Set(items) => {
-                    o.bytes(&[2]);
-                    o.string(key);
-                    o.usize_len(items.len());
-                    for x in items {
-                        o.string(x);
-                    }
-                }
-                Stored::Hash(kv) => {
-                    o.bytes(&[4]);
-                    o.string(key);
-                    o.usize_len(kv.len());
-                    for (f, v) in kv {
-                        o.string(f);
-                        o.string(v);
-                    }
-                }
-                Stored::ZSet(z) => {
-                    // Type 5: members from the highest score, each with a binary double.
-                    o.bytes(&[5]);
-                    o.string(key);
-                    o.usize_len(z.len());
-                    for (m, score) in z.iter().rev() {
-                        o.string(m);
-                        o.bytes(&score.to_le_bytes());
-                    }
-                }
-                Stored::Stream(_) => continue,
-            }
-            keys = keys.saturating_add(1);
         }
     }
     o.bytes(&[0xFF]);

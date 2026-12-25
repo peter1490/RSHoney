@@ -13,8 +13,11 @@
 #![allow(clippy::duplicate_mod)]
 
 mod admin;
+mod artifact_names;
+mod asset_imports;
 mod auth;
 mod binary;
+mod campaign_aliases;
 mod capabilities;
 mod case_tool;
 mod common;
@@ -24,6 +27,7 @@ mod contract;
 mod cti;
 mod delivery;
 mod detection;
+mod detection_state;
 mod dev_key;
 mod estate;
 mod feeds;
@@ -34,6 +38,7 @@ mod json_server;
 mod limits;
 mod matrix;
 mod miss_queue;
+mod miss_records;
 mod mod_actors;
 mod mod_admin;
 mod mod_artifacts;
@@ -52,7 +57,9 @@ mod mod_sessions;
 mod mod_sharing;
 mod mod_world;
 mod node_delivery;
+mod persistence_docker;
 mod pipeline;
+mod profile_registry;
 mod props;
 mod rules_lint;
 mod sealing;
@@ -63,14 +70,20 @@ mod smoke;
 mod store {
     #[path = "../admin.rs"]
     mod admin;
+    #[path = "../asset_imports.rs"]
+    mod asset_imports;
     #[path = "../auth.rs"]
     mod auth;
+    #[path = "../campaign_aliases.rs"]
+    mod campaign_aliases;
     #[path = "../common/mod.rs"]
     mod common;
     #[path = "../delivery.rs"]
     pub(crate) mod delivery;
     #[path = "../detection.rs"]
     mod detection;
+    #[path = "../detection_state.rs"]
+    mod detection_state;
     #[path = "../dev_key.rs"]
     mod dev_key;
     #[path = "../feeds.rs"]
@@ -85,6 +98,8 @@ mod store {
     mod limits;
     #[path = "../matrix.rs"]
     mod matrix;
+    #[path = "../miss_records.rs"]
+    mod miss_records;
     #[path = "../mod_actors.rs"]
     mod mod_actors;
     #[path = "../mod_admin.rs"]
@@ -119,6 +134,8 @@ mod store {
     mod mod_world;
     #[path = "../node_delivery.rs"]
     mod node_delivery;
+    #[path = "../profile_registry.rs"]
+    mod profile_registry;
     #[path = "../sessions.rs"]
     mod sessions;
     #[path = "../smoke.rs"]

@@ -439,7 +439,8 @@ impl EventSessionStore {
         if from >= to {
             return Ok(None);
         }
-        let span = to.duration_since(from).unwrap_or_default();
+        // `from` is before `to`: no difference means one too long for a `Duration`.
+        let span = to.duration_since(from).unwrap_or(Duration::MAX);
         if span > self.max_span() {
             return Err(StoreError::InvalidTimeRange(format!(
                 "session search covers at most {} days; bound started_at",
@@ -529,7 +530,7 @@ impl EventSessionStore {
                 let span = session_window(newest, self.limits.max_session_duration)
                     .to
                     .duration_since(created(id))
-                    .unwrap_or_default()
+                    .unwrap_or(Duration::MAX)
                     .saturating_add(SKEW);
                 if n > 0 && span > max_span {
                     break;

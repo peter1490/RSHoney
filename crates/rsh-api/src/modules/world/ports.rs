@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::model::{
     ContentJob, ContentJobState, GeneratedWorld, WorldDefinition, WorldFinding, WorldSeverity,
 };
+use crate::app::Ctx;
 use crate::error::ApiError;
 use crate::ids::ContentJobId;
 
@@ -124,6 +125,17 @@ impl WorldChecker for RecordedChecker {
 pub trait ContentQueue: Send + Sync + 'static {
     /// Queues `job` (state `queued`) and returns it as stored.
     fn enqueue<'a>(&'a self, job: ContentJob) -> BoxFuture<'a, Result<ContentJob, ApiError>>;
+    /// [`enqueue`](Self::enqueue) with the request that asks for the job. A builder that fills
+    /// the world's honeytoken slots mints and records the tokens as this caller. The default
+    /// ignores the request.
+    fn enqueue_for<'a>(
+        &'a self,
+        ctx: Ctx,
+        job: ContentJob,
+    ) -> BoxFuture<'a, Result<ContentJob, ApiError>> {
+        drop(ctx);
+        self.enqueue(job)
+    }
     /// Jobs of `world`, newest first.
     fn jobs<'a>(
         &'a self,

@@ -78,9 +78,13 @@ export function ItemRef({ kind, refId }: { kind: CaseItemKind; refId: string }) 
       to={to}
       className={styles.refLink}
       title={`${ITEM_KIND_LABEL[kind]} ${refId}, in ${where}`}
-      aria-label={`${ITEM_KIND_LABEL[kind]} ${refId} (opens ${where})`}
     >
       <span className="mono">{truncateMiddle(refId, 24)}</span>
+      {/* The name keeps what is shown, and says what it is and where it leads. */}
+      <span className="visually-hidden">
+        {' '}
+        ({ITEM_KIND_LABEL[kind]} {refId}, opens {where})
+      </span>
     </Link>
   );
 }

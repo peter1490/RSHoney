@@ -565,6 +565,12 @@ impl MemFs {
             {
                 meta.nlink = n;
             }
+            if kind == FileKind::Dir
+                && let Some(n) = e.size
+                && let Ok((meta, _)) = fs.obj_mut(&path)
+            {
+                meta.size = n;
+            }
         }
         Ok(fs)
     }
@@ -1250,7 +1256,8 @@ pub struct FsEntrySpec {
     pub content: Option<String>,
     #[serde(default)]
     pub content_b64: Option<String>,
-    /// Logical size; content is padded with zero bytes up to it.
+    /// Logical size; content is padded with zero bytes up to it. For a directory, the size
+    /// it reports.
     #[serde(default)]
     pub size: Option<u64>,
     #[serde(default)]

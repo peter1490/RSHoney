@@ -19,6 +19,8 @@ use serde::Serialize;
 use crate::app::Ctx;
 use crate::error::ApiError;
 use crate::etag::ViewMeta;
+use crate::modules::shared::{Resource, Stored};
+use crate::store::Versioned;
 
 /// What the running alert engine has loaded from the console's configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +48,33 @@ impl LoadedAlertConfig {
     pub fn runs(&self, rule: &str, revision: u64, written_at: Timestamp) -> bool {
         self.rules.get(rule) == Some(&revision) && self.loaded_at >= written_at
     }
+
+    /// Whether the engines hold a record that is not listed by revision (a route, a window, a
+    /// suppression, a list entry) last written at `written_at`: a read that began after that
+    /// time confirmed that what they run is what the store holds. A record written at or after
+    /// the last confirmation, and every record while no engine has confirmed anything (the
+    /// confirmation time is then the epoch), is not known to be in force.
+    pub fn includes(&self, written_at: Timestamp) -> bool {
+        self.loaded_at > written_at
+    }
+}
+
+/// `enforced` of each of `items` (see [`LoadedAlertConfig::includes`]): held by the running
+/// engines, and `effective` there. All `false` while nothing can say what the engines run.
+pub(crate) async fn enforced_of<R: Resource>(
+    ctx: &Ctx,
+    items: &[(String, Versioned<Stored<R>>)],
+    effective: impl Fn(&LoadedAlertConfig, &R) -> bool,
+) -> Vec<bool> {
+    let loaded = loaded(ctx).await;
+    items
+        .iter()
+        .map(|(_, v)| {
+            loaded
+                .as_ref()
+                .is_some_and(|l| l.includes(v.value.meta.updated_at) && effective(l, &v.value.spec))
+        })
+        .collect()
 }
 
 /// Why the running engines refuse the console's configuration, for the views that show it.
@@ -60,7 +89,8 @@ pub async fn lists_refusal(ctx: &Ctx) -> Option<String> {
     loaded(ctx).await?.lists_refused
 }
 
-async fn loaded(ctx: &Ctx) -> Option<LoadedAlertConfig> {
+/// What the running engines have loaded; `None` when nothing can say.
+pub(crate) async fn loaded(ctx: &Ctx) -> Option<LoadedAlertConfig> {
     let live = ctx.port::<dyn LiveAlertConfig>().ok()?;
     match live.loaded().await {
         Ok(loaded) => loaded,
@@ -81,6 +111,10 @@ pub struct LoadedView<S> {
     pub spec: S,
     /// Revision, entity tag, creation and change.
     pub meta: ViewMeta,
+    /// Whether the running engines act on this record as stored. `false` when nothing applies
+    /// the console's records to them, when they have not confirmed it since it was last
+    /// written, and when it can have no effect (disabled, expired, or unreadable).
+    pub enforced: bool,
     /// Why the running engines refuse what the console holds, naming the record at fault
     /// (not necessarily this one). Until that record is fixed or deleted, nothing written
     /// since the last configuration they took is in force. Absent when they take it, or when

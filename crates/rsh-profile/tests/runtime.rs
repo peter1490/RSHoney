@@ -10,8 +10,9 @@ use common::*;
 use rsh_base::{BoxFuture, CapturedSecret, ConnInfo, Env, TestEnv};
 use rsh_profile::spec::StageSpec;
 use rsh_profile::{
-    ConnectionDisposition, DecoyConfig, InstantiateError, MatchTier, MemoryStateStore, MissReason,
-    Outcome, ResponseSource, Runtime, RuntimeDeps, StateError, StateKey, StateStore, TextRequest,
+    ConnectionDisposition, DecoyConfig, HttpRequestView, InstantiateError, MatchTier,
+    MemoryStateStore, MissReason, Outcome, RequestContext, ResponseSource, Runtime, RuntimeDeps,
+    StateError, StateKey, StateStore, TextRequest,
 };
 
 const PACK: &str = "illustrative-traversal";
@@ -304,6 +305,129 @@ async fn reflection_is_encoded_and_bounded() {
         r#"{"query":"<b>\"\/\u00e9","attr":"&lt;b>&quot;/é","ua":"-"}"#
     );
     assert_eq!(header(&p, "X-Query-Url"), "%3Cb%3E%22%2F%C3%A9");
+}
+
+#[tokio::test]
+async fn a_reflection_limited_to_known_shapes_writes_the_fallback_for_others() {
+    let route = r#"routes:
+  - id: echo-host
+    layer: webserver
+    match: { exact: { method: GET, target: /echo-host } }
+    vars:
+      h1:
+        reflect:
+          part: req.host
+          encode: [lower]
+          only: '[A-Za-z0-9.-]+'
+          otherwise: "srv-${fact.product.ssh_version}.example"
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Location, "http://${h1}/x/"]
+        - [Content-Length, "0"]
+
+"#;
+    let edited = replace_in("routes/webserver.yaml", "routes:\n", route);
+    let h = Harness::build(
+        load_edited(&[("routes/webserver.yaml", Some(&edited))]),
+        &[],
+        7,
+    );
+    let location = |host: Option<&str>| {
+        let mut req = HttpRequestView::new("GET", Bytes::from_static(b"/echo-host"));
+        if let Some(host) = host {
+            req = req.with_header("Host", Bytes::copy_from_slice(host.as_bytes()));
+        }
+        req
+    };
+    // A captured shape is written back, through the encoders.
+    let p = h.answer(&location(Some("Other.Example"))).await;
+    assert_eq!(header(&p, "Location"), "http://other.example/x/");
+    // A shape the pattern does not allow, and no `Host` at all, get the fallback.
+    for host in [Some("other.example:8080"), Some("a b"), None] {
+        let p = h.answer(&location(host)).await;
+        assert_eq!(
+            header(&p, "Location"),
+            "http://srv-4.2.example/x/",
+            "{host:?}"
+        );
+    }
+    // The pattern is anchored and a bad one is refused at load.
+    let bad = edited.replace("'[A-Za-z0-9.-]+'", "'(unclosed'");
+    let e = load_error(&[("routes/webserver.yaml", Some(&bad))]);
+    assert!(e.mentions("reflect.only"), "{e}");
+}
+
+#[tokio::test]
+async fn one_range_of_a_body_is_served_where_the_route_says_so() {
+    let route = r#"routes:
+  - id: part
+    layer: webserver
+    match: { exact: { method: GET, target: /part } }
+    priority: 5
+    when:
+      byte_range:
+        header: Range
+        unit: bytes
+        length: 10
+        asks: [closed, closed_past_end, open, suffix]
+    response:
+      status: HTTP/1.1 206 Partial Content
+      headers:
+        - [Content-Range, "bytes ${range.first}-${range.last}/${range.total}"]
+        - [Content-Length, "${body.length}"]
+      body:
+        literal: "0123456789"
+        range: { header: Range, unit: bytes }
+  - id: whole
+    layer: webserver
+    match: { exact: { method: GET, target: /part } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, "${body.length}"]
+      body: { literal: "0123456789" }
+
+"#;
+    let edited = replace_in("routes/webserver.yaml", "routes:\n", route);
+    let h = Harness::build(
+        load_edited(&[("routes/webserver.yaml", Some(&edited))]),
+        &[],
+        7,
+    );
+    let ask = |range: &str| {
+        HttpRequestView::new("GET", Bytes::from_static(b"/part"))
+            .with_header("Range", Bytes::copy_from_slice(range.as_bytes()))
+    };
+    for (value, first, part) in [
+        ("bytes=0-3", 0, "0123"),
+        ("bytes=4-99", 4, "456789"),
+        ("bytes=7-", 7, "789"),
+        ("bytes=-2", 8, "89"),
+    ] {
+        let p = h.answer(&ask(value)).await;
+        assert_eq!(body(&p), part, "{value}");
+        assert_eq!(header(&p, "Content-Length"), part.len().to_string());
+        assert_eq!(
+            header(&p, "Content-Range"),
+            format!("bytes {first}-{}/10", first + part.len() - 1)
+        );
+    }
+    // Kinds the route does not list, and values that name no single range, get the whole.
+    for value in [
+        "bytes=-40",
+        "bytes=10-",
+        "bytes=9-0",
+        "bytes=0-0,2-3",
+        "items=0-1",
+        "",
+    ] {
+        let p = h.answer(&ask(value)).await;
+        assert_eq!(body(&p), "0123456789", "{value}");
+    }
+    let bad = edited.replace("unit: bytes\n        length", "unit: ''\n        length");
+    let e = load_error(&[("routes/webserver.yaml", Some(&bad))]);
+    assert!(e.mentions("byte_range"), "{e}");
 }
 
 // --- Variables and state -----------------------------------------------------------------------
@@ -1496,6 +1620,89 @@ async fn a_route_with_forms_answers_those_forms_and_no_other() {
     }
 }
 
+// --- HTTP/2 and HEAD ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_http2_request_takes_the_http11_keep_alive_forms_and_conditions() {
+    let route = "routes:
+  - id: v11-only
+    layer: framework
+    match: { exact: { method: POST, target: /api/v11 } }
+    forms: [{ version: HTTP/1.1, host: name, body: { length: { min: 1, max: 64 } } }]
+    when: { version: { equals: HTTP/1.1 } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"0\"]]
+  - id: closing-only
+    layer: framework
+    match: { exact: { method: GET, target: /api/closing } }
+    forms: [{ version: HTTP/1.1, host: name, connection: close }, { version: HTTP/1.0, host: name }]
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"0\"]]
+";
+    let h = Harness::build(load_edited(&[("routes/h2.yaml", Some(route))]), &[], 1);
+    let over_h2 = |method: &'static str, target: &'static str, body: &'static [u8]| {
+        let mut r = get(target);
+        r.method = Bytes::from_static(method.as_bytes());
+        r.version = Bytes::from_static(b"HTTP/2");
+        r.body = Bytes::from_static(body);
+        r.body_length = body.len() as u64;
+        r
+    };
+    // A body that HTTP/2 frames without a Content-Length is one of its length.
+    let p = h.answer(&over_h2("POST", "/api/v11", b"x=1")).await;
+    assert_eq!(p.annotations.route_id, "v11-only");
+    // Only forms of a kept HTTP/1.1 connection are taken.
+    miss(&h.send(&over_h2("GET", "/api/closing", b"")).await);
+    // An HTTP/1 request line that names HTTP/2 is not an HTTP/2 request.
+    let spelled = over_h2("POST", "/api/v11", b"x=1").with_anomaly("bad-version");
+    miss(&h.send(&spelled).await);
+}
+
+#[tokio::test]
+async fn a_head_is_never_answered_with_a_body() {
+    let route = "routes:
+  - id: head-with-body
+    layer: framework
+    match: { exact: { method: HEAD, target: /api/body } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"${body.length}\"]]
+      body: { literal: \"never sent\" }
+  - id: head-raw
+    layer: framework
+    match: { exact: { method: HEAD, target: /api/raw } }
+    response:
+      raw: { literal: \"HTTP/1.1 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\nnever sent\" }
+      connection: close
+  - id: head-raw-bare
+    layer: framework
+    match: { exact: { method: HEAD, target: /api/bare } }
+    response:
+      raw: { literal: \"never sent\" }
+      connection: close
+";
+    let bundle = load_edited(&[("routes/head.yaml", Some(route))]);
+    let h = Harness::build(bundle, &[], 1);
+    for (target, wire) in [
+        (
+            "/api/body",
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"[..],
+        ),
+        (
+            "/api/raw",
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"[..],
+        ),
+        ("/api/bare", &b""[..]),
+    ] {
+        let mut request = get(target);
+        request.method = Bytes::from_static(b"HEAD");
+        let p = h.answer(&request).await;
+        assert_eq!(p.message.expect("message").wire_bytes(), wire, "{target}");
+    }
+}
+
 // --- Persona facts in conditions ---------------------------------------------------------------
 
 #[tokio::test]
@@ -1557,4 +1764,362 @@ async fn the_degraded_answer_to_a_head_has_no_body() {
         .position(|w| w == b"\r\n\r\n")
         .expect("a head");
     assert_eq!(wire.len(), head_end + 4, "{}", text(&wire));
+}
+
+#[tokio::test]
+async fn a_miss_over_tls_takes_the_fallback_of_that_surface() {
+    // As in `no_layer_miss`: no layer claims the path, so the profile's fallback applies.
+    let narrowed = replace_in(
+        "profile.yaml",
+        "  - id: framework\n    description: Application framework behind the web server.\n",
+        "  - id: framework\n    description: Application framework behind the web server.\n    answers_when: { path: { prefix: /api/v2/ } }\n",
+    );
+    let both = "miss:\n  fallback: not-found\n";
+    assert!(narrowed.contains(both));
+    let split = |tls: &str| narrowed.replacen(both, &format!("{both}  tls_fallback: {tls}\n"), 1);
+    let degraded = |o: &Outcome| {
+        let plan = miss(o).degraded.as_ref().expect("degraded");
+        plan.annotations.route_id.clone()
+    };
+    let request = get("/api/status");
+    let mut conn = ConnInfo::for_test();
+    conn.tls = Some(rsh_base::TlsSummary::default());
+
+    let profile = split("kernel-bad-request");
+    let h = Harness::build(load_edited(&[("profile.yaml", Some(&profile))]), &[], 7);
+    assert_eq!(degraded(&h.send(&request).await), "not-found");
+    let over_tls = h.send_as(&request, &conn, "actor").await;
+    assert_eq!(degraded(&over_tls), "kernel-bad-request");
+
+    // Without the second rule, one answer on both.
+    let h = Harness::build(load_edited(&[("profile.yaml", Some(&narrowed))]), &[], 7);
+    let over_tls = h.send_as(&request, &conn, "actor").await;
+    assert_eq!(degraded(&over_tls), "not-found");
+
+    // A route the profile does not have is refused.
+    let unknown = split("nowhere");
+    let e = load_error(&[("profile.yaml", Some(&unknown))]);
+    assert!(e.to_string().contains("nowhere"), "{e}");
+}
+
+// --- Spellings treated as one (`canonical`) ----------------------------------------------------
+
+const CANONICAL: &str = "canonical:\n  path: [percent_decode_unreserved, merge_slashes, dot_segments]\n  absolute_form: true\nformat:";
+
+#[tokio::test]
+async fn a_spelling_the_profile_treats_as_another_takes_its_exact_route() {
+    // Off (the default): the spelling is a request of its own.
+    let off = Harness::new(&[]);
+    for spelled in ["/api//info", "/api/%69nfo"] {
+        miss(&off.send(&get(spelled)).await);
+    }
+
+    let profile = replace_in("profile.yaml", "format:", CANONICAL);
+    let on = Harness::build(load_edited(&[("profile.yaml", Some(&profile))]), &[], 7);
+    let plain = on.answer(&get("/api/info")).await;
+    for spelled in [
+        "/api//info",
+        "//api/info",
+        "/api/%69nfo",
+        "/api/x/../info",
+        "/api/./info",
+        "http://other.example/api/info",
+        "HTTPS://gw.example.test//api/info",
+    ] {
+        let got = on.answer(&get(spelled)).await;
+        assert_eq!(
+            got.annotations.route_id, plain.annotations.route_id,
+            "{spelled}"
+        );
+    }
+    // The query is kept as sent: it is part of the key.
+    let o = on.send(&get("/api//info?x=1")).await;
+    miss(&o);
+    // Spellings the steps refuse stay what they are.
+    for refused in [
+        "/api/%2e%2e/%2e%2e/api/info",
+        "/../api/info",
+        "/api/%zz/../info",
+        "/api/%",
+        "api/info",
+        "*",
+    ] {
+        // Whatever else answers them, the route of `/api/info` does not.
+        if let Outcome::Answer(plan) = on.send(&get(refused)).await {
+            assert_ne!(
+                plan.annotations.route_id, plain.annotations.route_id,
+                "{refused}"
+            );
+        }
+    }
+    // Case and a final slash matter until a step says otherwise.
+    miss(&on.send(&get("/API/info")).await);
+    miss(&on.send(&get("/api/info/")).await);
+}
+
+#[test]
+fn canonical_target_is_what_the_steps_make_of_it() {
+    use rsh_profile::canonical_target;
+    use rsh_profile::spec::{CanonicalSpec, CanonicalStep as S};
+    let spec = |path: &[S]| CanonicalSpec {
+        path: path.to_vec(),
+        absolute_form: false,
+        address_host: false,
+    };
+    let none = CanonicalSpec::default();
+    assert!(canonical_target(&none, b"//a").is_none());
+    let merge = spec(&[S::MergeSlashes]);
+    assert_eq!(
+        canonical_target(&merge, b"//a//b?q=//1").unwrap(),
+        b"/a/b?q=//1"
+    );
+    assert!(canonical_target(&merge, b"/a/b").is_none());
+    let all = spec(&[
+        S::PercentDecode,
+        S::MergeSlashes,
+        S::DotSegments,
+        S::BackslashToSlash,
+        S::Lowercase,
+        S::TrailingSlash,
+    ]);
+    assert_eq!(canonical_target(&all, b"/A/%2e/B/").unwrap(), b"/a/b");
+    assert!(canonical_target(&all, b"/%3f").is_none());
+    assert!(
+        canonical_target(&all, b"/%252e%252e/a").is_none(),
+        "no decoding twice"
+    );
+    assert!(canonical_target(&all, b"/%00").is_none());
+    assert!(canonical_target(&all, b"/a/../..").is_none());
+    assert!(
+        canonical_target(&all, b"http://h/a").is_none(),
+        "absolute form not enabled"
+    );
+}
+
+// --- A value of the body echoed, and a value of the captured instance ---------------------------
+
+const XML_ROUTE: &str = "routes:
+  - id: api-xml-echo
+    layer: framework
+    match: { exact: { method: POST, target: /api/xml } }
+    response:
+      status: HTTP/1.1 200 OK
+      headers:
+        - [Content-Length, \"${body.length}\"]
+        - [X-Boot, \"${boot}\"]
+      body: { text: \"no method ${req.xml.methodName}\\n\" }
+    vars:
+      boot:
+        random: { hex: { bytes: 6 } }
+        scope: decoy
+        reference: 0011aabbccdd
+";
+
+#[tokio::test]
+async fn an_element_of_an_xml_body_is_echoed() {
+    let bundle = load_edited(&[("routes/xml.yaml", Some(XML_ROUTE))]);
+    let h = Harness::build(bundle, &[], 7);
+    let post = |body: &str| {
+        HttpRequestView::new("POST", Bytes::from_static(b"/api/xml"))
+            .with_header("Host", "gw.example.test")
+            .with_header("Content-Length", body.len().to_string())
+            .with_body(Bytes::copy_from_slice(body.as_bytes()))
+    };
+    for (sent, echoed) in [
+        (
+            "<methodCall><methodName>a.b</methodName></methodCall>",
+            "a.b",
+        ),
+        ("<?xml version=\"1.0\"?>\n<methodName></methodName>", ""),
+        // The first element of the name that holds no element.
+        (
+            "<methodName><x/></methodName><methodName>y</methodName>",
+            "y",
+        ),
+        ("<methodName>unclosed", ""),
+        ("not xml at all", ""),
+    ] {
+        let p = h.answer(&post(sent)).await;
+        assert_eq!(body(&p), format!("no method {echoed}\n"), "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn a_value_of_the_captured_instance_is_rendered_only_when_asked_for() {
+    let bundle = load_edited(&[("routes/xml.yaml", Some(XML_ROUTE))]);
+    let boot = |p: &rsh_profile::ResponsePlan| header(p, "X-Boot");
+    let request = HttpRequestView::new("POST", Bytes::from_static(b"/api/xml"))
+        .with_header("Host", "gw.example.test");
+
+    let decoy = Harness::build(bundle.clone(), &[], 7);
+    let drawn = boot(&decoy.answer(&request).await);
+    assert_eq!(drawn.len(), 12);
+    assert_ne!(drawn, "0011aabbccdd");
+    // Drawn once for the decoy.
+    assert_eq!(boot(&decoy.answer(&request).await), drawn);
+
+    let env = Arc::new(TestEnv::new(T0, 7));
+    let dyn_env: Arc<dyn Env> = env.clone();
+    let store = Arc::new(MemoryStateStore::new(dyn_env.clone(), 100));
+    let lab = Runtime::new(
+        bundle,
+        DecoyConfig {
+            decoy_id: "lab".to_owned(),
+            facts: facts(),
+            enabled_packs: Vec::new(),
+            state_ttls: Default::default(),
+        },
+        RuntimeDeps::new(dyn_env, store).with_reference_values(),
+    )
+    .expect("runtime");
+    let conn = ConnInfo::for_test();
+    let got = lab
+        .respond(
+            &request,
+            &RequestContext {
+                conn: &conn,
+                actor: None,
+            },
+        )
+        .await;
+    let Outcome::Answer(p) = got else {
+        panic!("a miss")
+    };
+    assert_eq!(boot(&p), "0011aabbccdd");
+}
+
+#[tokio::test]
+async fn an_address_as_host_is_served_as_a_name_when_the_profile_says_so() {
+    let route = "routes:
+  - id: api-named
+    layer: framework
+    match: { exact: { method: GET, target: /api/named } }
+    forms: [{ version: HTTP/1.1, host: name }]
+    response:
+      status: HTTP/1.1 200 OK
+      headers: [[Content-Length, \"${body.length}\"]]
+      body: { text: \"asked as ${req.host}\\n\" }
+";
+    let with_address = || {
+        HttpRequestView::new("GET", Bytes::from_static(b"/api/named"))
+            .with_header("Host", "192.0.2.7:8080")
+    };
+    let off = load_edited(&[("routes/named.yaml", Some(route))]);
+    miss(&Harness::build(off, &[], 7).send(&with_address()).await);
+
+    let profile = replace_in(
+        "profile.yaml",
+        "format:",
+        "canonical:\n  address_host: true\nformat:",
+    );
+    let on = load_edited(&[
+        ("routes/named.yaml", Some(route)),
+        ("profile.yaml", Some(&profile)),
+    ]);
+    let h = Harness::build(on, &[], 7);
+    // The answer is rendered for the request as it was sent.
+    assert_eq!(
+        body(&h.answer(&with_address()).await),
+        "asked as 192.0.2.7:8080\n"
+    );
+    // Only a Host that is an address.
+    let empty = HttpRequestView::new("GET", Bytes::from_static(b"/api/named"));
+    miss(&h.send(&empty).await);
+}
+
+#[tokio::test]
+async fn a_header_is_compared_with_a_value_made_of_facts() {
+    let route = |id: &str, extra: &str, status: &str| {
+        format!(
+            "  - id: {id}
+    layer: framework
+    match: {{ exact: {{ method: GET, target: /api/validated }} }}
+{extra}    response:
+      status: HTTP/1.1 {status}
+      headers: [[Content-Length, \"0\"]]
+"
+        )
+    };
+    let harness = |list: bool, piece: &str| {
+        let when = format!(
+            "    priority: 5
+    when:
+      header_facts:
+        name: If-None-Match
+        equals: [{{ literal: '\"' }}, {{ fact: {piece} }}, {{ literal: '\"' }}]
+        list: {list}
+"
+        );
+        let routes = format!(
+            "routes:\n{}{}",
+            route("unchanged", &when, "304 Not Modified"),
+            route("page", "", "200 OK")
+        );
+        Harness::build(
+            load_edited(&[("routes/validated.yaml", Some(&routes))]),
+            &[],
+            7,
+        )
+    };
+    let quoting = |v: &str| get("/api/validated").with_header("If-None-Match", v.to_owned());
+    let which = |p: rsh_profile::ResponsePlan| p.annotations.route_id;
+
+    // The fact `host.name` is `gw-edge-01`.
+    let one = harness(false, "host.name");
+    for (value, route) in [
+        ("\"gw-edge-01\"", "unchanged"),
+        ("\"gw-edge-02\"", "page"),
+        ("gw-edge-01", "page"),
+        ("\"gw-edge-01\"x", "page"),
+        ("\"a\", \"gw-edge-01\"", "page"),
+    ] {
+        assert_eq!(which(one.answer(&quoting(value)).await), route, "{value}");
+    }
+    assert_eq!(which(one.answer(&get("/api/validated")).await), "page");
+
+    let listed = harness(true, "host.name");
+    for (value, route) in [
+        ("\"a\", \"gw-edge-01\"", "unchanged"),
+        ("\"gw-edge-01\",\"b\"", "unchanged"),
+        ("\"a\", \"b\"", "page"),
+        ("", "page"),
+    ] {
+        assert_eq!(
+            which(listed.answer(&quoting(value)).await),
+            route,
+            "{value}"
+        );
+    }
+
+    // A fact the decoy does not have equals nothing.
+    let unknown = harness(false, "host.fqdn");
+    assert_eq!(which(unknown.answer(&quoting("\"\"")).await), "page");
+}
+
+#[tokio::test]
+async fn the_host_is_named_without_its_port() {
+    let route = "routes:
+  - id: api-footer
+    layer: framework
+    match: { exact: { method: GET, target: /api/footer } }
+    response:
+      status: HTTP/1.1 404 Not Found
+      headers: [[Content-Length, \"${body.length}\"]]
+      body: { text: \"Server at ${req.host_name | html} Port 80\\n\" }
+";
+    let h = Harness::build(load_edited(&[("routes/footer.yaml", Some(route))]), &[], 7);
+    for (host, named) in [
+        ("a.example", "a.example"),
+        ("a.example:8080", "a.example"),
+        ("[2001:db8::1]:80", "[2001:db8::1]"),
+        ("<b>:1", "&lt;b&gt;"),
+    ] {
+        let request = HttpRequestView::new("GET", Bytes::from_static(b"/api/footer"))
+            .with_header("Host", host);
+        assert_eq!(
+            body(&h.answer(&request).await),
+            format!("Server at {named} Port 80\n"),
+            "{host}"
+        );
+    }
 }

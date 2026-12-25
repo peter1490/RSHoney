@@ -21,9 +21,67 @@ client can reach on this reference are marked as such, with where they come from
 
 | File | What | How it was captured |
 |---|---|---|
-| `scenarios.json` | 214 client conversations (208 quick, 6 slow) | 194 written for the first capture (`lab/out/rsh-proto-smtp/scripts/gen_scenarios.py`); 20 added on 2026-12-22 (`bdat-limit-*`, `long-line-straddle`, `addr-*`, `params-*`, `bdat-null*`) |
+| `scenarios.json` | 256 client conversations (250 quick, 6 slow) | 194 written for the first capture (`lab/out/rsh-proto-smtp/scripts/gen_scenarios.py`); 20 added on 2026-12-22 (`bdat-limit-*`, `long-line-straddle`, `addr-*`, `params-*`, `bdat-null*`); 42 added on 2026-12-24 in three rounds of 16, 18 and 8 (see below) |
 | `transcripts.json` | What the client observed in each scenario on the reference, normalised by `tests/parity/scenario.rs` (queue ids → `{queue_id}`, arrival times kept only above 500 ms) | `cargo run --example lab_scenarios -- --target 127.0.0.1:18130 --scenarios scenarios.json --out ref-new.json`, and `--slow` for the six timeout scenarios (`ref-slow.json`), merged in scenario order |
 | `persona.yaml` | The engine persona | Written from the observations below |
+
+## Session of 2026-12-24
+
+Same lab files, image built on Linux x86_64 (`postfix=3.10.13-0+deb13u1`, `libssl3t64
+3.5.9-1~deb13u1`), reference up with `lab/up.sh postfix-3.10.13`. In the first round sixteen
+scenarios were added and captured with `lab_scenarios --only ID --jobs 2`; their transcripts were merged into
+`transcripts.json` without touching the earlier ones.
+
+- **Address literals** (`lit-*`, `addr-more`, `addr-routes-literal`): IPv4 literals may have
+  leading zeros (`[127.000.000.001]` is the loopback literal and local, see `addr-routing-*`
+  for how they are read); other literals are
+  relayed (`[127.0.0.2]`, `[10.231.8.11]`, `[IPv6:...]`: `454 4.7.1`); `[x:1]`, `[1.2.3]`,
+  blanks inside brackets, a bare `127.0.0.1` domain are bad syntax. `a@@domain`, `"a@"@domain`
+  are refused as recipients (`syntax.reject_at_before_domain`), `""@localhost` is delivered
+  (`recipients.empty_local_part_exists`).
+- **Control bytes** (`echo-control-bytes`): an unsupported parameter is echoed with its
+  control bytes (`syntax.echo_control_bytes`); VT and FF split words.
+- **Input after STARTTLS that is no TLS hello** (`tlsg-*`): plaintext, junk and HTTP close
+  without a byte; a bad handshake message, a long record, an alert record and an SSL 3.0 hello
+  get a two-byte TLS alert and a close (`starttls.silent_on_non_tls`,
+  `starttls.hello_alerts`). An SSLv2 form of the first record (high bit set, message type 1)
+  is waited on only up to the length it announces, at most 16384 (`tlsg-ssl2*`,
+  `tlsg-high-bit`): a longer one gets a record-overflow alert, a shorter one than 9 bytes or
+  of version 2 gets an alert at once. `tlsg-heartbeat`, `tlsg-unknown-type`, `tlsg-appdata*`,
+  `tlsg-ccs`, `tlsg-alert-33`, `tlsg-version-4` and `tlsg-short-ssl3` are the other record
+  heads, added 2026-12-24 with `lab_scenarios --only ID --reps 2`.
+- **Routed addresses** (`addr-routing-*`, added 2026-12-24 with `lab_scenarios --only ID
+  --reps 2`): a local domain at the end is taken off and the rest read again, `site!user` as
+  `user@site` and `user%host` as `user@host`; an operator that names no domain is `501 5.1.3`
+  (`501 5.1.7` for the sender). A literal part with a leading zero is octal when it is compared
+  with the server's addresses (`[0127.0.0.1]` and `[010.231.008.010]` are relayed,
+  `[127.000.000.001]` is local). `recipients.resolve_routing`.
+
+The second round was the 14 record heads and 4 `addr-routing-*` scenarios named above. All 18
+were captured again at 2026-12-24T19:57:29Z on the lab reference (image id
+`sha256:b401d951…defa`) with `--only ID --reps 2` and agreed with the checked-in transcripts
+(arrival times aside), which were kept.
+
+The third round, 2026-12-24T19:56:08Z and 19:57:09Z on the same container, `--only ID
+--reps 2`, merged without touching the other transcripts:
+
+- **Routes** (`addr-route-chains`): the parser takes off the route a path starts with; routes
+  still in front after that do not count for the decision, while the refusal shows them
+  (`<@a:@b:u@other.example>` → `454 … <@b:u@other.example>`). `<@a:@b:>` is accepted.
+- **Literals** (`addr-literal-dot`): one final dot is taken off an address literal as off a
+  name.
+- **`double-bounce`** (`addr-double-bounce`): accepted in a local domain under its exact name,
+  not with an extension (`recipients.unextended_users`; `postconf double_bounce_sender`).
+- **Empty records** (`tlsg-empty*`): handshake records without a body before the hello are
+  read past (`hello_alerts.empty_records: 32`, the 33rd gets `excess_empty_record`), and after
+  one, bytes of no TLS version get `version_after_empty_record` instead of a silent close. A
+  probe in the session: an empty ChangeCipherSpec record is read past too, and an empty alert
+  or application-data record is refused as one with a body is.
+
+Observed by hand in the same session, not part of these transcripts (the containers and
+commands are in `../captured-postfix-3.10.13-submission/PROVENANCE.md`): ETRN for a queued
+domain, XCLIENT LOGIN and its effect on AUTH, the limit of 50 connections per client
+(`limits.client_connections`), and ten queue ids of one server.
 
 Serve the persona with `cargo run --example lab_candidate` (same port as the reference, run it
 while the reference is down) and point `lab_scenarios` at it to compare.
@@ -132,8 +190,9 @@ lines were sent by hand with a small client; nothing replays them against a live
   `[UNAVAILABLE]`) removes the XCLIENT line from EHLO and gets `550 5.7.0` on the next XCLIENT.
   XFORWARD stays available, and XFORWARD ADDR changes no decision.
 
-Not observed: whether XCLIENT LOGIN changes what AUTH or EHLO answer (SASL is off).
-An unknown attribute name keeps its control bytes on the reference; the engine removes them.
+Observed on 2026-12-24 on the SASL-enabled server: a claimed LOGIN counts as authentication
+(AUTH answers `503 5.5.1 Error: already authenticated`), and EHLO keeps its AUTH line.
+An unknown attribute name keeps its control bytes on the reference (`echo_control_bytes`).
 
 ## Unreached or assumed
 
@@ -144,13 +203,17 @@ An unknown attribute name keeps its control bytes on the reference; the engine r
   the 330 s window of `timeout-starttls`; the exact time was not measured.
 - `bdat_discarded` `{chunk_size}`: every observation had one chunk after the error, so chunk
   size and cumulative size could not be told apart.
-- `data.failed`, `replies.need_helo`, `replies.shutdown`, `mail.auth_required`, `etrn.ok`:
+- `data.failed`, `replies.need_helo`, `replies.shutdown`, `mail.auth_required`:
   unreachable on this reference (no queue failure, `require_helo` off, no shutdown during a
-  capture, no SASL, no ETRN domain); RFC wording or an observed reply.
-- `queue_id: "{usec_HEX:5}{rand_HEX_nz:5}"`: observed ids are 9 or 10 upper-case hex digits
-  (Postfix short ids: five digits of the microseconds, then the queue file's inode number,
-  which has no leading zero); the engine writes the current microseconds and five random
-  digits, the first one not zero, for the inode.
+  capture, no SASL); RFC wording or an observed reply.
+- `etrn.ok` (`250 Queuing started`): from the variant server with `relay_domains` set
+  (submission fixtures, `var25-etrn`).
+- `queue_id: "{usec_HEX:5}482{rand_HEX:3}"`: observed ids are 11 upper-case hex digits
+  (Postfix short ids: five digits of the microseconds, then the queue file's inode number).
+  Ten messages of one server on 2026-12-24 had inodes from `482519` to `4829CC`, several of
+  them more than once. The engine keeps the high digits and draws the last three at random; it
+  does not reuse inodes the way a file system does, and `482` is that server's, so a
+  deployment should choose its own.
 - Recipients: local accounts the scenarios did not probe (other system accounts in the image's
   `/etc/passwd`) are rejected by the engine.
 

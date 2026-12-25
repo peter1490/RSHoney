@@ -17,6 +17,7 @@ import { HOSTILE } from '@/api/mock/hostile';
 import { PRODUCT_BY_KEY, type MockPersona } from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import type { Rng } from '@/lib/random';
+import type { TagFinding } from './honeypotMock';
 import { isDeployedState, isExposedState, isInternetFacing } from './vocab';
 import { nodeNames, seedReports, type NodeReport } from './killSwitchMock';
 
@@ -91,7 +92,6 @@ export interface DecoyTelemetryRow {
   scanner24h: number;
   degraded24h: number;
   lastSession: number | null;
-  tags: string[];
 }
 
 /** Generation of the kill list the seeded nodes report. */
@@ -128,6 +128,8 @@ export interface FleetStore {
   templates: Map<string, S.CampaignTemplate>;
   publication: Publication | null;
   decoyTelemetry: Map<string, DecoyTelemetryRow>;
+  /** Findings that a decoy is publicly called a honeypot (see `honeypotMock.ts`). */
+  honeypotTags: Map<string, TagFinding>;
   nodeTelemetry: Map<string, NodeTelemetryRow>;
   /** What each farm node last said it runs. */
   farmContent: Map<string, S.NodeContent>;
@@ -240,6 +242,7 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     killGeneration: 0,
     nodeReports: new Map(),
     decoyTelemetry: new Map(),
+    honeypotTags: new Map(),
     nodeTelemetry: new Map(),
     farmContent: new Map(),
     leaving: [],
@@ -623,7 +626,6 @@ export function createFleetStore(ctx: MockContext): FleetStore {
       scanner24h: 0,
       degraded24h: 0,
       lastSession: null,
-      tags: [],
     };
     if (t.lastSession === null || s.startedMs > t.lastSession) t.lastSession = s.startedMs;
     if (s.startedMs >= since) {
@@ -633,10 +635,26 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     }
     store.decoyTelemetry.set(id, t);
   }
+  const tagIds = root.fork('honeypot-seed');
   for (const d of world.decoys) {
     const t = store.decoyTelemetry.get(d.id);
-    const burned = d.health === 'burned' || store.decoys.get(d.id)?.spec.lifecycle === 'burned';
-    if (burned && t) t.tags = ['public search engine: honeypot (illustrative)'];
+    const spec = store.decoys.get(d.id)?.spec;
+    const burned = d.health === 'burned' || spec?.lifecycle === 'burned';
+    if (burned && spec && spec.addresses.length > 0) {
+      const id = typedId(tagIds, 'hpt');
+      store.honeypotTags.set(id, {
+        id,
+        decoy: d.id,
+        addresses: [...spec.addresses],
+        source: 'public search engine',
+        tag: 'honeypot (illustrative)',
+        observed_at: iso(now - 3 * DAY),
+        recorded_at: iso(now - 2 * DAY),
+        recorded_by: lead,
+        origin: 'import',
+        reference: 'https://scan.example/host/illustrative',
+      });
+    }
     if (d.health === 'degraded' && t) {
       t.sessions24h = Math.max(t.sessions24h, 24);
       t.scanner24h = t.sessions24h;

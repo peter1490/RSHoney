@@ -131,11 +131,6 @@ export const MOCK_CAPABILITIES = {
     detail: 'no world content builder is configured on this server; nothing was queued',
     operations: [all('generateWorldContent')],
   },
-  exposure_correlation: {
-    detail:
-      'no asset inventory or scanner findings are connected to this server; exposure is not known',
-    operations: [all('getExposure')],
-  },
   cti_sharing: {
     detail: 'no CTI platform is configured on this server; nothing was sent',
     operations: [

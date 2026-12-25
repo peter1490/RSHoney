@@ -12,8 +12,8 @@ use crate::events::{
     SessionSummary, SmbEvent,
 };
 use crate::persona::{
-    ContextRule, DialectPersona, DialectSelection, NoCommon, ShareKind, SharePersona,
-    StartTimeSource,
+    ContextRule, DialectPersona, DialectSelection, HexBytes, HomesPersona, NoCommon, ShareKind,
+    SharePersona, StartTimeSource,
 };
 use crate::smb2::{self, compress, msg};
 use crate::wire::{Put, Reader, filetime_from_unix, from_utf16le};
@@ -475,6 +475,7 @@ impl Conn {
                         domain: None,
                     },
                     signing_key: None,
+                    zero_key: false,
                     app_key: None,
                     cipher: None,
                     encrypt_data: false,
@@ -535,6 +536,8 @@ impl Conn {
         };
         let step = exchange.step(&ss.token);
         let mechanism = session.mechanism;
+        let raw_ntlm = ss.token.starts_with(b"NTLMSSP\0");
+        let anonymous_key = anonymous_session_key(&ss.token);
         match step {
             TokenStep::Continue(token) => {
                 let mut r = Reply::with_status(
@@ -583,6 +586,8 @@ impl Conn {
                         &neg,
                         ss.security_mode,
                         mechanism,
+                        raw_ntlm,
+                        anonymous_key,
                         output,
                         credential,
                         decision,
@@ -605,6 +610,8 @@ impl Conn {
         neg: &Negotiated,
         client_security_mode: u8,
         mechanism: &'static str,
+        raw_ntlm: bool,
+        anonymous_key: [u8; 16],
         output: Option<Vec<u8>>,
         credential: CapturedCredential,
         decision: AuthDecision,
@@ -655,7 +662,22 @@ impl Conn {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     // A session keeps the keys of its first authentication (MS-SMB2 3.3.5.5.3).
                     if !s.valid {
-                        s.signing_key = None;
+                        s.zero_key = p.session.unauthenticated_zero_key;
+                        s.signing_key = s.zero_key.then(|| {
+                            // A guest's key is unknown to the server; an anonymous client's is
+                            // the one it chose in its AUTHENTICATE.
+                            let session_key = if kind == SessionKind::Anonymous {
+                                anonymous_key
+                            } else {
+                                [0; 16]
+                            };
+                            crypto::derive_signing_key(
+                                neg.dialect,
+                                &session_key,
+                                Some(&s.preauth),
+                                neg.signing_algo,
+                            )
+                        });
                         s.app_key = None;
                         s.signing_required = false;
                         s.cipher = None;
@@ -671,7 +693,13 @@ impl Conn {
                         domain: credential.domain.clone(),
                     };
                 }
-                let mut r = Reply::ok(msg::session_setup_response(flag, &p.session.accept_token.0));
+                // A client that spoke raw NTLMSSP is never handed a SPNEGO token.
+                let token: &[u8] = if raw_ntlm {
+                    &[]
+                } else {
+                    &p.session.accept_token.0
+                };
+                let mut r = Reply::ok(msg::session_setup_response(flag, token));
                 r.no_sign = true;
                 r
             }
@@ -682,7 +710,7 @@ impl Conn {
                 let previous = self
                     .sessions
                     .get(&sid)
-                    .filter(|s| s.valid)
+                    .filter(|s| s.valid && !s.zero_key)
                     .and_then(|s| s.signing_key.clone().map(|k| (k, s.cipher.clone())));
                 let app_key = match previous {
                     Some(_) => self.sessions.get(&sid).and_then(|s| s.app_key),
@@ -723,6 +751,7 @@ impl Conn {
                     s.kind = SessionKind::Authenticated;
                     s.exchange = None;
                     s.signing_key = key.clone();
+                    s.zero_key = false;
                     s.app_key = app_key;
                     s.cipher = cipher;
                     s.encrypt_data = encrypt;
@@ -855,7 +884,8 @@ impl Conn {
             .strip_prefix("\\\\")
             .and_then(|rest| rest.split_once('\\'))
             .filter(|(server, share)| {
-                !server.is_empty() && !share.is_empty() && !share.contains('\\')
+                // A server that takes bare share names takes a path with no server too.
+                (bare || !server.is_empty()) && !share.is_empty() && !share.contains('\\')
             })
             .or_else(|| {
                 (bare && !path.is_empty() && !path.contains('\\')).then_some(("", path.as_str()))
@@ -920,11 +950,14 @@ impl Conn {
             return Err(st.user_session_deleted);
         };
         let home = self.home_share(&session.principal);
+        let section = p.homes.as_ref().and_then(|h| h.section_name.as_deref());
+        let by_section = section.is_some_and(|n| n.eq_ignore_ascii_case(share))
+            && session.kind == SessionKind::Authenticated;
         let (index, sp) = match p.share(share) {
             Some((i, sp)) => (i, std::borrow::Cow::Borrowed(sp)),
-            None => match home.filter(|h| h.name.eq_ignore_ascii_case(share)) {
+            None => match home.filter(|h| by_section || h.name.eq_ignore_ascii_case(share)) {
                 Some(h) => (p.shares.len(), std::borrow::Cow::Owned(h)),
-                None => return Err(st.bad_network_name),
+                None => return Err(self.no_share_status(share)),
             },
         };
         let access = match session.kind {
@@ -990,6 +1023,24 @@ impl Conn {
         Ok(r)
     }
 
+    /// The status of a tree connect to `name`, which is no share of this session.
+    pub(crate) fn no_share_status(&self, name: &str) -> u32 {
+        let others = self
+            .persona
+            .homes
+            .as_ref()
+            .and_then(|h| h.other_accounts.as_ref());
+        match others {
+            Some(o)
+                if o.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+                    || self.handler.account_exists(name, None) == Some(true) =>
+            {
+                o.status
+            }
+            _ => self.persona.status.bad_network_name,
+        }
+    }
+
     /// The home share of `principal` (Samba `[homes]`): named after the user, or after the guest
     /// account for anonymous and guest sessions.
     pub(crate) fn home_share(&self, principal: &SessionPrincipal) -> Option<SharePersona> {
@@ -1015,12 +1066,23 @@ impl Conn {
             volume: Some(h.volume.clone()),
             security_descriptor: h.security_descriptor.clone(),
             directory_security_descriptor: h.directory_security_descriptor.clone(),
-            root_security_descriptor: h.root_security_descriptor.clone(),
+            root_security_descriptor: self.home_root_descriptor(h, user),
             shi1005_flags: 0,
             share_security_descriptor: h.share_security_descriptor.clone(),
             path,
             valid_users: None,
         })
+    }
+
+    /// The descriptor of the root of `user`'s home (of the guest's when `None`).
+    pub(super) fn home_root_descriptor(&self, h: &HomesPersona, user: Option<&str>) -> HexBytes {
+        let owned = || {
+            let security = self.persona.files.security.as_ref()?;
+            let from = h.root_descriptor_account.as_deref()?;
+            let to = user.filter(|u| !u.eq_ignore_ascii_case(from))?;
+            crate::secdesc::reowned(&h.root_security_descriptor.0, security, from, to).map(HexBytes)
+        };
+        owned().unwrap_or_else(|| h.root_security_descriptor.clone())
     }
 
     /// The share persona of a tree's `share_index` (one past the list is the home share).
@@ -1083,6 +1145,39 @@ impl Conn {
         });
         Reply::ok(smb2::empty4_body())
     }
+}
+
+/// The session key an anonymous NTLM logon leaves the session with (MS-NLMP 3.2.5.1.2): the
+/// `KeyExchangeKey` is all zero, so it is the `EncryptedRandomSessionKey` of the AUTHENTICATE
+/// in `token` decrypted with zeros when key exchange was negotiated, and zero otherwise.
+fn anonymous_session_key(token: &[u8]) -> [u8; 16] {
+    const KEY_EXCHANGE: u32 = 0x4000_0000;
+    let zero = [0; 16];
+    let Some(message) = token
+        .windows(12)
+        .position(|w| w == b"NTLMSSP\0\x03\0\0\0")
+        .and_then(|at| token.get(at..))
+    else {
+        return zero;
+    };
+    let le32 = |at: usize| {
+        message
+            .get(at..at + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    // `EncryptedRandomSessionKeyFields` at 52, `NegotiateFlags` at 60.
+    let (Some(flags), Some(lengths), Some(offset)) = (le32(60), le32(52), le32(56)) else {
+        return zero;
+    };
+    if flags & KEY_EXCHANGE == 0 || lengths & 0xFFFF != 16 {
+        return zero;
+    }
+    let sealed: Option<[u8; 16]> = usize::try_from(offset)
+        .ok()
+        .and_then(|o| message.get(o..o.checked_add(16)?))
+        .and_then(|b| b.try_into().ok());
+    sealed.map_or(zero, |s| crypto::rc4(&zero, s))
 }
 
 /// Whether a captured credential is an anonymous (null) logon.

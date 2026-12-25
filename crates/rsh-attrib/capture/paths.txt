@@ -1,0 +1,15 @@
+admin
+login
+backup
+.git/config
+.env
+wp-login.php
+phpinfo.php
+server-status
+config.php
+index.php
+robots.txt
+uploads
+api
+private
+test

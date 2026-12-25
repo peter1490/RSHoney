@@ -179,6 +179,8 @@ pub enum DropReason {
     AccessDenied,
     /// Negative get-bulk parameters answered with silence.
     BulkParameters,
+    /// msgMaxSize or msgID outside the ranges a persona enforces.
+    InvalidHeader,
 }
 
 impl DropReason {
@@ -202,13 +204,14 @@ impl DropReason {
         DropReason::TooBigUnsendable,
         DropReason::AccessDenied,
         DropReason::BulkParameters,
+        DropReason::InvalidHeader,
     ];
 }
 
 /// Counters by drop reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DropCounters {
-    values: [u64; 18],
+    values: [u64; 19],
 }
 
 impl DropCounters {

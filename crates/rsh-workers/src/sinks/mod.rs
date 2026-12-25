@@ -86,6 +86,10 @@ pub struct StoredEvent {
     pub key: String,
     /// The event, with the pipeline block under `rshoney.pipeline`.
     pub event: Event,
+    /// An earlier run of the pipeline may have written it already (its message came from the
+    /// bus again): a store whose roll-ups count every write looks before writing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
 }
 
 /// Where events go.

@@ -16,10 +16,12 @@ use crate::events::{
     AnomalyKind, Arg, AuthForm, ClientInfoSource, EndReason, Outcome, RedisEvent, RedisEventKind,
 };
 use crate::handler::{PersistMeta, PersistOutcome, RedisHandler};
+use crate::hash_value::{HashValue, Rewrite};
 use crate::keyspace::{Slot, Stored, View, glob_match, unix_ms};
-use crate::persona::{CommandSpec, IntSpec, RedisPersona, ReplySpec, StatsKind};
+use crate::persona::{CommandSpec, ConfigParam, IntSpec, RedisPersona, ReplySpec, StatsKind};
 use crate::rdb::{self, RdbHeader};
 use crate::resp::{self, ProtoError, Value};
+use crate::state::CachedScript;
 use crate::template::Template;
 use crate::{RedisSummary, SERVICE};
 
@@ -27,7 +29,11 @@ mod acl;
 mod bits;
 mod block;
 mod core;
+mod dumpcmd;
 mod extra;
+mod geo;
+mod groups;
+mod hashfields;
 mod hll;
 mod list;
 mod object;
@@ -35,9 +41,11 @@ mod repl;
 mod script;
 mod secrets;
 mod server;
+mod slowlog;
 mod stream;
 mod watch;
 mod zset;
+pub(crate) use groups::GroupRead;
 
 /// A reply: a value encoded for the session's protocol, or exact bytes.
 #[derive(Clone, Debug)]
@@ -532,7 +540,6 @@ pub(crate) struct Session {
     patterns: BTreeSet<Bytes>,
     shard: BTreeSet<Bytes>,
     monitor: bool,
-    scripts: Vec<(String, Bytes)>,
     /// The arguments that hold a reported secret (the command being run and those of an open
     /// transaction), by their place.
     masks: HashMap<(usize, usize), Mask>,
@@ -541,6 +548,8 @@ pub(crate) struct Session {
     login: Vec<(Bytes, Reportable)>,
     /// The replica announced `REPLCONF capa eof` (diskless payloads).
     capa_eof: bool,
+    /// The deadline the scripts of the transaction being run share.
+    script_until: Option<Duration>,
     /// The replica announced `REPLCONF rdb-only 1` (no stream after the payload).
     rdb_only: bool,
     /// A full resynchronisation answered, its payload not sent yet.
@@ -578,6 +587,8 @@ pub(crate) struct Session {
     cur_argv_mem: usize,
     /// While `EXEC` runs its queue: the number of queued commands and their argument bytes.
     exec_queue: Option<(usize, usize)>,
+    /// A script runs its commands: none of them waits.
+    in_script: bool,
     cur_cmd: String,
 }
 
@@ -627,10 +638,10 @@ impl Session {
             patterns: BTreeSet::new(),
             shard: BTreeSet::new(),
             monitor: false,
-            scripts: Vec::new(),
             masks: HashMap::new(),
             login: Vec::new(),
             capa_eof: false,
+            script_until: None,
             rdb_only: false,
             sync: None,
             link: None,
@@ -651,6 +662,7 @@ impl Session {
             cur_argc: 0,
             cur_argv_mem: 0,
             exec_queue: None,
+            in_script: false,
             cur_cmd: String::new(),
             p,
         }
@@ -824,12 +836,12 @@ impl Session {
         let by_sha = argv.first().is_some_and(|c| {
             c.eq_ignore_ascii_case(b"evalsha") || c.eq_ignore_ascii_case(b"evalsha_ro")
         });
-        let body = argv.get(1).filter(|_| by_sha).and_then(|sha| {
-            let sha = lossy(sha).to_ascii_lowercase();
-            self.scripts.iter().find(|(x, _)| *x == sha).map(|(_, b)| b)
-        });
+        let body = argv
+            .get(1)
+            .filter(|_| by_sha)
+            .and_then(|sha| self.cached_script(&lossy(sha).to_ascii_lowercase()));
         if let Some(body) = body {
-            let mut script = vec![Bytes::from_static(b"EVAL"), body.clone()];
+            let mut script = vec![Bytes::from_static(b"EVAL"), body];
             script.extend(argv.iter().skip(2).cloned());
             // Only what the arguments carry: the body's own literals were reported with it.
             found.extend(reportable(&script, max).into_iter().filter(|r| r.at >= 2));
@@ -1383,7 +1395,10 @@ impl Session {
             ("command", command.to_owned()),
             (
                 "subcommand",
-                args.get(1).map(|s| clip(s, f.max_len)).unwrap_or_default(),
+                // The server writes it as a C string: up to its first null byte.
+                args.get(1)
+                    .map(|s| clip(s.split(|&c| c == 0).next().unwrap_or_default(), f.max_len))
+                    .unwrap_or_default(),
             ),
             (
                 "arg",
@@ -1655,6 +1670,9 @@ impl Session {
                         return Some(EndReason::CommandLimit);
                     }
                     self.h.wait_for_room().await;
+                    if let Some(end) = self.acl_revoked() {
+                        return Some(end);
+                    }
                     if let Some(end) = self.dispatch(req.args, req.inline, pipelined).await {
                         return Some(end);
                     }
@@ -1893,7 +1911,9 @@ impl Session {
             return self.reject(r);
         };
         let canon = spec.name.to_ascii_lowercase();
-        if !arity_ok(spec.arity, args.len()) {
+        // A subcommand is looked up first, and its own arity counts.
+        let container = !spec.subcommands.is_empty() && args.len() >= 2;
+        if !container && !arity_ok(spec.arity, args.len()) {
             self.stat_reject(&canon);
             // A module's command is named as the module registered it, whatever was typed:
             // as the command table lists it.
@@ -1953,6 +1973,28 @@ impl Session {
         if !p.auth.noauth_before_lookup && self.needs_auth(&canon_up) {
             self.stat_reject(&full);
             let r = self.err(&p.auth.noauth, &canon, args);
+            return self.reject(r);
+        }
+        if let Some((user, denied)) = self.acl_denial(&full, flags, args) {
+            self.stat_reject(&full);
+            if self.multi.is_some() {
+                self.acl_log_denial(&user, &full, &denied, |w| &w.multi);
+            } else {
+                self.acl_log_denial(&user, &full, &denied, |w| &w.toplevel);
+            }
+            // An `EXEC` that may not run takes its transaction with it.
+            let abort = (full == "exec")
+                .then(|| p.acl.as_ref()?.denied.as_ref()?.exec_abort.clone())
+                .flatten();
+            if let Some(spec) = abort {
+                if self.multi.take().is_some() {
+                    self.multi_dirty = false;
+                    self.unwatch_all();
+                }
+                let vars = vec![("arg", user), ("arg2", full.clone())];
+                return Done::reply(self.err_with(&spec, &full, &[], vars));
+            }
+            let r = self.acl_refusal(&user, &full, &denied);
             return self.reject(r);
         }
         if self.monitor
@@ -2017,6 +2059,7 @@ impl Session {
             && !has_flag(flags, "admin")
             && !matches!(canon.as_str(), "monitor" | "quit" | "reset");
         self.prop = server::Prop::AsSent;
+        let started = self.env.monotonic();
         let mut done = self.exec(&canon, args).await;
         if let Some(b) = self.blocked.as_mut() {
             // Counted and streamed when it is served.
@@ -2026,6 +2069,11 @@ impl Session {
         }
         let failed = matches!(done.outcome, Outcome::Error { .. });
         self.stat_call(&full, failed);
+        if !has_flag(flags, "skip_slowlog") {
+            // `MIGRATE` holds the server while it tries to connect: its time is the wait.
+            let waited = (canon == "migrate").then(|| self.env.monotonic() - started);
+            self.log_slow(&canon, args, false, waited);
+        }
         self.wrote(flags, args, failed);
         // What this command wrote may be what others wait for.
         self.serve_waiting();
@@ -2128,6 +2176,10 @@ impl Session {
             "hello" => self.hello(args).await,
             "auth" => self.auth(args).await,
             "exec" => self.exec_multi(canon, args).await,
+            c if script::runs_script(c) => {
+                let _turn = script::turn().await;
+                script::off_worker(|| self.exec_sync(canon, args))
+            }
             "wait" | "waitaof" | "migrate" => {
                 let delay = if canon == "migrate" {
                     self.migrate_delay(args)
@@ -2345,9 +2397,19 @@ impl Session {
             | "zremrangebyscore" | "zremrangebylex" | "zpopmin" | "zpopmax" | "zmpop" | "zscan" => {
                 self.zset_cmd(canon, args)
             }
-            "xadd" | "xlen" | "xrange" | "xrevrange" | "xread" | "xdel" | "xtrim" => {
-                self.stream_cmd(canon, args)
-            }
+            "geoadd"
+            | "geodist"
+            | "geopos"
+            | "geohash"
+            | "geosearch"
+            | "geosearchstore"
+            | "georadius"
+            | "georadius_ro"
+            | "georadiusbymember"
+            | "georadiusbymember_ro" => self.geo_cmd(canon, args),
+            "xadd" | "xlen" | "xrange" | "xrevrange" | "xread" | "xdel" | "xtrim" | "xgroup"
+            | "xinfo" | "xreadgroup" | "xack" | "xpending" | "xclaim" | "xautoclaim" | "xsetid"
+            | "xdelex" | "xackdel" => self.stream_cmd(canon, args),
             "setbit" | "getbit" | "bitcount" | "bitpos" | "bitop" | "bitfield" | "bitfield_ro" => {
                 self.bit_cmd(canon, args)
             }
@@ -2446,8 +2508,15 @@ impl Session {
         Done::reply(self.build(&self.p.replies.reset, &[]))
     }
 
-    /// Captures a credential, asks the policy, and applies the verdict.
-    async fn credential(&mut self, user: Option<&[u8]>, pass: &[u8], via: &str) -> bool {
+    /// Captures a credential and asks the policy; the verdict is applied to the connection
+    /// when `apply` (the command is not refused for another reason).
+    async fn credential(
+        &mut self,
+        user: Option<&[u8]>,
+        pass: &[u8],
+        via: &str,
+        apply: bool,
+    ) -> bool {
         let form = if user.is_some() {
             AuthForm::UserPassword
         } else {
@@ -2510,6 +2579,7 @@ impl Session {
             self.mask(places);
         }
         match decision {
+            AuthDecision::Accept { .. } if !apply => false,
             AuthDecision::Accept { principal } => {
                 self.authed = true;
                 self.user = Some(username);
@@ -2598,8 +2668,11 @@ impl Session {
             3 if p.auth.users => (Some(arg(args, 1)), arg(args, 2)),
             _ => return Done::reply(self.err(&p.errors.syntax, "auth", args)),
         };
-        let accepted = self.credential(user, pass, "auth").await;
-        if !p.auth.required && user.is_none() && !self.default_guarded() {
+        // `AUTH <password>` when no password is asked for is refused whatever it holds: the
+        // connection keeps its user.
+        let configured = p.auth.required || user.is_some() || self.default_guarded();
+        let accepted = self.credential(user, pass, "auth", configured).await;
+        if !configured {
             return Done::reply(self.err(&p.auth.not_configured, "auth", args));
         }
         if accepted {
@@ -2657,7 +2730,7 @@ impl Session {
             }
         }
         if let Some((u, pw)) = &creds
-            && !self.credential(Some(u.as_slice()), pw, "hello").await
+            && !self.credential(Some(u.as_slice()), pw, "hello", true).await
         {
             return Done::reply(self.err(&p.auth.wrongpass, "hello", args));
         }
@@ -2736,6 +2809,22 @@ impl Session {
 
     fn read(&self, key: &[u8]) -> Option<Slot> {
         self.peek_value(key, |e| e.cloned())
+    }
+
+    /// The same for the commands that ask about a key without using it (`TYPE`, `EXISTS`,
+    /// `TTL`, `EXPIRETIME`): counted as a hit or a miss, not as an access.
+    fn look(&self, key: &[u8]) -> Option<Slot> {
+        let db = self.db;
+        let c = &self.h.store().counters;
+        self.view(|v| {
+            let slot = v.slot(db, key);
+            v.worked = v
+                .worked
+                .saturating_add(slot.as_ref().map_or(0, |e| e.data.weight()));
+            let counter = if slot.is_some() { &c.hits } else { &c.misses };
+            counter.fetch_add(1, Ordering::Relaxed);
+            slot
+        })
     }
 
     /// Runs `f` on the value of `key` without copying it: counted as a hit or a miss, and as
@@ -2967,7 +3056,7 @@ impl Session {
 
     fn type_cmd(&mut self, args: &[Bytes]) -> Done {
         let t = self
-            .read(arg(args, 1))
+            .look(arg(args, 1))
             .map_or("none", |e| e.data.type_name());
         Done::reply(Reply::V(Value::simple(t)))
     }
@@ -2976,7 +3065,7 @@ impl Session {
         let n = args
             .iter()
             .skip(1)
-            .filter(|k| self.read(k).is_some())
+            .filter(|k| self.look(k).is_some())
             .count();
         Done::reply(count(n))
     }
@@ -3324,6 +3413,7 @@ impl Session {
         let add = arg(args, 2).to_vec();
         let max = self.p.limits.max_bulk_len;
         let mut existed = false;
+        let before = self.string_before(&key);
         let r = self.modify("append", args, &key, |e, _| {
             existed = e.is_some();
             let ttl = e.as_ref().and_then(|e| e.expire_at_ms);
@@ -3343,15 +3433,14 @@ impl Session {
         });
         if existed && r.is_ok() {
             self.mark_raw(&key);
+            self.mark_grown(&key, before);
         }
         Done::reply(r.map_or_else(|e| e, count))
     }
 
     fn expire(&mut self, canon: &str, args: &[Bytes]) -> Done {
         let p = Arc::clone(&self.p);
-        let Some(n) = parse_int(arg(args, 2)) else {
-            return Done::reply(self.err(&p.errors.not_integer, canon, args));
-        };
+        // The options are read before the time, as the server reads them.
         let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
         for a in args.iter().skip(3) {
             match upper(a).as_str() {
@@ -3359,7 +3448,16 @@ impl Session {
                 "XX" => xx = true,
                 "GT" => gt = true,
                 "LT" => lt = true,
-                _ => return Done::reply(self.err(&p.errors.syntax, canon, args)),
+                _ => {
+                    let spec = p
+                        .data_types
+                        .core
+                        .as_ref()
+                        .and_then(|c| c.expire_unsupported.as_ref());
+                    let vars: Vars = vec![("arg", raw_text(a))];
+                    let spec = spec.unwrap_or(&p.errors.syntax);
+                    return Done::reply(self.err_with(spec, canon, args, vars));
+                }
             }
         }
         if (nx && (xx || gt || lt)) || (gt && lt) {
@@ -3372,8 +3470,18 @@ impl Session {
             });
             return Done::reply(self.err(spec.unwrap_or(&p.errors.syntax), canon, args));
         }
+        let Some(n) = parse_int(arg(args, 2)) else {
+            return Done::reply(self.err(&p.errors.not_integer, canon, args));
+        };
         let millis = canon.starts_with('p');
         let absolute = canon.ends_with("at");
+        // A time that does not fit is refused whether or not the key exists: in seconds, one
+        // that has no milliseconds; counted from now, one past the last millisecond.
+        let fits = if millis { Some(n) } else { n.checked_mul(1000) };
+        let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        if !fits.is_some_and(|ms| absolute || ms.checked_add(now).is_some() || ms < 0) {
+            return Done::reply(self.err(&p.errors.invalid_expire, canon, args));
+        }
         let key = arg(args, 1).to_vec();
         let mut applied = server::Prop::Nothing;
         let r = self.modify(canon, args, &key, |e, now| {
@@ -3409,7 +3517,7 @@ impl Session {
 
     fn ttl(&mut self, canon: &str, args: &[Bytes]) -> Done {
         let now = self.now_ms();
-        let n = match self.read(arg(args, 1)) {
+        let n = match self.look(arg(args, 1)) {
             None => -2,
             Some(Slot {
                 expire_at_ms: None, ..
@@ -3479,7 +3587,7 @@ impl Session {
 
     // Hashes ----------------------------------------------------------------------------------
 
-    fn hash_of(e: Option<Slot>) -> Typed<Vec<(Bytes, Bytes)>> {
+    fn hash_of(e: Option<Slot>) -> Typed<HashValue> {
         match e {
             None => Ok(None),
             Some(Slot {
@@ -3503,21 +3611,39 @@ impl Session {
             .filter_map(|c| Some((c.first()?.clone(), c.get(1)?.clone())))
             .collect();
         let only_new = canon == "hsetnx";
+        let compact = self.rdb_encoding().compact;
         let r = self.modify(canon, args, &key, |e, _| {
             let (mut kv, ttl) = Self::hash_of(e)?.unwrap_or_default();
             let mut added = 0i64;
             let mut index = Finder::new(kv.iter().map(|(k, _)| k), pairs.len());
+            // A field written again loses its expiry there and then.
+            let mut times = (kv.expiring() > 0).then(|| Rewrite::new(kv.len()));
             for (f, v) in pairs {
                 let at = index.find(kv.iter().map(|(k, _)| k), &f);
-                match at.and_then(|i| kv.get_mut(i)) {
+                match at {
                     Some(_) if only_new => {}
-                    Some(slot) => slot.1 = v,
+                    Some(at) => {
+                        if let Some(slot) = kv.get_mut(at) {
+                            slot.1 = v;
+                        }
+                        if let Some(times) = &mut times {
+                            times.written_again(&mut kv, at);
+                        }
+                    }
                     None => {
                         index.appended(&f, kv.len());
                         kv.push((f, v));
+                        if let Some(times) = &mut times {
+                            times.appended();
+                        }
                         added = added.saturating_add(1);
                     }
                 }
+            }
+            if let Some(times) = times {
+                let ordered =
+                    compact.is_some_and(|c| kv.fits(c.hash_max_entries, c.hash_max_value));
+                times.finish(&mut kv, ordered);
             }
             // `HSETNX` of a field that is there writes nothing.
             let change = if only_new && added == 0 {
@@ -3611,10 +3737,14 @@ impl Session {
         };
         let key = arg(args, 1).to_vec();
         let field = Bytes::copy_from_slice(arg(args, 2));
+        let mut not_integer = false;
         let r = self.modify("hincrby", args, &key, |e, _| {
             let (mut kv, ttl) = Self::hash_of(e)?.unwrap_or_default();
             let cur = match kv.iter().find(|(k, _)| *k == field) {
-                Some((_, v)) => parse_int(v).ok_or(KErr::NotInteger)?,
+                Some((_, v)) => parse_int(v).ok_or_else(|| {
+                    not_integer = true;
+                    KErr::NotInteger
+                })?,
                 None => 0,
             };
             let n = cur.checked_add(by).ok_or(KErr::Overflow)?;
@@ -3631,7 +3761,15 @@ impl Session {
                 n,
             ))
         });
-        Done::reply(r.map_or_else(|e| e, int))
+        let spec = p
+            .data_types
+            .core
+            .as_ref()
+            .and_then(|c| c.hash_not_integer.as_ref());
+        match spec {
+            Some(spec) if not_integer => Done::reply(self.err(spec, "hincrby", args)),
+            _ => Done::reply(r.map_or_else(|e| e, int)),
+        }
     }
 
     // Lists -----------------------------------------------------------------------------------
@@ -3891,12 +4029,12 @@ impl Session {
         let default = wanted.iter().any(|w| w == "default");
         let needs_keyspace = p.info.sections.iter().any(|s| s.keyspace);
         let dbs = p.server.databases;
-        let counts: Vec<(u32, usize, usize)> = if needs_keyspace {
+        let counts: Vec<(u32, usize, usize, usize)> = if needs_keyspace {
             self.view(|v| {
                 (0..dbs)
-                    .map(|d| (d, v.counts(d)))
-                    .filter(|(_, (k, _))| *k > 0)
-                    .map(|(d, (k, e))| (d, k, e))
+                    .map(|d| (d, v.counts(d), v.hashes_with_expiries(d)))
+                    .filter(|(_, (k, _), _)| *k > 0)
+                    .map(|(d, (k, e), h)| (d, k, e, h))
                     .collect()
             })
         } else {
@@ -3948,11 +4086,12 @@ impl Session {
                 }
             }
             if sec.keyspace {
-                for (db, keys, expires) in &counts {
+                for (db, keys, expires, subexpiry) in &counts {
                     let kv: Vars = vec![
                         ("db", db.to_string()),
                         ("keys", keys.to_string()),
                         ("expires", expires.to_string()),
+                        ("subexpiry", subexpiry.to_string()),
                     ];
                     s.push_str(&self.render(&p.info.keyspace_line, &kv));
                     s.push_str("\r\n");
@@ -4213,7 +4352,40 @@ impl Session {
                 }
                 let mut refusal = None;
                 let mut accepted: Vec<(String, String)> = Vec::new();
+                // Every name is looked at before any value: a refused name is answered
+                // whatever the values before it are.
                 let mut named = HashSet::new();
+                let by_name = rest.chunks(2).find_map(|pair| {
+                    let name = lossy(arg(pair, 0)).to_ascii_lowercase();
+                    let param = p.config.iter().find(|c| c.name.eq_ignore_ascii_case(&name));
+                    // Two names of one parameter are that parameter twice.
+                    let real = param.and_then(|c| c.alias_of.clone());
+                    let twice = !named.insert(real.unwrap_or_else(|| name.clone()));
+                    let spec = match param {
+                        None => Some(&p.errors.config_unknown),
+                        Some(_) if twice && p.errors.config_duplicate.is_some() => {
+                            p.errors.config_duplicate.as_ref()
+                        }
+                        Some(c) if c.set_error.is_some() => c.set_error.as_ref(),
+                        Some(c) if !c.settable => Some(&p.errors.config_immutable),
+                        Some(_) => None,
+                    }?;
+                    Some((
+                        spec,
+                        pair.first().cloned().unwrap_or_default(),
+                        arg(pair, 1),
+                    ))
+                });
+                // What can only be told when the change is applied.
+                let mut unapplied = None;
+                if let Some((spec, k, v)) = by_name {
+                    let vars: Vars = vec![
+                        ("param", raw_text(&k)),
+                        ("arg", raw_text(v)),
+                        ("command", "config|set".into()),
+                    ];
+                    refusal = Some(self.build(spec, &vars));
+                }
                 for pair in rest.chunks(2) {
                     let (k, v) = (
                         pair.first().cloned().unwrap_or_default(),
@@ -4221,16 +4393,15 @@ impl Session {
                     );
                     let name = lossy(&k).to_ascii_lowercase();
                     let param = p.config.iter().find(|c| c.name.eq_ignore_ascii_case(&name));
-                    let twice = !named.insert(name.clone());
                     let verdict = match param {
                         None => Some(&p.errors.config_unknown),
-                        Some(_) if twice && p.errors.config_duplicate.is_some() => {
-                            p.errors.config_duplicate.as_ref()
-                        }
                         Some(c) if c.set_error.is_some() => c.set_error.as_ref(),
                         Some(c) if !c.settable => Some(&p.errors.config_immutable),
                         Some(c) if c.kind.as_ref().is_some_and(|k| k.refusal(&v).is_some()) => {
                             c.kind.as_ref().and_then(|k| k.refusal(&v))
+                        }
+                        Some(c) if self.out_of_bounds(c, &v, &accepted).is_some() => {
+                            self.out_of_bounds(c, &v, &accepted)
                         }
                         Some(_) if name == "dir" => p
                             .persistence
@@ -4260,13 +4431,47 @@ impl Session {
                         }
                         Some(_) => {}
                         None => {
-                            let kept = param.and_then(|c| c.kind.as_ref()).and_then(|k| k.kept(&v));
-                            accepted.push((name, kept.unwrap_or_else(|| lossy(&v))));
+                            if let Some(a) = param.and_then(|c| c.apply.as_ref())
+                                && unapplied.is_none()
+                                && !a
+                                    .unless
+                                    .iter()
+                                    .any(|x| x.as_bytes().eq_ignore_ascii_case(&v))
+                            {
+                                unapplied = Some((&a.error, k.clone(), v.clone()));
+                            }
+                            let current = self.config_value(&name);
+                            let kept = param
+                                .and_then(|c| c.kind.as_ref())
+                                .and_then(|k| k.kept(&v, current.as_deref()));
+                            let value = kept.unwrap_or_else(|| lossy(&v));
+                            // Every name of the parameter reads the new value.
+                            let real = param.and_then(|c| c.alias_of.as_deref()).unwrap_or(&name);
+                            let names = p.config.iter().filter(|c| {
+                                c.name.eq_ignore_ascii_case(real)
+                                    || c.alias_of
+                                        .as_deref()
+                                        .is_some_and(|a| a.eq_ignore_ascii_case(real))
+                            });
+                            accepted.extend(
+                                names
+                                    .filter(|c| !c.name.eq_ignore_ascii_case(&name))
+                                    .map(|c| (c.name.to_ascii_lowercase(), value.clone())),
+                            );
+                            accepted.push((name, value));
                         }
                     }
                 }
                 if let Some(r) = refusal {
                     return Done::reply(r);
+                }
+                if let Some((spec, k, v)) = unapplied {
+                    let vars: Vars = vec![
+                        ("param", raw_text(&k)),
+                        ("arg", raw_text(&v)),
+                        ("command", "config|set".into()),
+                    ];
+                    return Done::reply(self.build(spec, &vars));
                 }
                 self.store_config(accepted);
                 Done::reply(self.ok())
@@ -4277,6 +4482,37 @@ impl Session {
             }
             _ => self.miss(canon, args),
         }
+    }
+
+    /// The reply to a number on the wrong side of the parameter that bounds it, as the
+    /// values accepted so far in this command leave that one.
+    fn out_of_bounds<'p>(
+        &self,
+        param: &'p ConfigParam,
+        value: &[u8],
+        accepted: &[(String, String)],
+    ) -> Option<&'p ReplySpec> {
+        let number = |t: &str| t.trim().parse::<i64>().ok();
+        let n = number(std::str::from_utf8(value).ok()?)?;
+        let other = |name: &str| {
+            let set = accepted
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name));
+            set.map(|(_, v)| v.clone())
+                .or_else(|| self.config_value(name))
+                .and_then(|v| number(&v))
+        };
+        if let Some(bound) = &param.above
+            && n != 0
+            && other(&bound.param).is_some_and(|o| n <= o)
+        {
+            return Some(&bound.error);
+        }
+        let bound = param.below.as_ref()?;
+        other(&bound.param)
+            .is_some_and(|o| o != 0 && n >= o)
+            .then_some(&bound.error)
     }
 
     fn client(&mut self, canon: &str, args: &[Bytes]) -> Done {
@@ -4301,7 +4537,8 @@ impl Session {
             }
             "SETINFO" => {
                 let attr = upper(arg(args, 2));
-                let v = Bytes::copy_from_slice(arg(args, 3));
+                // The attribute is a C string: it ends at a zero byte.
+                let v = Bytes::copy_from_slice(crate::persona::before_zero(arg(args, 3)));
                 let (lib_name, lib_ver) = match attr.as_str() {
                     "LIB-NAME" => {
                         self.lib_name = Some(v.clone());
@@ -4447,15 +4684,55 @@ impl Session {
         }
     }
 
-    fn remember_script(&mut self, sha: &str, body: &Bytes) {
-        if self.scripts.iter().any(|(s, _)| s == sha) {
-            return;
-        }
-        if self.scripts.len() >= self.p.limits.max_scripts {
+    /// The script of `sha` (lower case) in the scope's cache.
+    fn cached_script(&self, sha: &str) -> Option<Bytes> {
+        self.with_state(|s| {
+            s.scripts
+                .iter()
+                .find(|c| c.sha == sha)
+                .map(|c| c.body.clone())
+        })
+    }
+
+    /// Caches a script for every connection of the scope. When the cache is full, the oldest
+    /// that only `EVAL` sent make room first, as the server evicts those.
+    fn remember_script(&mut self, sha: &str, body: &Bytes, loaded: bool) {
+        let max = self.p.limits.max_scripts;
+        let max_bytes = self.p.limits.max_script_cache_bytes;
+        // A longer script is never run, or does not fit at all.
+        if max == 0 || body.len() > max_bytes.min(script::MAX_SOURCE) {
             self.anomaly(AnomalyKind::ScriptCacheFull, sha);
             return;
         }
-        self.scripts.push((sha.to_owned(), body.clone()));
+        let evicted = self.with_state(|s| {
+            if let Some(old) = s.scripts.iter_mut().find(|c| c.sha == sha) {
+                old.loaded |= loaded;
+                return false;
+            }
+            s.scripts.push(CachedScript {
+                sha: sha.to_owned(),
+                body: body.clone(),
+                loaded,
+            });
+            let mut bytes: usize = s.scripts.iter().map(|c| c.body.len()).sum();
+            let mut evicted = false;
+            while s.scripts.len() > max || bytes > max_bytes {
+                // Never the one just added, which fits by itself.
+                let older = s.scripts.len().saturating_sub(1);
+                let at = s
+                    .scripts
+                    .iter()
+                    .take(older)
+                    .position(|c| !c.loaded)
+                    .unwrap_or(0);
+                bytes = bytes.saturating_sub(s.scripts.remove(at).body.len());
+                evicted = true;
+            }
+            evicted
+        });
+        if evicted {
+            self.anomaly(AnomalyKind::ScriptCacheFull, sha);
+        }
     }
 
     fn eval(&mut self, canon: &str, args: &[Bytes]) -> Done {
@@ -4477,13 +4754,24 @@ impl Session {
         let (sha, script) = match canon {
             "eval" | "eval_ro" => {
                 let sha = hex::encode(Sha1::digest(&first));
-                self.remember_script(&sha, &first);
+                // A script that does not compile is not kept.
+                if self.script_refusal(&first).is_none() {
+                    self.remember_script(&sha, &first, false);
+                }
                 (Some(sha), Some(self.rec(&first)))
             }
             "evalsha" | "evalsha_ro" => (Some(lossy(&first).to_ascii_lowercase()), None),
             _ => (None, Some(self.rec(&first))),
         };
+        let by_sha = canon.starts_with("evalsha");
+        let cached = sha
+            .as_deref()
+            .filter(|_| by_sha)
+            .and_then(|s| self.cached_script(s));
+        let noscript = by_sha && cached.is_none();
         let recorded = match &sha {
+            // What was recorded of a script answers it, not the digest of one never sent.
+            Some(_) if noscript => None,
             Some(s) => p
                 .recorded
                 .iter()
@@ -4495,13 +4783,6 @@ impl Session {
                 .map(|r| &r.reply),
             None => self.find_recorded(&p, &up, args, false),
         };
-        let cached = sha.as_ref().and_then(|s| {
-            self.scripts
-                .iter()
-                .find(|(x, _)| x == s)
-                .map(|(_, body)| body.clone())
-        });
-        let noscript = canon.starts_with("evalsha") && recorded.is_none() && cached.is_none();
         // Without a recorded answer, the few scripts that can be run are.
         let computed = match (&sha, recorded) {
             (Some(s), None) if !noscript => {
@@ -4547,7 +4828,10 @@ impl Session {
             "LOAD" => {
                 let body = args.get(2).cloned().unwrap_or_default();
                 let sha = hex::encode(Sha1::digest(&body));
-                self.remember_script(&sha, &body);
+                let refusal = self.script_refusal(&body);
+                if refusal.is_none() {
+                    self.remember_script(&sha, &body, true);
+                }
                 self.emit(RedisEventKind::Script {
                     command: "SCRIPT LOAD".into(),
                     sha1: Some(sha.clone()),
@@ -4557,28 +4841,27 @@ impl Session {
                     args: vec![],
                     answered: true,
                 });
-                Done::reply(bulk(Bytes::from(sha)))
+                Done::reply(refusal.unwrap_or_else(|| bulk(Bytes::from(sha))))
             }
             "EXISTS" => {
-                let p = Arc::clone(&self.p);
-                let v = args
+                let asked: Vec<String> = args
                     .iter()
                     .skip(2)
-                    .map(|s| {
-                        let s = lossy(s).to_ascii_lowercase();
-                        let known = self.scripts.iter().any(|(x, _)| *x == s)
-                            || p.recorded.iter().any(|r| {
-                                r.script_sha
-                                    .as_deref()
-                                    .is_some_and(|x| x.eq_ignore_ascii_case(&s))
-                            });
-                        Value::Integer(i64::from(known))
-                    })
+                    .map(|s| lossy(s).to_ascii_lowercase())
                     .collect();
+                let v = self.with_state(|state| {
+                    asked
+                        .iter()
+                        .map(|s| {
+                            let known = state.scripts.iter().any(|c| c.sha == *s);
+                            Value::Integer(i64::from(known))
+                        })
+                        .collect()
+                });
                 Done::reply(Reply::V(Value::Array(v)))
             }
             "FLUSH" => {
-                self.scripts.clear();
+                self.with_state(|s| s.scripts.clear());
                 Done::reply(self.ok())
             }
             _ => self.miss(canon, args),
@@ -4727,6 +5010,17 @@ impl Session {
             .map(|c| c.iter().map(Bytes::len).sum::<usize>())
             .sum::<usize>();
         self.exec_queue = Some((queue.len(), queued_mem));
+        // The scripts of a transaction take one turn and share their time.
+        let scripts = queue.iter().any(|q| {
+            let name = q.first().map(|n| upper(n)).unwrap_or_default();
+            Self::resolve(&p, &name)
+                .is_some_and(|s| script::runs_script(&s.name.to_ascii_lowercase()))
+        });
+        let _turn = if scripts { script::turn().await } else { None };
+        self.script_until = scripts.then(|| {
+            let share = Duration::from_millis(p.limits.max_script_ms).saturating_mul(4);
+            self.env.monotonic().saturating_add(share)
+        });
         // In rewrite mode the transaction is streamed whole, at the end.
         let mut streamed: Vec<(u32, Vec<Bytes>)> = Vec::new();
         for q in queue {
@@ -4739,15 +5033,33 @@ impl Session {
             };
             let c = spec.name.to_ascii_lowercase();
             self.prop = server::Prop::AsSent;
+            // The user's permissions may have changed since the command was queued.
+            let flags = spec
+                .subcommands
+                .iter()
+                .find(|s| s.name.as_bytes().eq_ignore_ascii_case(arg(&q, 1)))
+                .map(|s| &s.flags)
+                .filter(|f| !f.is_empty())
+                .unwrap_or(&spec.flags);
+            if let Some(full) = Self::full_name(&p, &q)
+                && let Some((user, denied)) = self.acl_denial(&full, flags, &q)
+            {
+                self.stat_reject(&full);
+                self.acl_log_denial(&user, &full, &denied, |w| &w.multi);
+                results.push(self.acl_exec_refusal(&full, &denied));
+                continue;
+            }
             let d = match c.as_str() {
                 "hello" => self.hello(&q).await,
                 "auth" => self.auth(&q).await,
+                c if script::runs_script(c) => script::off_worker(|| self.exec_sync(c, &q)),
                 _ => self.exec_sync(&c, &q),
             };
             let failed = matches!(d.outcome, Outcome::Error { .. });
             if let Some(full) = Self::full_name(&p, &q) {
                 self.stat_call(&full, failed);
             }
+            self.log_slow(&c, &q, false, None);
             let cmds = self.stream_of(&spec.flags, &q, failed);
             if self.rewrites() {
                 streamed.extend(cmds);
@@ -4767,6 +5079,7 @@ impl Session {
             }
         }
         self.exec_queue = None;
+        self.script_until = None;
         if streamed.len() > 1 {
             let first = streamed.first().map_or(self.db, |c| c.0);
             let last = streamed.last().map_or(self.db, |c| c.0);

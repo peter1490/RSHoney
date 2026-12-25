@@ -59,6 +59,10 @@ ignore = [
     # IMAP client in tests. Not shipped, and it is a macro crate, not a parser.
     # Owner: rsh-proto-mailbox. Remove when async-imap drops pin-utils.
     { id = "RUSTSEC-2026-0441", reason = "dev-dependency only (async-imap test client); revisit 2027-03-31" },
+    # ttf-parser is unmaintained (rsh-api, PDF reports). It parses one font, the
+    # DejaVu Sans file compiled into the binary, never a file or font from outside.
+    # Owner: rsh-api. Follow-up: read the font with skrifa.
+    { id = "RUSTSEC-2026-0192", reason = "parses only the font compiled into rsh-api; move to skrifa; revisit 2027-03-31" },
 ]
 
 # ---------------------------------------------------------------------------

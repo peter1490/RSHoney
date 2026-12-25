@@ -1,0 +1,9 @@
+ike-scan 1.9.6
+
+Copyright (C) 2003-2013 Roy Hills, NTA Monitor Ltd.
+ike-scan comes with NO WARRANTY to the extent permitted by law.
+You may redistribute copies of ike-scan under the terms of the GNU
+General Public License.
+For more information about these matters, see the file named COPYING.
+
+ike-scan 1.9.5-2

@@ -50,6 +50,7 @@ is_kerberos_token(&t); parse_kerberos_token(&t, &limits)?; // KerberosToken
 // NegoEx likewise: every message's header, offered schemes, sizes, checksum type, alerts.
 is_negoex_token(&t); parse_negoex(&t, &limits);             // Option<NegoExToken>
 run_checks(&persona.checks, &msg, scheme, now, expected_cb.as_ref()); // CheckResults
+persona.strictness; // what a readable message is refused for (`Strictness`, persona table)
 
 // HTTP helpers.
 parse_authorization(header_value, persona.limits.max_token_len)?; // Option<HttpAuthorization>
@@ -67,7 +68,9 @@ client::NtlmClient                                  // test client for engine te
 ### Decision flow (AUTHENTICATE)
 
 1. Decode the message and classify it as `anonymous`, `ntlmv1`, `ntlmv1-ess`, `ntlmv2`, `lm` or
-   `unknown`.
+   `unknown`. The persona `strictness` may refuse it here (and a second NEGOTIATE at once):
+   the exchange fails, `NtlmError::Refused`, and only the `authenticate` event carries the
+   message.
 2. Build the `CapturedCredential`: mechanism `ntlm`, secret `ChallengeResponse`, the server
    challenge, and the `crackable` line. For NTLMv1 the response is `LM ‖ NT` (48 bytes), so an
    ESS client challenge is kept. For NTLMv2 it is the full NT response. Anonymous logons get
@@ -122,9 +125,10 @@ yourself.
 | `target_info` | AV pairs in wire order: identity pairs, `timestamp` (from `Env::now`), `flags {value}`, `target_name {value}`, `raw {id, value}`, `eol`. When `eol` is absent it is appended at the end. An identity pair whose value is `None` is skipped. The list is sent when the selected flags contain `NEGOTIATE_TARGET_INFO`. |
 | `layout` | `version_field` (`always`, `when_negotiated`, `omit` = 48-byte header), `payload_order`, `alignment` (1/2/4/8), `empty_field_offset` (`zero`, `position`), `reserved` (8 bytes), `trailing_padding`, `header` (`standard`; legacy `context` = 40 bytes, `minimal` = 32 bytes, no target info, needs `version_field: omit`), `max_len: {target_name, target_info}` each `{filled: {rule: equal_len \| add {extra} \| fixed {value}}, empty}`. |
 | `oem_code_page` | `{kind: ascii_latin1}` (default: decode Latin-1, encode ASCII), `{kind: latin1}`, or `{kind: table, name, high (128 characters for 0x80–0xFF), replacement}`. No code page is built in. |
+| `strictness` | `second_negotiate`, `field_outside_message`, `session_key_length` (not 16 bytes with key exchange; a session key field pointing outside the message counts as no key, and is not a case for `field_outside_message`), `undecodable_av_pairs` (no `MsvAvEOL`, truncated pair, odd-length name, value shorter than its type), `av_pairs_not_echoed` (every AV pair of the CHALLENGE must come back unchanged), `ntlmv1_known_account` (NTLMv1 and LM for an account whose password is known); each `report` (default) or `reject`. The first five end the exchange as failed, the last is a failed verification (`scheme_refused`). |
 | `checks` | `timestamp {max_past_secs, max_future_secs, on_violation: report\|reject}`, `channel_bindings {enforcement: none\|when_supported\|required}`, `single_host {machine_id (32 bytes hex), on_local_machine: report\|reject}`. All default to reporting only. |
 | `connectionless` | Optional `{flags}` of the server-initiated CHALLENGE; must contain `NEGOTIATE_DATAGRAM`. |
-| `spnego` | `hint_mechs` (dotted OIDs, in order), `hint_name`, `hint_address`, `supported_mech_in_first_response`, `non_preferred_state`, `mech_list_mic` (`if_client_sent`, `always`, `never`), `reject_token`, `raw_ntlm_passthrough`. |
+| `spnego` | `hint_mechs` (dotted OIDs, in order), `hint_name`, `hint_address`, `supported_mech_in_first_response`, `non_preferred_state`, `preferred_without_token_state` (`negState` when NTLMSSP was preferred but no token came; default: `non_preferred_state`), `repeat_supported_mech` (name `supportedMech` again with the CHALLENGE after a reply without a token), `mech_list_mic` (`if_client_sent`, `always`, `never`), `reject_token`, `raw_ntlm_passthrough`. |
 | `limits` | `max_token_len` (65536), `max_av_pairs` (64), `max_legs` (8), `max_mech_types` (32), `max_name_components` (16, Kerberos principals), `max_negoex_items` (16, NegoEx messages and list entries). These are safety bounds, not product values. |
 
 There is no built-in or default product persona. The fixtures
@@ -142,8 +146,8 @@ only to prove that the challenge follows the persona.
 - `spnego_init`: offered mechanisms and the optimistic token;
 - `spnego_resp`;
 - `verification`: `anonymous`, `unknown_account`, `verified {mic}` or `failed {reason}`
-  (new reasons: `timestamp_skew`, `channel_binding_mismatch`, `channel_binding_missing`,
-  `single_host_local_machine`);
+  (other reasons: `timestamp_skew`, `channel_binding_mismatch`, `channel_binding_missing`,
+  `single_host_local_machine`, `scheme_refused`);
 - `client_timestamp` (client and server FILETIME, skew, window), `channel_binding` (status
   `not_checked`/`absent`/`unbound`/`match`/`mismatch`, client and expected hash),
   `single_host` (decoded `Single_Host_Data`, local-machine flag);
@@ -157,13 +161,16 @@ only to prove that the challenge follows the persona.
   pairs, ESS/LM mismatch, renegotiation, an ignored optimistic token, a bad mechListMIC and
   limit overruns.
 
-The credential itself is returned through `TokenStep::Complete`.
+The credential itself is returned through `TokenStep::Complete`. An AUTHENTICATE that
+`strictness` ends as failed has none: `rsh_base::TokenStep::Failed` carries no credential.
 
 ## Verified against what
 
 | Behaviour | Evidence |
 |---|---|
 | NTOWFv1/LMOWFv1/NTOWFv2, NTLMv1, NTLMv1-ESS and NTLMv2 responses, SessionBaseKey, KXKEY, encrypted session key, SIGNKEY/SEALKEY, sealing and signatures (v1, ESS, v2) | Byte-for-byte known-answer tests against the worked examples of [MS-NLMP] §4.2 (`tests/kat_msnlmp.rs`). The CHALLENGE messages of those examples are regenerated from a persona. |
+| The acceptor of Samba 4.22.11 `smbd` | 21 logons captured with `tests/fixtures/captured-samba-4.22.11/acceptor_probe.py` and replayed by `tests/captured_acceptor.rs`: which domain an NTLMv2 key may be made with (as sent, upper-cased, empty; not lower-cased and not the server's own for another one), keys taken from the AUTHENTICATE flags, `negState` and `supportedMech` when NTLMSSP is not first or no token came, no reject token, the refusal of a Kerberos-only or unknown-mechanism offer. Answers match byte for byte except the server challenge and time. |
+| What `smbd` turns away (`strictness`) and the flags for a client that offers no character set | 78 cases captured with `acceptor_probe.py ... refusals` and replayed by the same test: a second NEGOTIATE (raw and SPNEGO), each payload field outside the message, short or missing session keys, headers of 52 and 60 bytes, a session key field outside the message (not a refusal in itself: `smbd` reads such a message as having neither the key nor flags of its own), 40 shapes of NTLMv2 response (which AV values are refused at which length, which may be added, which must be echoed), NTLMv1, NTLMv1-ESS and LM for a known and an unknown account. |
 | Verification, session keys, wrong passwords | Samba 4.23.14 `ntlm_auth` as client (NTLMv2 on both personas; NTLMv1 on the 40-byte header), same session key on both sides (`tests/docker_ref.rs`). |
 | Signing, SPNEGO mechListMIC, sequence numbers after it | Samba's GENSEC client: signatures checked in both directions, its mechListMIC verified here, ours verified there (a flipped bit is refused), signing afterwards with `session_security()`. |
 | Signing and sealing of a session that follows | impacket 0.13 signed and sealed LDAP sessions against rsh-proto-ldap (`rsh-proto-ldap/tests/sasl_layer.rs`); the context itself in `tests/exchange.rs`. No reference server. |
@@ -184,11 +191,8 @@ The reference tests skip without Docker or the image:
 
 - the Windows-like hint (mechanism list and `not_defined_in_RFC4178@please_ignore`);
 - the flag rules and AV order of the illustrative personas;
-- the NTLMv2 domain fallback order;
-- the use of the AUTHENTICATE flags (rather than an intersection with the CHALLENGE flags)
-  for key derivation;
-- the `negState` and `supportedMech` choices in non-preferred-mechanism exchanges;
-- whether a product returns a reject token;
+- for any product but Samba 4.22.11: the NTLMv2 domain fallback order, which flags the keys
+  follow, the `negState` and `supportedMech` choices and whether there is a reject token;
 - that `when_supported` lets an all-zero `MsvAvChannelBindings` through;
 - the 32-byte header layout (no client tried accepts it), and the 52- to 64-byte AUTHENTICATE
   headers;
@@ -197,7 +201,10 @@ The reference tests skip without Docker or the image:
   A client that does send that NEGOTIATE gets the ordinary exchange;
 - the sequence number after a mechListMIC without extended session security.
 
-All of these must be captured in the Golden Lab per product.
+All of these must be captured in the Golden Lab per product. The `strictness` values of
+Samba rest on `smbd` 4.22.11 alone; a response of more than `limits.max_av_pairs` pairs is
+refused by `undecodable_av_pairs`, where `smbd` was not tried. The `samba-4.22.11` persona's flag
+rules for client flag sets the captured logons did not send are not covered by the capture.
 
 ## Known gaps
 

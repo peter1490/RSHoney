@@ -1,0 +1,63 @@
+id: rsh-reader-targets
+info:
+  name: rsh-reader-targets
+  author: rsh-attrib
+  severity: info
+http:
+    - method: GET
+      path:
+        - "{{BaseURL}}/rsh/q01?"
+        - "{{BaseURL}}/rsh/q02?&"
+        - "{{BaseURL}}/rsh/q03?&&"
+        - "{{BaseURL}}/rsh/q04/?#frag"
+        - "{{BaseURL}}/rsh/e01/%u002e/x"
+        - "{{BaseURL}}/rsh/e02/%zz/y%41"
+        - "{{BaseURL}}/rsh/e03/100%"
+        - "{{BaseURL}}/rsh/e04?y=100%"
+        - "{{BaseURL}}/rsh/e05/%2e%2e/ok%41"
+        - "{{BaseURL}}/rsh/e06/%zz?q=%41%20b"
+        - "{{BaseURL}}/rsh/e07/a%41b?q=%zz&r=%41"
+        - "{{BaseURL}}/rsh/e08/%c0%ae%2/x"
+        - "{{BaseURL}}/rsh/e09/%%32%65/z?k=%%32%65"
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]
+    - method: POST
+      path:
+        - "{{BaseURL}}/rsh/q05?"
+      body: "rsh-target-body-value=1"
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]
+    - raw:
+      - |
+        GET /rsh/q06? HTTP/1.1
+        Host: {{Hostname}}
+      - |
+        POST /rsh/q07.cgi? HTTP/1.1
+        Host: {{Hostname}}
+
+        rsh-target-body-value=2
+      - |
+        GET /rsh/e10/%%32%65/z%2e HTTP/1.1
+        Host: {{Hostname}}
+      - |
+        GET /rsh/e11/a%2eb?x=%zz&y=%41 HTTP/1.1
+        Host: {{Hostname}}
+      - |
+        POST /rsh/c01 HTTP/1.1
+        Host: {{Hostname}}
+        Transfer-Encoding: chunked
+
+        rsh-chunked-body-value=1
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]
+    - raw:
+      - |
+        GET /rsh/u03/%%32%65? HTTP/1.1
+        Host: {{Hostname}}
+      unsafe: true
+      matchers:
+        - type: word
+          words: ["rsh-never-matches"]

@@ -39,7 +39,8 @@ use rsh_store::state::{MemoryStateStore, StateStore};
 use serde::{Deserialize, Serialize};
 
 pub use derived::{
-    DerivedMappingConfig, DerivedReader, DerivedSinkStats, MissSettings, StoreDerivedSink,
+    DerivedMappingConfig, DerivedReader, DerivedSinkStats, LEFT_OUT_LIMITS, MissSettings,
+    StoreDerivedSink,
 };
 pub use docs::{
     DOC_FORMAT, DocEnvelope, DocKind, DocLocation, DocMode, DocOutcome, DocRetention, DocStore,
@@ -280,7 +281,8 @@ impl StoreSinks {
                 settings.max_pending_events,
                 settings.events_policy,
             )
-            .registering_in(backends.state.clone()),
+            .registering_in(backends.state.clone())
+            .checking_replays_in(backends.events.clone()),
         );
         let derived = Arc::new(StoreDerivedSink::new(
             docs.clone(),

@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use crate::analysis::model::{Analysis, Field, TPart};
 use crate::differ::{DiffReport, render_template};
+use crate::runner::gate::Evidence;
 use crate::score::{ComponentState, GateVerdict, ScoreReport};
 use crate::tools::ToolParityReport;
 use crate::util::escape_bytes;
@@ -369,8 +370,233 @@ pub fn score_markdown(s: &ScoreReport) -> String {
     o
 }
 
+/// Most lines of one tool's difference shown in a verdict.
+const MAX_SHOWN: usize = 12;
+
+/// The evidence behind one gate check, line by line; empty for checks `rsh-lab measure` does
+/// not measure.
+pub fn evidence_lines(check: rsh_profile::GateCheck, e: &Evidence) -> Vec<String> {
+    use rsh_profile::GateCheck;
+    let mut out = Vec::new();
+    match check {
+        GateCheck::Tools => {
+            let Some(t) = &e.tools else { return out };
+            out.push(format!("measured {} against {}", t.at, t.reference));
+            for tool in &t.report.tools {
+                out.push(format!("{}: {}", tool.tool, tool.state.name()));
+                for line in tool.evidence.iter().take(MAX_SHOWN) {
+                    out.push(format!("  {line}"));
+                }
+                if tool.evidence.len() > MAX_SHOWN {
+                    out.push(format!(
+                        "  … {} more line(s) in .lab/measure.json",
+                        tool.evidence.len() - MAX_SHOWN
+                    ));
+                }
+            }
+        }
+        GateCheck::Detectors => {
+            let Some(d) = &e.detectors else { return out };
+            out.push(format!("measured {} against {}", d.at, d.reference));
+            for c in &d.report.checks {
+                out.push(format!(
+                    "{}: {} — {}",
+                    c.check,
+                    c.status().name(),
+                    c.compared
+                ));
+                for h in &c.hits {
+                    out.push(format!("  hit: {h}"));
+                }
+                for h in &c.on_reference {
+                    out.push(format!("  on the reference too (not counted): {h}"));
+                }
+                for h in &c.not_run {
+                    out.push(format!("  not run: {h}"));
+                }
+                if let Some(why) = &c.not_applicable {
+                    out.push(format!("  not applicable: {why}"));
+                }
+            }
+            out.push("not automated (docs/03 §12):".into());
+            for n in crate::detectors::NOT_AUTOMATED {
+                out.push(format!("  {n}"));
+            }
+        }
+        GateCheck::Timing => {
+            let Some(t) = &e.timing else { return out };
+            out.push(format!("measured {} against {}", t.at, t.reference));
+            out.push(t.report.reason.clone());
+            out.push(format!("test: {}", t.report.procedure));
+            if let Some(p) = &t.report.path {
+                out.push(format!(
+                    "floor of the decoy's path: {} µs in the warm-up rounds (answers padded by \
+                     it), {} µs (IQR {}) in the measured rounds, {} calibration request(s) \
+                     unanswered",
+                    p.floor_us, p.rounds_us, p.iqr_us, p.lost
+                ));
+            }
+            for c in &t.report.classes {
+                let lost = &c.unanswered;
+                let lost = match (lost.reference, lost.control, lost.decoy) {
+                    (0, 0, 0) => String::new(),
+                    (r, k, d) => format!(
+                        "; no first byte in {r} (reference), {k} (control), {d} (decoy) of {} \
+                         rounds, the decoy unlike the reference in {}, the reference unlike \
+                         itself in {}",
+                        c.rounds, c.decoy_differs, c.reference_unsteady
+                    ),
+                };
+                let unpadded = match c.unpadded {
+                    0 => String::new(),
+                    n => format!(
+                        "; {n} of {} answers due sooner than the floor, not padded",
+                        c.paced
+                    ),
+                };
+                out.push(format!(
+                    "class {}: n={}, median µs reference {} (IQR {}), control {}, decoy {}{}; \
+                     {}{lost}{unpadded}",
+                    c.class,
+                    c.samples,
+                    c.reference_median_us,
+                    c.reference_iqr_us,
+                    c.control_median_us,
+                    c.decoy_median_us,
+                    c.profile_median_us
+                        .map_or_else(String::new, |m| format!(" (profile's class {m})")),
+                    match (c.passed, c.p_adjusted) {
+                        (Some(p), Some(a)) =>
+                            format!("p {a:.4} ({})", if p { "no difference" } else { "differs" }),
+                        _ => "not tested".into(),
+                    }
+                ));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The verdict of a bundle as Markdown: every check, its reason and its evidence.
+pub fn verdict_markdown(
+    bundle: &str,
+    report: &rsh_profile::GateReport,
+    status: &str,
+    evidence: Option<&Evidence>,
+) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "# Fidelity gate of {bundle}: **{status}**\n");
+    if let (Some(at), Some(by)) = (&report.measured_at, &report.measured_by) {
+        let _ = writeln!(o, "Measured {at} by {by}.\n");
+    }
+    let _ = writeln!(o, "| Check | Required | State | Reason |");
+    let _ = writeln!(o, "|---|---|---|---|");
+    for c in &report.checks {
+        let _ = writeln!(
+            o,
+            "| {} | {} | {} | {} |",
+            c.check,
+            if c.required { "yes" } else { "no" },
+            c.state,
+            md(&c.reason)
+        );
+    }
+    if let Some(e) = evidence {
+        for c in &report.checks {
+            evidence_section(&mut o, c.check, e);
+        }
+    }
+    o
+}
+
+/// The evidence of one check as a section of a report; nothing when there is none.
+fn evidence_section(o: &mut String, check: rsh_profile::GateCheck, e: &Evidence) {
+    let lines = evidence_lines(check, e);
+    if lines.is_empty() {
+        return;
+    }
+    let _ = writeln!(o, "\n## {check}\n\n```text");
+    for l in lines {
+        let _ = writeln!(o, "{}", l.replace("```", "~~~"));
+    }
+    let _ = writeln!(o, "```");
+}
+
+/// What `rsh-lab measure --no-record` just measured, as Markdown: the gate recorded in the
+/// bundle says nothing about it.
+pub fn measurement_markdown(
+    bundle: &str,
+    records: &[(rsh_profile::GateCheck, rsh_profile::CheckRecord)],
+    evidence: &Evidence,
+) -> String {
+    let mut o = String::new();
+    let _ = writeln!(
+        o,
+        "# Measurement of {bundle} (not recorded in the bundle)\n"
+    );
+    let _ = writeln!(o, "| Check | State | Detail |");
+    let _ = writeln!(o, "|---|---|---|");
+    for (check, record) in records {
+        let _ = writeln!(o, "| {check} | {} | {} |", record.state, md(&record.detail));
+    }
+    for (check, _) in records {
+        evidence_section(&mut o, *check, evidence);
+    }
+    o
+}
+
 /// A template rendered on one line (used by the CLI).
 pub fn template_line(parts: &[TPart], a: &Analysis) -> String {
     let fields: HashMap<&str, &Field> = a.fields.iter().map(|f| (f.id.as_str(), f)).collect();
     render_template(parts, &fields, 200)
+}
+
+#[cfg(test)]
+mod tests {
+    use rsh_profile::{CheckRecord, CheckState, GateCheck};
+
+    use super::*;
+
+    #[test]
+    fn the_evidence_of_timing_says_the_floor_and_what_was_not_padded() {
+        let evidence: Evidence = serde_json::from_str(
+            r#"{"schema":"rsh-lab/measure@1","content_sha256":"00","timing":{"at":"t",
+            "reference":"r/a","report":{"verdict":"refused","reason":"why","procedure":"p",
+            "shift_us":1000,"alpha":0.05,"path":{"floor_us":310,"rounds_us":290,"iqr_us":40,
+            "lost":0},"classes":[{"class":"root","samples":40,"paced":40,"unpadded":3,
+            "reference_median_us":900,"control_median_us":910,"decoy_median_us":920,
+            "reference_iqr_us":50}]}}}"#,
+        )
+        .expect("evidence");
+        let lines = evidence_lines(GateCheck::Timing, &evidence).join("\n");
+        assert!(
+            lines.contains("floor of the decoy's path: 310 µs in the warm-up rounds"),
+            "{lines}"
+        );
+        assert!(lines.contains("290 µs (IQR 40)"), "{lines}");
+        assert!(
+            lines.contains("3 of 40 answers due sooner than the floor"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn a_measurement_that_is_not_recorded_can_still_be_reported() {
+        let record = CheckRecord {
+            state: CheckState::NotMeasured,
+            value: None,
+            detail: "refused: a | b".into(),
+        };
+        let evidence: Evidence =
+            serde_json::from_str(r#"{"schema":"rsh-lab/measure@1","content_sha256":"00"}"#)
+                .expect("evidence");
+        let md = measurement_markdown("x/1", &[(GateCheck::Timing, record)], &evidence);
+        assert!(
+            md.contains("# Measurement of x/1 (not recorded in the bundle)"),
+            "{md}"
+        );
+        assert!(md.contains("| timing | "), "{md}");
+        assert!(md.contains(r"refused: a \| b"), "{md}");
+    }
 }

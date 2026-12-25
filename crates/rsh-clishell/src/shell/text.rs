@@ -126,11 +126,28 @@ pub enum Amount {
     Bytes(usize),
     /// `tail -n +N`: from line N (1-based).
     FromLine(usize),
+    /// `head -n -N`: all but the last N lines.
+    AllButLines(usize),
+    /// `head -c -N`: all but the last N bytes.
+    AllButBytes(usize),
 }
 
 /// `head`.
 pub fn head(input: &[u8], a: Amount) -> Vec<u8> {
     match a {
+        Amount::AllButBytes(n) => input
+            .get(..input.len().saturating_sub(n))
+            .unwrap_or_default()
+            .to_vec(),
+        Amount::AllButLines(n) => {
+            let total = input.split_inclusive(|b| *b == b'\n').count();
+            input
+                .split_inclusive(|b| *b == b'\n')
+                .take(total.saturating_sub(n))
+                .flatten()
+                .copied()
+                .collect()
+        }
         Amount::Bytes(n) => input.get(..n.min(input.len())).unwrap_or_default().to_vec(),
         Amount::Lines(n) | Amount::FromLine(n) => {
             let mut count = 0;
@@ -150,6 +167,8 @@ pub fn head(input: &[u8], a: Amount) -> Vec<u8> {
 /// `tail`.
 pub fn tail(input: &[u8], a: Amount) -> Vec<u8> {
     match a {
+        Amount::AllButLines(n) => tail(input, Amount::Lines(n)),
+        Amount::AllButBytes(n) => tail(input, Amount::Bytes(n)),
         Amount::Bytes(n) => input
             .get(input.len().saturating_sub(n)..)
             .unwrap_or_default()
@@ -320,7 +339,27 @@ pub struct GrepOpts {
     pub line_numbers: bool,
     pub only_matching: bool,
     pub quiet: bool,
+    /// `-m`: stop after this many selected lines (zero: no limit).
+    pub max_count: u64,
+    /// `-B` and `-A`: lines of context before and after.
+    pub before: usize,
+    pub after: usize,
+    /// GNU grep's colours (`--color`).
+    pub color: bool,
 }
+
+/// `text` in the colour `code`, as GNU grep writes it.
+pub fn grep_paint(out: &mut Vec<u8>, code: &str, text: &[u8]) {
+    out.extend_from_slice(format!("\x1b[{code}m\x1b[K").as_bytes());
+    out.extend_from_slice(text);
+    out.extend_from_slice(b"\x1b[m\x1b[K");
+}
+
+/// The colours of a matched part, a file name, a line number and a separator.
+pub const GREP_MATCH: &str = "01;31";
+const GREP_NAME: &str = "35";
+const GREP_NUMBER: &str = "32";
+const GREP_SEPARATOR: &str = "36";
 
 /// Runs grep over one input. Returns output and number of selected lines.
 pub fn grep(input: &[u8], re: &Regex, o: GrepOpts, prefix: Option<&[u8]>) -> (Vec<u8>, u64) {
@@ -338,55 +377,151 @@ pub fn grep_bounded(
 ) -> (Vec<u8>, u64) {
     let mut out = Vec::new();
     let mut n = 0u64;
+    let context = (o.before > 0 || o.after > 0) && !o.count && !o.quiet;
+    // Lines kept for `-B`, how many after a match are still owed, and the last one written.
+    let mut held: std::collections::VecDeque<(usize, &[u8])> = std::collections::VecDeque::new();
+    let mut owed = 0usize;
+    let mut written: Option<usize> = None;
     for (i, l) in each_line(input).enumerate() {
-        let hit = re.is_match(l) != o.invert;
+        let done = o.max_count > 0 && n >= o.max_count;
+        if done && owed == 0 {
+            break;
+        }
+        let hit = !done && re.is_match(l) != o.invert;
+        let part = |out: &mut Vec<u8>, code: &str, text: &[u8]| {
+            if o.color {
+                grep_paint(out, code, text);
+            } else {
+                out.extend_from_slice(text);
+            }
+        };
+        // `matched`: the parts of `text` that matched are marked (0: none, 1: all of it,
+        // 2: found in the line).
+        let emit = |out: &mut Vec<u8>, at: usize, text: &[u8], mark: u8, matched: u8| {
+            if out.len() > max {
+                return;
+            }
+            if let Some(p) = prefix {
+                part(out, GREP_NAME, p);
+                part(out, GREP_SEPARATOR, &[mark]);
+            }
+            if o.line_numbers {
+                part(out, GREP_NUMBER, (at + 1).to_string().as_bytes());
+                part(out, GREP_SEPARATOR, &[mark]);
+            }
+            match matched {
+                1 => part(out, GREP_MATCH, text),
+                2 if o.color => {
+                    let mut done = 0;
+                    for m in re.find_iter(text).filter(|m| !m.as_bytes().is_empty()) {
+                        if out.len() > max {
+                            break;
+                        }
+                        out.extend_from_slice(text.get(done..m.start()).unwrap_or_default());
+                        grep_paint(out, GREP_MATCH, m.as_bytes());
+                        done = m.end();
+                    }
+                    out.extend_from_slice(text.get(done..).unwrap_or_default());
+                }
+                _ => out.extend_from_slice(text),
+            }
+            out.push(b'\n');
+        };
+        let separator = |out: &mut Vec<u8>| {
+            part(out, GREP_SEPARATOR, b"--");
+            out.push(b'\n');
+        };
         if !hit {
+            if context {
+                if owed > 0 {
+                    owed -= 1;
+                    emit(&mut out, i, l, b'-', 0);
+                    written = Some(i);
+                } else if o.before > 0 {
+                    held.push_back((i, l));
+                    if held.len() > o.before {
+                        held.pop_front();
+                    }
+                }
+            }
             continue;
         }
         n += 1;
         if o.count || o.quiet {
             continue;
         }
-        let mut emit = |text: &[u8]| {
-            if out.len() > max {
-                return;
+        if context {
+            let first = held.front().map_or(i, |h| h.0);
+            if written.is_some_and(|w| first > w + 1) {
+                separator(&mut out);
             }
-            if let Some(p) = prefix {
-                out.extend_from_slice(p);
-                out.push(b':');
+            for (at, text) in held.drain(..) {
+                emit(&mut out, at, text, b'-', 0);
             }
-            if o.line_numbers {
-                out.extend_from_slice(format!("{}:", i + 1).as_bytes());
-            }
-            out.extend_from_slice(text);
-            out.push(b'\n');
-        };
+            owed = o.after;
+            written = Some(i);
+        }
         if o.only_matching && !o.invert {
             for m in re.find_iter(l) {
                 if !m.as_bytes().is_empty() {
-                    emit(m.as_bytes());
+                    emit(&mut out, i, m.as_bytes(), b':', 1);
                 }
             }
         } else {
-            emit(l);
+            emit(&mut out, i, l, b':', if o.invert { 0 } else { 2 });
         }
     }
     if o.count && !o.quiet {
         if let Some(p) = prefix {
-            out.extend_from_slice(p);
-            out.push(b':');
+            if o.color {
+                grep_paint(&mut out, GREP_NAME, p);
+                grep_paint(&mut out, GREP_SEPARATOR, b":");
+            } else {
+                out.extend_from_slice(p);
+                out.push(b':');
+            }
         }
         out.extend_from_slice(format!("{n}\n").as_bytes());
     }
     (out, n)
 }
 
-/// `sort` options.
+/// One `sort -k` key: fields and characters are counted from 1.
 #[derive(Clone, Copy, Debug, Default)]
+pub struct SortKey {
+    pub start_field: usize,
+    pub start_char: usize,
+    /// Zero: to the end of the line.
+    pub end_field: usize,
+    /// Zero: to the end of the field.
+    pub end_char: usize,
+    pub numeric: bool,
+    pub reverse: bool,
+    pub fold: bool,
+    pub human: bool,
+    pub version: bool,
+    pub skip_blanks: bool,
+}
+
+/// `sort` options.
+#[derive(Clone, Debug, Default)]
 pub struct SortOpts {
     pub reverse: bool,
     pub numeric: bool,
     pub unique: bool,
+    /// `-f`: letters compare without case.
+    pub fold: bool,
+    /// `-h`: `2K` before `1G`.
+    pub human: bool,
+    /// `-V`: runs of digits compare as numbers.
+    pub version: bool,
+    /// `-s`: lines equal by the keys keep their order.
+    pub stable: bool,
+    /// `-b`: leading blanks of a key do not count.
+    pub skip_blanks: bool,
+    /// `-t`: the field separator (runs of blanks without one).
+    pub separator: Option<u8>,
+    pub keys: Vec<SortKey>,
 }
 
 fn leading_number(l: &[u8]) -> f64 {
@@ -401,40 +536,226 @@ fn leading_number(l: &[u8]) -> f64 {
     t.get(..end).and_then(|n| n.parse().ok()).unwrap_or(0.0)
 }
 
-/// `sort` (byte order, or numeric).
-pub fn sort(input: &[u8], o: SortOpts) -> Vec<u8> {
-    let mut ls = lines(input);
-    if o.numeric {
-        ls.sort_by(|a, b| {
-            leading_number(a)
-                .partial_cmp(&leading_number(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.cmp(b))
-        });
-    } else {
-        ls.sort();
-    }
-    if o.reverse {
-        ls.reverse();
-    }
-    if o.unique {
-        ls.dedup_by(|a, b| {
-            if o.numeric {
-                leading_number(a) == leading_number(b)
-            } else {
-                a == b
+fn human_number(l: &[u8]) -> (i8, usize, f64) {
+    let n = leading_number(l);
+    let t = String::from_utf8_lossy(l);
+    let t = t.trim_start();
+    let suffix = t
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-')
+        .chars()
+        .next();
+    let magnitude = suffix.and_then(|c| "KMGTPEZY".find(c.to_ascii_uppercase()));
+    let sign = if n < 0.0 { -1 } else { i8::from(n != 0.0) };
+    (sign, magnitude.map_or(0, |m| m + 1), n)
+}
+
+fn version_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        let digits = |s: &[u8], at: usize| {
+            s.get(at..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count()
+        };
+        match (a.get(i), b.get(j)) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let (n, m) = (digits(a, i), digits(b, j));
+                let trim = |s: &[u8]| -> Vec<u8> {
+                    s.iter().copied().skip_while(|c| *c == b'0').collect()
+                };
+                let p = trim(a.get(i..i + n).unwrap_or_default());
+                let q = trim(b.get(j..j + m).unwrap_or_default());
+                let order = p.len().cmp(&q.len()).then_with(|| p.cmp(&q));
+                if order != Ordering::Equal {
+                    return order;
+                }
+                i += n;
+                j += m;
             }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(y);
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+}
+
+/// The byte range each field of `line` takes; without a separator a field starts with the
+/// blanks before it.
+fn field_spans(line: &[u8], separator: Option<u8>) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let blank = |c: u8| c == b' ' || c == b'\t';
+    let mut start = 0;
+    let n = line.len();
+    match separator {
+        Some(sep) => {
+            for (i, c) in line.iter().enumerate() {
+                if *c == sep {
+                    spans.push((start, i));
+                    start = i + 1;
+                }
+            }
+            spans.push((start, n));
+        }
+        None => {
+            let mut i = 0;
+            while i < n && spans.len() < 256 {
+                while line.get(i).is_some_and(|c| blank(*c)) {
+                    i += 1;
+                }
+                while line.get(i).is_some_and(|c| !blank(*c)) {
+                    i += 1;
+                }
+                spans.push((start, i));
+                start = i;
+            }
+        }
+    }
+    spans
+}
+
+fn key_of<'a>(line: &'a [u8], key: &SortKey, o: &SortOpts) -> &'a [u8] {
+    let spans = field_spans(line, o.separator);
+    let skip = |from: usize| {
+        from + line
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|c| **c == b' ' || **c == b'\t')
+            .count()
+    };
+    let blanks = key.skip_blanks || o.skip_blanks;
+    let start = spans
+        .get(key.start_field.saturating_sub(1))
+        .map_or(line.len(), |(s, _)| {
+            let s = if blanks || key.start_char > 1 {
+                skip(*s)
+            } else {
+                *s
+            };
+            s.saturating_add(key.start_char.saturating_sub(1))
+                .min(line.len())
         });
+    let end = if key.end_field == 0 {
+        line.len()
+    } else {
+        spans.get(key.end_field - 1).map_or(line.len(), |(s, e)| {
+            if key.end_char == 0 {
+                *e
+            } else {
+                let s = if blanks { skip(*s) } else { *s };
+                s.saturating_add(key.end_char).min(line.len())
+            }
+        })
+    };
+    line.get(start..end.max(start)).unwrap_or_default()
+}
+
+fn compare_part(a: &[u8], b: &[u8], k: &SortKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let order = if k.numeric {
+        leading_number(a)
+            .partial_cmp(&leading_number(b))
+            .unwrap_or(Ordering::Equal)
+    } else if k.human {
+        let (x, y) = (human_number(a), human_number(b));
+        x.0.cmp(&y.0)
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| x.2.partial_cmp(&y.2).unwrap_or(Ordering::Equal))
+    } else if k.version {
+        version_cmp(a, b)
+    } else if k.fold {
+        a.iter()
+            .map(u8::to_ascii_uppercase)
+            .cmp(b.iter().map(u8::to_ascii_uppercase))
+    } else {
+        a.cmp(b)
+    };
+    if k.reverse { order.reverse() } else { order }
+}
+
+/// `sort`, by byte order, number or the keys of `-k`.
+pub fn sort(input: &[u8], o: SortOpts) -> Vec<u8> {
+    use std::cmp::Ordering;
+    let mut ls = lines(input);
+    let whole = SortKey {
+        start_field: 1,
+        numeric: o.numeric,
+        reverse: o.reverse,
+        fold: o.fold,
+        human: o.human,
+        version: o.version,
+        skip_blanks: o.skip_blanks,
+        ..SortKey::default()
+    };
+    // A key without options of its own takes the global ones.
+    let keys: Vec<SortKey> = o
+        .keys
+        .iter()
+        .take(16)
+        .map(|k| {
+            let mut k = *k;
+            if !(k.numeric || k.reverse || k.fold || k.human || k.version || k.skip_blanks) {
+                k.numeric = o.numeric;
+                k.reverse = o.reverse;
+                k.fold = o.fold;
+                k.human = o.human;
+                k.version = o.version;
+            }
+            k
+        })
+        .collect();
+    let by_keys = |a: &[u8], b: &[u8]| -> Ordering {
+        if keys.is_empty() {
+            let part = |l| key_of(l, &whole, &o);
+            if o.skip_blanks {
+                compare_part(part(a), part(b), &whole)
+            } else {
+                compare_part(a, b, &whole)
+            }
+        } else {
+            keys.iter().fold(Ordering::Equal, |acc, k| {
+                acc.then_with(|| compare_part(key_of(a, k, &o), key_of(b, k, &o), k))
+            })
+        }
+    };
+    ls.sort_by(|a, b| {
+        let order = by_keys(a, b);
+        if order != Ordering::Equal || o.stable || o.unique {
+            return order;
+        }
+        // The last resort compares whole lines.
+        let last = a.cmp(b);
+        if o.reverse { last.reverse() } else { last }
+    });
+    if o.unique {
+        ls.dedup_by(|a, b| by_keys(a, b) == Ordering::Equal);
     }
     join_lines(&ls)
 }
 
 /// `uniq`: runs of equal adjacent lines.
 pub fn uniq_runs(input: &[u8]) -> Vec<(u64, &[u8])> {
+    uniq_runs_by(input, false)
+}
+
+/// [`uniq_runs`], with letter case set aside (`uniq -i`) when `ignore_case`.
+pub fn uniq_runs_by(input: &[u8], ignore_case: bool) -> Vec<(u64, &[u8])> {
     let mut out: Vec<(u64, &[u8])> = Vec::new();
     for l in lines(input) {
         match out.last_mut() {
-            Some((n, last)) if *last == l => *n += 1,
+            Some((n, last)) if *last == l || (ignore_case && last.eq_ignore_ascii_case(l)) => {
+                *n += 1
+            }
             _ => out.push((1, l)),
         }
     }

@@ -139,6 +139,7 @@ async fn linemode_with_the_gnu_client() {
         mode_mask: Some(0x03),
         slc: SlcAnswer::Ack,
         max_answers: 8,
+        ..LinemodeRules::default()
     });
     p.validate().expect("persona");
     let s = session(p, &[]).await;

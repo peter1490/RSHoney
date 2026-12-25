@@ -8,7 +8,7 @@ use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512, Sha512_256};
 
-use super::{Plan, ct_eq};
+use super::{NotTried, Plan, ct_eq};
 
 /// Most ways of splitting `nonce:METHOD:uri` tried. A nonce or a URI may hold colons and
 /// capitals; each way costs three hashes for each candidate.
@@ -102,18 +102,17 @@ fn splits(head: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], &[u8])> {
 
 /// What one candidate costs, and whether this capture can be checked in full.
 pub(super) fn plan(realm: Option<&str>, challenge: &[u8]) -> Plan {
-    let Some(f) = fields(challenge, realm).filter(|f| !f.qop.eq_ignore_ascii_case(b"auth-int"))
-    else {
-        return Plan {
-            cost: 1,
-            complete: false,
-        };
+    let Some(f) = fields(challenge, realm) else {
+        return Plan::new(1, Some(NotTried::Capture));
     };
-    let n = splits(f.head).take(MAX_SPLITS + 1).count();
-    Plan {
-        cost: u64::try_from(n.clamp(1, MAX_SPLITS)).unwrap_or(1),
-        complete: (1..=MAX_SPLITS).contains(&n),
+    if f.qop.eq_ignore_ascii_case(b"auth-int") {
+        return Plan::new(1, Some(NotTried::DigestBodyNotCaptured));
     }
+    let n = splits(f.head).take(MAX_SPLITS + 1).count();
+    Plan::new(
+        u64::try_from(n.clamp(1, MAX_SPLITS)).unwrap_or(1),
+        (!(1..=MAX_SPLITS).contains(&n)).then_some(NotTried::Capture),
+    )
 }
 
 /// Whether `response` was computed from `password`. `algorithm` is the lower-case token of

@@ -1,0 +1,41 @@
+# Where the observation in this directory was taken: a private copy of the lab reference
+# (same image, configuration, site content and certificate), reached directly rather than
+# through the lab gateway. The site has three extra generated files (h2-200k.bin,
+# h2-40k.bin, h2-20k.bin; `h2observe site` writes them) with the mtime of the others.
+reference: lab/refs/nginx-1.30.9
+variant: a
+image: "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce"
+port: 443   # TLS, ALPN h2
+observed_at: "2026-12-23T19:26:54Z"   # start; the probes took about 15 minutes
+runs_per_probe: 3
+tool: "rsh-http2 h2observe 1"
+# The observation was rewritten in the tool's stored form after the capture
+# (`h2observe trim`): runs of one byte in the scripts abbreviated, and the payloads that
+# are slices of the generated files dropped (their length and SHA-256 are kept).
+# Later observations of the same images, with 5 runs for each probe added or changed:
+# 2026-12-24T03:30Z to 03:47Z, the probes that replaced the single-burst model of request
+# cancellation, the idle timer with PINGs, field-name bytes, preface order, trailers and
+# a GOAWAY during a download; 04:00Z, the three floods with 10 runs, because the outcome
+# of each depends on how fast the client reads.
+# The probes `post-proxied` and `post-proxied-trailers` were taken from a second copy of the
+# reference whose configuration adds a location `/app/` with `proxy_pass` to an
+# application behind it (`nginx:1.30.9-alpine` answering 200 "received"), so that the server
+# reads the request body.
+# 2026-12-24T11:30Z to 12:22Z, 34 probes: connection errors behind queued frames and held
+# responses, the forms of CONNECT, fields sent twice, empty field values, schemes,
+# userinfo, control bytes in values, and slow input (5 runs each, the timeouts 3). The
+# probe `timeout-header-block` was taken again with a longer wait.
+# 2026-12-24T15:59Z to 16:07Z, 21 probes (5 runs each): how response fields are written
+# (`fields-*`), a GOAWAY in the same write as its request or before a PING (`goaway-with-*`,
+# `goaway-then-ping`, `empty-method-then-ping`), a fault before an empty field value
+# (`fault-*`) and the :path of a CONNECT (`connect-path-*`). They were taken from a further
+# private copy whose configuration adds, with `add_header`, four locations that serve
+# robots.txt with extra response fields: `/fields/common` and `/fields/other` (set-cookie,
+# age, authorization, cookie values of 19 and 20 bytes and other common fields),
+# `/fields/large` (table entries of 3072, 3073 and 3500 bytes) and `/fields/small` (750 and
+# 751 bytes).
+# 2026-12-24T19:14Z to 19:31Z, 4 probes (5 runs each) from a further private copy, its site
+# with a fourth generated file (h2-7m.bin): 200 requests for h2-40k.bin in one write
+# (`burst-large-200`), a PING and a RST_STREAM while a 7 MB download is not read (the
+# client's receive buffer is 64 KiB: `download-ping`, `download-cancel`), and DATA behind
+# the END_STREAM of a request body (`data-after-body`).

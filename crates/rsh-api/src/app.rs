@@ -45,6 +45,7 @@ use crate::ids::AuditRecordId;
 use crate::inventory::{Capability, PortClass, PortEntry, PortSource, StandInPolicy, classify};
 use crate::list::export::{ListSource, respond};
 use crate::list::{ExportFormat, ListRequest};
+use crate::modules::honeytokens::limit::{IntakeLimiter, IntakeRefused};
 use crate::store::{MemoryRepository, Repository};
 
 /// Ports and services by type (`Arc<dyn Trait>` or `Arc<Concrete>`).
@@ -176,6 +177,7 @@ struct Inner {
     contract: OnceLock<Value>,
     principal_limiter: RateLimiter,
     address_limiter: RateLimiter,
+    intake_limiter: IntakeLimiter,
     inflight: Arc<Semaphore>,
     metrics: Arc<crate::metrics::ApiMetrics>,
     refusals: Refusals,
@@ -653,6 +655,11 @@ impl ApiBuilder {
                 config.anonymous_burst,
                 config.rate_max_keys,
             ),
+            intake_limiter: IntakeLimiter::new(
+                config.intake_rate,
+                config.intake_burst,
+                config.rate_max_keys,
+            ),
             inflight: Arc::new(Semaphore::new(config.max_concurrent_requests.max(1))),
             metrics: Arc::new(crate::metrics::ApiMetrics::default()),
             refusals: Refusals::default(),
@@ -882,6 +889,23 @@ impl Ctx {
                 self.principal().kind,
                 PrincipalKind::User | PrincipalKind::ApiKey
             )
+    }
+
+    /// Takes `n` reports of the caller's honeytoken intake budget, all of them or none:
+    /// `rate_limited` with the time until there is room for all, refused as invalid when
+    /// there never will be.
+    pub(crate) fn take_intake(&self, n: usize) -> Result<(), ApiError> {
+        let key = self.principal().id.clone();
+        self.state
+            .0
+            .intake_limiter
+            .take(&key, n, self.env())
+            .map_err(|refused| match refused {
+                IntakeRefused::TooLarge { most } => {
+                    ApiError::invalid_field("reports", format!("at most {most} reports at once"))
+                }
+                IntakeRefused::Wait(seconds) => rate_limited(seconds),
+            })
     }
 
     /// Names `decision` in the audit records of this request, when the route's own decision

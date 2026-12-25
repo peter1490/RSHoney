@@ -5,7 +5,7 @@
 //! `insert_deduplication_token` derived from the batch, so a retried batch is written once
 //! (including into the materialised views).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,14 +19,17 @@ use serde_json::Value as Json;
 use crate::config::{ClickHouseConfig, QueryLimits};
 use crate::error::{StoreError, StoreResult};
 use crate::events::NOT_WHOLE;
-use crate::events::columns::{ColumnRef, canonical_ip, ip_to_v6};
-use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, References, Spare};
+use crate::events::columns::{ColumnOrigin, ColumnRef, canonical_ip, ip_to_v6};
+use crate::events::expiry::{
+    REFERENCE_KINDS, RefKind, RefMark, RefScope, RefSet, References, Spare,
+};
 use crate::events::query::{
     self, AggregateQuery, AggregateResult, ExportQuery, Filter, HistogramBucket, RAggregation,
     SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
 };
 use crate::events::rollup::{
-    DimFilter, DimType, MetricKind, MetricValue, Rollup, RollupQuery, RollupRow, validate_rollup,
+    DimFilter, DimType, MetricKind, MetricValue, RRollupQuery, Rollup, RollupQuery, RollupRow,
+    SessionSummary, validate_rollup,
 };
 use crate::events::schema::{
     self, EVENTS_SCHEMA_VERSION, EventsSchemaOptions, SCHEMA_VERSION_TABLE,
@@ -34,7 +37,7 @@ use crate::events::schema::{
 use crate::events::sql::{self, Builder, Sql, ident};
 use crate::events::{
     DeleteRequest, EventBatch, EventStore, EventStream, InsertReport, PreparedEvent,
-    require_whole_days,
+    SessionListQuery, SessionPage, require_whole_days,
 };
 use crate::health::{HealthReport, SchemaVersion};
 use crate::http::{bounded_text, transport_error};
@@ -98,6 +101,8 @@ const PROTECTED_KEPT_MICROS: u64 = 24 * 3_600 * 1_000_000;
 const REFERENCES_PER_INSERT: usize = 20_000;
 /// The scope of what was protected beside the sets.
 const PROTECTED: &str = "protected";
+/// Values asked about in one query: each is a parameter of the request.
+const REFERENCES_PER_QUESTION: usize = 500;
 /// The kind of the row written after a set: its value is how many references the set has.
 const SEAL: &str = "seal";
 /// The pause between the two looks that must both find no delete. It is for a part a delete
@@ -357,6 +362,7 @@ impl ClickHouseEventStore {
             .await
             .map_err(|e| schema_error(&st.label, e))?;
         }
+        self.add_derived_defaults().await?;
         self.execute(
             &Sql {
                 text: schema::version_insert(self.table(), &checksum),
@@ -371,6 +377,43 @@ impl ClickHouseEventStore {
             version: i64::from(EVENTS_SCHEMA_VERSION),
             checksum,
         })
+    }
+
+    /// Gives every derived column that has none its default ([`schema::derived_default_alter`]),
+    /// after dropping what such a column stores: an earlier build added these columns bare,
+    /// and a merge since then wrote null for the rows it had no value for. The values written
+    /// come back from the documents. The clearing is queued before the default is set, so a
+    /// process that stops in between does both again.
+    async fn add_derived_defaults(&self) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let table = b.string(self.table());
+        let sql = b.finish(format!(
+            "SELECT `name` FROM system.columns WHERE `database` = currentDatabase() \
+             AND `table` = {table} AND `default_kind` = '' ORDER BY `position`"
+        ));
+        let limits = QueryLimits {
+            max_result_rows: 4096,
+            ..self.cfg.limits
+        };
+        let bare: Vec<ColumnRef> = self
+            .select(&sql, &limits, 4096, "columns")
+            .await?
+            .iter()
+            .filter_map(|row| row.first().and_then(Json::as_str))
+            .filter_map(ColumnRef::by_name)
+            .filter(|c| c.info().origin == ColumnOrigin::Derived)
+            .collect();
+        if bare.is_empty() {
+            return Ok(());
+        }
+        let infos: Vec<_> = bare.iter().map(|c| c.info()).collect();
+        let clear = schema::derived_clear(self.table(), &infos);
+        self.alter_rules(&clear, Vec::new()).await?;
+        for column in infos {
+            let st = schema::derived_default_alter(self.table(), column);
+            self.alter_rules(&st, Vec::new()).await?;
+        }
+        Ok(())
     }
 
     /// The events table, then the roll-up tables.
@@ -797,22 +840,146 @@ impl ClickHouseEventStore {
             );
         }
         if *scope == RefScope::Retention {
-            let stale = self
-                .server_order()
-                .await?
-                .saturating_sub(PROTECTED_KEPT_MICROS);
-            let mut b = Builder::new();
-            let protected = b.string(PROTECTED);
-            let stale_param = b.param("UInt64", stale.to_string());
-            let sql = b.finish(format!(
-                "SELECT count() FROM {} WHERE `scope` = {protected} AND `generation` < {stale_param}",
-                self.references()
-            ));
-            if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) > 0 {
-                self.delete_references(PROTECTED, stale).await?;
-            }
+            self.prune_protected().await?;
         }
         Ok(())
+    }
+
+    /// Drops what was protected too long ago to matter to a delete still under way. Done as
+    /// the set of the retention pass is written, whole or in parts.
+    async fn prune_protected(&self) -> StoreResult<()> {
+        let stale = self
+            .server_order()
+            .await?
+            .saturating_sub(PROTECTED_KEPT_MICROS);
+        let mut b = Builder::new();
+        let protected = b.string(PROTECTED);
+        let stale_param = b.param("UInt64", stale.to_string());
+        let sql = b.finish(format!(
+            "SELECT count() FROM {} WHERE `scope` = {protected} AND `generation` < {stale_param}",
+            self.references()
+        ));
+        if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) > 0 {
+            self.delete_references(PROTECTED, stale).await?;
+        }
+        Ok(())
+    }
+
+    async fn open_set(&self) -> StoreResult<RefSet> {
+        self.ensure_references().await?;
+        self.server_order().await.map(RefSet)
+    }
+
+    async fn append_set(
+        &self,
+        scope: &RefScope,
+        set: RefSet,
+        references: &References,
+    ) -> StoreResult<()> {
+        self.insert_references(&scope.name(), references, Some(set.0))
+            .await
+    }
+
+    async fn seal_set(&self, scope: &RefScope, set: RefSet, count: u64) -> StoreResult<()> {
+        let name = scope.name();
+        let mut written = self.written.lock().await;
+        // What was written last is not this set: the next set of this scope is written anew.
+        written.remove(&name);
+        self.insert_seal(&name, count, set.0).await?;
+        self.delete_references(&name, set.0).await?;
+        if *scope == RefScope::Retention {
+            self.prune_protected().await?;
+        }
+        Ok(())
+    }
+
+    /// Fails unless the set of `seal` is whole. Asked after a read of it: rows only leave a
+    /// set, so one that is whole afterwards was whole while it was read.
+    async fn whole(&self, scope: &str, seal: Seal) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let name = b.string(scope);
+        let generation = b.param("UInt64", seal.generation.to_string());
+        let sql = b.finish(format!(
+            "SELECT count() FROM {} WHERE `scope` = {name} AND `generation` = {generation}",
+            self.references()
+        ));
+        if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) == seal.rows {
+            Ok(())
+        } else {
+            Err(StoreError::Unavailable(NOT_WHOLE.to_owned()))
+        }
+    }
+
+    /// The values of the first column of the rows of `sql`, at most `max`.
+    async fn values(&self, sql: &Sql, max: usize) -> StoreResult<Vec<String>> {
+        let limits = QueryLimits {
+            max_result_rows: u64::try_from(max).unwrap_or(u64::MAX),
+            ..self.cfg.limits
+        };
+        self.select(sql, &limits, max, "references")
+            .await?
+            .iter()
+            .map(|r| {
+                r.first()
+                    .and_then(Json::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| StoreError::Rejected("unreadable reference".into()))
+            })
+            .collect()
+    }
+
+    async fn referenced_in_set(
+        &self,
+        scope: &RefScope,
+        kind: RefKind,
+        values: &[String],
+    ) -> StoreResult<BTreeSet<String>> {
+        self.ensure_references().await?;
+        let name = scope.name();
+        let seal = self.seal(&name).await?;
+        let mut named = BTreeSet::new();
+        for chunk in values.chunks(REFERENCES_PER_QUESTION) {
+            let mut b = Builder::new();
+            let scope = b.string(&name);
+            let generation = b.param("UInt64", seal.generation.to_string());
+            let kind = b.string(kind.name());
+            let list: Vec<String> = chunk.iter().map(|v| b.string(v)).collect();
+            let sql = b.finish(format!(
+                "SELECT DISTINCT `value` FROM {} WHERE `scope` = {scope} AND \
+                 `generation` = {generation} AND `kind` = {kind} AND `value` IN ({})",
+                self.references(),
+                list.join(", ")
+            ));
+            named.extend(self.values(&sql, chunk.len()).await?);
+        }
+        self.whole(&name, seal).await?;
+        Ok(named)
+    }
+
+    async fn page_of_set(
+        &self,
+        scope: &RefScope,
+        kind: RefKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<String>> {
+        self.ensure_references().await?;
+        let name = scope.name();
+        let seal = self.seal(&name).await?;
+        let mut b = Builder::new();
+        let scope = b.string(&name);
+        let generation = b.param("UInt64", seal.generation.to_string());
+        let kind = b.string(kind.name());
+        let past = after.map_or_else(String::new, |a| format!(" AND `value` > {}", b.string(a)));
+        let most = b.param("UInt64", limit.to_string());
+        let sql = b.finish(format!(
+            "SELECT DISTINCT `value` FROM {} WHERE `scope` = {scope} AND \
+             `generation` = {generation} AND `kind` = {kind}{past} ORDER BY `value` LIMIT {most}",
+            self.references()
+        ));
+        let page = self.values(&sql, limit).await?;
+        self.whole(&name, seal).await?;
+        Ok(page)
     }
 
     /// The condition under which `spare` names a row in none of the four ways. It is read when
@@ -1428,6 +1595,36 @@ fn insert_sql(table: &str) -> String {
     )
 }
 
+/// The rows of a roll-up read: its dimensions, then its metrics.
+fn rollup_rows(rq: &RRollupQuery, raw: &[Vec<Json>]) -> StoreResult<Vec<RollupRow>> {
+    let ng = rq.group_by.len();
+    let bad = || StoreError::Integrity("unexpected rollup row".into());
+    raw.iter()
+        .map(|r| {
+            let mut dims = Vec::with_capacity(ng);
+            for (i, d) in rq.group_by.iter().enumerate() {
+                let v = r.get(i).and_then(Json::as_str).ok_or_else(bad)?;
+                let v = if d.ty == DimType::Ip {
+                    v.parse::<std::net::IpAddr>()
+                        .map(|ip| canonical_ip(ip).to_string())
+                        .map_err(|_| bad())?
+                } else {
+                    v.to_owned()
+                };
+                dims.push((d.name, v));
+            }
+            let metrics = rq
+                .spec
+                .metrics
+                .iter()
+                .enumerate()
+                .map(|(i, m)| Ok((m.name, metric_value(m.kind, r.get(ng + i))?)))
+                .collect::<StoreResult<_>>()?;
+            Ok(RollupRow { dims, metrics })
+        })
+        .collect()
+}
+
 fn metric_value(kind: MetricKind, v: Option<&Json>) -> StoreResult<MetricValue> {
     let v = v.unwrap_or(&Json::Null);
     Ok(match kind {
@@ -1470,11 +1667,52 @@ impl EventStore for ClickHouseEventStore {
         Box::pin(self.replace_references(scope, references))
     }
 
+    fn open_references<'a>(&'a self, _scope: &'a RefScope) -> BoxFuture<'a, StoreResult<RefSet>> {
+        Box::pin(self.open_set())
+    }
+
+    fn append_references<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        set: RefSet,
+        references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.append_set(scope, set, references))
+    }
+
+    fn seal_references<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        set: RefSet,
+        count: u64,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.seal_set(scope, set, count))
+    }
+
     fn add_protected<'a>(&'a self, references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
             self.ensure_references().await?;
             self.insert_references(PROTECTED, references, None).await
         })
+    }
+
+    fn referenced<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        values: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<BTreeSet<String>>> {
+        Box::pin(self.referenced_in_set(scope, kind, values))
+    }
+
+    fn referenced_page<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        kind: RefKind,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(self.page_of_set(scope, kind, after, limit))
     }
 
     fn drop_references<'a>(&'a self, scope: &'a RefScope) -> BoxFuture<'a, StoreResult<()>> {
@@ -1807,32 +2045,28 @@ impl EventStore for ClickHouseEventStore {
             let sql = sql::rollup(&rq, self.table());
             let limit = usize::try_from(rq.limit).unwrap_or(usize::MAX);
             let raw = self.select(&sql, limits, limit, "rollup").await?;
-            let ng = rq.group_by.len();
-            let bad = || StoreError::Integrity("unexpected rollup row".into());
-            raw.iter()
-                .map(|r| {
-                    let mut dims = Vec::with_capacity(ng);
-                    for (i, d) in rq.group_by.iter().enumerate() {
-                        let v = r.get(i).and_then(Json::as_str).ok_or_else(bad)?;
-                        let v = if d.ty == DimType::Ip {
-                            v.parse::<std::net::IpAddr>()
-                                .map(|ip| canonical_ip(ip).to_string())
-                                .map_err(|_| bad())?
-                        } else {
-                            v.to_owned()
-                        };
-                        dims.push((d.name, v));
-                    }
-                    let metrics = rq
-                        .spec
-                        .metrics
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| Ok((m.name, metric_value(m.kind, r.get(ng + i))?)))
-                        .collect::<StoreResult<_>>()?;
-                    Ok(RollupRow { dims, metrics })
-                })
-                .collect()
+            rollup_rows(&rq, &raw)
+        })
+    }
+
+    fn session_list<'a>(
+        &'a self,
+        q: &'a SessionListQuery,
+    ) -> BoxFuture<'a, StoreResult<SessionPage>> {
+        Box::pin(async move {
+            let limits = &self.cfg.limits;
+            let q = q.validate(limits)?;
+            let sql = sql::session_list(&q, self.table());
+            // One row past the limit says whether there is a next page.
+            let limit = usize::try_from(q.limit)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let raw = self.select(&sql, limits, limit, "session_list").await?;
+            let sessions = rollup_rows(&q.rollup, &raw)?
+                .iter()
+                .filter_map(SessionSummary::from_row)
+                .collect();
+            Ok(q.cut(sessions))
         })
     }
 

@@ -24,6 +24,9 @@ OUT=rsh-deploy-outside
 OUT_IP=198.18.7.10   # RFC 2544 benchmarking range: never routed
 HOST_IP=198.18.7.20
 
+# First the part that needs no Docker.
+"$HERE/selftest-pipe-test.sh" || exit 1
+
 command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 || { echo "SKIP: Docker not available"; exit 77; }
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "SKIP: image $IMAGE not present (deploy/validate.sh builds it)"; exit 77; }
 

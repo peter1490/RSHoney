@@ -80,6 +80,13 @@ fn content_length_is_split_only_when_it_equals_the_body() {
 }
 
 #[test]
+fn a_written_value_is_echoed_only_when_the_configuration_says_so() {
+    assert!(!CompilerConfig::default().echo_written_values);
+    let on = CompilerConfig::from_yaml("echo_written_values: true").unwrap();
+    assert!(on.echo_written_values);
+}
+
+#[test]
 fn configuration_is_validated() {
     assert!(CompilerConfig::from_yaml("generalise: { holdout: 1.0 }\n").is_err());
     assert!(CompilerConfig::from_yaml("generalise: { min_members: 1 }\n").is_err());
@@ -153,6 +160,7 @@ fn learn_diff_classifies_added_removed_changed_and_generalised() {
             exemplar: RunRef::default(),
             wire: Vec::new(),
             generators: BTreeMap::new(),
+            derived: None,
         });
     }
     let (added, removed, changed, generalised, unchanged) =

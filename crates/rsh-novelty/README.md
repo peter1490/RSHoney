@@ -99,7 +99,12 @@ where the tables come from. Sections:
   Content-Length / Transfer-Encoding / `chunked`; `max_count`; strengths.
 - `lengths` — absolute ceilings per field, plus the route-baseline z-score test
   (`z_threshold`, `min_samples`, `min_outlier_len`).
-- `binary` — entropy and control/high-byte shares; `text_protocols`.
+- `binary` — entropy and control/high-byte shares; `text_protocols`. A share is judged over
+  the whole field **or** over a run of it, so that filler in the same field does not dilute
+  it: the densest `window_bytes` (64) holding at least `window_min_hits` (4) marked bytes
+  (high bytes count in a run only where the run also holds that many invalid UTF-8 bytes),
+  and the most varied `entropy_window_bytes` (256; 0 turns it off). The evidence span points
+  into the run that fired.
 - `protocol` — known methods; strengths per parser anomaly; long-line and NUL limits.
 - `follow_up` — file extensions, account parameters and commands, common tokens that are not
   worth echo-matching.
@@ -119,6 +124,25 @@ as they declare, the content of a file part is scanned like a whole body and any
 form value, and preamble, epilogue and everything after `max_parts` (64) parts are scanned too
 (as raw bytes, without the parts' own decoding, so the request counts as not analysed in full).
 A multipart body with no boundary or delimiter line is scanned as one field.
+
+A part that is itself `multipart/*` is taken apart too, down to `max_multipart_depth` (3)
+levels with `max_parts` counted over all of them; its fields are named `outer.inner`, and what
+lies deeper is scanned as one value (not analysed in full). A part's own `Content-Encoding`
+is undone like the body's (same codings, after the transfer encoding), with `max_output` as
+the budget of all parts together, every stage of a chain charged to it. Once it is spent each
+part may still decode `max_output / max_parts` bytes (so all parts together stay under twice
+`max_output`), and what is cut off marks the request as not analysed in full.
+
+What a stage did not account for is not hidden by its coding. It is scanned as that stage
+was given it, next to what did decode and in the same way (form, multipart, text): the bytes
+after the end of a stream, the whole input of a corrupt or incomplete one (a gzip member whose
+trailer does not give its length included), what a decoder passes over without decoding (the
+contents of zstd skippable frames and of Brotli metadata blocks, the latter as at most 16
+ranges with a few bytes around each), and whatever follows the last chunk or the point where
+chunked framing broke. Two things are still not scanned: the name, comment and extra fields of
+a gzip header, and chunk extensions. Every member of a gzip stream and every frame
+of a zstd stream is decoded, up to 64 (with more, the request counts as not analysed in full).
+Zero bytes and whitespace after a stream are taken as padding.
 
 ## Scoring (`ScoringConfig`, version 1, docs/06 §5)
 
@@ -194,6 +218,13 @@ request is kept as a *seed*, and a follow-up can promote it to a candidate.
 
 - **Grouping**: a candidate is one template id plus one payload cluster (MinHash ≥ 0.5, at
   most 8 clusters per template). A full template joins its nearest cluster.
+- **Identifiers**: `c1-<template id>-<12 hex of the payload sketch>`, from the content of the
+  first observation: two engines (lanes) give the same identifier to the same normalised
+  payload and different ones to different payload clusters, so a verdict reaches the cluster
+  it was given on. A `.<n>` suffix tells apart two candidates of one engine that would
+  otherwise share it. Identifiers restored from an older snapshot keep their old form
+  (`c1-<template>-<n>`). Payloads that are near-duplicates but not identical may get
+  different identifiers in different engines, and then count as separate candidates there.
 - **States**: `new`, `triaging`, `known_variant`, `broken_scanner`, `confirmed_new`,
   `dismissed`. Only the engine sets `new`, and `confirmed_new` cannot become
   `broken_scanner`. Closed candidates keep a behaviour digest. They are **re-raised** on a
@@ -201,7 +232,8 @@ request is kept as a *seed*, and a follow-up can promote it to a candidate.
   points above the digest or a new product also re-raises them.
 - **Verdicts**: each label adds integer steps to the template prior and to the priors of
   the features present (`PriorConfig`). Priors are clamped when read, logged with what they
-  changed (log capped at 10k), and exactly reversible with `revert_verdict`. A verdict may
+  changed (log capped at 10k), and exactly reversible with `revert_verdict` (by verdict id;
+  `verdict(id)` says whether one was applied and when it was reverted). A verdict may
   create a suppression (`template` or `family` scope, optionally limited to one product,
   factor 0–1). It discounts matching observations and auto-closes matching `new`
   candidates. Removing it reopens what it closed.
@@ -247,15 +279,20 @@ on recorded traffic with `replay`. Assumed behaviours:
 
 ## Known gaps
 
-- The guarantee about padding covers what caps leave out. Share-based traits (binary content:
-  control and high-byte shares, entropy) are computed over a whole field, so filler inside the
-  same field can dilute them below their threshold without reaching any cap.
+- The guarantee about padding covers what caps leave out. A share-based trait also fires on a
+  run of the field (see `binary`), so filler dilutes it only when the payload is spread out:
+  fewer than `window_min_hits` marked bytes in any `window_bytes`, or high entropy over less
+  than `entropy_window_bytes`, is not seen apart from the whole field's share.
 - Decoded bodies and multipart parts are scanned, but templates and lengths are still computed
   from the raw bytes. Evidence found in an inflated or base64-decoded body points at the
   matching region of the compressed or encoded bytes (in proportion), not at exact ones.
-- Not opened: other content codings (`compress`, `xz`…), Zstandard dictionaries, a content
-  coding on a single multipart part, nested multipart. Parts are decoded as they declare,
-  whether or not the emulated server would.
+- Not opened: other content codings (`compress`, `xz`…), Zstandard dictionaries, multipart
+  below `max_multipart_depth`, and a `message/*` entity inside a part. Parts are decoded as
+  they declare, whether or not the emulated server would.
+- zlib's Adler-32 and gzip's CRC-32 are not checked (the gzip length is), so a stream a real
+  server would refuse for its checksum is decoded all the same. Gzip header fields (name,
+  comment, extra) and chunk extensions are skipped, not scanned, so a payload a server reads
+  there (because it ignores the coding) is missed without a mark.
 - Binary protocols are scanned through a strings view. Their framing is not parsed, so the
   caller supplies `operation`.
 - Candidates merge across length buckets only when their family id matches and the
@@ -292,7 +329,10 @@ cargo fmt --check
   found/lost, config round trip.
 - `tests/bodies.rs`: `br` and `zstd` bodies made with the reference `brotli` 1.1.0 and `zstd`
   1.5.7 tools (`tests/fixtures/bodies/make_bodies.sh`), bombs, a 16 MiB window, damage,
-  multipart parts and transfer encodings, and arbitrary bytes. The multipart bodies are
+  multipart parts, transfer encodings, nesting and per-part content codings (with a bomb in a
+  part), payloads behind a finished, broken or lying stream and broken chunking, the budget of
+  all parts, arbitrary bytes, and a property that declaring a coding before a payload never
+  lowers its score. The multipart bodies are
   written by the test; none was captured from a client.
 - `tests/state_merge.rs`: repeated and overlapping baseline merges, the suppression limit.
 - `tests/props.rs`: arbitrary bytes as HTTP, HTTP-shaped and other protocols. These tests

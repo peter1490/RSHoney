@@ -18,14 +18,14 @@ use crate::data::DotDecoder;
 use crate::events::{
     AnomalyKind, EndReason, LineEndingSeen, SmtpEvent, SmtpEventKind, StartTlsOutcome,
 };
-use crate::handler::SmtpHandler;
+use crate::handler::{ConnectionSlot, Rated, SmtpHandler};
 use crate::persona::{
-    AuthCheck, BareLfPolicy, BdatCheck, DataCheck, DsnSyntax, EndOfData, EnvelopeSyntax,
-    ErrorCount, ErrorEnforce, EtrnCheck, FinalToken, FlushPolicy, ForbiddenCommands, HeloCharset,
-    HeloValidation, MailCheck, MechanismKind, OverLongLine, OversizeAction, ProxyCheck,
-    ProxyCommandConfig, ProxyForm, ProxyValue, RcptCheck, SizeCount, SmtpPersona, SoftDelayScope,
-    StartTlsCheck, StartTlsPipelined, SyntaxRules, VerifyBehaviour, ViolationAction,
-    XclientEffects,
+    AuthCheck, BareLfPolicy, BdatCheck, ClientRates, DataCheck, DsnSyntax, EndOfData,
+    EnvelopeSyntax, ErrorCount, ErrorEnforce, EtrnCheck, FinalToken, FlushPolicy,
+    ForbiddenCommands, HeloCharset, HeloValidation, MailCheck, MechanismKind, OverLongLine,
+    OversizeAction, ProxyCheck, ProxyCommandConfig, ProxyForm, ProxyValue, RcptCheck, SizeCount,
+    SmtpPersona, SoftDelayScope, StartTlsCheck, StartTlsPipelined, SyntaxRules, VerifyBehaviour,
+    ViolationAction, XclientEffects,
 };
 use crate::policy::{QueryPurpose, RecipientDecision, RecipientQuery};
 use crate::reply::{EnhancedPlacement, Reply};
@@ -451,6 +451,9 @@ pub(crate) struct Session {
     attempt: Option<Attempt>,
     /// A line holding a secret that arrives in pieces, being put back together.
     cut: Option<Cut>,
+    /// The count of failures `auth.failure_penalty` held against the client when the current
+    /// exchange began.
+    penalty_seen: u32,
     /// The command being handled made its own credential event.
     recorded: bool,
     /// The command line being handled holds a secret.
@@ -530,6 +533,7 @@ impl Session {
             attempt: None,
             cut: None,
             recorded: false,
+            penalty_seen: 0,
             line_secret: false,
             line_hidden: false,
             tail: Vec::new(),
@@ -556,7 +560,18 @@ impl Session {
         self.emit(SmtpEventKind::SessionStart {
             tls: self.tls.is_some(),
         });
-        let reason = match self.greet().await {
+        // Held until the session ends.
+        let (_slot, over) = self.count_connection();
+        // Counted even when the connection is already one too many.
+        let too_often = self.over_rate(Rated::Connection);
+        let first = match over.or(too_often) {
+            Some(reply) => match self.send(&reply, &Extra::default()).await {
+                Flow::Continue => Flow::Close(EndReason::PolicyClose),
+                close => close,
+            },
+            None => self.greet().await,
+        };
+        let reason = match first {
             Flow::Continue => loop {
                 if let Flow::Close(r) = self.next_command().await {
                     break r;
@@ -588,6 +603,76 @@ impl Session {
             peak_buffered: self.stream.peak,
             duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         }
+    }
+
+    /// Counts this connection for `limits.client_connections`; the reply is given when it
+    /// is one too many.
+    fn count_connection(&self) -> (Option<ConnectionSlot>, Option<Reply>) {
+        let p = &self.persona;
+        let exempt = p.xclient.as_ref().is_some_and(|x| x.allowed);
+        let Some(limit) = p.limits.client_connections.as_ref().filter(|_| !exempt) else {
+            return (None, None);
+        };
+        let Some(counter) = self.handler.connection_counter() else {
+            return (None, None);
+        };
+        let slot = counter.enter(self.conn.local.port(), self.conn.peer.ip());
+        let over = (slot.count() > limit.max).then(|| limit.reply.clone());
+        (Some(slot), over)
+    }
+
+    /// `limits.client_rates`, unless this client is not limited: one that may send XCLIENT.
+    fn client_rates(&self) -> Option<&ClientRates> {
+        let p = &self.persona;
+        if p.xclient.as_ref().is_some_and(|x| x.allowed) {
+            return None;
+        }
+        p.limits.client_rates.as_ref()
+    }
+
+    /// Counts one event of `what`; how many the current window then holds.
+    fn count_event(&self, what: Rated) -> Option<u32> {
+        let window = Duration::from_secs(self.client_rates()?.window_secs);
+        Some(self.handler.connection_counter()?.record(
+            what,
+            self.conn.local.port(),
+            self.conn.peer.ip(),
+            self.env.monotonic(),
+            window,
+        ))
+    }
+
+    /// Counts one event of `what`; the reply when it is one too many.
+    fn over_rate(&self, what: Rated) -> Option<Reply> {
+        let rates = self.client_rates()?;
+        let limit = match what {
+            Rated::Connection => &rates.connections,
+            Rated::Auth => &rates.auth,
+            Rated::Mail => &rates.mail,
+            Rated::Recipient => &rates.recipients,
+            // Two replies of its own.
+            Rated::TlsSession => return None,
+        };
+        let limit = limit.as_ref()?;
+        (self.count_event(what)? > limit.max).then(|| limit.reply.clone())
+    }
+
+    /// The reply to `STARTTLS` when the client has made too many TLS sessions.
+    fn starttls_too_often(&self) -> Option<Reply> {
+        let limit = self.client_rates()?.new_tls_sessions.as_ref()?;
+        let count = self.handler.connection_counter()?.rate(
+            Rated::TlsSession,
+            self.conn.local.port(),
+            self.conn.peer.ip(),
+            self.env.monotonic(),
+        );
+        (count > limit.max).then(|| limit.refused.clone())
+    }
+
+    /// Counts the TLS session just made; the last words when it is one too many.
+    fn tls_session_too_many(&self) -> Option<Reply> {
+        let limit = self.client_rates()?.new_tls_sessions.as_ref()?;
+        (self.count_event(Rated::TlsSession)? > limit.max).then(|| limit.closed.clone())
     }
 
     async fn greet(&mut self) -> Flow {
@@ -882,6 +967,16 @@ impl Session {
             };
             return self.send(&p.replies.unknown_command, &extra).await;
         }
+        if let Some(required) = &p.starttls.required
+            && self.tls.is_none()
+            && !required.exempt.iter().any(|v| v == verb)
+        {
+            let extra = Extra {
+                command: Some(verb),
+                ..Extra::default()
+            };
+            return self.send(&required.reply, &extra).await;
+        }
         match verb {
             "HELO" => self.cmd_hello(args, line, false).await,
             "EHLO" => self.cmd_hello(args, line, true).await,
@@ -1003,6 +1098,13 @@ impl Session {
         let p = self.persona.clone();
         let parsed = command::parse_path(args, b"FROM:", &p.syntax, true, p.limits.max_path_length);
         for check in &p.check_order.mail {
+            // Counted once `FROM:` and something after it are there.
+            if matches!(check, MailCheck::Syntax)
+                && !matches!(parsed, Err(PathError::Command))
+                && let Some(r) = self.over_rate(Rated::Mail)
+            {
+                return self.send(&r, &Extra::default()).await;
+            }
             let refusal = match check {
                 MailCheck::NeedHelo => {
                     (p.syntax.require_helo && self.helo.is_none()).then_some(&p.replies.need_helo)
@@ -1021,10 +1123,14 @@ impl Session {
                 MailCheck::AuthRequired => (p.auth.required_for_mail
                     && self.decision_login().is_none())
                 .then_some(&p.mail.auth_required),
-                MailCheck::Syntax => parsed.as_ref().err().map(|e| match e {
-                    PathError::Address => p.mail.address_syntax.as_ref().unwrap_or(&p.mail.syntax),
-                    PathError::Command | PathError::Params => &p.mail.syntax,
-                }),
+                MailCheck::Syntax => match &parsed {
+                    Err(PathError::Address) => {
+                        Some(p.mail.address_syntax.as_ref().unwrap_or(&p.mail.syntax))
+                    }
+                    Err(PathError::Command | PathError::Params) => Some(&p.mail.syntax),
+                    Ok(path) => (!path.address.is_empty() && self.unroutable(&p, &path.address))
+                        .then(|| p.mail.address_syntax.as_ref().unwrap_or(&p.mail.syntax)),
+                },
             };
             if let Some(r) = refusal {
                 return self.send(r, &Extra::default()).await;
@@ -1194,6 +1300,12 @@ impl Session {
         let p = self.persona.clone();
         let parsed = command::parse_path(args, b"TO:", &p.syntax, false, p.limits.max_path_length);
         for check in &p.check_order.rcpt {
+            if matches!(check, RcptCheck::Syntax)
+                && !matches!(parsed, Err(PathError::Command))
+                && let Some(r) = self.over_rate(Rated::Recipient)
+            {
+                return self.send(&r, &Extra::default()).await;
+            }
             let refusal = match check {
                 RcptCheck::NeedHelo => {
                     (p.syntax.require_helo && self.helo.is_none()).then_some(&p.replies.need_helo)
@@ -1202,10 +1314,22 @@ impl Session {
                 RcptCheck::AfterBdat => p.rcpt.after_bdat.as_ref().filter(|_| {
                     self.bdat_failed || self.tx.as_ref().is_some_and(|t| t.bdat.is_some())
                 }),
-                RcptCheck::Syntax => parsed.as_ref().err().map(|e| match e {
-                    PathError::Address => p.rcpt.address_syntax.as_ref().unwrap_or(&p.rcpt.syntax),
-                    PathError::Command | PathError::Params => &p.rcpt.syntax,
-                }),
+                RcptCheck::Syntax => parsed
+                    .as_ref()
+                    .err()
+                    .map(|e| match e {
+                        PathError::Address => {
+                            p.rcpt.address_syntax.as_ref().unwrap_or(&p.rcpt.syntax)
+                        }
+                        PathError::Command | PathError::Params => &p.rcpt.syntax,
+                    })
+                    .or_else(|| {
+                        let bad = parsed.as_ref().is_ok_and(|path| {
+                            (p.syntax.reject_at_before_domain && at_before_domain(&path.address))
+                                || self.unroutable(&p, &path.address)
+                        });
+                        bad.then(|| p.rcpt.address_syntax.as_ref().unwrap_or(&p.rcpt.syntax))
+                    }),
             };
             if let Some(r) = refusal {
                 return self.send(r, &Extra::default()).await;
@@ -1269,7 +1393,9 @@ impl Session {
                 purpose: QueryPurpose::Rcpt,
             })
             .await;
+        let refusal = self.unauthenticated_refusal(&p, &shown);
         let (accepted, reply) = match decision {
+            _ if refusal.is_some() => (false, refusal.unwrap_or(&p.rcpt.relay_denied)),
             RecipientDecision::Accept => (true, &p.rcpt.ok),
             RecipientDecision::RejectUnknown if p.rcpt.reject_unknown => {
                 (false, &p.rcpt.unknown_user)
@@ -1847,7 +1973,10 @@ impl Session {
                 .filter(|a| !(p.syntax.refuse_leading_hyphen && a.starts_with('-')))
                 .unwrap_or_default(),
         };
-        if shown.is_empty() {
+        if shown.is_empty()
+            || (p.syntax.reject_at_before_domain && at_before_domain(&shown))
+            || self.unroutable(&p, &shown)
+        {
             let extra = Extra {
                 recipient: Some(&arg),
                 ..Extra::default()
@@ -1876,17 +2005,123 @@ impl Session {
                 purpose,
             })
             .await;
-        let reply = match decision {
-            RecipientDecision::Accept => known,
-            RecipientDecision::RejectUnknown => unknown,
-            RecipientDecision::RejectRelay => not_local,
+        // The recipient restrictions cover VRFY too; their reply names the bare address.
+        let refusal = match purpose {
+            QueryPurpose::Expn => None,
+            _ => self.unauthenticated_refusal(&p, &shown),
+        };
+        let (reply, named) = match (refusal, decision) {
+            (Some(refusal), _) => (refusal, &shown),
+            (None, RecipientDecision::Accept) => (known, &arg),
+            (None, RecipientDecision::RejectUnknown) => (unknown, &arg),
+            (None, RecipientDecision::RejectRelay) => (not_local, &arg),
         };
         let extra = Extra {
-            recipient: Some(&arg),
+            recipient: Some(named),
             address: Some(&shown),
             ..Extra::default()
         };
         self.send(reply, &extra).await
+    }
+
+    /// An address whose routing names no domain, where the persona follows routing.
+    fn unroutable(&self, p: &SmtpPersona, address: &str) -> bool {
+        let dir = &p.recipients;
+        dir.resolve_routing
+            && crate::policy::resolve_route(address.trim_end_matches('@'), |d| {
+                crate::policy::is_own_domain(dir, d, self.conn.local.ip())
+            })
+            .is_none()
+    }
+
+    /// The reply of a service that takes recipients from authenticated clients only, when
+    /// `address` is one it refuses. A bare `postmaster` is taken from anyone, as Postfix
+    /// does.
+    fn unauthenticated_refusal<'a>(&self, p: &'a SmtpPersona, address: &str) -> Option<&'a Reply> {
+        let refusal = p.rcpt.unauthenticated.as_ref()?;
+        let trusted = self.decision_login().is_some()
+            || self
+                .client_address()
+                .is_some_and(|ip| p.recipients.relay_networks.iter().any(|n| n.contains(&ip)));
+        (!trusted && !address.eq_ignore_ascii_case("postmaster")).then_some(refusal)
+    }
+
+    /// The first bytes of what should be a TLS hello, taken off the stream so that they can
+    /// be given to the upgrader. An error says how the session ends: input that is no TLS
+    /// hello closes it without an answer, or with the persona's alert. What is held while
+    /// this is decided is one record at most (see [`crate::hello`]).
+    async fn look_at_hello(&mut self, timeout: Duration) -> Result<bytes::BytesMut, EndReason> {
+        let until = Instant::now() + timeout;
+        let p = self.persona.clone();
+        let alerts = p.starttls.hello_alerts.as_ref();
+        let decoded = |h: Option<&String>| h.and_then(|h| hex::decode(h).ok());
+        // Empty records passed over so far. They are no part of the handshake, so the
+        // upgrader is not given them.
+        let mut empty = 0u8;
+        loop {
+            if let Some(alerts) = alerts
+                && let Some(most) = alerts.empty_records
+            {
+                while crate::hello::empty_record(self.stream.buffered_slice()) {
+                    if empty >= most {
+                        let alert = decoded(alerts.excess_empty_record.as_ref());
+                        return Err(self.no_tls_hello(alert).await);
+                    }
+                    empty = empty.saturating_add(1);
+                    self.stream.consume(crate::hello::HEADER);
+                }
+            }
+            match crate::hello::judge(self.stream.buffered_slice(), alerts) {
+                crate::hello::Hello::Wait(_) => {}
+                crate::hello::Hello::Pass => {
+                    let bytes = bytes::BytesMut::from(self.stream.buffered_slice());
+                    self.stream.consume(bytes.len());
+                    return Ok(bytes);
+                }
+                crate::hello::Hello::Reject(mut alert) => {
+                    if alert.is_none() && empty > 0 {
+                        alert = decoded(alerts.and_then(|a| a.version_after_empty_record.as_ref()));
+                    }
+                    return Err(self.no_tls_hello(alert).await);
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.stream.fill(left).await.is_err() {
+                if self.stream.buffered() > 0 {
+                    return Err(self.no_tls_hello(None).await);
+                }
+                self.emit(SmtpEventKind::StartTls(StartTlsOutcome::Failed {
+                    error: "no TLS hello".into(),
+                }));
+                return Err(EndReason::TlsFailed {
+                    error: "no TLS hello".into(),
+                });
+            }
+        }
+    }
+
+    /// Ends a STARTTLS whose input is no TLS hello, with `alert` if the product sends one.
+    async fn no_tls_hello(&mut self, alert: Option<Vec<u8>>) -> EndReason {
+        let raw = self.stream.excerpt();
+        self.input_anomaly(
+            AnomalyKind::InvalidTlsHello,
+            "input after STARTTLS is not a TLS hello".into(),
+            &raw,
+            false,
+        );
+        self.emit(SmtpEventKind::StartTls(StartTlsOutcome::Failed {
+            error: "not a TLS hello".into(),
+        }));
+        if let Some(bytes) = alert {
+            self.stream.queue(&bytes);
+            let _ = self.stream.flush().await;
+        }
+        // What the client sent is taken in full before closing, so that the close is orderly.
+        let n = self.stream.buffered();
+        self.stream.consume(n);
+        EndReason::TlsFailed {
+            error: "not a TLS hello".into(),
+        }
     }
 
     async fn cmd_starttls(&mut self, args: &[u8]) -> Flow {
@@ -1911,6 +2146,9 @@ impl Session {
         };
         if self.tls.is_some() {
             return self.send(&s.already_active, &Extra::default()).await;
+        }
+        if let Some(r) = self.starttls_too_often() {
+            return self.send(&r, &Extra::default()).await;
         }
         let pending = self.stream.buffered();
         let mut discarded = 0u64;
@@ -1946,10 +2184,25 @@ impl Session {
             return Flow::Close(EndReason::ClientClosed);
         }
         let carried = self.stream.buffered() as u64;
+        let mut peeked = bytes::BytesMut::new();
+        if s.silent_on_non_tls && carried == 0 {
+            match self.look_at_hello(p.timeouts.tls()).await {
+                Ok(bytes) => peeked = bytes,
+                Err(end) => return Flow::Close(end),
+            }
+        }
         let Some(io) = self.stream.take_io() else {
             return Flow::Close(EndReason::Io {
                 error: "stream unavailable".into(),
             });
+        };
+        let io: rsh_base::BoxedIo = if peeked.is_empty() {
+            io
+        } else {
+            Box::new(crate::stream::Prefixed {
+                prefix: peeked,
+                inner: io,
+            })
         };
         let result = tokio::time::timeout(p.timeouts.tls(), upgrader.upgrade(io, &self.conn)).await;
         match result {
@@ -1969,7 +2222,10 @@ impl Session {
                     discarded_bytes: discarded,
                     carried_bytes: carried,
                 }));
-                Flow::Continue
+                match self.tls_session_too_many() {
+                    Some(r) => self.send_final(&r, EndReason::PolicyClose).await,
+                    None => Flow::Continue,
+                }
             }
             Ok(Err(e)) => {
                 self.emit(SmtpEventKind::StartTls(StartTlsOutcome::Failed {
@@ -1993,22 +2249,30 @@ impl Session {
     // -----------------------------------------------------------------------------------------
 
     async fn cmd_auth(&mut self, args: &[u8]) -> Flow {
+        if let Some(r) = self.over_rate(Rated::Auth) {
+            return self.send(&r, &Extra::default()).await;
+        }
         let p = self.persona.clone();
         let a = &p.auth;
         let args = trim_ws(args);
-        let (mech_raw, initial) = match args.iter().position(|&b| b == b' ') {
+        let (mech_raw, initial) = match args.iter().position(|&b| b == b' ' || b == b'\t') {
             Some(i) => {
                 let (m, r) = args.split_at(i);
                 (m, Some(trim_ws(r)))
             }
             None => (args, None),
         };
+        let extra_words = initial.is_some_and(|r| r.iter().any(|&b| b == b' ' || b == b'\t'));
         let mech: String = String::from_utf8_lossy(mech_raw)
             .chars()
             .take(64)
             .collect::<String>()
             .to_ascii_uppercase();
-        let extra_mech = mech.clone();
+        let extra_mech = if a.echo_mechanism_as_sent {
+            String::from_utf8_lossy(mech_raw).chars().take(64).collect()
+        } else {
+            mech.clone()
+        };
         let extra = Extra {
             mechanism: Some(&extra_mech),
             ..Extra::default()
@@ -2022,9 +2286,11 @@ impl Session {
                 AuthCheck::NeedHelo => {
                     (p.syntax.require_helo && self.helo.is_none()).then_some(&p.replies.need_helo)
                 }
-                AuthCheck::AlreadyAuthenticated => {
-                    self.auth.is_some().then_some(&a.already_authenticated)
-                }
+                // A login claimed by XCLIENT counts where the persona lets it act.
+                AuthCheck::AlreadyAuthenticated => self
+                    .decision_login()
+                    .is_some()
+                    .then_some(&a.already_authenticated),
                 AuthCheck::InTransaction => self.tx.is_some().then_some(&a.in_transaction),
                 AuthCheck::Mechanism => self.mechanism_refusal(&mech, &caps, initial.is_some()),
             };
@@ -2033,10 +2299,20 @@ impl Session {
                 return self.send(&r, &extra).await;
             }
         }
+        if let (true, Some(r)) = (extra_words, a.extra_words.as_ref()) {
+            let r = r.clone();
+            return self.send(&r, &extra).await;
+        }
         let Some(kind) = a.mechanisms.get(&mech) else {
             return self.send(&a.unsupported, &extra).await;
         };
         self.capability_used("AUTH", Some(mech.clone()));
+        // LOGIN may treat the explicit empty response as none, and CRAM-MD5 may drop one.
+        let initial = match (kind, initial) {
+            (MechanismKind::Login, Some(b)) if a.login_empty_initial_prompts && b == b"=" => None,
+            (MechanismKind::CramMd5, Some(_)) if a.cram_md5_ignores_initial_response => None,
+            (_, i) => i,
+        };
         let initial = match initial {
             None => None,
             Some(b) => match auth::decode_b64(b) {
@@ -2049,10 +2325,22 @@ impl Session {
                         b,
                         true,
                     );
-                    return self.send(&a.bad_base64, &extra).await;
+                    return self
+                        .send(
+                            a.bad_base64_initial.as_ref().unwrap_or(&a.bad_base64),
+                            &extra,
+                        )
+                        .await;
                 }
             },
         };
+        let password = matches!(
+            kind,
+            MechanismKind::Plain | MechanismKind::Login | MechanismKind::CramMd5
+        );
+        if password && let Some(flow) = self.serve_penalty(&mech).await {
+            return flow;
+        }
         match kind {
             MechanismKind::Plain => self.auth_plain(&mech, initial).await,
             MechanismKind::Login => self.auth_login(&mech, initial).await,
@@ -2067,6 +2355,57 @@ impl Session {
             }
             MechanismKind::Xoauth2 => self.auth_oauth(&mech, false, initial).await,
             MechanismKind::OAuthBearer => self.auth_oauth(&mech, true, initial).await,
+        }
+    }
+
+    /// The persona's `auth.failure_penalty` before a password exchange: the client waits, or
+    /// the mail server gives up on its authentication server first and the exchange ends.
+    /// Keeps the count looked up for the verdict.
+    async fn serve_penalty(&mut self, mech: &str) -> Option<Flow> {
+        self.penalty_seen = 0;
+        let p = self.persona.clone();
+        let penalty = p.auth.failure_penalty.as_ref()?;
+        let client = self.client_address()?;
+        let seen = self.handler.connection_counter()?.penalty(
+            client,
+            self.env.monotonic(),
+            Duration::from_secs(penalty.forget_secs),
+        );
+        let step = usize::try_from(seen.checked_sub(1)?).unwrap_or(usize::MAX);
+        let delay = penalty
+            .delays_ms
+            .get(step)
+            .or(penalty.delays_ms.last())
+            .copied()?;
+        self.penalty_seen = seen;
+        match penalty.give_up.as_ref().filter(|g| delay > g.after_ms) {
+            Some(g) => {
+                self.hold(g.after_ms).await;
+                let extra = Extra {
+                    mechanism: Some(mech),
+                    ..Extra::default()
+                };
+                Some(self.send(&g.reply, &extra).await)
+            }
+            None => {
+                self.hold(delay).await;
+                None
+            }
+        }
+    }
+
+    /// Waits `ms` before going on, for no longer than the session lasts and not for a client
+    /// that no longer takes replies.
+    async fn hold(&mut self, ms: u64) {
+        if self.stream.flush().await.is_err() || self.stream.gone() {
+            return;
+        }
+        let wait =
+            Duration::from_millis(ms).min(self.deadline.saturating_duration_since(Instant::now()));
+        let handler = self.handler.clone();
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = handler.shutdown_signal() => {}
         }
     }
 
@@ -2462,6 +2801,10 @@ impl Session {
         if let Some(addr) = get("ADDR") {
             self.claimed_address = Some(claimed_ip(addr));
         }
+        // XCLIENT replaces whoever was logged in, by SASL too.
+        if effects.login_authenticates {
+            self.auth = None;
+        }
         // A login lasts until the next XCLIENT, unlike the client attributes.
         self.xclient_login = get("LOGIN")
             .filter(|v| {
@@ -2602,13 +2945,21 @@ impl Session {
             if secret {
                 self.record_bytes(mech, &line.content);
             }
-            return Sasl::Stop(self.send(&p.auth.bad_base64, &extra).await);
+            let reply = p.auth.response_too_long.as_ref();
+            return Sasl::Stop(self.send(reply.unwrap_or(&p.auth.bad_base64), &extra).await);
         }
         let content = trim_ws(&line.content);
         if content == b"*" {
             return Sasl::Cancel;
         }
-        match auth::decode_b64(content) {
+        // `=` is the explicit empty response of an `AUTH` command (RFC 4954); some servers
+        // refuse it as a line of its own.
+        let decoded = if content == b"=" && p.auth.continuation_equals_is_invalid {
+            Err(())
+        } else {
+            auth::decode_b64(content)
+        };
+        match decoded {
             Ok(v) => Sasl::Data(v),
             Err(()) => {
                 self.input_anomaly(
@@ -2682,7 +3033,16 @@ impl Session {
             workstation: self.helo.as_ref().map(|h| h.name.clone()),
             secret,
         };
+        let foreign = p.auth.foreign_authzid_fails
+            && authzid
+                .as_ref()
+                .is_some_and(|z| Some(z) != cred.username.as_ref());
         let decision = self.decide(&cred).await;
+        let decision = if foreign {
+            AuthDecision::Reject
+        } else {
+            decision
+        };
         self.finish_auth(mech, cred, authzid, decision).await
     }
 
@@ -2705,6 +3065,18 @@ impl Session {
             },
         };
         let username = auth::text(&user);
+        if p.auth.login_empty_username_fails && user.is_empty() {
+            let cred = CapturedCredential {
+                mechanism: "login".into(),
+                username: Some(username),
+                domain: None,
+                workstation: self.helo.as_ref().map(|h| h.name.clone()),
+                secret: auth::secret_from_bytes(Vec::new()),
+            };
+            return self
+                .finish_auth(mech, cred, None, AuthDecision::Reject)
+                .await;
+        }
         let asked = Some((Awaits::Password, Some(username.as_str())));
         let pass = match self
             .prompt(&p.auth.login_password_prompt, None, mech, asked)
@@ -2924,6 +3296,14 @@ impl Session {
         decision: AuthDecision,
     ) -> Flow {
         let p = self.persona.clone();
+        if matches!(decision, AuthDecision::Reject)
+            && matches!(
+                credential.mechanism.as_str(),
+                "plain" | "login" | "cram-md5"
+            )
+        {
+            self.penalise(attempt_digest(&credential));
+        }
         if !std::mem::take(&mut self.salvaged) {
             self.record_credential(credential, authzid, decision.clone());
         }
@@ -2935,11 +3315,38 @@ impl Session {
         };
         match decision {
             AuthDecision::Accept { principal } => {
+                if let (Some(_), Some(client), Some(counter)) = (
+                    p.auth.failure_penalty.as_ref(),
+                    self.client_address(),
+                    self.handler.connection_counter(),
+                ) {
+                    counter.forgive(client);
+                }
                 self.auth = Some(principal);
                 self.send(&p.auth.success, &extra).await
             }
             AuthDecision::Reject => self.send(&p.auth.failed, &extra).await,
         }
+    }
+
+    /// Holds a failed password exchange against the client, for `auth.failure_penalty`.
+    fn penalise(&mut self, attempt: Option<u64>) {
+        let Some(penalty) = self.persona.auth.failure_penalty.as_ref() else {
+            return;
+        };
+        let (Some(client), Some(counter)) =
+            (self.client_address(), self.handler.connection_counter())
+        else {
+            return;
+        };
+        counter.penalise(
+            client,
+            self.env.monotonic(),
+            self.penalty_seen,
+            attempt,
+            usize::try_from(penalty.remembered).unwrap_or(usize::MAX),
+            Duration::from_secs(penalty.record_secs),
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2986,6 +3393,7 @@ impl Session {
         c.ret = self.tx.as_ref().and_then(|t| t.ret.as_deref());
         c.envid = self.tx.as_ref().and_then(|t| t.envid.as_deref());
         c.echo_max = p.limits.echo_max_chars;
+        c.keep_controls = p.syntax.echo_control_bytes;
         c
     }
 
@@ -3316,6 +3724,28 @@ fn write_failure(e: StreamError) -> EndReason {
     }
 }
 
+/// What tells one password attempt from another: a digest of the user and the password.
+/// `None` where no password is seen (CRAM-MD5).
+fn attempt_digest(credential: &CapturedCredential) -> Option<u64> {
+    let password: &[u8] = match &credential.secret {
+        CapturedSecret::Plaintext { password } => password.as_bytes(),
+        CapturedSecret::PlaintextBytes { password } => password,
+        _ => return None,
+    };
+    let mut h = Sha256::new();
+    h.update(
+        credential
+            .username
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    h.update([0]);
+    h.update(password);
+    let digest = h.finalize();
+    digest.first_chunk::<8>().map(|b| u64::from_le_bytes(*b))
+}
+
 /// The part of a command line that is parsed, under the persona's NUL and CR rules.
 fn command_text<'a>(line: &'a [u8], rules: &SyntaxRules) -> &'a [u8] {
     let mut s = line;
@@ -3565,4 +3995,11 @@ fn cut_at_break(kind: &mut SmtpEventKind) {
         SmtpEventKind::RcptTo { address, .. } => text(address),
         _ => {}
     }
+}
+
+/// Whether the local part of `address` ends in `@` (`a@@domain`).
+fn at_before_domain(address: &str) -> bool {
+    address
+        .rsplit_once('@')
+        .is_some_and(|(local, _)| local.ends_with('@'))
 }

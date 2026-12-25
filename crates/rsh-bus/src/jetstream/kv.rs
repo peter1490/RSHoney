@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use async_nats::jetstream;
+use async_nats::jetstream::consumer::{DeliverPolicy, ReplayPolicy, push};
 use async_nats::jetstream::kv::{Operation, Store};
 use async_nats::jetstream::message::PublishMessage;
 use async_nats::{HeaderMap, HeaderValue, header};
@@ -218,14 +219,9 @@ impl KvStore for JetStreamKv {
     }
 
     async fn keys(&self, prefix: &str, limit: usize) -> Result<KeyListing, BusError> {
-        let mut keys = self
-            .store
-            .keys()
-            .await
-            .map_err(|e| BusError::Backend(format!("kv keys: {e}")))?;
+        let mut keys = self.listing(prefix).await?;
         let mut out = KeyListing::default();
-        while let Some(k) = keys.next().await {
-            let k = k.map_err(|e| BusError::Backend(format!("kv keys: {e}")))?;
+        while let Some(k) = keys.next().await? {
             if !k.starts_with(prefix) {
                 continue;
             }
@@ -244,16 +240,12 @@ impl KvStore for JetStreamKv {
         after: Option<&str>,
         limit: usize,
     ) -> Result<KeyListing, BusError> {
-        let mut keys = self
-            .store
-            .keys()
-            .await
-            .map_err(|e| BusError::Backend(format!("kv keys: {e}")))?;
-        // The server has no cursor: read every key and keep the `limit` smallest after it.
+        let mut keys = self.listing(prefix).await?;
+        // The server has no cursor: read every key under the prefix and keep the `limit`
+        // smallest after it.
         let mut smallest = BTreeSet::new();
         let mut truncated = false;
-        while let Some(k) = keys.next().await {
-            let k = k.map_err(|e| BusError::Backend(format!("kv keys: {e}")))?;
+        while let Some(k) = keys.next().await? {
             if !k.starts_with(prefix) || after.is_some_and(|a| k.as_str() <= a) {
                 continue;
             }
@@ -267,5 +259,123 @@ impl KvStore for JetStreamKv {
             keys: smallest.into_iter().collect(),
             truncated,
         })
+    }
+}
+
+/// Longest the server may stay silent while it lists keys.
+const LISTING_IDLE: Duration = Duration::from_secs(10);
+
+/// The keys the server is asked for when a listing wants those starting with `prefix`: the
+/// whole tokens of the prefix, then anything. `None` when no key can start with it.
+fn filter_of(prefix: &str) -> Option<String> {
+    let whole = match prefix.rfind('.') {
+        Some(dot) => prefix.get(..=dot)?,
+        None => "",
+    };
+    if let Some(tokens) = whole.strip_suffix('.') {
+        validate_key(tokens).ok()?;
+    }
+    Some(format!("{whole}>"))
+}
+
+/// The live keys of a bucket under a filter, one at a time. Only the last entry of each key
+/// is read, without its value.
+struct Listing {
+    messages: Option<push::Ordered>,
+    prefix: String,
+}
+
+impl JetStreamKv {
+    async fn listing(&self, prefix: &str) -> Result<Listing, BusError> {
+        let failed = |e: String| BusError::Backend(format!("kv keys: {e}"));
+        let mut listing = Listing {
+            messages: None,
+            prefix: self.store.prefix.clone(),
+        };
+        let Some(filter) = filter_of(prefix) else {
+            return Ok(listing);
+        };
+        let consumer = self
+            .store
+            .stream
+            .create_consumer(push::OrderedConfig {
+                deliver_subject: self.client().new_inbox(),
+                filter_subject: format!("{}{filter}", self.store.prefix),
+                headers_only: true,
+                replay_policy: ReplayPolicy::Instant,
+                deliver_policy: DeliverPolicy::LastPerSubject,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        if consumer.cached_info().num_pending > 0 {
+            listing.messages = Some(
+                consumer
+                    .messages()
+                    .await
+                    .map_err(|e| failed(e.to_string()))?,
+            );
+        }
+        Ok(listing)
+    }
+
+    fn client(&self) -> async_nats::Client {
+        self.js.client()
+    }
+}
+
+impl Listing {
+    async fn next(&mut self) -> Result<Option<String>, BusError> {
+        let failed = |e: String| BusError::Backend(format!("kv keys: {e}"));
+        loop {
+            let Some(messages) = self.messages.as_mut() else {
+                return Ok(None);
+            };
+            let message = tokio::time::timeout(LISTING_IDLE, messages.next())
+                .await
+                .map_err(|_| BusError::Timeout("kv keys".to_owned()))?;
+            let Some(message) = message else {
+                return Err(failed("the server ended the listing".to_owned()));
+            };
+            let message = message.map_err(|e| failed(e.to_string()))?;
+            if message.info().map_err(|e| failed(e.to_string()))?.pending == 0 {
+                self.messages = None;
+            }
+            // A deleted, purged or expired key leaves a marker.
+            let gone = message.headers.as_ref().is_some_and(|h| {
+                h.get("KV-Operation")
+                    .is_some_and(|op| matches!(op.as_str(), "DEL" | "PURGE"))
+                    || h.get(header::NATS_MARKER_REASON).is_some()
+            });
+            if gone {
+                continue;
+            }
+            if let Some(key) = message.subject.strip_prefix(&self.prefix) {
+                return Ok(Some(key.to_owned()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_of;
+
+    #[test]
+    fn the_server_is_asked_for_the_whole_tokens_of_a_prefix() {
+        for (prefix, filter) in [
+            ("", Some(">")),
+            ("actor", Some(">")),
+            ("actor.", Some("actor.>")),
+            ("actor.42", Some("actor.>")),
+            ("a.b.c", Some("a.b.>")),
+            ("a..b", None),
+            (".a", None),
+            ("a b.c", None),
+            ("*.x", None),
+            (">.x", None),
+        ] {
+            assert_eq!(filter_of(prefix).as_deref(), filter, "{prefix:?}");
+        }
     }
 }

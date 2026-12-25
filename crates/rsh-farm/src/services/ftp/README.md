@@ -58,6 +58,13 @@ filesystem:                              # exactly one of manifest (+ config) an
                                          # new_entries, limits (max_open_handles bounds the
                                          # uploads in progress)
   providers: { name: "template" }        # optional content providers the manifest names
+  world: { roots: [file_trees], home: "/home/{account}", share: "/srv/ftp/{name}" }
+                                         # optional: content of the persona's generated world,
+                                         # as the SSH service's `filesystem.world`; manifest
+                                         # entries win. With it, what a session creates belongs
+                                         # to the account logged in (the ids and names the
+                                         # world gives its files; an anonymous login has none);
+                                         # without it, to `config.new_entries`
   # seed: captured-vsftpd-3.0.5          # ftp-fs-seed document instead of a manifest, with
   # overlay: { max_entries: 256, max_bytes: 1048576, max_file_bytes: 262144 }
   # max_actors: 64                       # per-actor in-memory overlays kept at once

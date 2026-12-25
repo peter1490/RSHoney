@@ -1,0 +1,798 @@
+# Second round of conversations with the lab reference `dovecot-2.4.1`: login after CAPABILITY,
+# FETCH response order, CONDSTORE, MIME descriptions, changes made by other sessions, nested
+# mailbox names and smaller cases. Captured with examples/capture_reference.rs, replayed by
+# tests/dovecot_parity.rs. Every scenario starts from the seeded mailbox. A step with `open`
+# makes another connection; `on` names the connection a step uses; an empty `raw` only reads.
+scenarios:
+  - id: fix-login-cap-imaps
+    service: imaps
+    steps:
+      - send: "c1 CAPABILITY"
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CAPABILITY"
+      - send: "a3 LOGOUT"
+  - id: fix-login-cap-imaps-plain
+    service: imaps
+    steps:
+      - send: "c1 CAPABILITY"
+      - send: "a1 AUTHENTICATE PLAIN"
+      - send: "AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "a2 NOOP"
+  - id: fix-login-cap-imaps-saslir
+    service: imaps
+    steps:
+      - send: "c1 CAPABILITY"
+      - send: "a1 AUTHENTICATE PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "a2 NOOP"
+  - id: fix-login-nocap-imaps-plain
+    service: imaps
+    steps:
+      - send: "a1 AUTHENTICATE PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "a2 NOOP"
+  - id: fix-login-cap-imaps-wrong-first
+    service: imaps
+    steps:
+      - send: "c1 CAPABILITY"
+      - {send: "a0 LOGIN jsmith wrong1", wait_ms: 60000}
+      - {send: "a1 LOGIN jsmith Northwind2026!", wait_ms: 60000}
+  - id: fix-login-cap-before-starttls
+    service: imap
+    steps:
+      - send: "c1 CAPABILITY"
+      - {send: "t STARTTLS", starttls: true}
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 NOOP"
+  - id: fix-login-cap-after-starttls
+    service: imap
+    steps:
+      - {send: "t STARTTLS", starttls: true}
+      - send: "c1 CAPABILITY"
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 NOOP"
+  - id: fix-login-cap-both-starttls
+    service: imap
+    steps:
+      - send: "c0 CAPABILITY"
+      - {send: "t STARTTLS", starttls: true}
+      - send: "c1 CAPABILITY"
+      - send: "a1 AUTHENTICATE PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "a2 NOOP"
+  - id: fix-login-cap-lower
+    service: imaps
+    steps:
+      - send: "c1 capability extra words"
+      - send: "a1 login jsmith Northwind2026!"
+  - id: fix-login-other-commands-first
+    service: imaps
+    steps:
+      - send: "c1 NOOP"
+      - send: "c2 ID NIL"
+      - send: "a1 LOGIN jsmith Northwind2026!"
+  - id: fix-seen-order
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 UID FETCH 3 BODY[]"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a4 UID FETCH 3 (UID RFC822.SIZE BODY[])"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a5 UID FETCH 3 (BODY[1] INTERNALDATE)"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a6 FETCH 3 (BODY[1] INTERNALDATE UID RFC822.SIZE)"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a7 FETCH 3 (ENVELOPE BODY[TEXT]<0.5>)"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a8 FETCH 3 (RFC822.TEXT UID)"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a9 FETCH 3 (BODYSTRUCTURE RFC822.HEADER BODY[1]<0.5>)"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a10 FETCH 3 (BODY BODY[HEADER.FIELDS (SUBJECT)] BODY[1.MIME])"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a11 FETCH 3 (RFC822 RFC822.SIZE)"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a12 FETCH 3 (BINARY[1] UID BINARY.SIZE[1])"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a13 FETCH 3 (PREVIEW BODY[1] FLAGS UID)"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a14 FETCH 3 (EMAILID THREADID BODY[1])"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a15 FETCH 3 (PREVIEW BODY[1])"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a16 FETCH 3 (BODY.PEEK[1] BODY[2])"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "a17 UID FETCH 3 (FLAGS BODY[1])"
+      - send: "r STORE 3 -FLAGS.SILENT (\\Seen)"
+      - send: "b1 FETCH 3:4 (BODY[1])"
+      - send: "b2 UID FETCH 7 (BODY[HEADER] INTERNALDATE)"
+      - send: "b3 FETCH 6 (FLAGS UID)"
+  - id: fix-condstore-select
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX (CONDSTORE)"
+      - send: "a3 FETCH 3 BODY[1]"
+      - send: "a4 UID FETCH 7 BODY[HEADER]"
+      - send: "a5 FETCH 3 (FLAGS MODSEQ)"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "a6 FETCH 3 (UID MODSEQ BODY[1])"
+      - send: "a7 FETCH 6 (MODSEQ BODY[1] RFC822.SIZE)"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "a8 FETCH 3 (FLAGS BODY[1])"
+      - send: "a9 UID FETCH 7 (BODY[1] FLAGS)"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "b1 FETCH 3,6 (BODY[1])"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "b2 STORE 2:3 +FLAGS (\\Flagged)"
+      - send: "b3 STORE 2:3 -FLAGS (\\Flagged)"
+      - send: "b4 UID STORE 3 +FLAGS (\\Answered)"
+      - send: "b5 STORE 3 +FLAGS.SILENT (\\Draft)"
+      - send: "b6 UID STORE 3 -FLAGS.SILENT (\\Draft)"
+      - send: "b7 STORE 3 (UNCHANGEDSINCE 1000) +FLAGS (\\Flagged)"
+      - send: "b8 STORE 3 (UNCHANGEDSINCE 1) +FLAGS (\\Draft)"
+      - send: "b9 UID STORE 3 (UNCHANGEDSINCE 1000) +FLAGS.SILENT (\\Draft)"
+      - send: "c1 STORE 3 +FLAGS (\\Flagged)"
+      - send: "c2 UID STORE 3 +FLAGS.SILENT (\\Draft)"
+      - send: "c3 FETCH 3 (FLAGS)"
+      - send: "c4 UID FETCH 3 (FLAGS)"
+      - send: "c5 STORE 4 +FLAGS (\\Deleted)"
+      - send: "c6 EXPUNGE"
+      - send: "c7 NOOP"
+  - id: fix-condstore-enable
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "e1 ENABLE CONDSTORE"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 FETCH 3 BODY[1]"
+      - send: "a4 UID FETCH 7 BODY[HEADER]"
+      - send: "a5 FETCH 3 (FLAGS MODSEQ)"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "a6 FETCH 3 (UID MODSEQ BODY[1])"
+      - send: "a7 FETCH 6 (MODSEQ BODY[1] RFC822.SIZE)"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "a8 FETCH 3 (FLAGS BODY[1])"
+      - send: "a9 UID FETCH 7 (BODY[1] FLAGS)"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "b1 FETCH 3,6 (BODY[1])"
+      - send: "r STORE 3,6 -FLAGS.SILENT (\\Seen)"
+      - send: "b2 STORE 2:3 +FLAGS (\\Flagged)"
+      - send: "b3 STORE 2:3 -FLAGS (\\Flagged)"
+  - id: fix-condstore-by-fetch
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 FETCH 3 (MODSEQ)"
+      - send: "a4 FETCH 6 (BODY[1])"
+      - send: "a5 STORE 3 +FLAGS (\\Flagged)"
+      - send: "a6 UID STORE 3 -FLAGS (\\Flagged)"
+      - send: "a7 FETCH 3 (FLAGS)"
+  - id: fix-qresync-changes
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "e1 ENABLE QRESYNC"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 FETCH 3 BODY[1]"
+      - send: "a4 STORE 2 +FLAGS (\\Flagged)"
+      - send: "a5 UID STORE 2 +FLAGS.SILENT (\\Draft)"
+      - send: "a6 STORE 2 +FLAGS.SILENT (\\Answered)"
+      - send: "a7 FETCH 6 (FLAGS)"
+      - send: "a8 FETCH 6 (BODY[1] MODSEQ)"
+      - send: "a9 STORE 4 +FLAGS (\\Deleted)"
+      - send: "b1 EXPUNGE"
+      - send: "b2 UID STORE 3 +FLAGS.SILENT (\\Deleted)"
+      - send: "b3 UID EXPUNGE 3"
+      - send: "b4 EXPUNGE"
+      - send: "b5 STORE 1 +FLAGS.SILENT (\\Deleted)"
+      - send: "b6 CLOSE"
+  - id: fix-qresync-selected-first
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "e1 ENABLE QRESYNC"
+      - send: "a3 STORE 2 +FLAGS (\\Flagged)"
+      - send: "a4 STORE 4 +FLAGS (\\Deleted)"
+      - send: "a5 EXPUNGE"
+      - send: "a6 FETCH 1 (FLAGS)"
+  - id: fix-mime-text
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Cases"
+      - send: "a3 SELECT Cases"
+      - {raw: "p1 APPEND Cases {208+}\r\nDate: Mon, 6 Apr 2026 10:01:00 +0000\r\nFrom: Sender 1 <s1@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 1\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<p>one</p>\r\n<p>two</p>\r\n"}
+      - {raw: "p2 APPEND Cases {150+}\r\nDate: Mon, 6 Apr 2026 10:02:00 +0000\r\nFrom: Sender 2 <s2@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 2\r\n\r\none\r\ntwo\r\n"}
+      - {raw: "p3 APPEND Cases {224+}\r\nDate: Mon, 6 Apr 2026 10:03:00 +0000\r\nFrom: Sender 3 <s3@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 3\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; format=flowed; delsp=yes\r\n\r\none \r\ntwo\r\n\r\n"}
+      - {raw: "p4 APPEND Cases {325+}\r\nDate: Mon, 6 Apr 2026 10:04:00 +0000\r\nFrom: Sender 4 <s4@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 4\r\nMIME-Version: 1.0\r\nContent-Type: TEXT/Plain; CharSet=UTF-8; Name=\"A b.txt\"\r\nContent-Disposition: ATTACHMENT; FileName=\"x y.txt\"\r\nContent-Transfer-Encoding: Quoted-Printable\r\n\r\ncaf=C3=A9\r\n"}
+      - {raw: "p5 APPEND Cases {204+}\r\nDate: Mon, 6 Apr 2026 10:05:00 +0000\r\nFrom: Sender 5 <s5@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 5\r\nMIME-Version: 1.0\r\nContent-Transfer-Encoding: BASE64\r\n\r\naGVsbG8=\r\n"}
+      - {raw: "p6 APPEND Cases {199+}\r\nDate: Mon, 6 Apr 2026 10:06:00 +0000\r\nFrom: Sender 6 <s6@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 6\r\nMIME-Version: 1.0\r\nContent-Transfer-Encoding: 8BIT\r\n\r\nh\u00c3\u00a9\r\n\r\n"}
+      - {raw: "p7 APPEND Cases {207+}\r\nDate: Mon, 6 Apr 2026 10:07:00 +0000\r\nFrom: Sender 7 <s7@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 7\r\nMIME-Version: 1.0\r\nContent-Transfer-Encoding: x-Uuencode\r\n\r\nbegin\r\n\r\n"}
+      - {raw: "p8 APPEND Cases {212+}\r\nDate: Mon, 6 Apr 2026 10:08:00 +0000\r\nFrom: Sender 8 <s8@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 8\r\nMIME-Version: 1.0\r\nContent-Transfer-Encoding: 7bit trailing words\r\n\r\na\r\n\r\n"}
+      - {raw: "p9 APPEND Cases {205+}\r\nDate: Mon, 6 Apr 2026 10:09:00 +0000\r\nFrom: Sender 9 <s9@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 9\r\nMIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\n\r\na\r\nb\r\n"}
+      - {raw: "p10 APPEND Cases {189+}\r\nDate: Mon, 6 Apr 2026 10:10:00 +0000\r\nFrom: Sender 10 <s10@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 10\r\nMIME-Version: 1.0\r\nContent-Type: broken\r\n\r\na\r\n\r\n"}
+      - {raw: "p11 APPEND Cases {207+}\r\nDate: Mon, 6 Apr 2026 10:11:00 +0000\r\nFrom: Sender 11 <s11@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 11\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"\"; x=1\r\n\r\n\r\n"}
+      - {raw: "p12 APPEND Cases {379+}\r\nDate: Mon, 6 Apr 2026 10:12:00 +0000\r\nFrom: Sender 12 <s12@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 12\r\nMIME-Version: 1.0\r\nContent-Type: image/png;\r\n  name=pixel.png\r\nContent-ID: <pixel@x>\r\nContent-Description: A  very\r\n small picture\r\nContent-Language: en, fr\r\nContent-Location: http://x/p.png\r\nContent-MD5: Q2hlY2sgSW50ZWdyaXR5IQ==\r\n\r\nPNG\r\n"}
+      - {raw: "p13 APPEND Cases {212+}\r\nDate: Mon, 6 Apr 2026 10:13:00 +0000\r\nFrom: Sender 13 <s13@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 13\r\nContent-Type: text/plain\r\nContent-Language: de\r\n\r\nno version header\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE)"
+      - send: "g1 FETCH 1 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE)"
+      - send: "g2 FETCH 2 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE)"
+      - send: "g3 FETCH 3 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE)"
+      - send: "g4 FETCH 4 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE)"
+      - send: "g5 FETCH 5 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f6 FETCH 6 (BODYSTRUCTURE)"
+      - send: "g6 FETCH 6 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f7 FETCH 7 (BODYSTRUCTURE)"
+      - send: "g7 FETCH 7 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f8 FETCH 8 (BODYSTRUCTURE)"
+      - send: "g8 FETCH 8 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f9 FETCH 9 (BODYSTRUCTURE)"
+      - send: "g9 FETCH 9 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f10 FETCH 10 (BODYSTRUCTURE)"
+      - send: "g10 FETCH 10 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f11 FETCH 11 (BODYSTRUCTURE)"
+      - send: "g11 FETCH 11 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f12 FETCH 12 (BODYSTRUCTURE)"
+      - send: "g12 FETCH 12 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f13 FETCH 13 (BODYSTRUCTURE)"
+      - send: "g13 FETCH 13 (BODY ENVELOPE RFC822.SIZE)"
+  - id: fix-mime-params
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Cases"
+      - send: "a3 SELECT Cases"
+      - {raw: "p1 APPEND Cases {301+}\r\nDate: Mon, 6 Apr 2026 10:01:00 +0000\r\nFrom: Sender 1 <s1@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 1\r\nMIME-Version: 1.0\r\nContent-Type: application/pdf; name*0=\"long \"; name*1=\"name.pdf\"\r\nContent-Disposition: attachment; filename*=utf-8''%E2%82%AC%20rates.pdf\r\n\r\nx\r\n"}
+      - {raw: "p2 APPEND Cases {261+}\r\nDate: Mon, 6 Apr 2026 10:02:00 +0000\r\nFrom: Sender 2 <s2@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 2\r\nMIME-Version: 1.0\r\nContent-Type: application/x-thing; title*0*=us-ascii'en'This%20is%20; title*1=\"***\"; title*2*=%2A\r\n\r\nx\r\n"}
+      - {raw: "p3 APPEND Cases {289+}\r\nDate: Mon, 6 Apr 2026 10:03:00 +0000\r\nFrom: Sender 3 <s3@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 3\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii; name=\"=?utf-8?q?caf=C3=A9?=\"\r\nContent-Disposition: inline; filename=\"q\\\"uote.txt\"\r\n\r\nx\r\n"}
+      - {raw: "p4 APPEND Cases {218+}\r\nDate: Mon, 6 Apr 2026 10:04:00 +0000\r\nFrom: Sender 4 <s4@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 4\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; a=1; A=2; b; c=; =d; e=\"open\r\n\r\nx\r\n"}
+      - {raw: "p5 APPEND Cases {276+}\r\nDate: Mon, 6 Apr 2026 10:05:00 +0000\r\nFrom: Sender 5 <s5@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 5\r\nMIME-Version: 1.0\r\nContent-Type: text/plain (comment); (another) charset=(c)us-ascii\r\nContent-Disposition: attachment (c); size=3\r\n\r\nxyz\r\n"}
+      - {raw: "p6 APPEND Cases {243+}\r\nDate: Mon, 6 Apr 2026 10:06:00 +0000\r\nFrom: Sender 6 <s6@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 6\r\nMIME-Version: 1.0\r\nContent-Disposition: ; filename=a\r\nContent-Type: text / plain ; charset = utf-8\r\n\r\nx\r\n"}
+      - {raw: "p7 APPEND Cases {214+}\r\nDate: Mon, 6 Apr 2026 10:07:00 +0000\r\nFrom: Sender 7 <s7@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 7\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; name=unquoted value here\r\n\r\nx\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE)"
+      - send: "g1 FETCH 1 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE)"
+      - send: "g2 FETCH 2 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE)"
+      - send: "g3 FETCH 3 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE)"
+      - send: "g4 FETCH 4 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE)"
+      - send: "g5 FETCH 5 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f6 FETCH 6 (BODYSTRUCTURE)"
+      - send: "g6 FETCH 6 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f7 FETCH 7 (BODYSTRUCTURE)"
+      - send: "g7 FETCH 7 (BODY ENVELOPE RFC822.SIZE)"
+  - id: fix-mime-multipart
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Cases"
+      - send: "a3 SELECT Cases"
+      - {raw: "p1 APPEND Cases {310+}\r\nDate: Mon, 6 Apr 2026 10:01:00 +0000\r\nFrom: Sender 1 <s1@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 1\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nplain\r\nlines\r\n--b1\r\nContent-Type: text/html\r\n\r\n<b>x</b>\r\n--b1--\r\n\r\n"}
+      - {raw: "p2 APPEND Cases {427+}\r\nDate: Mon, 6 Apr 2026 10:02:00 +0000\r\nFrom: Sender 2 <s2@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 2\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=out\r\n\r\n--out\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=in\r\n\r\npreamble\r\n--in\r\n\r\nfirst\r\n--in\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nsecond\r\n--in--\r\n\r\n--out--\r\n\r\n"}
+      - {raw: "p3 APPEND Cases {323+}\r\nDate: Mon, 6 Apr 2026 10:03:00 +0000\r\nFrom: Sender 3 <s3@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 3\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=out\r\n\r\n--out\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\n\r\nno newline\r\n--out\r\nContent-Type: text/plain\r\n\r\ntail\r\n\r\n--out--\r\n\r\n"}
+      - {raw: "p4 APPEND Cases {222+}\r\nDate: Mon, 6 Apr 2026 10:04:00 +0000\r\nFrom: Sender 4 <s4@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 4\r\nMIME-Version: 1.0\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\nFrom: a@b\r\n\r\nbody\r\n\r\n"}
+      - {raw: "p5 APPEND Cases {205+}\r\nDate: Mon, 6 Apr 2026 10:05:00 +0000\r\nFrom: Sender 5 <s5@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 5\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed\r\n\r\nno boundary\r\n\r\n"}
+      - {raw: "p6 APPEND Cases {221+}\r\nDate: Mon, 6 Apr 2026 10:06:00 +0000\r\nFrom: Sender 6 <s6@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 6\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=absent\r\n\r\nnever used\r\n\r\n"}
+      - {raw: "p7 APPEND Cases {251+}\r\nDate: Mon, 6 Apr 2026 10:07:00 +0000\r\nFrom: Sender 7 <s7@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 7\r\nMIME-Version: 1.0\r\nContent-Type: multipart/digest; boundary=out\r\n\r\n--out\r\n\r\nSubject: digested\r\n\r\nd\r\n\r\n--out--\r\n\r\n"}
+      - {raw: "p8 APPEND Cases {285+}\r\nDate: Mon, 6 Apr 2026 10:08:00 +0000\r\nFrom: Sender 8 <s8@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 8\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=out; charset=x\r\nContent-Disposition: inline\r\nContent-Language: en\r\n\r\n--out\r\n\r\nunclosed\r\n"}
+      - {raw: "p9 APPEND Cases {215+}\r\nDate: Mon, 6 Apr 2026 10:09:00 +0000\r\nFrom: Sender 9 <s9@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 9\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=out\r\n\r\n--out--\r\n\r\n"}
+      - {raw: "p10 APPEND Cases {270+}\r\nDate: Mon, 6 Apr 2026 10:10:00 +0000\r\nFrom: Sender 10 <s10@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 10\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=out\r\n\r\n--out\r\nContent-Type: text/plain\r\n--out\r\n\r\n--out--\r\nepilogue\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE)"
+      - send: "g1 FETCH 1 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE)"
+      - send: "g2 FETCH 2 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE)"
+      - send: "g3 FETCH 3 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE)"
+      - send: "g4 FETCH 4 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE)"
+      - send: "g5 FETCH 5 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f6 FETCH 6 (BODYSTRUCTURE)"
+      - send: "g6 FETCH 6 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f7 FETCH 7 (BODYSTRUCTURE)"
+      - send: "g7 FETCH 7 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f8 FETCH 8 (BODYSTRUCTURE)"
+      - send: "g8 FETCH 8 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f9 FETCH 9 (BODYSTRUCTURE)"
+      - send: "g9 FETCH 9 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f10 FETCH 10 (BODYSTRUCTURE)"
+      - send: "g10 FETCH 10 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "h1 FETCH 2 (BODY.PEEK[1] BODY.PEEK[1.HEADER] BODY.PEEK[1.TEXT] BODY.PEEK[1.1] BODY.PEEK[1.2.MIME])"
+      - send: "h2 FETCH 3 (BODY.PEEK[1] BODY.PEEK[1.TEXT] BODY.PEEK[1.1] BODY.PEEK[2])"
+      - send: "h3 FETCH 4 (BODY.PEEK[1] BODY.PEEK[1.1] BODY.PEEK[1.HEADER])"
+  - id: fix-mime-envelope
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Cases"
+      - send: "a3 SELECT Cases"
+      - {raw: "p1 APPEND Cases {124+}\r\nDate: Mon, 6 Apr 2026 10:00:00 +0000\r\nSubject: folded subject\r\n continues here\r\nFrom: \"Quoted \\\"Name\\\"\" <a@b.example>\r\n\r\nb\r\n\r\n"}
+      - {raw: "p2 APPEND Cases {108+}\r\nSubject: has \"quotes\" and \\ backslash\r\nFrom: a@b.example (Comment Name)\r\nTo: undisclosed-recipients:;\r\n\r\nb\r\n\r\n"}
+      - {raw: "p3 APPEND Cases {150+}\r\nSubject:   two  spaces\tand tab   \r\nFrom: <@x.example,@y.example:u@z.example>\r\nTo: group: one@a.example, \"Two\" <two@b.example>;, three@c.example\r\n\r\nb\r\n\r\n"}
+      - {raw: "p4 APPEND Cases {96+}\r\nSubject: caf\u00c3\u00a9 au lait\r\nFrom: Jos\u00c3\u00a9 <j@b.example>\r\nTo: bob\r\nCc: <>\r\nBcc: \"\" <e@f.example>\r\n\r\nb\r\n\r\n"}
+      - {raw: "p5 APPEND Cases {96+}\r\nSubject:\r\nFrom: first@a.example\r\nFrom: second@a.example\r\nTo: x@a.example\r\nTo: y@a.example\r\n\r\nb\r\n\r\n"}
+      - {raw: "p6 APPEND Cases {174+}\r\nSubject: one\r\nSubject: two\r\nDate: first\r\nDate: second\r\nMessage-ID: <1@a>\r\nMessage-ID: <2@a>\r\nFrom: A\r\n Folded <a@b.example>\r\nSender: s@b.example\r\nReply-To: r@b.example\r\n\r\nb\r\n\r\n"}
+      - {raw: "p7 APPEND Cases {103+}\r\nFrom: broken <a@b.example\r\nTo: a.b c@d.example\r\nCc: @nodomain, user@\r\nIn-Reply-To: <x@y>\r\n\t<z@w>\r\n\r\nb\r\n\r\n"}
+      - {raw: "p8 APPEND Cases {22+}\r\nX-Nothing: here\r\n\r\nb\r\n\r\n"}
+      - {raw: "p9 APPEND Cases {161+}\r\nFrom: =?utf-8?q?Zo=C3=AB?= <z@b.example>\r\nSubject: =?utf-8?q?enc?= =?utf-8?q?oded?=\r\nTo: \"Last, First\" <lf@b.example>, plain@b.example,, <angle@b.example>\r\n\r\nb\r\n\r\n"}
+      - {raw: "p10 APPEND Cases {97+}\r\nFrom: x@[192.0.2.1]\r\nTo: \"odd local\"@b.example\r\nCc: a@b.example <c@d.example>\r\nSubject: \"\"\r\n\r\nb\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE)"
+      - send: "g1 FETCH 1 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE)"
+      - send: "g2 FETCH 2 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE)"
+      - send: "g3 FETCH 3 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE)"
+      - send: "g4 FETCH 4 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE)"
+      - send: "g5 FETCH 5 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f6 FETCH 6 (BODYSTRUCTURE)"
+      - send: "g6 FETCH 6 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f7 FETCH 7 (BODYSTRUCTURE)"
+      - send: "g7 FETCH 7 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f8 FETCH 8 (BODYSTRUCTURE)"
+      - send: "g8 FETCH 8 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f9 FETCH 9 (BODYSTRUCTURE)"
+      - send: "g9 FETCH 9 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "f10 FETCH 10 (BODYSTRUCTURE)"
+      - send: "g10 FETCH 10 (BODY ENVELOPE RFC822.SIZE)"
+  - id: fix-mime-bare-lf
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Cases"
+      - send: "a3 SELECT Cases"
+      - {raw: "p1 APPEND Cases {247+}\r\nDate: Mon, 6 Apr 2026 10:01:00 +0000\nFrom: Sender 1 <s1@northwind-trading.example>\nTo: jsmith@northwind-trading.example\nSubject: case 1\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=out\n\n--out\nContent-Type: text/plain\n\none\ntwo\n--out--\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 1 (BODY.PEEK[1] BODY.PEEK[1.MIME])"
+  - id: fix-mime-seeded
+    service: imaps
+    steps:
+      - send: "a1 LOGIN mlopez Welcome123"
+      - send: "a2 LIST \"\" \"*\""
+      - send: "a3 STATUS Sent (MESSAGES UIDNEXT UIDVALIDITY UNSEEN SIZE HIGHESTMODSEQ)"
+      - send: "a4 EXAMINE Sent"
+      - send: "a5 FETCH 1:2 (BODYSTRUCTURE)"
+      - send: "a6 FETCH 1:2 (BODY ENVELOPE RFC822.SIZE)"
+      - send: "a7 FETCH 1:2 (PREVIEW)"
+      - send: "a8 FETCH 1:2 (BODY.PEEK[1])"
+  - id: fix-idle-changes
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - send: "a3 IDLE"
+      - {on: "b", raw: "b2 APPEND INBOX {169+}\r\nDate: Mon, 6 Apr 2026 10:30:00 +0000\r\nFrom: Sender 30 <s30@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 30\r\nMIME-Version: 1.0\r\n\r\nnew\r\n\r\n"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b3 SELECT INBOX"}
+      - {on: "b", send: "b4 STORE 1 +FLAGS (\\Flagged)"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b5 STORE 4 +FLAGS (\\Deleted)"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b6 EXPUNGE"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b7 STORE 1 +FLAGS (NewKeyword)"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b8 COPY 1 INBOX"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b9 MOVE 1 Trash"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - send: "DONE"
+      - send: "a4 NOOP"
+      - send: "a5 FETCH 1:* (FLAGS)"
+  - id: fix-idle-condstore
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "e1 ENABLE CONDSTORE"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - send: "a3 IDLE"
+      - {on: "b", send: "b2 SELECT INBOX"}
+      - {on: "b", send: "b3 STORE 1 +FLAGS (\\Flagged)"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b4 STORE 4 +FLAGS (\\Deleted)"}
+      - {on: "b", send: "b5 EXPUNGE"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - send: "DONE"
+  - id: fix-idle-qresync
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "e1 ENABLE QRESYNC"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - send: "a3 IDLE"
+      - {on: "b", send: "b2 SELECT INBOX"}
+      - {on: "b", send: "b3 STORE 1 +FLAGS (\\Flagged)"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - {on: "b", send: "b4 STORE 4 +FLAGS (\\Deleted)"}
+      - {on: "b", send: "b5 EXPUNGE"}
+      - {wait_ms: 4000, quiet_ms: 1500, raw: ""}
+      - send: "DONE"
+      - send: "a4 NOOP"
+  - id: fix-noop-order
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - {on: "b", send: "b2 SELECT INBOX"}
+      - {on: "b", send: "b3 STORE 1 +FLAGS (\\Flagged)"}
+      - {on: "b", send: "b4 STORE 2,5 +FLAGS (\\Deleted)"}
+      - {on: "b", send: "b5 EXPUNGE"}
+      - {on: "b", send: "b6 STORE 4 +FLAGS (\\Answered)"}
+      - send: "a3 NOOP"
+      - send: "a4 FETCH 1:* (UID FLAGS)"
+  - id: fix-unsolicited-commands
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - {on: "b", send: "b2 SELECT INBOX"}
+      - {on: "b", send: "b3 STORE 1 +FLAGS (\\Flagged)"}
+      - send: "a3 UID SEARCH ALL"
+      - {on: "b", send: "b4 STORE 2 +FLAGS (\\Flagged)"}
+      - send: "a4 SEARCH FLAGGED"
+      - {on: "b", send: "b5 STORE 3 +FLAGS (\\Flagged)"}
+      - send: "a5 FETCH 4 (FLAGS)"
+      - {on: "b", send: "b6 STORE 4 +FLAGS (\\Flagged)"}
+      - send: "a6 STORE 5 +FLAGS (\\Draft)"
+      - {on: "b", send: "b7 STORE 5 +FLAGS (\\Answered)"}
+      - send: "a7 STATUS Sent (MESSAGES)"
+      - {on: "b", send: "b8 STORE 6 +FLAGS (\\Deleted)"}
+      - send: "a8 CHECK"
+      - {on: "b", send: "b9 EXPUNGE"}
+      - send: "a9 FETCH 1 (FLAGS)"
+      - send: "c1 SEARCH ALL"
+      - send: "c2 UID FETCH 1 (FLAGS)"
+      - send: "c3 NOOP"
+      - {on: "b", send: "c4 STORE 1 -FLAGS (\\Flagged)"}
+      - send: "a9 LIST \"\" Sent"
+      - send: "c5 NOOP"
+  - id: fix-check-after-copy
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - {on: "b", send: "b2 SELECT Sent"}
+      - {on: "b", send: "b3 COPY 1 INBOX"}
+      - send: "a3 CHECK"
+      - {on: "b", send: "b4 COPY 2 INBOX"}
+      - send: "a4 NOOP"
+      - {on: "b", send: "b5 COPY 1 INBOX"}
+      - send: "a5 UID SEARCH ALL"
+      - {on: "b", send: "b6 COPY 1 INBOX"}
+      - send: "a6 FETCH 1 (UID)"
+      - send: "a7 NOOP"
+  - id: fix-recent-two-sessions
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - {on: "b", send: "b2 SELECT INBOX"}
+      - {on: "b", raw: "b3 APPEND INBOX {169+}\r\nDate: Mon, 6 Apr 2026 10:30:00 +0000\r\nFrom: Sender 30 <s30@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 30\r\nMIME-Version: 1.0\r\n\r\nnew\r\n\r\n"}
+      - send: "a3 NOOP"
+      - send: "a4 SEARCH RECENT"
+      - {on: "b", send: "b4 SEARCH RECENT"}
+      - send: "a5 FETCH 7 (FLAGS)"
+      - {on: "b", send: "b5 FETCH 7 (FLAGS)"}
+      - {on: "b", raw: "b6 APPEND Sent {169+}\r\nDate: Mon, 6 Apr 2026 10:30:00 +0000\r\nFrom: Sender 30 <s30@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 30\r\nMIME-Version: 1.0\r\n\r\nnew\r\n\r\n"}
+      - send: "a6 STATUS Sent (MESSAGES RECENT)"
+  - id: fix-pop-against-imap
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - {open: "b"}
+      - {on: "b", send: "b1 LOGIN jsmith Northwind2026!"}
+      - {open: "p", service: "pop3s"}
+      - {on: "p", send: "USER jsmith"}
+      - {on: "p", send: "PASS Northwind2026!"}
+      - {on: "p", send: "RETR 3"}
+      - {on: "p", send: "DELE 1"}
+      - send: "a3 NOOP"
+      - {on: "p", send: "QUIT"}
+      - send: "a4 NOOP"
+      - send: "a5 FETCH 1:* (UID FLAGS)"
+  - id: fix-create-implied-parents
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE a.b.c"
+      - send: "a3 LIST \"\" \"a*\""
+      - send: "a4 LIST \"\" \"%\""
+      - send: "a5 LIST \"\" \"a.%\""
+      - send: "a6 SELECT a"
+      - send: "a7 SELECT a.b"
+      - send: "a8 STATUS a.b (MESSAGES)"
+      - send: "a9 DELETE a.b"
+      - send: "b1 EXAMINE a.b"
+      - send: "b2 SUBSCRIBE a.b"
+      - send: "b3 LSUB \"\" \"a*\""
+      - send: "b4 LSUB \"\" \"%\""
+      - send: "b5 CREATE a.b"
+      - send: "b6 LIST \"\" \"a*\""
+      - send: "b7 SELECT a.b"
+      - send: "b8 CLOSE"
+      - send: "b9 DELETE a.b.c"
+      - send: "c1 LIST \"\" \"a*\""
+      - send: "c2 DELETE a.b"
+      - send: "c3 LIST \"\" \"a*\""
+  - id: fix-create-parents-vanish
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE a.b.c"
+      - send: "a3 DELETE a.b.c"
+      - send: "a4 LIST \"\" \"a*\""
+      - send: "a5 CREATE x."
+      - send: "a6 LIST \"\" \"x*\""
+      - send: "a7 SELECT x"
+      - send: "a8 CREATE x"
+      - send: "a9 LIST \"\" \"x*\""
+  - id: fix-create-nested-ops
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Clients.Acme.2026"
+      - send: "a3 SUBSCRIBE Clients.Acme.2026"
+      - send: "a4 SELECT INBOX"
+      - send: "a5 COPY 1 Clients.Acme"
+      - send: "a6 APPEND Clients.Acme {3+}\r\nx\r\n"
+      - send: "a7 LIST \"\" \"Clients*\""
+      - send: "a8 RENAME Clients.Acme Clients.Other"
+      - send: "a9 LIST \"\" \"Clients*\""
+      - send: "b1 RENAME Clients Customers"
+      - send: "b2 LIST \"\" \"C*\""
+      - send: "b3 LSUB \"\" \"*\""
+      - send: "b4 DELETE Archive"
+      - send: "b5 LIST \"\" \"Archive*\""
+      - send: "b6 SELECT Archive"
+      - send: "b7 DELETE Archive"
+      - send: "b8 CREATE Archive"
+      - send: "b9 LIST \"\" \"Archive*\""
+      - send: "c1 LIST (SUBSCRIBED) \"\" \"*\" RETURN (CHILDREN)"
+      - send: "c2 LIST \"\" \"*\" RETURN (CHILDREN SPECIAL-USE)"
+      - send: "c3 LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"%\""
+  - id: fix-mutf7-errors
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE \"a&b\""
+      - send: "a3 CREATE \"&\""
+      - send: "a4 CREATE \"a&-b\""
+      - send: "a5 CREATE \"&AOk\""
+      - send: "a6 CREATE \"&AGE-\""
+      - send: "a7 SELECT \"a&b\""
+      - send: "a8 EXAMINE \"a&b\""
+      - send: "a9 STATUS \"a&b\" (MESSAGES)"
+      - send: "b1 DELETE \"a&b\""
+      - send: "b2 RENAME Sent \"a&b\""
+      - send: "b3 RENAME \"a&b\" c"
+      - send: "b4 SUBSCRIBE \"a&b\""
+      - send: "b5 UNSUBSCRIBE \"a&b\""
+      - send: "b6 LIST \"\" \"a&*\""
+      - send: "b7 APPEND \"a&b\" {3+}\r\nx\r\n"
+      - send: "b8 SELECT INBOX"
+      - send: "b9 COPY 1 \"a&b\""
+      - send: "c1 MOVE 1 \"a&b\""
+      - send: "c2 GETQUOTAROOT \"a&b\""
+      - send: "c3 MYRIGHTS \"a&b\""
+      - send: "c4 LSUB \"\" \"a&b\""
+  - id: fix-list-inbox-case
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 LIST \"\" \"inbox*\""
+      - send: "a3 LIST \"\" \"iNbOx%\""
+      - send: "a4 LIST \"\" \"inbox.%\""
+      - send: "a5 LIST \"\" \"inbo%\""
+      - send: "a6 LIST \"\" \"INBOX*\""
+      - send: "a7 LIST \"\" \"in*\""
+      - send: "a8 LSUB \"\" \"inbox*\""
+      - send: "a9 LIST \"\" \"inbox\""
+      - send: "b1 LIST \"\" \"sent\""
+      - send: "b2 LIST \"\" \"*box\""
+      - send: "b3 LIST \"inbox\" \"*\""
+      - send: "b4 CREATE inbox.sub"
+      - send: "b5 LIST \"\" \"inbox*\""
+      - send: "b6 LIST \"\" \"INBOX.%\""
+  - id: fix-lsub-after-rename
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 RENAME Sent SentOld"
+      - send: "a3 LSUB \"\" \"*\""
+      - send: "a4 LIST (SUBSCRIBED) \"\" \"*\""
+      - send: "a5 RENAME Archive Arch2"
+      - send: "a6 LSUB \"\" \"*\""
+      - send: "a7 LIST (SUBSCRIBED) \"\" \"*\""
+      - send: "a8 LSUB \"\" \"%\""
+      - send: "a9 DELETE Trash"
+      - send: "b1 LSUB \"\" \"*\""
+      - send: "b2 LIST (SUBSCRIBED) \"\" \"*\" RETURN (CHILDREN SPECIAL-USE)"
+  - id: fix-binary-unknown-cte
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Cases"
+      - send: "a3 SELECT Cases"
+      - {raw: "p1 APPEND Cases {241+}\r\nDate: Mon, 6 Apr 2026 10:01:00 +0000\r\nFrom: Sender 1 <s1@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 1\r\nMIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: x-foo\r\n\r\ndata\r\n\r\n"}
+      - send: "a4 FETCH 1 (BINARY.PEEK[1])"
+      - send: "a5 UID FETCH 1 (BINARY[1])"
+      - send: "a6 FETCH 1 (BINARY.SIZE[1])"
+      - send: "a7 FETCH 1 (UID BINARY.PEEK[1] RFC822.SIZE)"
+      - send: "a8 FETCH 1 (BINARY[1]<0.2>)"
+      - send: "a9 FETCH 1 (FLAGS)"
+  - id: fix-preview
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Cases"
+      - send: "a3 SELECT Cases"
+      - {raw: "p1 APPEND Cases {313+}\r\nDate: Mon, 6 Apr 2026 10:01:00 +0000\r\nFrom: Sender 1 <s1@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 1\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><title>Big sale</title><style>p { x: y }</style></head><body><h1>Today</h1><p>only</p></body></html>\r\n"}
+      - {raw: "p2 APPEND Cases {294+}\r\nDate: Mon, 6 Apr 2026 10:02:00 +0000\r\nFrom: Sender 2 <s2@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 2\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>before</p><blockquote>quoted words<blockquote>deeper</blockquote></blockquote><p>after</p>\r\n"}
+      - {raw: "p3 APPEND Cases {237+}\r\nDate: Mon, 6 Apr 2026 10:03:00 +0000\r\nFrom: Sender 3 <s3@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 3\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<blockquote>only quoted</blockquote>\r\n"}
+      - {raw: "p4 APPEND Cases {301+}\r\nDate: Mon, 6 Apr 2026 10:04:00 +0000\r\nFrom: Sender 4 <s4@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 4\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\na<br>b<br/>c<p>d</p>&amp;&lt;&gt;&quot;&apos;&nbsp;e &#65;&#x42; &bogus; f & g &copy; h&unterminated\r\n"}
+      - {raw: "p5 APPEND Cases {317+}\r\nDate: Mon, 6 Apr 2026 10:05:00 +0000\r\nFrom: Sender 5 <s5@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 5\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\nx<!-- comment > still -->y<script type=\"a\">alert('<p>no</p>')</script>z<![CDATA[cd <ata> ]]>w<a title=\"q>r\">link</a>\r\n"}
+      - {raw: "p6 APPEND Cases {512+}\r\nDate: Mon, 6 Apr 2026 10:06:00 +0000\r\nFrom: Sender 6 <s6@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 6\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div>word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word </div>\r\n"}
+      - {raw: "p7 APPEND Cases {256+}\r\nDate: Mon, 6 Apr 2026 10:07:00 +0000\r\nFrom: Sender 7 <s7@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 7\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n> quoted\r\n> more\r\n\r\nreply   text\r\n> again\r\nend \u00c3\u00a9\u00e2\u0082\u00ac\r\n\r\n"}
+      - {raw: "p8 APPEND Cases {316+}\r\nDate: Mon, 6 Apr 2026 10:08:00 +0000\r\nFrom: Sender 8 <s8@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 8\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>from html</p>\r\n--b1\r\nContent-Type: text/plain\r\n\r\nfrom plain\r\n--b1--\r\n\r\n"}
+      - {raw: "p9 APPEND Cases {326+}\r\nDate: Mon, 6 Apr 2026 10:09:00 +0000\r\nFrom: Sender 9 <s9@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 9\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<style>only</style>\r\n--b1\r\nContent-Type: text/plain\r\n\r\nthen <b>plain</b> &amp;\r\n--b1--\r\n\r\n"}
+      - {raw: "p10 APPEND Cases {213+}\r\nDate: Mon, 6 Apr 2026 10:10:00 +0000\r\nFrom: Sender 10 <s10@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 10\r\nMIME-Version: 1.0\r\nContent-Type: application/xhtml+xml\r\n\r\n<p>xhtml</p>\r\n"}
+      - {raw: "p11 APPEND Cases {210+}\r\nDate: Mon, 6 Apr 2026 10:11:00 +0000\r\nFrom: Sender 11 <s11@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 11\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\n\r\n"}
+      - {raw: "p12 APPEND Cases {192+}\r\nDate: Mon, 6 Apr 2026 10:12:00 +0000\r\nFrom: Sender 12 <s12@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 12\r\nMIME-Version: 1.0\r\nContent-Type: image/png\r\n\r\nPNG\r\n"}
+      - {raw: "p13 APPEND Cases {366+}\r\nDate: Mon, 6 Apr 2026 10:13:00 +0000\r\nFrom: Sender 13 <s13@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 13\r\nMIME-Version: 1.0\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yz\r\n"}
+      - {raw: "p14 APPEND Cases {418+}\r\nDate: Mon, 6 Apr 2026 10:14:00 +0000\r\nFrom: Sender 14 <s14@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: case 14\r\nMIME-Version: 1.0\r\n\r\n> qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\r\n\r\n"}
+      - send: "f1 FETCH 1 (PREVIEW)"
+      - send: "f2 FETCH 2 (PREVIEW)"
+      - send: "f3 FETCH 3 (PREVIEW)"
+      - send: "f4 FETCH 4 (PREVIEW)"
+      - send: "f5 FETCH 5 (PREVIEW)"
+      - send: "f6 FETCH 6 (PREVIEW)"
+      - send: "f7 FETCH 7 (PREVIEW)"
+      - send: "f8 FETCH 8 (PREVIEW)"
+      - send: "f9 FETCH 9 (PREVIEW)"
+      - send: "f10 FETCH 10 (PREVIEW)"
+      - send: "f11 FETCH 11 (PREVIEW)"
+      - send: "f12 FETCH 12 (PREVIEW)"
+      - send: "f13 FETCH 13 (PREVIEW)"
+      - send: "f14 FETCH 14 (PREVIEW)"
+  - id: fix-pop-trailing-cr
+    service: pop3s
+    steps:
+      - send: "USER jsmith"
+      - send: "PASS Northwind2026!"
+      - {raw: "LIST 1\r\r\n"}
+      - {raw: "LIST 1 \r\r\n"}
+      - {raw: "UIDL 1\r\r\n"}
+      - {raw: "RETR 1\r\r\n"}
+      - {raw: "TOP 1 0\r\r\n"}
+      - {raw: "DELE 1\r\r\n"}
+      - {raw: "STAT\r\r\n"}
+      - {raw: "NOOP\r\r\n"}
+      - {raw: "LIST\r\r\n"}
+      - {raw: "LIST 1x\r\n"}
+      - {raw: "LIST 1 2\r\n"}
+      - {raw: "RSET\r\r\n"}
+      - {raw: "QUIT\r\r\n"}
+  - id: fix-held-params
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Held"
+      - send: "a3 SELECT Held"
+      - {raw: "p1 APPEND Held {233+}\r\nDate: Mon, 6 Apr 2026 11:01:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h1\r\nMIME-Version: 1.0\r\nContent-Type: application/pdf; name*0=\"long \"; x=1; name*1=\"name.pdf\"; y=2\r\n\r\nx\r\n\r\n"}
+      - {raw: "p2 APPEND Held {229+}\r\nDate: Mon, 6 Apr 2026 11:02:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h2\r\nMIME-Version: 1.0\r\nContent-Type: application/pdf; name=plain.pdf; name*0=ext; name*1=.pdf\r\n\r\nx\r\n\r\n"}
+      - {raw: "p3 APPEND Held {250+}\r\nDate: Mon, 6 Apr 2026 11:03:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h3\r\nMIME-Version: 1.0\r\nContent-Type: application/pdf; b*1=two; a=1; b*0=one; c*=iso-8859-1''%E9t%E9; d*=utf-8''%ZZ\r\n\r\nx\r\n\r\n"}
+      - {raw: "p4 APPEND Held {280+}\r\nDate: Mon, 6 Apr 2026 11:04:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h4\r\nMIME-Version: 1.0\r\nContent-Type: application/pdf; gap*0=a; gap*2=c; e=2\r\nContent-Disposition: attachment; filename*1=b; filename*0=a; size=1\r\n\r\nx\r\n\r\n"}
+      - {raw: "p5 APPEND Held {254+}\r\nDate: Mon, 6 Apr 2026 11:05:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h5\r\nMIME-Version: 1.0\r\nContent-Type: application/pdf ;\tname = \"a;b\" ; junk ; =; z=3;\r\nContent-Disposition: attachment;\r\n\r\nx\r\n\r\n"}
+      - {raw: "p6 APPEND Held {309+}\r\nDate: Mon, 6 Apr 2026 11:06:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h6\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"utf-8\"; CHARSET=latin1; Format=Flowed\r\nContent-Disposition: InLine; FileName=A.TXT\r\nContent-Transfer-Encoding: 8BIT\r\n\r\nx\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f6 FETCH 6 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+  - id: fix-held-headers
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Held"
+      - send: "a3 SELECT Held"
+      - {raw: "p1 APPEND Held {205+}\r\nDate: Mon, 6 Apr 2026 11:01:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h1\r\nMIME-Version: 1.0\r\nContent-Type: text\r\nContent-Transfer-Encoding:\r\n\r\nx\r\n\r\n"}
+      - {raw: "p2 APPEND Held {221+}\r\nDate: Mon, 6 Apr 2026 11:02:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h2\r\nMIME-Version: 1.0\r\nContent-Type: text/\r\nContent-Transfer-Encoding: (c) base64 (d)\r\n\r\nx\r\n\r\n"}
+      - {raw: "p3 APPEND Held {219+}\r\nDate: Mon, 6 Apr 2026 11:03:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h3\r\nMIME-Version: 1.0\r\nContent-Type: /plain\r\nContent-Language: en, fr-CA (note), de\r\n\r\nx\r\n\r\n"}
+      - {raw: "p4 APPEND Held {213+}\r\nDate: Mon, 6 Apr 2026 11:04:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h4\r\nMIME-Version: 1.0\r\nContent-Type:\r\nContent-Language:\r\nContent-Disposition:\r\n\r\nx\r\n\r\n"}
+      - {raw: "p5 APPEND Held {330+}\r\nDate: Mon, 6 Apr 2026 11:05:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h5\r\nMIME-Version: 1.0\r\nContent-Type: text/plain junk\r\nContent-Language: en fr\r\nContent-ID: <a@b>\r\n\t(c)\r\nContent-Description: two\r\n words\r\nContent-MD5: abc==\r\nContent-Location: http://x.example/y\r\n\r\nx\r\n\r\n"}
+      - {raw: "p6 APPEND Held {280+}\r\nDate: Mon, 6 Apr 2026 11:06:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h6\r\nMIME-Version: 1.0\r\nContent-Type: audio/basic\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f6 FETCH 6 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+  - id: fix-held-nesting
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Held"
+      - send: "a3 SELECT Held"
+      - {raw: "p1 APPEND Held {324+}\r\nDate: Mon, 6 Apr 2026 11:01:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h1\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=out\r\n\r\n--out\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=in\r\n\r\n--in\r\n\r\nx\r\n--in--\r\n--out--\r\n\r\n"}
+      - {raw: "p2 APPEND Held {261+}\r\nDate: Mon, 6 Apr 2026 11:02:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h2\r\nMIME-Version: 1.0\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=in\r\n\r\n--in\r\n\r\nx\r\n--in--\r\n\r\n"}
+      - {raw: "p3 APPEND Held {294+}\r\nDate: Mon, 6 Apr 2026 11:03:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h3\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/mixed; boundary=b1\r\n\r\n--b1\r\n\r\nx\r\n--b1--\r\nepilogue\r\n--b\r\n\r\ny\r\n--b--\r\n\r\n"}
+      - {raw: "p4 APPEND Held {282+}\r\nDate: Mon, 6 Apr 2026 11:04:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h4\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=out\r\n\r\n--out\r\nContent-Type: multipart/mixed; boundary=in\r\n\r\n--in\r\n\r\nx\r\n--out\r\n\r\ny\r\n--out--\r\n"}
+      - {raw: "p5 APPEND Held {295+}\r\nDate: Mon, 6 Apr 2026 11:05:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: h5\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"o o\"\r\n\r\n--o o \t\r\nContent-Type: text/plain\r\n\r\n\r\n--o o\r\nContent-Type: text/plain\r\n--o o\r\n\r\n\r\n\r\n--o o--\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+  - id: fix-held-addresses
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Held"
+      - send: "a3 SELECT Held"
+      - {raw: "p1 APPEND Held {269+}\r\nDate: Mon, 6 Apr 2026 11:01:00 +0000\r\nFrom: \"Doe, John\" <jd@a.example>\r\nTo: John \"Q\" Public <jqp@a.example>, =?utf-8?q?Ren=C3=A9?= <r@a.example>\r\nCc: u@[10.0.0.1] (literal host), <@r1.example,@r2.example:via@a.example>\r\nBcc: undisclosed-recipients:;\r\nSubject: h1\r\n\r\nx\r\n\r\n"}
+      - {raw: "p2 APPEND Held {162+}\r\nDate: Mon, 6 Apr 2026 11:02:00 +0000\r\nFrom: team: a@a.example, \"B\" <b@a.example>\r\nTo: <only@a.example>\r\nCc: one@a.example (nested (comment) here)\r\nSubject:\r\n\r\nx\r\n\r\n"}
+      - {raw: "p3 APPEND Held {201+}\r\nDate: Mon, 6 Apr 2026 11:03:00 +0000\r\nFrom: x@a.example\r\nTo: first@a.example\r\nTo: second@a.example\r\nSubject: first\r\nSubject: second\r\nSender:\r\nReply-To: not an address\r\nIn-Reply-To: <a@b>\r\n <c@d>\r\n\r\nx\r\n\r\n"}
+      - {raw: "p4 APPEND Held {155+}\r\nDate: Mon, 6 Apr 2026 11:04:00 +0000\r\nFrom: j.doe.@a..example\r\nTo: John Doe\r\nCc: \"quoted only\"\r\nBcc: <>\r\nSubject:    \r\nMessage-ID:  <id@a.example>  \r\n\r\nx\r\n\r\n"}
+      - {raw: "p5 APPEND Held {202+}\r\nDate: Mon, 6 Apr 2026 11:05:00 +0000\r\nFrom: Long\r\n Folded Name <f@a.example>\r\nTo: a@a.example;b@a.example\r\nCc: a@a.example b@a.example\r\nBcc: <a@a.example> trailing, b@a.example\r\nSubject: tab\there\r\n\r\nx\r\n\r\n"}
+      - {raw: "p6 APPEND Held {181+}\r\nDate: Mon, 6 Apr 2026 11:06:00 +0000\r\nFrom: \"back\\\\slash \\\"q\\\"\" <s@a.example>\r\nTo: Ren\u00c3\u00a9 <r@a.example>\r\nCc: =?iso-8859-1?q?Andr=E9?= Pirard <p@a.example>\r\nSubject: caf\u00c3\u00a9  two\r\n\r\nx\r\n\r\n"}
+      - {raw: "p7 APPEND Held {151+}\r\nDate: Mon, 6 Apr 2026 11:07:00 +0000\r\nFrom: <broken@a.example\r\nTo: <@route.example broken@a.example>\r\nCc: name <@a.example>\r\nBcc: @\r\nSubject: h7\r\n\r\nx\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f6 FETCH 6 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f7 FETCH 7 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+  - id: fix-held-closing
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Held"
+      - send: "a3 SELECT Held"
+      - {raw: "p1 APPEND Held {328+}\r\nDate: Mon, 6 Apr 2026 11:01:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: c1\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\n\r\nx\r\n--c--\r\n--b--\r\n--a--\r\n\r\n"}
+      - {raw: "p2 APPEND Held {317+}\r\nDate: Mon, 6 Apr 2026 11:02:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: c2\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n\r\n--a--\r\n\r\n"}
+      - {raw: "p3 APPEND Held {322+}\r\nDate: Mon, 6 Apr 2026 11:03:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: c3\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b--\r\nafter\r\n--a--\r\n\r\n"}
+      - {raw: "p4 APPEND Held {369+}\r\nDate: Mon, 6 Apr 2026 11:04:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: c4\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\nContent-Type: message/rfc822\r\n\r\nSubject: t\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n--a\r\n\r\ny\r\n--a--\r\n\r\n"}
+      - {raw: "p5 APPEND Held {365+}\r\nDate: Mon, 6 Apr 2026 11:05:00 +0000\r\nFrom: Sender <s@northwind-trading.example>\r\nTo: jsmith@northwind-trading.example\r\nSubject: c5\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: message/rfc822\r\n\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\n\r\nx\r\n--c--\r\n--a--\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f4 FETCH 4 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f5 FETCH 5 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+  - id: fix-held-blanks
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CREATE Held"
+      - send: "a3 SELECT Held"
+      - {raw: "p1 APPEND Held {376+}\r\nDate: Mon, 6 Apr 2026 11:01:00 +0000\r\nFrom: a@a.example  \r\nTo:   b@a.example\r\nSubject: b1  \r\nMessage-ID: <m@a.example>\t\r\nIn-Reply-To: <n@a.example>   \r\nMIME-Version: 1.0\r\nContent-Type: text/plain  \r\nContent-ID:   <c@a.example>  \r\nContent-Description:  two words  \r\nContent-MD5: abc==  \r\nContent-Location: x  \r\nContent-Transfer-Encoding:  7bit  \r\nContent-Language:  de  \r\n\r\nx\r\n\r\n"}
+      - {raw: "p2 APPEND Held {236+}\r\nDate: Mon, 6 Apr 2026 11:02:00 +0000\r\nFrom: a@a.example\r\nTo: b@a.example\r\nSubject: \r\n folded start\r\nMessage-ID:\r\n <m@a.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\nContent-ID:\r\n <c@a.example>\r\nContent-Description: a\r\n\tb\r\n\r\nx\r\n\r\n"}
+      - {raw: "p3 APPEND Held {147+}\r\nDate: Mon, 6 Apr 2026 11:03:00 +0000\r\nFrom: a@a.example\r\nTo: b@a.example\r\nSubject : spaced colon\r\nContent-Description : d\r\nMIME-Version: 1.0\r\n\r\nx\r\n\r\n"}
+      - send: "f1 FETCH 1 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f2 FETCH 2 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"
+      - send: "f3 FETCH 3 (BODYSTRUCTURE ENVELOPE RFC822.SIZE)"

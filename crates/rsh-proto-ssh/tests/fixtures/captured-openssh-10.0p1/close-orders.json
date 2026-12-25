@@ -27,12 +27,34 @@
   "lab_probe session-requests (pty)": {
    "EOF exit-status eow@openssh.com CLOSE": 3,
    "exit-status eow@openssh.com EOF CLOSE": 12
+  },
+  "ssh client, exec `exit 3`, stdin /dev/null": {
+   "EOF exit-status CLOSE": 22,
+   "EOF exit-status eow CLOSE": 1,
+   "exit-status EOF CLOSE": 2,
+   "exit-status eow EOF CLOSE": 5
+  },
+  "ssh client, pty `exit 3`, stdin /dev/null": {
+   "EOF exit-status CLOSE": 25,
+   "EOF exit-status eow CLOSE": 2,
+   "exit-status eow EOF CLOSE": 3
+  },
+  "ssh client, exec `exit 3`, stdin closed after 1 s": {
+   "EOF exit-status CLOSE": 1,
+   "EOF exit-status eow CLOSE": 28,
+   "exit-status eow EOF CLOSE": 1
+  },
+  "ssh client, pty `exit 3`, stdin closed after 1 s": {
+   "EOF exit-status CLOSE": 1,
+   "EOF exit-status eow CLOSE": 27,
+   "exit-status eow EOF CLOSE": 2
   }
  },
  "weights": [
   {
    "when": {
     "pty": false,
+    "output_at_end": true,
     "client_eof_within_ms": 100
    },
    "eof_first": 15,
@@ -44,6 +66,7 @@
   {
    "when": {
     "pty": false,
+    "output_at_end": true,
     "client_eof": false
    },
    "eof_first": 18,
@@ -55,7 +78,8 @@
   },
   {
    "when": {
-    "pty": true
+    "pty": true,
+    "output_at_end": true
    },
    "eof_first": 15,
    "exit_status_first": 60,
@@ -63,6 +87,42 @@
     "ssh client, pty, stdin /dev/null",
     "ssh client, pty, stdin closed after 1 s",
     "lab_probe session-requests (pty)"
+   ]
+  },
+  {
+   "when": {
+    "pty": false,
+    "output_at_end": false,
+    "client_eof_within_ms": 100
+   },
+   "eof_first": 23,
+   "exit_status_first": 7,
+   "runs": [
+    "ssh client, exec `exit 3`, stdin /dev/null"
+   ]
+  },
+  {
+   "when": {
+    "pty": false,
+    "output_at_end": false,
+    "client_eof": false
+   },
+   "eof_first": 29,
+   "exit_status_first": 1,
+   "runs": [
+    "ssh client, exec `exit 3`, stdin closed after 1 s"
+   ]
+  },
+  {
+   "when": {
+    "pty": true,
+    "output_at_end": false
+   },
+   "eof_first": 55,
+   "exit_status_first": 5,
+   "runs": [
+    "ssh client, pty `exit 3`, stdin /dev/null",
+    "ssh client, pty `exit 3`, stdin closed after 1 s"
    ]
   }
  ]

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc db5aefe4b478f75bd3e5eb48228754ba5b68dfb2aa856e773f49ad259c70afe3 # two events of one session at the same moment, on different decoys
+cc 093594fbfb9ece70f64a91c4bebde9ee8415bf50017440be079f77e032fd6d3e # two events of one session at the same moment, from different addresses

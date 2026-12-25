@@ -27,7 +27,8 @@
 //! starts, and delete every chunk key (`k<sha256>`) and head part (`c<id>.<n>`) the new head
 //! does not use. Keys of any other shape are left alone. The listing and the deletes are
 //! bounded ([`OrphanSweep`]); a sweep that fails or times out is logged and never fails the
-//! commit.
+//! commit. Where the next sweep goes on from is kept beside the checkpoint (key `sweep`,
+//! `{"format":"rsh-workers/sweep/1","after":<key or null>}`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -323,6 +324,51 @@ struct IncrementalState {
     commits: u64,
     /// Where the next orphan sweep lists from (`None`: the first key).
     sweep_after: Option<String>,
+    /// `sweep_after` was read from where an earlier process left it.
+    sweep_loaded: bool,
+}
+
+/// Key of the stored sweep cursor (neither a chunk nor a head part: no sweep deletes it).
+const SWEEP_KEY: &str = "sweep";
+/// `format` of the stored cursor.
+const SWEEP_FORMAT: &str = "rsh-workers/sweep/1";
+/// Longest key a stored cursor may name (chunk keys are 65 characters).
+const MAX_SWEEP_CURSOR: usize = 256;
+
+#[derive(Serialize, Deserialize)]
+struct SweepCursor {
+    format: String,
+    after: Option<String>,
+}
+
+/// The cursor to begin with: the stored one on the first sweep of this process.
+async fn sweep_cursor(
+    io: &dyn ChunkIo,
+    inc: &Mutex<IncrementalState>,
+    namespace: &str,
+) -> Option<String> {
+    {
+        let g = inc.lock();
+        if g.sweep_loaded {
+            return g.sweep_after.clone();
+        }
+    }
+    let stored = match io.get(SWEEP_KEY).await {
+        Ok(v) => v.and_then(|v| serde_json::from_slice::<SweepCursor>(&v).ok()),
+        Err(e) => {
+            // Read again at the next sweep; this one starts at the first key.
+            tracing::warn!(namespace, error = %e, "checkpoint orphan sweep: cursor not read");
+            return None;
+        }
+    };
+    let after = stored
+        .filter(|c| c.format == SWEEP_FORMAT)
+        .and_then(|c| c.after)
+        .filter(|a| a.len() <= MAX_SWEEP_CURSOR);
+    let mut g = inc.lock();
+    g.sweep_loaded = true;
+    g.sweep_after = after.clone();
+    after
 }
 
 /// Orphan sweep of the chunked backends (see the module documentation).
@@ -332,8 +378,8 @@ pub struct OrphanSweep {
     /// Sweep after every `every` commits, the first commit after start included; 0: never.
     pub every: u32,
     /// Most keys listed per sweep. Each sweep goes on where the last one stopped and starts
-    /// over after the last key, so every key is reached. The cursor lives in memory: a restart
-    /// begins at the first key again.
+    /// over after the last key, so every key is reached. The cursor is stored: a restart goes
+    /// on from it too.
     pub max_keys: usize,
     /// Most keys deleted per sweep.
     pub max_deletes: usize,
@@ -405,7 +451,7 @@ async fn sweep_orphans(
         namespace,
     } = on;
     stats.sweeps.fetch_add(1, Ordering::Relaxed);
-    let after = inc.lock().sweep_after.clone();
+    let after = sweep_cursor(io, inc, namespace).await;
     let listed = tokio::time::timeout(
         Duration::from_millis(sweep.list_timeout_ms.max(1)),
         io.list(after.as_deref(), sweep.max_keys),
@@ -447,13 +493,28 @@ async fn sweep_orphans(
         examined = Some(k);
     }
     // The next sweep goes on from here, and from the first key once this one reached the end.
-    inc.lock().sweep_after = if capped {
-        examined.cloned().or(after)
+    let next = if capped {
+        examined.cloned().or_else(|| after.clone())
     } else if truncated {
         keys.last().cloned()
     } else {
         None
     };
+    inc.lock().sweep_after = next.clone();
+    if next != after {
+        let cursor = SweepCursor {
+            format: SWEEP_FORMAT.to_owned(),
+            after: next,
+        };
+        // Not kept: a restart goes over keys it has seen.
+        let kept = match serde_json::to_vec(&cursor) {
+            Ok(v) => io.put(SWEEP_KEY, Bytes::from(v)).await,
+            Err(e) => Err(StateError::Backend(e.to_string())),
+        };
+        if let Err(e) = kept {
+            tracing::warn!(namespace, error = %e, "checkpoint orphan sweep: cursor not kept");
+        }
+    }
     truncated |= capped;
     stats.deleted.fetch_add(
         u64::try_from(deleted).unwrap_or(u64::MAX),
@@ -1281,6 +1342,50 @@ mod tests {
         assert_eq!(stats.deleted.load(Ordering::Relaxed), 6);
         assert_eq!(stats.failed.load(Ordering::Relaxed), 0);
         assert!(stats.truncated.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_cursor_survives_a_restart() {
+        use rsh_base::{Env, TestEnv};
+        use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore};
+        let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+        let store: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(env));
+        let ns = "rsh-workers/checkpoint/main";
+        for k in orphans().iter().map(String::as_str).chain(["note"]) {
+            store
+                .put(ns, k, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+        }
+        // A process per commit: each one's only sweep sees four keys. Without the stored
+        // cursor, every one would see the same four.
+        for id in 2..60 {
+            StoreStateBackend::new(store.clone(), "main", 1024)
+                .unwrap()
+                .with_orphan_sweep(OrphanSweep {
+                    every: 1,
+                    max_keys: 4,
+                    max_deletes: 4,
+                    list_timeout_ms: 1000,
+                })
+                .commit(&many_chunks(id))
+                .await
+                .unwrap();
+        }
+        let keys = store.keys(ns, 1000).await.unwrap();
+        for k in orphans() {
+            assert!(!keys.contains(&k), "{k} left: {keys:?}");
+        }
+        assert!(keys.iter().any(|k| k == "note"), "not a chunk: kept");
+        // What is stored there but is not a cursor is passed over.
+        store
+            .put(ns, "sweep", Bytes::from_static(b"not json"), None)
+            .await
+            .unwrap();
+        let b = StoreStateBackend::new(store.clone(), "main", 1024).unwrap();
+        b.commit(&many_chunks(60)).await.unwrap();
+        assert_eq!(b.load_latest().await.unwrap(), Some(many_chunks(60)));
+        assert_eq!(b.sweep_stats().failed.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

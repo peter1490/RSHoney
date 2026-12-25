@@ -252,6 +252,15 @@ pub struct OutboxMessage {
     pub attempts: i64,
 }
 
+/// What [`StateStore::rewrite_outbox`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutboxRewrite {
+    /// The last message examined; `None` when there is none after the position given.
+    pub last: Option<i64>,
+    /// Messages that changed.
+    pub changed: u64,
+}
+
 /// Limits of the state store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateLimits {
@@ -327,6 +336,15 @@ pub trait StateStore: Send + Sync {
         consumer: &'a str,
         seqs: &'a [i64],
     ) -> BoxFuture<'a, StoreResult<u64>>;
+    /// Rewrites messages with `seq > after`, delivered or not, in order, at most `limit` of
+    /// them: `rewrite` changes the key and the payload of a message and says whether it did.
+    /// An erasure uses it, so that no queued message keeps an erased address.
+    fn rewrite_outbox<'a>(
+        &'a self,
+        after: i64,
+        limit: u32,
+        rewrite: &'a (dyn Fn(&mut OutboxMessage) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, StoreResult<OutboxRewrite>>;
     /// Applied schema version.
     fn schema_version(&self) -> BoxFuture<'_, StoreResult<Option<SchemaVersion>>>;
     /// Rows matching a filter tree, sorted, one keyset page ([`super::query`]). Backends of

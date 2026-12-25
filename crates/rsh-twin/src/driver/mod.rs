@@ -174,6 +174,15 @@ pub trait TwinDriver: Send + Sync + 'static {
         Box::pin(async { Ok(0) })
     }
 
+    /// Resolves, with a reason, when a started twin stops being whole: a container or process
+    /// it needs has ended. The pool waits on it for every twin that is ready and destroys one
+    /// for which it resolves, without waiting for the next health check. The default never
+    /// resolves (health checks remain the only way to find out).
+    fn watch<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, String> {
+        let _ = id;
+        Box::pin(std::future::pending())
+    }
+
     /// How the twin's outbound traffic is identified in the fake internet, once it is started.
     /// `None` when the driver does not know (the default) or the twin is unknown.
     fn network_identity<'a>(

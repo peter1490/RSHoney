@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use super::conn::{SegOut, urgent_value};
 use super::{Host, Output};
-use crate::events::{LimitKind, LimitReached, NetEvent};
+use crate::events::{ConnId, LimitKind, LimitReached, NetEvent};
 use crate::generators::{Rng, ip_bytes, keyed_hash};
 use crate::persona::{
     AckRule, ChecksumRule, CodeRule, DfRule, EchoSpec, FieldRule16, FlowLabelRule, IpOverride,
@@ -141,8 +141,22 @@ fn tos_of(rule: TosRule, req: Option<ReqMeta>) -> u8 {
     match rule {
         TosRule::Zero => 0,
         TosRule::Echo => req.map(|r| r.tos).unwrap_or(0),
+        TosRule::EchoDscp => req.map(|r| r.tos).unwrap_or(0) & 0xfc,
         TosRule::Fixed(v) => v,
+        TosRule::InternetControl => (req.map(|r| r.tos).unwrap_or(0) & 0x1e) | 0xc0,
     }
+}
+
+/// Which IPv6 flow label a packet takes under [`FlowLabelRule::PerConnection`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// Belongs to no connection: a hash of the addresses, the protocol and the ports, or the
+    /// type and code of an ICMPv6 message.
+    Stateless,
+    /// A connection's label, as redrawn this many times.
+    Connection(ConnId, u32),
+    /// A label of this one packet (the SYN-ACK of a SYN cookie).
+    Fresh,
 }
 
 /// Wraps an L4 payload in an IP header for `class` and queues it. `protocol` is the IPv4
@@ -161,6 +175,7 @@ pub(crate) fn emit_ip(
     req: Option<ReqMeta>,
     tos_or: u8,
     hop_override: Option<u8>,
+    flow_of: Flow,
 ) {
     match (host.addr, dst) {
         (IpAddr::V4(src), IpAddr::V4(dst4)) => {
@@ -174,25 +189,29 @@ pub(crate) fn emit_ip(
             };
             let tos = tos_of(cls.tos, req) | tos_or;
             // What the link and the path to this peer take.
-            let learned = host.path_mtus.get(dst4, out.now);
+            let learned = host.path_mtus.get(dst, out.now);
             let mtu = host.persona.ip.mtu.into_iter();
             let mtu = mtu.chain(learned.map(|l| l.mtu)).min();
             let split = mtu.filter(|m| l4.len().saturating_add(20) > usize::from(*m));
             let df = df
                 && !learned.is_some_and(|l| {
                     l.below_floor
-                        && host
-                            .persona
-                            .ip
-                            .path_mtu
-                            .is_some_and(|p| p.clear_df_below_min)
+                        && host.persona.ip.path_mtu.is_some_and(|p| {
+                            p.clear_df_below_min
+                                && !(p.keep_df_on_syn_ack && class == ReplyClass::SynAck)
+                        })
                 });
             let id_gen = split
                 .and(host.persona.ip.fragment_ip_id.as_ref())
                 .and_then(|name| host.gen_index.get(name).copied())
                 .unwrap_or(cls.id_gen);
+            let ports = if protocol == ipv4::proto::TCP || protocol == ipv4::proto::UDP {
+                l4.get(..4).unwrap_or(&[])
+            } else {
+                &[]
+            };
             let id = match host.gens.get_mut(id_gen) {
-                Some(g) => g.next(rng, dst, req.and_then(|r| r.id)),
+                Some(g) => g.next(rng, out.now, dst, ports, req.and_then(|r| r.id)),
                 None => 0,
             };
             let header = ipv4::Ipv4Out {
@@ -212,7 +231,11 @@ pub(crate) fn emit_ip(
         (IpAddr::V6(src), IpAddr::V6(dst6)) => {
             let cls = host.class_ip6(class, ov);
             let tclass = tos_of(cls.tclass, req) | tos_or;
+            // Neighbour discovery is sent outside any flow.
+            let discovery = protocol == ipv6::next::ICMPV6
+                && l4.first().is_some_and(|k| (133..=137).contains(k));
             let flow = match cls.flow {
+                _ if discovery => 0,
                 FlowLabelRule::Zero => 0,
                 FlowLabelRule::Echo => req.map(|r| r.flow).unwrap_or(0),
                 FlowLabelRule::PerFlow => {
@@ -227,20 +250,52 @@ pub(crate) fn emit_ip(
                     );
                     u32::try_from(h & 0x000f_ffff).unwrap_or(0)
                 }
+                FlowLabelRule::PerConnection => {
+                    let h = match flow_of {
+                        Flow::Stateless => {
+                            let what = match protocol {
+                                ipv6::next::TCP | ipv6::next::UDP => l4.get(..4),
+                                ipv6::next::ICMPV6 => l4.get(..2),
+                                _ => None,
+                            };
+                            keyed_hash(
+                                host.flow_key,
+                                &[
+                                    &ip_bytes(host.addr),
+                                    &ip_bytes(dst),
+                                    &[protocol],
+                                    what.unwrap_or(&[]),
+                                ],
+                            )
+                        }
+                        Flow::Connection(id, generation) => keyed_hash(
+                            host.flow_key,
+                            &[b"connection", &id.to_be_bytes(), &generation.to_be_bytes()],
+                        ),
+                        Flow::Fresh => u64::from(rng.u32()),
+                    };
+                    u32::try_from(h & 0x000f_ffff).unwrap_or(0)
+                }
                 FlowLabelRule::Random => rng.u32() & 0x000f_ffff,
             };
-            let pkt = ipv6::build(
-                &ipv6::Ipv6Out {
-                    traffic_class: tclass,
-                    flow_label: flow,
-                    next_header: protocol,
-                    hop_limit: hop_override.unwrap_or(cls.hop_limit),
-                    src,
-                    dst: dst6,
-                },
-                l4,
-            );
-            out.packet(pkt);
+            let header = ipv6::Ipv6Out {
+                traffic_class: tclass,
+                flow_label: flow,
+                next_header: protocol,
+                hop_limit: hop_override.unwrap_or(cls.hop_limit),
+                src,
+                dst: dst6,
+            };
+            match host
+                .mtu6(dst, out.now)
+                .filter(|m| l4.len().saturating_add(ipv6::HEADER_LEN) > usize::from(*m))
+            {
+                Some(mtu) => {
+                    let id = rng.u32();
+                    out.fragments(ipv6::fragments(&header, l4, mtu, id));
+                }
+                None => out.packet(ipv6::build(&header, l4)),
+            }
         }
         _ => {}
     }
@@ -257,6 +312,7 @@ pub(crate) fn send_tcp(
     seg: &SegOut,
     ov: Option<&IpOverride>,
     req: Option<ReqMeta>,
+    flow_of: Flow,
 ) {
     let bytes = tcp::build(
         &TcpOut {
@@ -285,8 +341,9 @@ pub(crate) fn send_tcp(
         ipv4::proto::TCP,
         &bytes,
         req,
-        ect,
+        ect | seg.tos,
         None,
+        flow_of,
     );
 }
 
@@ -305,6 +362,7 @@ pub(crate) fn tcp_stateless(
     probe_opts: &ParsedOptions,
     probe_payload_len: usize,
     req: ReqMeta,
+    flow: Flow,
 ) {
     let seq = match reply.seq {
         SeqRule::Zero => 0,
@@ -351,6 +409,7 @@ pub(crate) fn tcp_stateless(
         payload: reply.data.0.clone(),
         class,
         ect: false,
+        tos: 0,
     };
     send_tcp(
         host,
@@ -361,6 +420,7 @@ pub(crate) fn tcp_stateless(
         &seg,
         Some(&reply.ip),
         Some(req),
+        flow,
     );
 }
 
@@ -374,6 +434,9 @@ pub(crate) fn icmp_error(
     now: Duration,
     kind: u8,
     code: u8,
+    // The four bytes after the checksum when the message has a use for them (the pointer of a
+    // parameter problem); else the persona's.
+    rest: Option<[u8; 4]>,
     peer: IpAddr,
     packet: &[u8],
     req: ReqMeta,
@@ -443,7 +506,8 @@ pub(crate) fn icmp_error(
             rest.fill(0);
         }
     }
-    let msg = icmp::build(kind, code, spec.unused.to_be_bytes(), &q);
+    let rest = rest.unwrap_or_else(|| spec.unused.to_be_bytes());
+    let msg = icmp::build(kind, code, rest, &q);
     emit_ip(
         host,
         rng,
@@ -456,6 +520,7 @@ pub(crate) fn icmp_error(
         Some(req),
         0,
         None,
+        Flow::Stateless,
     );
     true
 }
@@ -564,6 +629,7 @@ pub(crate) fn icmp_echo_reply(
         Some(req),
         0,
         None,
+        Flow::Stateless,
     );
     true
 }
@@ -593,6 +659,7 @@ pub(crate) fn icmp_info_reply(
         Some(req),
         0,
         None,
+        Flow::Stateless,
     );
 }
 
@@ -624,6 +691,7 @@ pub(crate) fn send_udp(
         None,
         0,
         None,
+        Flow::Stateless,
     );
 }
 
@@ -678,6 +746,7 @@ pub(crate) fn icmp6_error(
         Some(req),
         0,
         None,
+        Flow::Stateless,
     );
     true
 }
@@ -725,6 +794,7 @@ pub(crate) fn icmp6_echo_reply(
         Some(req),
         0,
         None,
+        Flow::Stateless,
     );
     true
 }
@@ -739,6 +809,7 @@ pub(crate) fn neighbor_advert(
     spec: &NeighborSpec,
     peer: Ipv6Addr,
     ns: &Solicitation,
+    multicast: bool,
     req: ReqMeta,
 ) {
     let IpAddr::V6(src) = host.addr else {
@@ -750,12 +821,15 @@ pub(crate) fn neighbor_advert(
     } else {
         peer
     };
+    // Linux leaves the override flag and the address option out of a unicast reply.
+    let bare = spec.bare_unicast_reply && !multicast && !dad;
+    let link_address = spec.link_address.as_ref().filter(|_| !bare);
     let (rest, data) = icmp6::advertisement(
         spec.router,
         !dad,
-        spec.override_flag,
+        spec.override_flag && !bare,
         ns.target,
-        spec.link_address.as_ref().map(|l| l.0.as_slice()),
+        link_address.map(|l| l.0.as_slice()),
     );
     let msg = icmp6::build(
         src,
@@ -777,5 +851,6 @@ pub(crate) fn neighbor_advert(
         Some(req),
         0,
         Some(255),
+        Flow::Stateless,
     );
 }

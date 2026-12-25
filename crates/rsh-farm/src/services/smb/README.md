@@ -107,8 +107,34 @@ the engine persona sets `status.sharing_violation`; the captured Samba persona d
 
 **Path depth.** An engine persona with `files.path_limits` bounds a path by its bytes, so each
 share's filesystem is widened to them: length `max_parent_bytes + max_name_bytes + 2`, depth
-half of `max_parent_bytes` up to 512 levels (a manifest that sets more keeps its own). Without
+half of `max_parent_bytes` up to 2,049 levels, what the captured Samba takes (a manifest that
+sets more keeps its own, up to the same 2,049; above that the build fails). Without
 `path_limits` the manifest's `rules` stand.
+
+`rsh-vfs` walks a tree by recursion, and 2,049 levels take about 1.7 MiB of stack in an
+unoptimised build, where a worker thread has 2 MiB. The sessions of a decoy with a share
+deeper than 512 levels therefore run on a runtime of their own with 8 MiB per thread, and its
+filesystems are freed on such a thread (`deep.rs`). The runtime is started by the first such
+decoy (2 to 8 threads) and lasts as long as the process.
+
+**Content from a world** (`SERVICES.md`). `shares.<name>.world` adds file trees and logs of
+the persona's world to a share; `homes.world` gives each account its own home trees of it (at
+most 256 accounts); `world_shares` makes one disk share per share tree that
+`spec.world.roots` selects (at most 64), with the persona settings of the share `like`:
+
+```yaml
+# UNVERIFIED example
+world_shares:
+  like: Public
+  remark: "{name}"            # the share's remark
+  path: ""                    # what srvsvc reports; empty: that of `like`
+  spec:                       # as in `shares`
+    manifest: <vfs-manifest>
+    world: { roots: [file_trees] }
+    config: { ... }           # the tree's name is added to `fs_id`
+```
+
+A share the persona or `shares` already names wins over a world tree of the same name.
 
 Limits come from documents, never from code: frame size, compound depth, sessions, trees, opens,
 directory entries, pipe buffers, connection lifetime and idle time from the engine persona's
@@ -180,9 +206,9 @@ are plausible, not observed. No Windows, Samba or impacket client was run agains
   engine (transform headers are anomalies).
 * Directory change notifications, oplocks/leases, byte-range locks and DFS referrals are what
   the engine offers (status answers from the persona).
-* Paths stop at 512 levels where the captured Samba takes 2,049: `rsh-vfs` frees an overlay
-  tree by recursion, and 2,049 levels overflow a worker's stack, which would end the node. An
-  iterative drop there would let the limit follow the persona.
+* The deep-share runtime (above) is a way round the recursion in `rsh-vfs`; an iterative walk
+  and drop there would make it unnecessary. FTP and SSH put no cap on a manifest's
+  `rules.max_depth`: a manifest that sets thousands of levels there can overflow a worker.
 * On a surface with both `private` and `shared` shares, two actors read and write the same
   files of a `shared` one but do not see each other's locks, share modes or notifications.
 * Status names in events are hex codes, not `STATUS_*` names.

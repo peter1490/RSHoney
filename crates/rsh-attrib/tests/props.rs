@@ -367,6 +367,65 @@ proptest! {
     }
 }
 
+/// Pieces a template string may be built from: placeholders, helpers (complete or cut
+/// off), quoting and plain text.
+const TEMPLATE_PIECES: &str = "(\\{\\{|\\}\\}|base64\\(|url_encode\\(|hex_decode\\(|concat\\(|repeat\\(|replace\\(|md5\\(|rand_base\\(|\\)|,|'|\"|\\+|[0-9]{1,6}|BaseURL|RootURL|Hostname|p|v|w| |/|\\?|=|&|%[0-9a-f]{2}|HTTP/1\\.1|GET|§|@|é|[a-z]{1,6}){0,24}";
+
+fn quoted(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn arbitrary_template_expressions(
+        a in TEMPLATE_PIECES,
+        b in TEMPLATE_PIECES,
+        c in TEMPLATE_PIECES,
+        d in ".{0,60}",
+        obs in observation_strategy(),
+    ) {
+        let (a, b, c, d) = (quoted(&a), quoted(&b), quoted(&c), quoted(&d));
+        let template = format!(
+            "id: CVE-2099-1002\ninfo: {{name: t}}\nvariables: {{v: {a}, w: {b}}}\nhttp:\n  \
+             - raw: [{c}, {d}]\n    payloads: {{p: [{a}, {d}, {b}]}}\n  - method: GET\n    \
+             path: [{b}, {d}]\n    headers: {{X-M: {c}}}\n    body: {a}\n    \
+             payloads: {{p: {d}}}\nheadless:\n  - steps: [{{action: navigate, args: {{url: {c}}}}}]\n\
+             network:\n  - inputs: [{{data: {a}}}, {{data: {d}, type: hex}}]\n"
+        );
+        let start = Instant::now();
+        let mut builder = TemplateIndexBuilder::new(TemplateConfig::default(), Limits::default());
+        let _ = builder.add_yaml("e.yaml", &template);
+        let (index, _) = builder.build();
+        let _ = index.match_observation(&obs);
+        prop_assert!(start.elapsed() < BUDGET);
+    }
+
+    #[test]
+    fn arbitrary_vulnerability_fields(
+        value in "(CVE|cve|CAN)?[-_,:]?(19|20)?[0-9]{0,4}[-_]?[0-9]{0,16}(_|-| |é){0,3}.{0,60}",
+        reference in "(cve,|url,|https?://[a-z.]{0,20}/)?(cvename\\.cgi\\?name=|cve/|CVERecord\\?id=)?.{0,60}",
+    ) {
+        let record = serde_json::json!({
+            "event_type": "alert",
+            "alert": {
+                "signature_id": 1,
+                "signature": value,
+                "metadata": {"cve": [value, reference]},
+                "references": [reference, value],
+            },
+        });
+        if let Ok(Some(alert)) = IdsAlert::from_eve_json(record.to_string().as_bytes()) {
+            let start = Instant::now();
+            let c = IdsMapping::default().contribution(&alert);
+            prop_assert!(c.is_none_or(|c| c.vulns.len() <= 64));
+            prop_assert!(start.elapsed() < BUDGET);
+        }
+    }
+}
+
 #[test]
 fn pathological_regex_is_linear() {
     let a = attributor_from(

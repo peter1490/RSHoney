@@ -95,6 +95,23 @@ impl RunView {
         base + t_us as f64 / 1e6
     }
 
+    /// When the client began to send the connection's first request (Unix seconds), if the
+    /// response of step `index` answers it: nothing but interim responses came before.
+    pub fn first_request_unix(&self, index: usize) -> Option<f64> {
+        let before = self.rx.get(..self.step_rx_range(index).start)?;
+        let interim = before.starts_with(b"HTTP/1.1 1") && before.ends_with(b"\r\n\r\n");
+        if !(before.is_empty() || interim) {
+            return None;
+        }
+        let t_us = self
+            .run
+            .events
+            .iter()
+            .find(|e| e.dir == Dir::Tx)
+            .map(|e| e.t_us)?;
+        Some(self.run.started_unix_ms as f64 / 1000.0 + t_us as f64 / 1e6)
+    }
+
     /// Datagram (read chunk) boundaries inside step `index`, relative to the step's bytes.
     pub fn chunk_ranges(&self, index: usize) -> Vec<Range<usize>> {
         let r = self.step_rx_range(index);

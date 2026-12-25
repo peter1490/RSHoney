@@ -14,8 +14,6 @@ pub(crate) struct Layer {
     active: bool,
     /// Unwrapped octets not framed into messages yet (a message may span buffers).
     pub plain: Vec<u8>,
-    /// Messages gathered for the next outgoing buffer.
-    pub gathered: Vec<u8>,
 }
 
 /// What [`Layer::open`] found at the start of the input.
@@ -35,7 +33,6 @@ impl Layer {
             context,
             active: false,
             plain: Vec::new(),
-            gathered: Vec::new(),
         }
     }
 

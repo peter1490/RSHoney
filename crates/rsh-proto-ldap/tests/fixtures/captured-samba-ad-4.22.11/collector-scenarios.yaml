@@ -1,0 +1,202 @@
+# The searches of the BloodHound.py 1.9.0 collector for "-c DCOnly", read from its source
+# (ad/domain.py: filters, attributes, scopes, page size 200, SD flags 5). The tool itself
+# cannot bind with NTLM to this reference, so they are sent after a simple bind over LDAPS.
+# lastLogon and lastLogonTimestamp are left out of the user search: their values follow the
+# logon history of the reference at the time of recording, not the dumped directory.
+scenarios:
+  # get_objecttype
+  - id: collector-schema
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["name", "schemaidguid"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+      - send: {"id": 3, "op": "search", "base": "CN=Schema,CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=*)", "attrs": ["name", "schemaidguid"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": "last"}}]}
+      - recv: {}
+  # get_domains
+  - id: collector-domains
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=domain)", "attrs": [], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}, {"oid": "1.2.840.113556.1.4.801", "value_hex": "3003020105"}]}
+      - recv: {}
+  # get_forest_domains
+  - id: collector-forest
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Partitions,CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=crossRef)", "attrs": ["nETBIOSName", "systemFlags", "nCName", "name"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # get_netbios_name
+  - id: collector-netbios
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Partitions,CN=Configuration,DC=northwind-trading,DC=example", "scope": 2, "filter": "(ncname=DC=northwind-trading,DC=example)", "attrs": ["nETBIOSName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # get_domain_controllers
+  - id: collector-dcs
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.803:=8192)", "attrs": ["dnshostname", "samaccounttype", "samaccountname", "serviceprincipalname", "objectSid"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # get_computers
+  - id: collector-computers
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(sAMAccountType=805306369)(!(objectClass=msDS-GroupManagedServiceAccount))(!(objectClass=msDS-ManagedServiceAccount)))", "attrs": ["samaccountname", "userAccountControl", "distinguishedname", "dnshostname", "samaccounttype", "objectSid", "primaryGroupID", "isDeleted", "servicePrincipalName", "msDS-AllowedToDelegateTo", "sIDHistory", "whencreated", "lastLogon", "lastLogonTimestamp", "pwdLastSet", "operatingSystem", "description", "operatingSystemServicePack", "operatingSystemVersion", "msDS-AllowedToActOnBehalfOfOtherIdentity", "nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}, {"oid": "1.2.840.113556.1.4.801", "value_hex": "3003020105"}]}
+      - recv: {}
+  # get_users
+  - id: collector-users
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(&(objectCategory=person)(objectClass=user))(objectClass=msDS-GroupManagedServiceAccount)(objectClass=msDS-ManagedServiceAccount))", "attrs": ["sAMAccountName", "distinguishedName", "sAMAccountType", "objectSid", "primaryGroupID", "isDeleted", "objectClass", "msDS-GroupMSAMembership", "servicePrincipalName", "userAccountControl", "displayName", "pwdLastSet", "mail", "title", "homeDirectory", "description", "userPassword", "adminCount", "msDS-AllowedToDelegateTo", "sIDHistory", "whencreated", "unicodepwd", "scriptpath", "nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}, {"oid": "1.2.840.113556.1.4.801", "value_hex": "3003020105"}]}
+      - recv: {}
+  # get_groups
+  - id: collector-groups
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=group)", "attrs": ["distinguishedName", "samaccountname", "samaccounttype", "objectsid", "member", "adminCount", "description", "whencreated", "nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}, {"oid": "1.2.840.113556.1.4.801", "value_hex": "3003020105"}]}
+      - recv: {}
+  # get_gpos
+  - id: collector-gpos
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=groupPolicyContainer)", "attrs": ["distinguishedName", "name", "objectGUID", "gPCFileSysPath", "displayName", "description", "whencreated", "nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}, {"oid": "1.2.840.113556.1.4.801", "value_hex": "3003020105"}]}
+      - recv: {}
+  # get_ous
+  - id: collector-ous
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=organizationalUnit)", "attrs": ["distinguishedName", "name", "objectGUID", "gPLink", "gPOptions", "description", "whencreated", "nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}, {"oid": "1.2.840.113556.1.4.801", "value_hex": "3003020105"}]}
+      - recv: {}
+  # get_containers
+  - id: collector-containers
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectCategory=container)(objectClass=container))", "attrs": ["distinguishedName", "name", "objectGUID", "isCriticalSystemObject", "objectClass", "objectCategory", "description", "whencreated", "nTSecurityDescriptor"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}, {"oid": "1.2.840.113556.1.4.801", "value_hex": "3003020105"}]}
+      - recv: {}
+  # get_childobjects
+  - id: collector-children
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "CN=Users,DC=northwind-trading,DC=example", "scope": 1, "filter": "(|(objectClass=container)(objectClass=organizationalUnit)(sAMAccountType=805306369)(objectClass=group)(&(objectCategory=person)(objectClass=user)))", "attrs": ["objectSid", "objectClass", "objectGUID", "distinguishedName", "sAMAccountName", "sAMAccountType"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # get_memberships
+  - id: collector-memberships
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(memberof=*)(primarygroupid=*))", "attrs": ["samaccountname", "distinguishedname", "dnshostname", "samaccounttype", "primarygroupid", "memberof"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # get_sessions
+  - id: collector-sessions
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(samAccountType=805306368)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(|(homedirectory=*)(scriptpath=*)(profilepath=*)))", "attrs": ["homedirectory", "scriptpath", "profilepath"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # get_trusts
+  - id: collector-trusts
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=trustedDomain)", "attrs": ["flatName", "name", "securityIdentifier", "trustAttributes", "trustDirection", "trustType"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # Common enumeration queries of tools like windapsearch, written from general knowledge of
+  # such tools: windapsearch itself was not available, so these are not read from it.
+  # all users
+  - id: collector-enum-users
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=user)", "attrs": ["cn", "userPrincipalName", "sAMAccountName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # all groups
+  - id: collector-enum-groups
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectCategory=group)", "attrs": ["cn", "distinguishedName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # all computers
+  - id: collector-enum-computers
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(objectClass=computer)", "attrs": ["cn", "dNSHostName", "operatingSystem", "operatingSystemVersion"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # members of Domain Admins, nested
+  - id: collector-enum-domain-admins
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectCategory=user)(memberOf:1.2.840.113556.1.4.1941:=CN=Domain Admins,CN=Users,DC=northwind-trading,DC=example))", "attrs": ["cn", "userPrincipalName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # trusted for delegation
+  - id: collector-enum-unconstrained
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(userAccountControl:1.2.840.113556.1.4.803:=524288)", "attrs": ["cn", "sAMAccountName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # users with a service principal name
+  - id: collector-enum-spns
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectCategory=user)(servicePrincipalName=*))", "attrs": ["cn", "servicePrincipalName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # accounts without Kerberos pre-authentication
+  - id: collector-enum-asrep
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(&(objectClass=user)(userAccountControl:1.2.840.113556.1.4.803:=4194304))", "attrs": ["cn", "sAMAccountName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # protected accounts
+  - id: collector-enum-admincount
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(adminCount=1)", "attrs": ["cn", "sAMAccountName"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}
+  # descriptions that mention a password
+  - id: collector-enum-passwords
+    service: ldaps
+    steps:
+      - send: {"id": 1, "op": "bind", "name": "mlopez@northwind-trading.example", "password": "Welcome123"}
+      - recv: {}
+      - send: {"id": 2, "op": "search", "base": "DC=northwind-trading,DC=example", "scope": 2, "filter": "(|(description=*pass*)(info=*pass*))", "attrs": ["sAMAccountName", "description", "info"], "controls": [{"oid": "1.2.840.113556.1.4.319", "paged": {"size": 200, "cookie": ""}}]}
+      - recv: {}

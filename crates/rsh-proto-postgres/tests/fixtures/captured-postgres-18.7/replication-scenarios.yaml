@@ -1,0 +1,144 @@
+# Replication commands on logical (replication=database), physical (replication=true) and
+# normal connections, and the refusal of a role without REPLICATION. Captured from the reference
+# with one line added to its pg_hba.conf, `host replication all all scram-sha-256`; replayed with
+# the same rule added to the persona (PROVENANCE.md).
+format: rsh-pg-scenarios/1
+scenarios:
+  - id: repl-logical-commands
+    description: "replication commands on a database walsender"
+    tags: [mech, replication-hba]
+    masks:
+      - { tag: "D", regex: "\\\\x00\\\\x13([0-9]{19})\\\\x00", observed: "7722647539959173159" }
+      - { tag: "D", regex: "\\\\x[0-9a-f]{2}([0-9A-F]/[0-9A-F]{5,8})", observed: "0/1BD9718" }
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["replication", "database"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IDENTIFY_SYSTEM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "identify_system;"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_level"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW server_version_num"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW nosuch_param"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TIMELINE_HISTORY 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "READ_REPLICATION_SLOT nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE_REPLICATION_SLOT rs1 LOGICAL test_decoding"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE_REPLICATION_SLOT rs2 PHYSICAL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP_REPLICATION_SLOT rs2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP_REPLICATION_SLOT nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "START_REPLICATION SLOT nosuch LOGICAL 0/0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_is_in_recovery()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IDENTIFY_SYSTEM x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TIMELINE_HISTORY"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "START_REPLICATION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: repl-physical-commands
+    description: "replication commands on a physical walsender"
+    tags: [mech, replication-hba]
+    masks:
+      - { tag: "D", regex: "\\\\x00\\\\x13([0-9]{19})\\\\x00", observed: "7722647539959173159" }
+      - { tag: "D", regex: "\\\\x[0-9a-f]{2}([0-9A-F]/[0-9A-F]{5,8})", observed: "0/1BD9718" }
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["replication", "true"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IDENTIFY_SYSTEM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_level"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TIMELINE_HISTORY 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "READ_REPLICATION_SLOT nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE_REPLICATION_SLOT rs3 PHYSICAL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP_REPLICATION_SLOT rs3"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP_REPLICATION_SLOT nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "START_REPLICATION SLOT nosuch 0/0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE_REPLICATION_SLOT rs4 LOGICAL test_decoding"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: repl-normal-connection
+    description: "replication commands on a normal connection"
+    tags: [mech, replication-hba]
+    masks:
+      - { tag: "D", regex: "\\\\x00\\\\x13([0-9]{19})\\\\x00", observed: "7722647539959173159" }
+      - { tag: "D", regex: "\\\\x[0-9a-f]{2}([0-9A-F]/[0-9A-F]{5,8})", observed: "0/1BD9718" }
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IDENTIFY_SYSTEM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "TIMELINE_HISTORY 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE_REPLICATION_SLOT x PHYSICAL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BASE_BACKUP"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "START_REPLICATION 0/0"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: repl-reporting-database
+    description: "a role without REPLICATION asks for a database walsender"
+    tags: [mech, replication-hba]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "reporting"], ["database", "northwind"], ["replication", "database"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "reporting-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: repl-reporting-physical
+    description: "a role without REPLICATION asks for a physical walsender"
+    tags: [mech, replication-hba]
+    steps:
+      - startup: { version: [3, 0], params: [["user", "reporting"], ["replication", "1"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "reporting-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 10000 }
+  - id: repl-physical-dbname
+    description: "a physical walsender that names a database, as pg_receivewal and pg_basebackup do"
+    tags: [mech, replication-hba]
+    masks:
+      - { tag: "D", regex: "\\\\x00\\\\x13([0-9]{19})\\\\x00", observed: "7722647539959173159" }
+      - { tag: "D", regex: "\\\\x[0-9a-f]{2}([0-9A-F]/[0-9A-F]{5,8})", observed: "0/1BD9718" }
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "replication"], ["replication", "true"], ["application_name", "pg_receivewal"]] }
+      - recv: { until: auth, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW data_directory_mode"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW wal_segment_size"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "IDENTIFY_SYSTEM"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE_REPLICATION_SLOT \"rsh_slot\" PHYSICAL ( RESERVE_WAL)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP_REPLICATION_SLOT rsh_slot"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }

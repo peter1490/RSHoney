@@ -16,6 +16,7 @@ module (the rest is described in the crate README).
 | `createCampaignTemplate` `getCampaignTemplate` `replaceCampaignTemplate` `deleteCampaignTemplate` | `/api/v1/fleet/templates[/{id}]` | write `decoys.deploy_internal`, read `data.read` | Checked before stored (profile version registered, products and addresses within bounds). ETag and `If-Match`; audited `fleet.template.*`. Writing needs no approval: applying an internet-facing template still files one `decoy.exposure` request per decoy. |
 | `keepPausedOnRelease` | `POST /api/v1/kill-switches/{id}/keep-paused` | `killswitch.trigger` or `decoys.expose` | Body `{all}` or `{decoys}`; only ever keeps more stopped. |
 | `getInternalRanges` | `GET /api/v1/fleet/internal-ranges` | `data.read` | The organisation's own public ranges that count as internal, who asked and who approved. |
+| `listHoneypotTags` `recordHoneypotTag` `importHoneypotTags` `clearHoneypotTag` | `/api/v1/fleet/honeypot-tags[/import\|/{id}/clear]` | read `data.read`; write `cases.write` or `decoys.deploy_internal` | Findings that a decoy is publicly called a honeypot (`tags.rs`). In `getFleetHealth` a row lists them in `honeypot_tags`; while one stands an exposed decoy is `burned` and carries the rotation advice, with the first time it was seen. |
 
 Changed: `setDecoyLifecycle` also accepts `rotating` → `active` and applies the world gate on
 activation; `replaceDecoy` applies it when a deployed decoy changes persona;
@@ -204,7 +205,7 @@ keeps serving and gets no kill switch.
 
 | Port | Default | Production |
 |---|---|---|
-| `dyn FleetTelemetry` (snapshot per decoy and node) | `MemoryTelemetry` (empty) | on the stores, `backend::fleet_telemetry` (sessions from the hourly roll-up, node kill-list reports; crate README). Public honeypot tags need a burn monitor |
+| `dyn FleetTelemetry` (snapshot per decoy and node) | `MemoryTelemetry` (empty) | on the stores, `backend::fleet_telemetry` (sessions from the hourly roll-up, node kill-list reports; crate README). Public honeypot tags come from the findings analysts record or import (`tags.rs`); nothing monitors for them |
 | `HealthPolicy` (thresholds) | 24 h silent, 950 ‰ scanners over ≥ 20 sessions, node stale after 10 min | deployment configuration |
 | `dyn Repository<CampaignTemplate>` | `MemoryRepository` (empty) | the state store |
 | `dyn Repository<KillSwitch>`, `Repository<Published>`, `Repository<NodeKillReport>`, `Repository<InternalRanges>`, `FleetLocks` | in memory / state store | the state store |
@@ -224,8 +225,10 @@ keeps serving and gets no kill switch.
 - Kill-switch coverage cannot normally be hit on rotation (engaging a switch pauses the decoy,
   and a paused decoy stays paused).
 - Switches engaged before `previous` existed restore nothing on release.
-- Sensors report the kill list they apply, not the desired state they hold; a retired
-  sensor's credential is revoked on "stop state fetched and kill list applied".
+- Neither `rsh-edge` nor `rsh-farm` says which desired state it applies on its pulls (the API
+  takes `rsh-desired-generation` and `rsh-active-sessions`); a farm node's generation comes
+  from its content report. A retired sensor's credential is revoked on "stop state fetched and
+  kill list applied".
 - Heartbeat `problems` of nodes are not shown: the hub does not forward them.
 - Advancing the generation and changing the internal ranges reuse the approval kinds
   `killswitch.release` and `decoy.exposure` with a special object id.

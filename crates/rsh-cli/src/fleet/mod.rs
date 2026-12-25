@@ -23,6 +23,7 @@
 //! changes, are retired rather than deleted by `--prune`, and their minted values are never
 //! printed. Worlds cannot be deleted through the API: `--prune` lists them as kept.
 
+pub mod accounts;
 pub mod compare;
 pub mod def;
 
@@ -293,11 +294,32 @@ impl Step {
                 body,
                 staged,
             } => {
+                let mut body = body.clone();
+                if kind.is_persona()
+                    && let Some(list) = body.get("accounts").cloned()
+                    && let Some(o) = body.as_object_mut()
+                {
+                    o.insert("accounts".to_owned(), accounts::mask(None, &list).1);
+                }
                 json!({"action": "create", "kind": kind.name, "key": key, "body": body, "staged": staged})
             }
             Step::Replace {
                 kind, key, changes, ..
             } => {
+                let changes: Vec<FieldChange> = changes
+                    .iter()
+                    .map(|c| {
+                        if !(kind.is_persona() && c.field == "accounts") {
+                            return c.clone();
+                        }
+                        let (from, to) = accounts::mask(c.from.as_ref(), &c.to);
+                        FieldChange {
+                            field: c.field.clone(),
+                            from,
+                            to,
+                        }
+                    })
+                    .collect();
                 json!({"action": "replace", "kind": kind.name, "key": key, "changes": changes})
             }
             Step::Approval(g) => {
@@ -356,6 +378,8 @@ fn compact(v: &Value) -> String {
 pub struct Plan {
     /// Steps.
     pub steps: Vec<Step>,
+    /// What the plan could not compare, and other remarks.
+    pub notes: Vec<String>,
 }
 
 impl Plan {
@@ -380,7 +404,13 @@ impl Plan {
         let changes: Vec<Value> = self.changes().map(Step::json).collect();
         let waiting: Vec<Value> = self.waiting().map(Step::json).collect();
         let kept: Vec<Value> = self.kept().map(Step::json).collect();
-        json!({"changes": changes, "waiting": waiting, "kept": kept})
+        let mut out = json!({"changes": changes, "waiting": waiting, "kept": kept});
+        if !self.notes.is_empty()
+            && let Some(o) = out.as_object_mut()
+        {
+            o.insert("notes".to_owned(), json!(self.notes));
+        }
+        out
     }
 }
 
@@ -531,9 +561,12 @@ async fn read_kind(ctx: &mut Ctx<'_>, kind: &Kind) -> Result<Snapshot, CliError>
     Ok(out)
 }
 
-/// Personas in use: persona id to (decoy id, its `rsh.campaign` label).
+/// Personas in use: persona id to (decoy id, its `rsh.campaign` label). A retired decoy frees
+/// its persona (the API's template apply ignores it), except that a retired decoy of a campaign
+/// still marks the campaign as applied, so that `apply` never brings a retired campaign back.
 fn personas_in_use(decoys: &Snapshot) -> HashMap<String, (String, Option<String>)> {
     let mut out = HashMap::new();
+    let mut retired = HashMap::new();
     for (key, d) in decoys
         .by_key
         .iter()
@@ -547,8 +580,17 @@ fn personas_in_use(decoys: &Snapshot) -> HashMap<String, (String, Option<String>
                 .and_then(Value::as_str)
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned);
-            out.insert(p.to_owned(), (key.clone(), label));
+            if d.spec.get("lifecycle").and_then(Value::as_str) == Some("retired") {
+                if label.is_some() {
+                    retired.insert(p.to_owned(), (key.clone(), label));
+                }
+            } else {
+                out.insert(p.to_owned(), (key.clone(), label));
+            }
         }
+    }
+    for (persona, use_) in retired {
+        out.entry(persona).or_insert(use_);
     }
     out
 }
@@ -777,6 +819,8 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
     let mut gate_steps: Vec<Step> = Vec::new();
     let mut lifecycle_steps: Vec<Step> = Vec::new();
     let mut problems: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut hidden_passwords = 0usize;
     for (kind, objects) in &d.kinds {
         let schema = ctx
             .contract
@@ -824,8 +868,19 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                         }
                     }
                     if kind.is_profile()
+                        && o.spec.get("channel").and_then(Value::as_str) == Some(WITHDRAWN)
+                    {
+                        // The API registers only `development` versions: a withdrawn one that
+                        // does not exist has nothing to withdraw.
+                        notes.push(format!(
+                            "profile version {} is declared withdrawn and does not exist: \
+                             nothing to register",
+                            o.key
+                        ));
+                        continue;
+                    }
+                    if kind.is_profile()
                         && let Some(to) = o.spec.get("channel").and_then(Value::as_str)
-                        && to != WITHDRAWN
                         && to != CHANNELS[0]
                     {
                         body.insert("channel".into(), json!(CHANNELS[0]));
@@ -866,12 +921,16 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                 Some(cur) => {
                     let mut skip: Vec<&str> = Vec::new();
                     let mut extra_changes: Vec<FieldChange> = Vec::new();
+                    // A token being retired need not match what it was created with.
+                    let retiring = kind.is_honeytoken()
+                        && o.spec.get("state").and_then(Value::as_str) == Some("retired");
                     if kind.is_honeytoken() {
                         // Fixed at creation (placements are not served by the list).
                         skip.extend(["placements", "kind", "descriptor", "expires_at"]);
                         for field in ["kind", "descriptor", "expires_at"] {
                             let prop = v.property(&schema, field);
-                            if let Some(want) = o.spec.get(field)
+                            if !retiring
+                                && let Some(want) = o.spec.get(field)
                                 && !same(
                                     &v,
                                     prop,
@@ -887,6 +946,30 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                                 ));
                             }
                         }
+                        if !retiring && let Some(want) = o.spec.get("placements") {
+                            let want = placement_pairs(want);
+                            let have = planted_placements(ctx, &cur.id).await?;
+                            if want != have {
+                                problems.push(format!(
+                                    "honeytoken {}: `placements` are fixed at creation (planted: \
+                                     {}; declared: {}); retire the token and declare a new one",
+                                    o.key,
+                                    show_placements(&have),
+                                    show_placements(&want)
+                                ));
+                            }
+                        }
+                    }
+                    if kind.is_profile()
+                        && let Some(want) = o.spec.get("bundle_sha256").and_then(Value::as_str)
+                        && let Some(have) = cur.spec.get("bundle_sha256").and_then(Value::as_str)
+                        && want != have
+                    {
+                        problems.push(format!(
+                            "profile version {}: `bundle_sha256` of a registered version cannot \
+                             change; register a new version",
+                            o.key
+                        ));
                     }
                     if kind.is_profile() {
                         skip.push("channel");
@@ -919,7 +1002,17 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                             lookup_gate(ctx, first).await?;
                         }
                     }
-                    let mut changes = changed_fields(&v, &schema, &o.spec, &cur.spec, &skip);
+                    // What the definition means, and what of it this key can compare.
+                    let mut declared = o.spec.clone();
+                    let mut actual = cur.spec.clone();
+                    let mut compared = declared.clone();
+                    if kind.is_persona() {
+                        accounts::keep_undeclared(&mut declared, &actual);
+                        compared = declared.clone();
+                        hidden_passwords = hidden_passwords
+                            .saturating_add(accounts::hide_redacted(&mut compared, &mut actual));
+                    }
+                    let mut changes = changed_fields(&v, &schema, &compared, &actual, &skip);
                     changes.extend(extra_changes);
                     if !changes.is_empty() {
                         let body = if kind.is_honeytoken() {
@@ -930,7 +1023,7 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                                 .collect::<Map<String, Value>>()
                         } else {
                             let mut body = cur.spec.clone();
-                            for (k, val) in &o.spec {
+                            for (k, val) in &declared {
                                 if !skip.contains(&k.as_str()) {
                                     body.insert(k.clone(), val.clone());
                                 }
@@ -942,7 +1035,14 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                             }
                             body
                         };
-                        if kind.replace.is_some() {
+                        if kind.is_persona() && accounts::has_redacted(&body) {
+                            problems.push(format!(
+                                "persona {}: it differs, but the API hides its honey passwords \
+                                 from this key, and a replacement would overwrite them; use a \
+                                 key with `deception.manage`",
+                                o.key
+                            ));
+                        } else if kind.replace.is_some() {
                             steps.push(Step::Replace {
                                 kind,
                                 key: o.key.clone(),
@@ -1005,6 +1105,12 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
                 .collect::<Vec<_>>()
                 .join("\n  ")
         )));
+    }
+    if hidden_passwords > 0 {
+        notes.push(format!(
+            "{hidden_passwords} honey password(s) are hidden from this key (it lacks \
+             `deception.manage`) and were not compared"
+        ));
     }
     steps.extend(gate_steps);
     steps.extend(lifecycle_steps);
@@ -1075,7 +1181,74 @@ pub async fn build_plan(ctx: &mut Ctx<'_>, d: &Definition, prune: bool) -> Resul
             }
         }
     }
-    Ok(Plan { steps })
+    Ok(Plan { steps, notes })
+}
+
+/// `(decoy, location)` of each placement, sorted (order and ties are not meaningful).
+fn placement_pairs(v: &Value) -> Vec<(Option<String>, String)> {
+    let mut out: Vec<(Option<String>, String)> = v
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|p| {
+            (
+                p.get("decoy_id").and_then(Value::as_str).map(str::to_owned),
+                p.get("location")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The placements given when the token was created (`planted`); those the platform recorded
+/// later, for values it handed to sessions, are not declared.
+async fn planted_placements(
+    ctx: &mut Ctx<'_>,
+    id: &str,
+) -> Result<Vec<(Option<String>, String)>, CliError> {
+    let op = ctx.op("getHoneytoken")?;
+    let resp = send(ctx, &Call::new(op).path("id", id)).await?;
+    let v = resp.json()?;
+    let Some(list) = v.get("placements").and_then(Value::as_array) else {
+        return Err(CliError::Network(
+            "getHoneytoken returned no `placements`".to_owned(),
+        ));
+    };
+    let planted: Vec<Value> = list
+        .iter()
+        .filter(|p| p.get("method").and_then(Value::as_str) == Some("planted"))
+        .cloned()
+        .collect();
+    Ok(placement_pairs(&Value::Array(planted)))
+}
+
+/// A short, safe listing of placements for a message.
+fn show_placements(list: &[(Option<String>, String)]) -> String {
+    if list.is_empty() {
+        return "none".to_owned();
+    }
+    let mut shown: Vec<String> = list
+        .iter()
+        .take(4)
+        .map(|(decoy, location)| match decoy {
+            Some(d) => format!(
+                "{} on {}",
+                sanitize_clip(location, 60),
+                sanitize_clip(d, 40)
+            ),
+            None => sanitize_clip(location, 60),
+        })
+        .collect();
+    if list.len() > shown.len() {
+        shown.push(format!("{} more", list.len() - shown.len()));
+    }
+    shown.join(", ")
 }
 
 fn print_plan(ctx: &mut Ctx<'_>, plan: &Plan) -> Result<(), CliError> {
@@ -1104,6 +1277,9 @@ fn print_plan(ctx: &mut Ctx<'_>, plan: &Plan) -> Result<(), CliError> {
         for l in &kept {
             ctx.out.line(&sanitize(&format!("  {l}")))?;
         }
+    }
+    for n in &plan.notes {
+        ctx.out.line(&sanitize(&format!("note: {n}")))?;
     }
     Ok(())
 }

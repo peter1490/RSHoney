@@ -7,7 +7,7 @@ use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Encrypt, Pkcs1v15Sign};
 use rsh_base::Env;
 use sha1::Sha1;
-use sha2::{Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 use crate::crypto::{EnvRng, HashAlg};
 
@@ -196,12 +196,12 @@ impl PrivateKey {
         let tls13 = version >= 0x0304;
         match (self, scheme) {
             (PrivateKey::Rsa(_), 0x0804..=0x0806) => true,
-            (PrivateKey::Rsa(_), 0x0201 | 0x0401 | 0x0501 | 0x0601) => !tls13,
+            (PrivateKey::Rsa(_), 0x0201 | 0x0301 | 0x0401 | 0x0501 | 0x0601) => !tls13,
             (PrivateKey::EcdsaP256(_), 0x0403) => true,
             (PrivateKey::EcdsaP384(_), 0x0503) => true,
             // TLS 1.2 does not bind the ECDSA hash to the curve.
-            (PrivateKey::EcdsaP256(_), 0x0203 | 0x0503 | 0x0603) => !tls13,
-            (PrivateKey::EcdsaP384(_), 0x0403 | 0x0603) => !tls13,
+            (PrivateKey::EcdsaP256(_), 0x0203 | 0x0303 | 0x0503 | 0x0603) => !tls13,
+            (PrivateKey::EcdsaP384(_), 0x0303 | 0x0403 | 0x0603) => !tls13,
             _ => false,
         }
     }
@@ -213,19 +213,23 @@ impl PrivateKey {
         message: &[u8],
         env: &dyn Env,
     ) -> Result<Vec<u8>, KeyError> {
-        let hash = match scheme {
-            0x0201 | 0x0203 => HashAlg::Sha1,
-            0x0401 | 0x0403 | 0x0804 => HashAlg::Sha256,
-            0x0501 | 0x0503 | 0x0805 => HashAlg::Sha384,
-            0x0601 | 0x0603 | 0x0806 => HashAlg::Sha512,
+        let digest = match scheme {
+            0x0201 | 0x0203 => HashAlg::Sha1.hash(message),
+            // SHA-224 signs and does nothing else here, so it is no `HashAlg`.
+            0x0301 | 0x0303 => Sha224::digest(message).to_vec(),
+            0x0401 | 0x0403 | 0x0804 => HashAlg::Sha256.hash(message),
+            0x0501 | 0x0503 | 0x0805 => HashAlg::Sha384.hash(message),
+            0x0601 | 0x0603 | 0x0806 => HashAlg::Sha512.hash(message),
             other => return Err(KeyError::SchemeMismatch(other)),
         };
-        let digest = hash.hash(message);
         let err = |e: &dyn std::fmt::Display| KeyError::Sign(e.to_string());
         match self {
             PrivateKey::Rsa(k) => match scheme {
                 0x0201 => k
                     .sign(Pkcs1v15Sign::new::<Sha1>(), &digest)
+                    .map_err(|e| err(&e)),
+                0x0301 => k
+                    .sign(Pkcs1v15Sign::new::<Sha224>(), &digest)
                     .map_err(|e| err(&e)),
                 0x0401 => k
                     .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
@@ -293,6 +297,14 @@ impl PrivateKey {
         }
     }
 
+    /// Length in bytes of an RSA key's modulus.
+    pub(crate) fn rsa_modulus_len(&self) -> Option<usize> {
+        match self {
+            PrivateKey::Rsa(k) => Some(k.size()),
+            _ => None,
+        }
+    }
+
     /// RSAES-PKCS1-v1_5 decryption of a static-RSA `ClientKeyExchange`. `None` on any failure;
     /// the caller substitutes a random premaster secret (RFC 5246 §7.4.7.1).
     pub(crate) fn decrypt_premaster(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {
@@ -309,7 +321,7 @@ fn ecdsa_p256(
     digest: &[u8],
 ) -> Result<Vec<u8>, KeyError> {
     use p256::ecdsa::signature::hazmat::PrehashSigner;
-    if !matches!(scheme, 0x0203 | 0x0403 | 0x0503 | 0x0603) {
+    if !matches!(scheme, 0x0203 | 0x0303 | 0x0403 | 0x0503 | 0x0603) {
         return Err(KeyError::SchemeMismatch(scheme));
     }
     let sig: p256::ecdsa::DerSignature = k
@@ -324,7 +336,7 @@ fn ecdsa_p384(
     digest: &[u8],
 ) -> Result<Vec<u8>, KeyError> {
     use p384::ecdsa::signature::hazmat::PrehashSigner;
-    if !matches!(scheme, 0x0203 | 0x0403 | 0x0503 | 0x0603) {
+    if !matches!(scheme, 0x0203 | 0x0303 | 0x0403 | 0x0503 | 0x0603) {
         return Err(KeyError::SchemeMismatch(scheme));
     }
     let sig: p384::ecdsa::DerSignature = k

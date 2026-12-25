@@ -219,6 +219,7 @@ windows: they have no effect on such an instance.
 | `Session` | `sessions` row (id = the session id; `capture_sha256` = the recording manifest digest the close event names; a later version replaces an earlier one; the highest alert severity, the resolved actor and the capture are kept; without a resolved actor, the actor the cluster stage made the session a `member` of, the latest membership winning, also when the link is written after the row), and an `objects` row per valid file digest | `session`, versioned by `summary.version` |
 | `Visit` | `visits` row (unique `visit_key`, versioned; found by that key, so an earlier event arriving late updates it; a `superseded` record only closes a row that exists) | `visit`, versioned (`superseded`: replaces, never creates) |
 | `Finding` (cluster: actor and campaign changes) | `actors`, `actor_links`, `campaigns`, and a `findings` row | `finding`, once |
+| `Custom` (cluster: `cluster_alias`) | the `actors` or `campaigns` rows of the identifier are tagged `merged_into:<id>` (or untagged), see "Absorbed identifiers" | `alias`, newest change wins (own namespaces) |
 | `Finding` (malware `malware_analysis`) | `objects` (size, severity, `flagged`), and a `findings` row | `finding`, once |
 | `Finding` (other stages) | `findings` row, once (detail capped at 16 KiB) | `finding`, once |
 | `TokenTrip` | `honeytoken_trips` row; the token `planted → tripped`. The token is the one the trip names, else the single `honeytokens` row the API's keyring minter registered for the trip's kind and placement (`placement = "minter:<n>"`). The row's detail says where the API planted the token, read from the `settings` row `placement-of/<token uuid>` that `rsh-api` keeps: all places under `placed`, and `planted` (decoy, location) only when there is exactly one and the placement directory named none. A token planted before that row existed has neither; the `rshoney.honeytoken` event still takes `planted` from the placement directory alone | `token_trip`, once |
@@ -239,11 +240,34 @@ JSON envelope `{format: "rsh-workers/doc/1", kind, entity, key, version, record}
 tagged record (above 1 MiB, only its digest and length). Nothing in a record chooses a table,
 a namespace, a bucket or a key: those come from the record kind and digests. Retention per
 kind (`store.sinks.retention`): 400 days by default, credentials 90, delivery ledger 30,
-checkpoints and cluster actor mappings kept. Other documents: `projection_failure` (a typed
+checkpoints and cluster actor mappings kept; aliases are kind `alias`. Other documents: `projection_failure` (a typed
 row the store refused, with the reason), `rejected_event`, `cluster_actor` (cluster actor →
 row id), `delivery_ledger`, the checkpoint chunks (`rsh-workers/checkpoint/<name>`) and the
 novelty baseline (`rsh-workers/novelty-baseline/<name>`: chunks `b<generation>.<n>` and a
 `head` written under compare-and-set).
+
+### Absorbed identifiers (aliases)
+
+When the cluster stage merges actors or campaigns, the absorbed identifier stays in older
+records, links, bookmarks and exports. For each identifier whose meaning changed, the stage
+emits one `cluster_alias` record and the sink keeps the latest of each (`src/alias.rs`, `pub
+mod alias`). Readers (rsh-api) read this shape from rsh-store's keyed documents:
+
+- namespace `rsh-workers/alias/<actor|campaign>/<shard>`, `<shard>` the first two
+  hexadecimal digits of SHA-256 of the absorbed identifier (`alias::alias_namespace`);
+- key: the absorbed identifier;
+- value: `{"format":"rsh-workers/alias/1","kind":"actor","from":"act_000002",
+  "to":"act_000001","at":1798000000000,"seq":42}` (`at`: change time, Unix milliseconds;
+  `seq`: the cluster engine's change number).
+
+`"to": null` says the identifier is its own again (an actor revived, a campaign split out
+again); it replaces the alias instead of deleting it, so that a replayed older change cannot
+bring it back. A newer `(at, seq)` replaces an older one. A reader follows `to` until a
+document is missing or says `null` (`alias::resolve_alias`: at most 32 hops, a loop stops
+where it closes). Before a row of a batch is written the sink stores the batch's aliases, and
+a late record that names an absorbed identifier is written under the one that took it in
+(links that record the merge or split itself keep their names). An actor dissolved without a
+successor gets no alias.
 
 ### Miss records
 
@@ -293,7 +317,10 @@ with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
 - **Limits** (`store.sinks.mapping.misses.limits`): `max_open_per_profile` 500,
   `max_new_per_source_per_hour` 30, `max_records` 20 000. What is over a limit is counted in
   one record per profile version and limit (reason `left_out_…_limit`, no request bytes) and in
-  the metrics. It never stops the pipeline. `store.sinks.mapping.misses.enabled: false` stops
+  the metrics, also per product (`rsh_workers_store_misses_left_out_total{product,limit}`,
+  `limit` `profile`, `source` or `records`; 256 products named, the rest under `other`). These
+  count sightings, not distinct shapes, since a shape left out is not remembered. It never
+  stops the pipeline. `store.sinks.mapping.misses.enabled: false` stops
   the writing.
 - **A source** is an IPv4 address (an IPv4-mapped one counts as it), or an IPv6 /64.
 - **One IPv4 address can still fill a version's queue**, in about 17 hours at the defaults
@@ -308,7 +335,10 @@ with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
   last 3 to 4 days). Old marks are removed at checkpoints, at most every 10 minutes, in passes
   that go on until none is left. PostgreSQL reuses the space after a vacuum.
 - **What stays.**
-  - Records are never deleted. The retention pass and `erase_source` do not touch them.
+  - A record not seen for `store.sinks.mapping.misses.record_retention_days` (default: the
+    events' retention, 365 days; 0 keeps them; at most 3650) is removed with its counters,
+    open or closed, in the same pass as old marks (`rsh_workers_store_misses_purged_total`).
+    `erase_source` does not touch them.
   - They hold personal data: session ids, and the path and parameter names of the example.
   - `max_records` counts closed records too.
 
@@ -339,7 +369,8 @@ the engine, refused, malformed, not held) are saved in the lane snapshot next to
 state they changed. After a restart, a verdict applied after the checkpoint is applied again,
 because its effect was lost with that state; the others are not read again. Above
 `max_tracked` keys, the lowest leave the set and become a floor: every key at or below the
-floor counts as settled.
+floor counts as settled. A verdict is taken back by a document in namespace `novelty_reverts`,
+key the verdict id, value `{"verdict", "analyst", "at"}` (`src/stages/novelty/README.md`).
 
 Read side: `StoreSinks::reader` (`DerivedReader`: `session(id)`, `records(kind, max)`,
 `rows::<Entity>(max)`; typed, field-queryable reads `query::<Entity>(&RowQuery)` (filters,
@@ -480,7 +511,9 @@ the bus client, the store sinks: `rsh_workers_store_{events_written,events_resub
 events_rejected,ingest_inserts,ingest_retries,docs_written,docs_unchanged,rows_written,
 rows_unchanged,rows_skipped,rows_refused}_total`, and
 `rsh_workers_store_misses_{counted,created,duplicate,left_out_profile,left_out_source,
-left_out_records,failed}_total`), `/healthz` (live: no pipeline task failed), `/readyz` (running, not draining, no sink
+left_out_records,failed,purged}_total`, `rsh_workers_store_misses_left_out_total`,
+`rsh_workers_store_events_replays_skipped_total`,
+`rsh_workers_store_events_replay_lookups_failed_total`), `/healthz` (live: no pipeline task failed), `/readyz` (running, not draining, no sink
 failing),
 `/status` (JSON summary). Indicators of docs/06 §10: per-stage throughput
 (`rsh_workers_stage_items_total`), latency histograms (`rsh_workers_stage_latency_seconds`,
@@ -624,7 +657,7 @@ with the illustrative profile (HTTP/1.x, HTTP/2, a twin hand-off), on the in-mem
 Not tried with real traffic: the shape rules and the three limits are choices, not
 measurements.
 
-Verified by tests in this crate (last full run 2026-12-21, Linux x86_64):
+Verified by tests in this crate (last full run 2026-12-24, Linux x86_64):
 
 - the guarantees above, against the in-memory bus and against a real JetStream 2.12 server
   (provisioning, consumption, dead-letter payload and detail, KV-backed checkpoints, published
@@ -642,7 +675,15 @@ Verified by tests in this crate (last full run 2026-12-21, Linux x86_64):
   (HTTPS only, no redirect, size and time limits), delivery state on disk across a crash,
   signed packages, the orphan sweep and the novelty verdict feed. Except for the delivery
   state and the list fetcher these use rsh-store's in-memory doubles; the same store calls
-  (revisions, key paging) are checked against PostgreSQL by rsh-store's own suite.
+  (revisions, key paging) are checked against PostgreSQL by rsh-store's own suite;
+- on the doubles: the exposure correlation through the alert stage with the shipped rule pack
+  (run, run and exposed, not run, unknown), aliases followed by a late record, the miss
+  retention, verdict reverts, and a checkpoint written by the version before (stages
+  credentials, novelty, cluster and alert) loaded and carried on. The exposure documents are
+  written by the tests in the shape rsh-api's source gives them, not by a running rsh-api;
+- against a real ClickHouse 26.8: replayed events that are already stored are left out, so the
+  hourly roll-up counts each once
+  (`store_sinks::a_replayed_event_is_not_counted_again_on_clickhouse`).
 
 Assumed, not verified against a production system:
 - The farm sets `event.sequence` per producer and the `Rsh-Producer-Id` header; without
@@ -685,10 +726,14 @@ Assumed, not verified against a production system:
 
 ## Known gaps
 
+- The end-to-end test `bus_to_store_on_the_doubles` (its real-backend twin shares the code)
+  fails now and then: it moves the test clock on as soon as nothing is in flight, so a session
+  can close before the bus has redelivered everything, and the update for the late event is
+  then held back by `update_interval_ms`. The event is counted, not lost.
 - Miss records: the shape rules are fixed. A value an attacker varies in a way they do not
-  know (words, for example) makes new shapes, up to the limits. Old miss records are not
-  purged: after `max_records` new shapes are only counted as left out. Marks of events older
-  than the retention by more than 30 days (a backfill) are not purged.
+  know (words, for example) makes new shapes, up to the limits; past `max_records` new shapes
+  are only counted as left out until old records are removed. Marks of events older than the
+  retention by more than 30 days (a backfill) are not purged.
 - The console's records are polled: a change applies within `poll_interval_ms`. Suppressions
   can filter only on rule, severity, source address, decoy, session and actor. A destination
   with no console route gets one publication per alert, as before.
@@ -719,11 +764,22 @@ Assumed, not verified against a production system:
   it (an operation that expects that revision is refused as stale); a campaign's status from a
   later event time than any change the replay makes. Both rows keep the highest value on
   purpose, so that writing old records again, as `rsh-workers replay` does, changes nothing.
-  Also findings and
-  documents written once under an engine sequence number (cluster changes; novelty
-  candidates, numbered per lane); the title and summary of an alert with no more occurrences
-  than before; and event roll-ups, which count a rewritten event twice until a rebuild
-  (rsh-store).
+  Also findings and documents written once under an engine sequence number (cluster changes).
+  And an alert row: when the replay brings another message first, the engine gives the alert
+  another identifier, and the crashed run's row stays beside the new one.
+  What the replay writes again, alerts and events, is repaired:
+  - The alert records of a run that took up replayed messages are written with a `revision`
+    (`Derived::revision`: when the run's alert stage started). Of two records that say as much
+    (no fewer occurrences, no earlier last occurrence) the later run's title, summary,
+    severity and reasons stand, whichever of its records comes to say as much (also after its
+    first ones, which count fewer); within that run, the one written last. The document kind
+    `alert_revision` remembers the latest run that wrote, so that an earlier run's records
+    change no text.
+  - An event marked as replayed is looked up in the event store first and not written again,
+    so the roll-ups count it once. When the lookup fails the event is written
+    (`..._replay_lookups_failed_total`) and counted twice until the day's roll-ups are rebuilt.
+    `rsh-workers replay` marks nothing: replaying into the same event store counts the events
+    again until a rebuild (rsh-store).
 - A session that was closed and that the lane has since forgotten
   (`recent_closed_per_lane`) starts again as a new summary. It gets a higher version than
   the stored one and replaces it, so the store then shows the later life of the session only.
@@ -759,11 +815,13 @@ Assumed, not verified against a production system:
     page of `max_keys_per_poll` keys per poll (`verdicts_listings_truncated` counts the full
     pages). With many documents a verdict is applied several polls after it is written.
     Lanes do not share the listing.
-  - **Lanes.** Candidate ids are per engine (`c1-<template>-<n>`), and the API groups the
-    lanes' findings by that id. So a verdict goes to every lane whose engine holds a
-    candidate of that id, even when two lanes' candidates of one id are different payload
-    clusters. A lane that only creates the candidate after `unknown_retry_secs` does not get
-    the verdict.
+  - **Lanes.** Candidate ids come from the payload's content
+    (`c1-<template>-<sketch>`), so lanes holding the same payload cluster share an id and
+    different clusters do not: a verdict reaches the lanes that hold the cluster it was given
+    on. Near-duplicate payloads seen in different lanes can get different ids and then count
+    as separate candidates. A lane that only creates the candidate after
+    `unknown_retry_secs` does not get the verdict. Candidates of an older checkpoint keep
+    their `c1-<template>-<n>` ids, which two lanes may share for different clusters.
   - **Order.** Verdicts are applied in the order they are read, and each poll's batch is
     sorted by analyst time. A verdict delivered late (the API re-sends a failed delivery at
     the candidate's next triage) is applied after newer ones. A key at or below the
@@ -772,8 +830,8 @@ Assumed, not verified against a production system:
     checkpoint applies the later verdicts again at a different point among the replayed
     events. Its scores can then differ slightly from the first run. Replay turns ticks off
     and applies no verdicts.
-  - **Write-back and reverts.** Nothing is written back to the API's documents; the counters
-    are the only report. `Engine::revert_verdict` is not driven: the API has no revert.
+  - **Write-back.** Nothing is written back to the API's documents; the counters are the only
+    report. Reverts are read (below) but no API endpoint writes them yet.
   - **Notes.** The engine keeps each verdict's note in its log (`engine.priors.max_log`), so
     the note is part of the lane snapshot.
 - PostgreSQL's keyed-document store counts a namespace's entries on every insert; 256 shards
@@ -784,8 +842,8 @@ Assumed, not verified against a production system:
   intake, the shared `Bytes` of the raw payload and allocator reallocations cannot be wiped
   from here.
 - Visit session and decoy counts are lower bounds once the tracking limits are reached.
-- The orphan sweep's cursor lives in memory, so a restart begins at the first key again. On
-  a bus bucket every sweep reads the whole bucket (the server has no listing cursor).
+- On a bus bucket every orphan sweep reads the whole bucket (the server has no listing
+  cursor); where the next sweep goes on from is stored beside the checkpoint.
 - An export whose batch is over `packages.max_file_bytes` is written as several signed parts;
   an item that is over it alone fails its whole batch, which is retried and then abandoned
   (recorded), and writes no file.

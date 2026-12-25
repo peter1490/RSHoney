@@ -249,6 +249,22 @@ impl Control {
         Some((raw.get(..len.min(max))?.to_vec(), end.saturating_add(1)))
     }
 
+    /// Takes the next line if a whole one of at most `max` bytes is buffered.
+    pub fn take_buffered_line(&mut self, max: usize, mode: LineEnding) -> Option<Line> {
+        let end = find_eol(&self.buf, 0, mode)?;
+        let (len, ending) = classify(self.buf.get(..=end)?);
+        if len > max {
+            return None;
+        }
+        let raw = self.buf.split_to(end.saturating_add(1));
+        Some(Line {
+            content: raw.get(..len).unwrap_or(&[]).to_vec(),
+            ending,
+            too_long: false,
+            length: len,
+        })
+    }
+
     /// Drops `n` unconsumed bytes.
     pub fn consume(&mut self, n: usize) {
         let n = n.min(self.buf.len());
@@ -371,6 +387,34 @@ impl Control {
     pub async fn close_without_shutdown(&mut self) {
         let _ = self.flush().await;
         self.io = None;
+    }
+
+    /// Ends the sending side only (`close_notify` under TLS, then the FIN) and discards what
+    /// the client still sends until it closes, stops for `idle`, or the session limits end
+    /// the read.
+    pub async fn shut_write_and_drain(&mut self, idle: Duration) {
+        let _ = self.flush().await;
+        if let Some(io) = self.io.as_mut() {
+            let _ = tokio::time::timeout(self.write_timeout, io.shutdown()).await;
+        }
+        let handler = Arc::clone(&self.handler);
+        while !self.eof && self.bytes_in < self.max_input {
+            self.buf.clear();
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = handler.shutdown_signal() => break,
+                r = tokio::time::timeout(idle.min(left), self.read_once()) => {
+                    if !matches!(r, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.buf.clear();
     }
 
     /// Flushes and shuts the write side, best effort, then holds the transport for `release`

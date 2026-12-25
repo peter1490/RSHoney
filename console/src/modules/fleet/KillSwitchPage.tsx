@@ -1,9 +1,18 @@
 import { Link, useLocation, useParams } from 'react-router';
-import type { KillSwitch } from '@/api/schemas';
+import type { KillNotification, KillSwitch, NotificationState } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { useNowTicking } from '@/app/time';
-import { Banner, Card, ErrorState, KeyValues, Page, PageHeader, Skeleton } from '@/components';
+import {
+  Badge,
+  Banner,
+  Card,
+  ErrorState,
+  KeyValues,
+  Page,
+  PageHeader,
+  Skeleton,
+} from '@/components';
 import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
 import { hasAheadNodes, refreshInterval } from '@/domain/killStanding';
 import { StaleWarning, SwitchProblems, useOutOfDate, Verdict } from '@/investigation';
@@ -73,7 +82,7 @@ export function KillSwitchPage() {
           {s.affected.length === 0 ? (
             <p className={styles.muted}>Nothing was running in its scope.</p>
           ) : (
-            <ul className={styles.list} aria-label="Objects stopped">
+            <ul className={`${styles.list} linked-text`} aria-label="Objects stopped">
               {s.affected.map((a) => (
                 <li key={a}>
                   <AffectedLink entry={a} />
@@ -115,6 +124,26 @@ function Restored() {
         )}
       </div>
     </Card>
+  );
+}
+
+const NOTIFICATION = {
+  queued: { label: 'Queued: nothing says it arrived yet', tone: 'info' },
+  delivered: { label: 'Delivered', tone: 'success' },
+  given_up: { label: 'Given up: the receiver never accepted it', tone: 'danger' },
+  not_queued: { label: 'Not queued: nobody was told', tone: 'danger' },
+} as const satisfies Record<NotificationState, unknown>;
+
+/** Where the notification of the last change is: a queued one is not a delivered one. */
+function Notification({ n }: { n: KillNotification }) {
+  const { label, tone } = NOTIFICATION[n.state];
+  return (
+    <span>
+      <Badge tone={tone}>{label}</Badge>{' '}
+      {n.of === 'engaged' ? 'of the engagement' : 'of the release'}, since {formatTimestamp(n.at)}
+      {n.attempts != null && `, ${n.attempts} ${n.attempts === 1 ? 'attempt' : 'attempts'}`}
+      {n.detail && `: ${n.detail}`}
+    </span>
   );
 }
 
@@ -164,6 +193,9 @@ function SwitchCard({ s, link }: { s: KillSwitch; link: (to: string) => string }
             'First kill list carrying it',
             s.kill_list_generation == null ? 'None yet' : String(s.kill_list_generation),
           ],
+          ...(s.notification
+            ? [['Notification', <Notification key="n" n={s.notification} />] as const]
+            : []),
           [
             'Identifier',
             <span key="i" className="mono">

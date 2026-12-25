@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use indexmap::IndexMap;
 use rsh_base::Mechanism;
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +177,9 @@ pub enum Outcome {
     /// to `notice_of_disconnection`).
     NoticeBadControls,
     NoticeBadAttributes,
+    /// Notice for bytes after an operation that are no element (falls back to
+    /// `notice_of_disconnection`).
+    NoticeTrailing,
     /// Notice for an assertion value that is not a filter, with `malformed.assertion_value`
     /// (falls back to `notice_of_disconnection`).
     NoticeBadFilter,
@@ -194,11 +198,38 @@ pub enum Outcome {
     /// A modify that changes the structural object class of an entry, with
     /// `writes.schema_checks` (falls back to `object_class_violation`).
     ObjectClassModsProhibited,
+    /// A paged-results cookie sent with another search than the one it was given for, with
+    /// `paging.strict_cookie` (falls back to `paging_invalid_cookie`).
+    PagingCookieMismatch,
+    /// A SASL bind that negotiated no protection on a cleartext connection, with
+    /// `sasl.require_protection_on_cleartext` (falls back to `stronger_auth_required`).
+    SaslUnprotectedRefused,
+    /// A SASL bind that negotiated protection inside TLS, with
+    /// `sasl.refuse_protection_over_tls` (falls back to `sasl_layer_refused`).
+    SaslProtectionOverTls,
+    /// An NTLM bind inside TLS without the right channel binding, with
+    /// `sasl.require_channel_binding_over_tls` (falls back to `bind_sasl_failed`).
+    BindChannelBinding,
+    /// A search whose filter asks for an approximate match where `search.refuse_approx`
+    /// (falls back to `inappropriate_matching`).
+    ApproxRefused,
+    /// A CLDAP search of anything but the root entry, with `cldap.answer_bad_base` (falls
+    /// back to `protocol_error`).
+    CldapBadBase,
+    /// A CLDAP root-entry search of another scope than base, with `cldap.answer_bad_scope`
+    /// (falls back to `protocol_error`).
+    CldapBadScope,
+    /// A CLDAP request that is no search, with `cldap.answer_other_requests` (falls back to
+    /// `protocol_error`).
+    CldapBadRequest,
+    /// The account may not sign in from this workstation; usable in `bind.state_rules`
+    /// (falls back to `bind_restricted`).
+    BindWorkstationRestricted,
 }
 
 impl Outcome {
     /// Optional outcomes (see [`Outcome::fallback`]).
-    pub const OPTIONAL: [Outcome; 42] = [
+    pub const OPTIONAL: [Outcome; 52] = [
         Outcome::BindVersionHistorical,
         Outcome::BindAuthChoiceUnsupported,
         Outcome::BindSaslMechanismMissing,
@@ -235,12 +266,22 @@ impl Outcome {
         Outcome::NoticeBadControls,
         Outcome::NoticeBadAttributes,
         Outcome::NoticeBadFilter,
+        Outcome::NoticeTrailing,
         Outcome::AssertionFailed,
         Outcome::InappropriateMatching,
         Outcome::SearchBadScope,
         Outcome::CancelMissingId,
         Outcome::PasswordModifyOldRefused,
         Outcome::ObjectClassModsProhibited,
+        Outcome::PagingCookieMismatch,
+        Outcome::SaslUnprotectedRefused,
+        Outcome::SaslProtectionOverTls,
+        Outcome::BindChannelBinding,
+        Outcome::ApproxRefused,
+        Outcome::CldapBadBase,
+        Outcome::CldapBadScope,
+        Outcome::CldapBadRequest,
+        Outcome::BindWorkstationRestricted,
     ];
 
     /// The outcome an optional outcome answers like when the persona gives it no result
@@ -279,13 +320,23 @@ impl Outcome {
             Outcome::PagingAbandoned => Outcome::Success,
             Outcome::NoticeBadControls
             | Outcome::NoticeBadAttributes
-            | Outcome::NoticeBadFilter => Outcome::NoticeOfDisconnection,
+            | Outcome::NoticeBadFilter
+            | Outcome::NoticeTrailing => Outcome::NoticeOfDisconnection,
             Outcome::AssertionFailed => Outcome::UnwillingToPerform,
             Outcome::InappropriateMatching => Outcome::UndefinedAttribute,
             Outcome::SearchBadScope => Outcome::ProtocolError,
             Outcome::CancelMissingId => Outcome::ExtendedValueMissing,
             Outcome::PasswordModifyOldRefused => Outcome::PasswordModifyRefused,
             Outcome::ObjectClassModsProhibited => Outcome::ObjectClassViolation,
+            Outcome::PagingCookieMismatch => Outcome::PagingInvalidCookie,
+            Outcome::SaslUnprotectedRefused => Outcome::StrongerAuthRequired,
+            Outcome::SaslProtectionOverTls => Outcome::SaslLayerRefused,
+            Outcome::BindChannelBinding => Outcome::BindSaslFailed,
+            Outcome::ApproxRefused => Outcome::InappropriateMatching,
+            Outcome::CldapBadBase | Outcome::CldapBadScope | Outcome::CldapBadRequest => {
+                Outcome::ProtocolError
+            }
+            Outcome::BindWorkstationRestricted => Outcome::BindRestricted,
             _ => return None,
         })
     }
@@ -359,6 +410,7 @@ impl Outcome {
                 | Outcome::BindLockedOut
                 | Outcome::BindMustChangePassword
                 | Outcome::BindRestricted
+                | Outcome::BindWorkstationRestricted
         )
     }
 }
@@ -416,6 +468,17 @@ pub struct RootDse {
     /// the root entry is not an entry for compare).
     #[serde(default)]
     pub comparable: bool,
+    /// A compare against the root entry is true whatever it asks.
+    #[serde(default)]
+    pub compare_always_true: bool,
+    /// The filter and the typesOnly flag of a base search of the root entry are ignored:
+    /// the entry is returned with its values whatever they say.
+    #[serde(default)]
+    pub ignore_filter: bool,
+    /// A one-level or subtree search of the empty DN by an identity that may not search
+    /// gets the access refusal, not [`Outcome::RootDseNonBase`].
+    #[serde(default)]
+    pub access_checked_first: bool,
 }
 
 /// Bind name forms and the attribute used to find the account.
@@ -435,13 +498,20 @@ pub enum IdentityForm {
     },
     /// A bare name: equality on `attribute`.
     Plain { attribute: String },
+    /// `user@domain` for one of `domains`, matched against an attribute (Active Directory
+    /// takes `sAMAccountName@` the DNS or NetBIOS domain name).
+    AtDomain {
+        attribute: String,
+        domains: Vec<String>,
+    },
 }
 
 /// One row of the account-state table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateRule {
-    /// Filter (RFC 4515) evaluated on the account's entry.
+    /// Filter (RFC 4515) evaluated on the account's entry. `{now_filetime}` stands for the
+    /// time the connection started, in 100-nanosecond units since 1601 (Windows FILETIME).
     pub filter: String,
     /// Bind failure outcome when it matches.
     pub outcome: Outcome,
@@ -478,6 +548,10 @@ pub struct BindPolicy {
     /// [`Outcome::BindVersionUnsupported`].
     #[serde(default)]
     pub historical_versions: Vec<i64>,
+    /// Spaces around a simple bind's name are no part of it and it ends at its first NUL;
+    /// any other control character is part of it and names no account.
+    #[serde(default)]
+    pub trims_name: bool,
     /// A bind name that is not a valid DN and that no identity form resolves is an invalid
     /// DN ([`Outcome::BindInvalidDn`]) even when it contains no `=` (otherwise it is an
     /// unknown account).
@@ -487,6 +561,23 @@ pub struct BindPolicy {
     /// and the authentication choice, whatever that choice is.
     #[serde(default)]
     pub name_checked_first: bool,
+    /// Every protocol version is accepted; `versions` is not looked at.
+    #[serde(default)]
+    pub accept_any_version: bool,
+    /// A password the policy accepts binds only if one of `identity` finds the account's
+    /// entry (otherwise it fails as an unknown user). A server that keeps its accounts in the
+    /// directory cannot bind one that is not there.
+    #[serde(default)]
+    pub accept_requires_entry: bool,
+    /// A failed bind leaves the identity bound before it, instead of making the session
+    /// anonymous.
+    #[serde(default)]
+    pub failed_bind_keeps_identity: bool,
+    /// After a password written through the overlay replaces another, the one before it
+    /// still signs in for this many seconds (Samba's `old password allowed period`).
+    /// Absent: it is refused at once.
+    #[serde(default)]
+    pub previous_password_secs: Option<u64>,
 }
 
 /// What a SASL mechanism does.
@@ -548,6 +639,8 @@ pub enum OtherAuthRole {
     },
     /// Final token of an exchange begun by `negotiate`.
     Response,
+    /// The choice is not answered: the connection is closed.
+    Close,
 }
 
 /// A context-tagged authentication choice other than simple `[0]` and SASL `[3]`.
@@ -568,11 +661,15 @@ pub enum Reaction {
     Notice { outcome: Outcome },
     /// The same notice sent twice (a server reporting one fault in two places), then close.
     NoticeTwice { outcome: Outcome },
+    /// Send a notice of disconnection with `outcome`, drop the message and continue.
+    NoticeKept { outcome: Outcome },
     /// Answer the message with `outcome` in the response type matching its operation
     /// (an extended response when there is none), then continue or close.
     Respond { outcome: Outcome, then_close: bool },
     /// Drop the message and continue.
     Ignore,
+    /// Say nothing and close when the next message arrives.
+    Stall,
 }
 
 /// SASL behaviour.
@@ -590,15 +687,53 @@ pub struct SaslPolicy {
     /// Most legs of one exchange.
     #[serde(default = "default_sasl_legs")]
     pub max_legs: u32,
-    /// Under a security layer, the messages of a response are gathered into one buffer of
-    /// about this many octets at most (0: a buffer for each message). impacket, for one,
-    /// sends a search again unless its whole answer arrives in one buffer.
+    /// Under a security layer, the messages of a response are gathered and leave in buffers
+    /// of this many octets (before sealing), the last one shorter (0: a buffer for each
+    /// message). impacket, for one, waits for ever unless a whole answer arrives in one
+    /// buffer.
     #[serde(default)]
     pub response_buffer_bytes: usize,
     /// After a bind that negotiated a security layer, a client that goes on in plain LDAP is
     /// answered in plain until its first buffer. Otherwise the layer holds from the bind on.
     #[serde(default = "yes")]
     pub plain_until_first_buffer: bool,
+    /// Results of SASL binds that differ from [`LdapPersona::results`] (Active Directory
+    /// words a wrong password differently for SASL than for a simple bind).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub results: BTreeMap<Outcome, ResultSpec>,
+    /// Every SASL bind response carries serverSaslCreds, empty where there is no token.
+    #[serde(default)]
+    pub always_send_creds: bool,
+    /// A SASL bind that negotiated no signing or sealing on a connection without TLS is
+    /// refused ([`Outcome::SaslUnprotectedRefused`]).
+    #[serde(default)]
+    pub require_protection_on_cleartext: bool,
+    /// A SASL bind that negotiated signing or sealing inside TLS is refused
+    /// ([`Outcome::SaslProtectionOverTls`]).
+    #[serde(default)]
+    pub refuse_protection_over_tls: bool,
+    /// An NTLM AUTHENTICATE inside TLS without a channel binding, or with one that is not
+    /// that of the decoy's certificate (where the handler knows it), is refused before the
+    /// password is looked at ([`Outcome::BindChannelBinding`]).
+    #[serde(default)]
+    pub require_channel_binding_over_tls: bool,
+    /// A bind refused after its mechanism had finished (the password was right, the account
+    /// or the protection was not) carries no token of the mechanism.
+    #[serde(default)]
+    pub token_only_on_success: bool,
+    /// An exchange that authenticates nobody (no user and no response) binds anonymously
+    /// when the authentication policy accepts it. On a cleartext connection where it asked
+    /// for signing or sealing, the next message ends the connection: the layer's keys are
+    /// not modelled.
+    #[serde(default)]
+    pub anonymous_exchange: bool,
+    /// Mechanism names match only as written (otherwise without regard to case).
+    #[serde(default)]
+    pub exact_mechanism_names: bool,
+    /// The attribute an exchange's user name is looked up by when the name with its domain
+    /// finds no account: the domain an NTLM client gives is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_attribute: Option<String>,
 }
 
 impl Default for SaslPolicy {
@@ -610,6 +745,15 @@ impl Default for SaslPolicy {
             max_legs: default_sasl_legs(),
             response_buffer_bytes: 0,
             plain_until_first_buffer: true,
+            token_only_on_success: false,
+            anonymous_exchange: false,
+            results: BTreeMap::new(),
+            always_send_creds: false,
+            require_protection_on_cleartext: false,
+            refuse_protection_over_tls: false,
+            require_channel_binding_over_tls: false,
+            exact_mechanism_names: false,
+            account_attribute: None,
         }
     }
 }
@@ -637,14 +781,23 @@ pub enum ControlKind {
         too_many_result: i64,
         /// sortResult code when a sort key is not usable.
         bad_key_result: i64,
+        /// Sort without sending the response control.
+        #[serde(default)]
+        omit_response: bool,
     },
     /// Return referral objects as entries.
     ManageDsaIt,
+    /// Active Directory's SD flags: `attribute` (a self-relative security descriptor) is
+    /// returned only to a search carrying the control, cut to the parts its flags name.
+    SdFlags { attribute: String },
     /// The no-operation control: a write is checked and answered with the `no_operation`
     /// diagnostic, and nothing changes. Searches ignore it.
     NoOperation,
     /// Recognised and ignored.
     Ignore,
+    /// Active Directory's verify name (value `SEQUENCE { flags, server name }`): read, and
+    /// nothing changes. A value that is not of that form cannot be read.
+    VerifyName,
     /// Matched values (RFC 3876): a search returns only the values matching one of the
     /// filter items in the control value, and no attribute without one. An empty sequence
     /// filters nothing.
@@ -660,6 +813,19 @@ pub enum ControlKind {
         /// refused.
         #[serde(default)]
         notice_and_continue: bool,
+        /// Each item is read on its own: what is no simple filter item, or cannot be read,
+        /// matches nothing instead of spoiling the control, and an element that is cut off
+        /// ends the list.
+        #[serde(default)]
+        lenient_items: bool,
+        /// With `lenient_items`, an attribute value assertion that cannot be read is
+        /// reported like an unreadable value (`notice_and_continue`) with this text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_undecodable: Option<Diagnostic>,
+        /// With `lenient_items`, what the result of a search says whose filter names a
+        /// matching rule the server does not know.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unknown_rule: Option<Diagnostic>,
     },
     /// Proxied authorization (RFC 4370): the operation is made as the identity named.
     /// Only privileged identities may name another than their own or the anonymous one.
@@ -677,6 +843,17 @@ pub enum ControlKind {
         known_flags: i64,
         /// Another bit is set in a critical control (a non-critical one is ignored).
         unknown_flags: Diagnostic,
+        /// The flag that leaves continuation references out (0: none).
+        #[serde(default)]
+        domain_scope_flag: i64,
+        /// The flag that searches every partition below the base and sends no references
+        /// (Active Directory's phantom root; 0: none).
+        #[serde(default)]
+        phantom_root_flag: i64,
+        /// The naming contexts in the order a phantom root search answers them. The last
+        /// one also stands for an empty base.
+        #[serde(default)]
+        phantom_order: Vec<String>,
     },
     /// Session tracking: `SEQUENCE { ip, name, formatOID, identifier }`, accepted and
     /// ignored.
@@ -686,8 +863,35 @@ pub enum ControlKind {
         bad_format: String,
     },
     /// Permissive modify: adding a value that is present and deleting an attribute that is
-    /// absent succeed. Deleting a missing value fails as `permissive_value_missing`.
-    PermissiveModify,
+    /// absent succeed. Deleting a missing value fails as `permissive_value_missing`, unless
+    /// `missing_values_succeed`, which then also leaves adding a present value refused.
+    PermissiveModify {
+        #[serde(default)]
+        missing_values_succeed: bool,
+    },
+    /// A control the server advertises or not, and has not registered: a critical one is
+    /// refused with this answer (`{oid}` names it).
+    Unregistered { refusal: Diagnostic },
+    /// Active Directory's tree delete: a delete takes the entries below with it.
+    TreeDelete,
+    /// Active Directory's attribute scoped query: the search runs over the entries that the
+    /// DN values of one attribute of the base name. The response control carries 0, or one
+    /// of these results, and then nothing is returned.
+    AttributeScopedQuery {
+        /// The attribute named is not of DN syntax.
+        not_dn_result: i64,
+        /// The search is not of the base alone.
+        scope_result: i64,
+    },
+    /// Active Directory's DirSync (`SEQUENCE { flags, maxBytes, cookie }`): refused unless
+    /// its base is a naming context and, without the object security flag, unless the
+    /// identity is privileged. What is served is the plain search with `response` added.
+    DirSync {
+        object_security_flag: i64,
+        response: DeclaredResponse,
+        denied: Diagnostic,
+        not_naming_context: Diagnostic,
+    },
     /// Relax rules: a privileged identity may send attributes users cannot modify.
     RelaxRules,
     /// Assertion (RFC 4528): the filter in the value must hold for the target entry (the
@@ -696,6 +900,16 @@ pub enum ControlKind {
     /// Subentries (RFC 3672): the BOOLEAN value TRUE returns only entries of `object_class`,
     /// FALSE only the others.
     Subentries { object_class: String },
+    /// Entries whose `attribute` is TRUE are returned only with this control.
+    ShowDeleted { attribute: String },
+    /// Active Directory's change notification: the search returns nothing and stays open
+    /// until something under its base changes.
+    Notification { max_per_connection: u32 },
+    /// Active Directory's extended DN: with it DNs are written
+    /// `<GUID=...>;<SID=...>;dn` (the identifiers of `search.object_identifiers`). The
+    /// optional value `SEQUENCE { INTEGER }` selects hex (0, or no value) or string (1)
+    /// identifiers; another integer meets `other_format`.
+    ExtendedDn { other_format: Reaction },
     /// Pre-read (RFC 4527): the response of a delete, modify or modify-DN carries the entry
     /// as it was, with the attributes the request control names.
     PreRead,
@@ -748,6 +962,23 @@ pub enum ControlKind {
         offset_range_result: i64,
         /// virtualListViewResult when the request has no sort control.
         sort_missing_result: i64,
+        /// A request without a sort control is answered without the response control.
+        #[serde(default)]
+        sort_missing_bare: bool,
+        /// Nothing about the window is out of range or too large. A position of zero or
+        /// past the end of the list, or a negative content count, is the last entry; a
+        /// content count of one is the first; a negative position stays before the list; a
+        /// negative count of entries moves the window's edge inwards, and a window that
+        /// would end before the list runs to its end. `max_window` is not used.
+        #[serde(default)]
+        unchecked_window: bool,
+        /// The response names a context of its own, counted on the connection from 1, as
+        /// four bytes, lowest first.
+        #[serde(default)]
+        assigns_context: bool,
+        /// What a request that also carries the paged results control is answered.
+        #[serde(default)]
+        paged_refusal: Option<Diagnostic>,
     },
     /// A control declared by the persona (vendor change-tracking controls such as dirsync,
     /// show-deleted, server notification, ...): recognised on searches, optionally
@@ -1004,13 +1235,29 @@ impl ControlSpec {
     fn texts(&self) -> impl Iterator<Item = &Diagnostic> {
         let f = &self.faults;
         let own = match &self.kind {
-            ControlKind::MatchedValues { not_sequence, .. } => [not_sequence.as_ref(), None, None],
+            ControlKind::MatchedValues {
+                not_sequence,
+                item_undecodable,
+                unknown_rule,
+                ..
+            } => [
+                not_sequence.as_ref(),
+                item_undecodable.as_ref(),
+                unknown_rule.as_ref(),
+            ],
             ControlKind::ProxiedAuthorization {
                 anonymous,
                 unmapped,
                 denied,
             } => [Some(anonymous), Some(unmapped), Some(denied)],
             ControlKind::SearchOptions { unknown_flags, .. } => [Some(unknown_flags), None, None],
+            ControlKind::Unregistered { refusal } => [Some(refusal), None, None],
+            ControlKind::DirSync {
+                denied,
+                not_naming_context,
+                ..
+            } => [Some(denied), Some(not_naming_context), None],
+            ControlKind::Vlv { paged_refusal, .. } => [paged_refusal.as_ref(), None, None],
             _ => [None, None, None],
         };
         [
@@ -1022,6 +1269,7 @@ impl ControlSpec {
             &f.value_present,
             &f.value_nonempty,
             &f.undecodable,
+            &f.not_applicable,
         ]
         .into_iter()
         .map(Option::as_ref)
@@ -1071,6 +1319,10 @@ pub struct ControlFaults {
     /// The value cannot be read (`search_options`, `session_tracking`, `matched_values`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undecodable: Option<Diagnostic>,
+    /// What is said, in place of the diagnostic of a control that does not apply, when it
+    /// is critical on an operation not among [`ControlSpec::operations`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_applicable: Option<Diagnostic>,
 }
 
 impl ControlFaults {
@@ -1088,6 +1340,12 @@ pub enum ExtendedKind {
     WhoAmI {
         template: String,
         anonymous_value: String,
+        /// An anonymous client gets a response without a value.
+        #[serde(default)]
+        anonymous_no_value: bool,
+        /// An attribute of the bound entry that `{value}` stands for in `template`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_of: Option<String>,
     },
     /// Password modify (value parsed and captured); `accept` decides the answer for
     /// authenticated principals. With `generate`, an accepted request without a new
@@ -1107,6 +1365,10 @@ pub enum ExtendedKind {
         /// bind would) is not refused; `with_old_password` answers the others.
         #[serde(default)]
         verify_old_password: bool,
+        /// Where an accepted password is written, as a salted SHA-1 (`{SSHA}`) value: the
+        /// attribute then changes as it does for a modify of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredPassword>,
     },
     Refuse {
         outcome: Outcome,
@@ -1177,6 +1439,17 @@ pub struct AccessPolicy {
     /// Attributes returned to nobody (even when stored).
     #[serde(default)]
     pub never_returned: Vec<String>,
+    /// An entry holding this attribute is returned by name only: none of its attributes
+    /// (an entry whose access list lets it be listed and nothing be read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_entry_attribute: Option<String>,
+    /// Attributes of such an entry that a presence filter finds all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bare_entry_filterable: Vec<String>,
+    /// A compare of one of `never_returned` answers that the value is not there, instead of
+    /// refusing access.
+    #[serde(default)]
+    pub never_returned_compare_false: bool,
     /// Principals treated as privileged.
     #[serde(default)]
     pub privileged_principals: Vec<String>,
@@ -1201,6 +1474,9 @@ pub enum CookieFormat {
     /// current one is [`Outcome::PagingOldCookie`], any other mismatch
     /// [`Outcome::PagingInvalidCookie`].
     EntryId { length: u8, little_endian: bool },
+    /// A handle per paged search of the connection, numbered from `start`: its decimal text
+    /// followed by a zero byte, the same on every page of that search.
+    Handle { start: u64 },
 }
 
 /// Paged-results behaviour.
@@ -1234,6 +1510,15 @@ pub struct PagingPolicy {
     /// set is invalid.
     #[serde(default)]
     pub signed_entry_cookie: bool,
+    /// What a page size of 0 without a cookie is refused with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_size_refusal: Option<Diagnostic>,
+    /// A negative page size asks for the largest page (else it is a bad value).
+    #[serde(default)]
+    pub negative_size_is_largest: bool,
+    /// With `report_total`: the response control of the last page says 0.
+    #[serde(default)]
+    pub total_zero_on_last_page: bool,
 }
 
 fn yes() -> bool {
@@ -1246,6 +1531,10 @@ fn yes() -> bool {
 pub struct MalformedPolicy {
     /// Declared message size above the limit.
     pub oversized: Reaction,
+    /// A declared length over the limit and up to this one is read to its end, and dropped,
+    /// before `oversized` applies (a server that judges a request once it is whole).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized_read_up_to: Option<usize>,
     /// The envelope or message ID does not decode (the stream is closed afterwards in any
     /// case when framing is lost).
     pub undecodable: Reaction,
@@ -1270,15 +1559,32 @@ pub struct MalformedPolicy {
     /// of the message's controls are answered first.
     #[serde(default)]
     pub control_surplus: Option<Reaction>,
+    /// An envelope without a readable message ID (`None`: `undecodable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad_envelope: Option<Reaction>,
 }
 
 pub use crate::msg::DecodePart;
+pub use crate::positional::ParseFault;
+
+/// Where a password modify writes (see [`ExtendedKind::PasswordModify`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredPassword {
+    pub attribute: String,
+    /// Bytes of random salt under the hash and after it.
+    pub salt_bytes: u8,
+}
 
 /// A reaction for one [`DecodePart`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartReaction {
     pub part: DecodePart,
+    /// Only for the operation with this application tag number (`None`: any). The first
+    /// entry that applies is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<u32>,
     pub reaction: Reaction,
 }
 
@@ -1308,6 +1614,10 @@ pub struct SecurityRule {
     pub transport: TransportMatch,
     pub method: MethodMatch,
     pub outcome: Outcome,
+    /// A simple bind that names a user and gives no password is covered too (otherwise the
+    /// unauthenticated-bind setting answers it).
+    #[serde(default)]
+    pub without_password: bool,
 }
 
 /// Bytes the client sent after its StartTLS request, before the handshake.
@@ -1410,8 +1720,17 @@ pub struct Continuation {
 #[serde(deny_unknown_fields)]
 pub struct ReferralPolicy {
     pub outside: OutsideMode,
+    /// References sent after the entries of a one-level or subtree search whose scope
+    /// covers `at`. In the URLs, `{scheme}` is `ldaps` on a TLS connection and `ldap`
+    /// otherwise.
     #[serde(default)]
     pub continuations: Vec<Continuation>,
+    /// Appended to the URLs of a one-level search (Active Directory adds `??base`).
+    #[serde(default)]
+    pub one_level_suffix: String,
+    /// In a paged search the references follow the first page (otherwise the last).
+    #[serde(default)]
+    pub with_first_page: bool,
 }
 
 /// A uniform delay range.
@@ -1443,11 +1762,408 @@ pub enum WriteMode {
     Overlay,
 }
 
+/// Who sees what accepted writes changed: what is read back, what persistent searches and
+/// content synchronisation follow, and which password a written account takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    /// Each bound identity sees its own writes and nothing else; anonymous sessions see none.
+    /// A written password holds for the author who wrote it.
+    #[default]
+    Principal,
+    /// Every session of one author ([`crate::LdapHandler::author`]) sees what that author
+    /// wrote, whoever it is bound as, anonymous sessions included, and written passwords are
+    /// its own. Nobody else sees any of it: to one attacker the directory behaves as a
+    /// shared one.
+    Actor,
+    /// Everybody sees every write and meets every written password, as on a real server.
+    /// Attackers meet each other's leftovers.
+    Shared,
+}
+
+/// What the server gives the entries it creates and keeps in step on later changes
+/// (`writes.objects`). The classes and their rules come from `search.class_schema`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectPolicy {
+    /// Given 16 random bytes.
+    pub guid_attribute: String,
+    /// Given the SID of `domain` and a new relative identifier, on classes with `sid`.
+    pub sid_attribute: String,
+    /// The entry whose SID the new ones extend.
+    pub domain: String,
+    pub first_rid: u32,
+    /// Given the RDN value, on add and rename.
+    pub name_attribute: String,
+    /// Given the entry's DN.
+    pub dn_attribute: String,
+    pub usn_created_attribute: String,
+    pub usn_changed_attribute: String,
+    /// The root DSE attribute new sequence numbers follow.
+    pub usn_root_attribute: String,
+    /// Values every new entry has unless the request gives them.
+    #[serde(default)]
+    pub values: IndexMap<String, String>,
+    /// Set to `TRUE` where the class hides its objects by default.
+    #[serde(default)]
+    pub hidden_attribute: Option<String>,
+    /// The order of a new entry's attributes; those not listed stand where `*` does.
+    #[serde(default)]
+    pub order: Vec<String>,
+    /// Attribute pairs kept in step: a value of `forward` naming an entry gives that
+    /// entry a `back` value.
+    #[serde(default)]
+    pub links: Vec<LinkPair>,
+    /// An account type flag set where the request's flags carry none.
+    #[serde(default)]
+    pub account_flags: Option<AccountFlags>,
+    /// Per class, applied to it and to its subclasses (superclasses first).
+    #[serde(default)]
+    pub classes: Vec<ObjectTemplate>,
+    /// Attributes that entries of some classes hold one value of, whatever the schema says.
+    #[serde(default)]
+    pub single_valued: Option<ClassSingleValued>,
+    /// An entry with one of these flags is not deleted, whoever asks.
+    #[serde(default)]
+    pub undeletable: Option<UndeletableFlag>,
+    /// Attributes that follow from others, kept in step on adds and modifies.
+    #[serde(default)]
+    pub derived: Vec<DerivedValue>,
+    /// Numbers and times written are kept in the server's form: a 32-bit number cut to 32
+    /// bits without sign or leading zeros, a generalized time as `YYYYMMDDHHMMSS.0Z`.
+    #[serde(default)]
+    pub canonical_values: bool,
+    /// A modify DN that names the entry by another attribute leaves the old one's value.
+    #[serde(default)]
+    pub keep_other_naming_attribute: bool,
+    /// An add to a single-valued attribute that has a value is refused for that, whatever
+    /// the value (with [`Situation::SingleValuedAdd`]), before the value is compared.
+    #[serde(default)]
+    pub single_value_first: bool,
+    /// Attributes any class may be named by, beside the RDN attribute of the class.
+    #[serde(default)]
+    pub any_class_rdn: Vec<String>,
+    /// How a modify that deletes a password and adds another is taken from a user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_change: Option<PasswordChange>,
+    /// How a write of a security descriptor is judged and what the entry holds afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<DescriptorWrites>,
+    /// When the password was set, as the server stamps it.
+    #[serde(default)]
+    pub password_time: Option<PasswordTime>,
+}
+
+/// A write of a self-relative security descriptor. An administrator's is merged by the parts
+/// the SD flags control names: a part named and sent replaces the stored one, and an
+/// unprotected DACL keeps the inherited entries it had after the ones sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescriptorWrites {
+    /// The attribute holding the descriptor.
+    pub attribute: String,
+    /// The value is not a descriptor, and the request has no SD flags control.
+    pub malformed: Diagnostic,
+    /// The same with the control.
+    pub malformed_with_flags: Diagnostic,
+    /// An empty value.
+    pub empty: Diagnostic,
+    /// A delete of the attribute.
+    pub deleted: Diagnostic,
+    /// A replace with no value.
+    pub cleared: Diagnostic,
+    /// A value added to the one there is, or two values.
+    pub added: Diagnostic,
+    /// A writer who is no administrator, and the owner is among the parts named.
+    pub owner_denied: Diagnostic,
+    /// Any other write by such a writer.
+    pub denied: Diagnostic,
+}
+
+/// See [`ObjectPolicy::password_time`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordTime {
+    /// The attribute, a FILETIME (`pwdLastSet`).
+    pub attribute: String,
+    /// A write of one of these stamps it with the current time (`unicodePwd`).
+    pub passwords: Vec<String>,
+    /// The value that asks for the current time (`-1`): on a change it is taken only where
+    /// the attribute holds `never`, on an add always.
+    pub now: String,
+    /// The value that leaves it unset, whatever the password does (`0`).
+    pub never: String,
+    /// The answer to any other value.
+    pub invalid: Diagnostic,
+    /// The answer to a change that deletes it.
+    pub undeletable: Diagnostic,
+}
+
+/// A password change: a modify that only deletes `attribute` with the old value and adds it
+/// with the new one. Anyone may ask it of any account whose old password they give; it is
+/// judged in this order: the old password, then the age of the current one, then the new
+/// password (the other `writes.checks`, and that it is not the old one).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordChange {
+    pub attribute: String,
+    /// The entry's attribute saying when the password was set, a FILETIME (`pwdLastSet`).
+    pub set_time: String,
+    /// The naming context root's attribute with the minimum age of a password, a negative
+    /// number of 100 ns intervals (`minPwdAge`).
+    pub minimum_age: String,
+    pub wrong_old: Diagnostic,
+    pub too_young: Diagnostic,
+    /// The answer when the new password is the old one.
+    pub reused: Diagnostic,
+}
+
+/// A modify of the root entry naming `attribute`: a privileged identity's succeeds (and
+/// changes nothing), another's gets `denied`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootOperation {
+    pub attribute: String,
+    pub denied: Diagnostic,
+}
+
+/// See [`ObjectPolicy::single_valued`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassSingleValued {
+    pub classes: Vec<String>,
+    pub attributes: Vec<String>,
+}
+
+/// See [`ObjectPolicy::undeletable`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndeletableFlag {
+    /// The flags attribute (`systemFlags`).
+    pub attribute: String,
+    pub bits: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPair {
+    pub forward: String,
+    pub back: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountFlags {
+    pub attribute: String,
+    /// The bits one of which names an account type.
+    pub types: i64,
+    pub default: i64,
+    /// Bits a write cannot set: the server works them out, or ignores them.
+    #[serde(default)]
+    pub cleared: i64,
+}
+
+/// An attribute whose value follows from another's (`sAMAccountType` from `groupType`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedValue {
+    pub attribute: String,
+    pub sets: String,
+    /// The value of `sets` per value of `attribute`.
+    pub values: IndexMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectTemplate {
+    pub class: String,
+    #[serde(default)]
+    pub values: IndexMap<String, String>,
+    #[serde(default)]
+    pub sid: bool,
+    /// Given a random name (`$XXXXXXXX-XXXXXXXXXXXX`) where the request gives none.
+    #[serde(default)]
+    pub generated_name: Option<String>,
+}
+
+/// One of `writes.checks`: a write refused for the attribute it writes or the form of a
+/// value. They are tried change by change, in the order listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteCheck {
+    /// Attributes it is about. Without a list, `not_dn` is about every attribute of DN
+    /// syntax, and `undefined` and `not_in_class` about every attribute.
+    #[serde(default)]
+    pub attributes: Vec<String>,
+    #[serde(flatten)]
+    pub test: ValueTest,
+    /// Judged before `writes.access` (and so for every writer).
+    #[serde(default)]
+    pub before_access: bool,
+    /// `add`, `modify`; empty: both.
+    #[serde(default)]
+    pub operations: Vec<ControlOp>,
+    pub code: i64,
+    /// `{attribute}`, `{value}`, `{dn}`, `{other}` (the GUID of the entry a value names).
+    pub message: String,
+}
+
+/// What a [`WriteCheck`] finds wrong.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "test", rename_all = "snake_case")]
+pub enum ValueTest {
+    /// The attribute is written at all.
+    Always,
+    /// The schema does not list the attribute.
+    Undefined,
+    /// No class of the entry may or must hold the attribute.
+    NotInClass,
+    /// A value that is not a distinguished name.
+    NotDn,
+    /// A value that is not `B:<count>:<hex digits>:<DN>`.
+    NotDnBinary,
+    NotInteger,
+    /// A value of fewer than `min` or more than `max` characters.
+    LengthOutside {
+        #[serde(default)]
+        min: usize,
+        max: usize,
+    },
+    /// A value that is not a quoted UTF-16LE string.
+    NotQuotedUtf16,
+    /// A quoted UTF-16LE string of fewer than `min` characters.
+    QuotedShorterThan {
+        min: usize,
+    },
+    /// A value naming no entry.
+    NoSuchEntry,
+    /// A value another entry holds in the same attribute.
+    InUse,
+    /// An added value the entry has.
+    AlreadyPresent,
+    /// A deleted value the entry does not have.
+    NotPresent,
+    /// An object class `search.class_schema` does not list.
+    UnknownClass,
+    /// A value of no bytes.
+    Empty,
+    /// The attribute, or its last value, is deleted: a delete, or a replace with none.
+    Deleted,
+    /// A value that is not of the syntax the schema partition gives the attribute
+    /// (boolean, integer, time), for attributes not in `except`.
+    BadSyntax {
+        #[serde(default)]
+        except: Vec<String>,
+    },
+    /// A value that is no 32-bit number, written over another than `unless_held` on an
+    /// entry whose `unless_set` attribute is 0 or absent.
+    NumberUnread {
+        unless_held: i64,
+        unless_set: String,
+    },
+    /// A value outside `rangeLower`..`rangeUpper` of the attribute's definition in the schema
+    /// partition: the number for an integer, the characters of a string, the bytes of an
+    /// octet string.
+    OutsideSchemaRange,
+    /// One of these values (numbers are compared as numbers, text without regard to case).
+    OneOf {
+        values: Vec<String>,
+    },
+    /// A value that is none of these.
+    NotOneOf {
+        values: Vec<String>,
+    },
+    /// A value in `to` written over a held value in `from`.
+    Transition {
+        from: Vec<String>,
+        to: Vec<String>,
+    },
+    /// An integer with any of `bits` set and none of `without`.
+    FlagsSet {
+        bits: i64,
+        #[serde(default)]
+        without: i64,
+    },
+    /// An integer with any of `bits` set on an entry that is not of `class`.
+    FlagsWithoutClass {
+        bits: i64,
+        class: String,
+    },
+    /// A value holding one of these characters; `{value}` is the character.
+    ForbiddenCharacters {
+        characters: String,
+    },
+    /// A value ending in `suffix`.
+    EndsWith {
+        suffix: String,
+    },
+    /// A value of fewer than `min` or more than `max` parts divided by `separator`; the parts
+    /// are counted up to `cap`, and `{other}` is the count.
+    ComponentsOutside {
+        separator: char,
+        min: usize,
+        max: usize,
+        cap: usize,
+    },
+    /// A value that is neither the one held nor the last number of the `sid` attribute of an
+    /// entry the entry's `membership` attribute names (a primary group).
+    NotGroupRid {
+        membership: String,
+        sid: String,
+    },
+    /// An add of the attribute in a modify that deletes no value of it.
+    AddWithoutDelete,
+    /// A delete of the attribute in a modify that writes no value of it.
+    DeleteWithoutAdd,
+    /// A quoted UTF-16LE password with characters of fewer than `categories` kinds: upper
+    /// case, lower case, digits and the others.
+    TooSimple {
+        categories: usize,
+    },
+    /// Object classes that name no structural class.
+    NoStructuralClass,
+    /// A modify of the object classes that would change the structural class; `{value}` is
+    /// the class it would be, `{other}` the one it is.
+    StructuralChange,
+    /// Two structural classes, neither a subclass of the other; `{value}` is the one left
+    /// over, `{other}` the one the entry would be.
+    UnrelatedClasses,
+    /// A new entry without a mandatory attribute of its classes, other than those of
+    /// `supplied` (which the server gives it); `{attribute}` is the first missing.
+    MissingMandatory {
+        supplied: Vec<String>,
+    },
+    /// An entry below `base`. For a delete or a rename, with `operations` naming it.
+    EntryUnder {
+        base: String,
+    },
+    /// An RDN of more than one value: of the entry added, or the new one of a rename.
+    MultiValuedRdn,
+}
+
 /// Write behaviour.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WritePolicy {
+    /// The checks of a request that need no entry (descriptions, value syntax, the new RDN,
+    /// a move below itself, writes under a subschema entry) come before the bind and access
+    /// are judged.
+    #[serde(default)]
+    pub request_checks_first: bool,
+    /// The schema checks of an add come before access is judged.
+    #[serde(default)]
+    pub schema_checks_before_access: bool,
+    /// Naming contexts the server holds that no write reaches: a target below one is a
+    /// missing object, not one outside every context.
+    #[serde(default)]
+    pub hidden_contexts: Vec<String>,
+    /// The escapes of the DNs the directory writes back; without it RFC 4514's special
+    /// characters are written as `\XX`.
+    #[serde(default)]
+    pub dn_escapes: Option<DnEscapes>,
     pub mode: WriteMode,
+    /// Who sees accepted writes.
+    #[serde(default)]
+    pub visibility: Visibility,
     /// Outcome for writes before bind.
     pub anonymous: Outcome,
     pub max_entries_per_principal: u32,
@@ -1462,6 +2178,14 @@ pub struct WritePolicy {
     /// the parent of the DN given exists.
     #[serde(default)]
     pub rename_access_first: bool,
+    /// The names of a modify DN are judged before who asks: the new parent exists, then the
+    /// entry, the attribute of the new RDN and that the entry does not move below itself.
+    #[serde(default)]
+    pub rename_checks_first: bool,
+    /// A modify DN that keeps the old RDN value is refused with
+    /// [`Situation::OldRdnKept`](Situation) before anything else, the bind included.
+    #[serde(default)]
+    pub require_delete_old_rdn: bool,
     /// Modify-DN of an entry with children renames the whole subtree in the overlay
     /// (otherwise [`Outcome::NotAllowedOnNonLeaf`]); bounded by the overlay limits.
     #[serde(default)]
@@ -1474,12 +2198,23 @@ pub struct WritePolicy {
     /// Who may write what; required in the overlay mode.
     #[serde(default)]
     pub access: Option<WriteAccess>,
+    /// Refusals for what is written, tried before and after the access rules.
+    #[serde(default)]
+    pub checks: Vec<WriteCheck>,
+    /// Attributes of a modify of the root entry that ask for an operation.
+    #[serde(default)]
+    pub root_operations: Vec<RootOperation>,
+    /// What the server itself gives the entries it creates and keeps in step on changes.
+    #[serde(default)]
+    pub objects: Option<ObjectPolicy>,
     /// Attributes the server itself sets on entries it adds or changes.
     #[serde(default)]
     pub operational: Option<OperationalWrites>,
     /// Written entries take the directory's forms: the schema's attribute names and object
-    /// class names, and DNs (of the entry and of DN values) without surrounding spaces and
-    /// with multi-valued RDNs in one order. Otherwise they are kept as sent.
+    /// class names, and DNs (of the entry and of DN values) without surrounding spaces, with
+    /// multi-valued RDNs in one order and without attribute options. So does the
+    /// authorization DN of a bind whose name no stored entry has. Otherwise they are kept as
+    /// sent.
     #[serde(default)]
     pub canonical_forms: bool,
     /// A replaced attribute moves behind the others.
@@ -1511,6 +2246,10 @@ pub struct WriteRule {
     /// Who may (nobody when empty).
     #[serde(default)]
     pub who: Vec<Writer>,
+    /// What a write this rule refuses is answered with, in place of the text and code of
+    /// [`WriteAccess::denied`] (`{dn}`, `{parent}`, `{attribute}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Diagnostic>,
 }
 
 /// Write access: the first rule about an attribute decides; where there is none, the write
@@ -1521,6 +2260,21 @@ pub struct WriteAccess {
     pub rules: Vec<WriteRule>,
     /// Outcome of a refused write.
     pub denied: Outcome,
+    /// Entries any bound identity may add, and then changes and deletes as their creator
+    /// whatever `rules` say. The creator is known by its own view of the writes
+    /// (`writes.visibility: actor`).
+    #[serde(default)]
+    pub created: Vec<CreatorRule>,
+}
+
+/// One of `writes.access.created`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatorRule {
+    /// The object class of the entry added.
+    pub class: String,
+    /// The object class of the entry it goes under.
+    pub parent_class: String,
 }
 
 /// Where the value of a server-set attribute comes from.
@@ -1612,6 +2366,15 @@ pub enum EntryOrder {
         #[serde(default)]
         paged_in_store_order: bool,
     },
+    /// Where the filter can be answered from an index (equality on an attribute the schema
+    /// marks `indexed`, an AND with such a part, an OR of such parts) and, with `one_level`,
+    /// in every one-level search, entries come in the byte order of their `key` value.
+    /// Otherwise they come in the store's order.
+    Index {
+        key: String,
+        #[serde(default)]
+        one_level: bool,
+    },
 }
 
 /// Order of the children of one entry in a tree walk.
@@ -1650,6 +2413,106 @@ pub struct RangePolicy {
     pub max_values: u32,
     /// Apply ranges even when the client did not ask (values beyond `max_values`).
     pub automatic: bool,
+    /// A range that starts past the last value returns the attribute without values
+    /// (otherwise the attribute is left out).
+    #[serde(default)]
+    pub beyond_empty: bool,
+    /// The option is read as C's `sscanf("range=%u-%u")` reads it: `range=` in lower case,
+    /// a low number that wraps at 32 bits, a high one that may be missing or unreadable
+    /// (the range is then open) and may lie below the low one (no values). An option
+    /// without a low number fails the search ([`Situation::RangeMalformed`]).
+    #[serde(default)]
+    pub scanf: bool,
+}
+
+/// How special characters of a DN value are written back (`writes.canonical_forms`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnEscapes {
+    /// Characters written as `\c`; a space here means one that starts or ends a value.
+    pub plain: String,
+    /// Characters written as `\XX` (NUL always is).
+    pub hex: String,
+}
+
+/// One attribute of `search.computed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputedAttribute {
+    pub name: String,
+    #[serde(default)]
+    pub place: ComputedPlace,
+    #[serde(flatten)]
+    pub source: ComputedSource,
+}
+
+/// Where a computed attribute stands in an entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputedPlace {
+    /// Ahead of the stored attributes.
+    Leading,
+    /// Right after the stored ones.
+    Trailing,
+    /// Then, in the order the request names them.
+    #[default]
+    Requested,
+    /// Last, in the order the persona lists them.
+    Final,
+}
+
+/// How a computed attribute gets its values. A stored attribute of the same name is
+/// returned as stored instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComputedSource {
+    /// Every attribute the classes of the entry may or must hold.
+    ClassAttributes,
+    /// Those of them the bound identity may write: a privileged one by `writes.access`,
+    /// any other only on its own entry; never system-only, constructed or back-link ones.
+    WritableAttributes,
+    /// The classes the entry can have children of.
+    ChildClasses {
+        #[serde(default)]
+        privileged_only: bool,
+    },
+    /// One value for a privileged reader, another for the one who added the entry
+    /// (`writes.access.created`), a third for the rest.
+    ByReader {
+        privileged: String,
+        other: String,
+        #[serde(default)]
+        creator: Option<String>,
+    },
+    /// The relative identifier (last sub-authority) of the SID in `attribute`, on entries
+    /// of `object_class`.
+    Rid {
+        attribute: String,
+        object_class: String,
+    },
+    /// `attribute` of the parent entry; nothing on the root of a naming context.
+    ParentValue {
+        attribute: String,
+    },
+    /// The values of `of`, kept where the entry holding the value in `identifier` has one
+    /// of `any_bits` in `type_attribute` (all of them without `any_bits`).
+    Groups {
+        of: String,
+        identifier: String,
+        type_attribute: String,
+        #[serde(default)]
+        any_bits: Option<i64>,
+    },
+    /// The values of another stored attribute.
+    Copy {
+        of: String,
+    },
+    /// The superclasses of the entry's last listed class, down to it.
+    ClassChain,
+    /// The entry's DN as `domain/path/name`.
+    CanonicalName,
+    Constant {
+        value: String,
+    },
 }
 
 /// Search behaviour.
@@ -1679,6 +2542,47 @@ pub struct SearchPolicy {
     /// Without `base_dn` the base is only checked after them.
     #[serde(default = "default_field_order")]
     pub field_order: Vec<SearchField>,
+    /// The client's size limit is not applied (the server's own still is).
+    #[serde(default)]
+    pub ignore_client_size_limit: bool,
+    /// typesOnly is not applied: values are sent.
+    #[serde(default)]
+    pub ignore_types_only: bool,
+    /// A filter with an approximate match fails the whole search with
+    /// [`Outcome::ApproxRefused`].
+    #[serde(default)]
+    pub refuse_approx: bool,
+    /// Objects may be named by identifier, as Active Directory allows (`None`: only by DN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_identifiers: Option<ObjectIdentifiers>,
+    /// Attributes worked out for each reader instead of stored (the constructed attributes
+    /// of a directory service). Returned only when the selection names them.
+    #[serde(default)]
+    pub computed: Vec<ComputedAttribute>,
+    /// Base of the schema partition the class definitions of `computed` are read from.
+    #[serde(default)]
+    pub class_schema: Option<String>,
+}
+
+/// The identifiers an entry may be named by besides its DN, and the answers for a name of
+/// no entry. `{dn}` in a message is the base as sent, `{other}` the container.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectIdentifiers {
+    /// The attribute holding the 16-octet GUID (`<GUID=...>`).
+    pub guid_attribute: String,
+    /// The attribute holding the binary SID (`<SID=...>`).
+    pub sid_attribute: String,
+    /// The attribute of a container listing `B:32:<hex>:<dn>` (`<WKGUID=hex,dn>`).
+    pub well_known_attribute: String,
+    /// No entry has the identifier.
+    pub unknown: Diagnostic,
+    /// The identifier does not read.
+    pub malformed: Diagnostic,
+    /// A word other than `GUID`, `SID` or `WKGUID`.
+    pub unknown_form: Diagnostic,
+    /// The well-known form names a container that does not exist.
+    pub no_container: Diagnostic,
 }
 
 /// A checked field of a search request.
@@ -1713,6 +2617,19 @@ pub struct EncodingPolicy {
     pub echo_unknown_extended_name: bool,
     /// Paged-results response controls carry an explicit criticality FALSE.
     pub explicit_false_criticality: bool,
+    /// An operation refused with result code 12 and no diagnostic text (unknown critical
+    /// control, or a control value that cannot be read) is answered with an extendedResp
+    /// without a name, whatever the operation was.
+    #[serde(default)]
+    pub control_refusal_as_extended: bool,
+    /// A control value that cannot be read is treated as a control the server does not
+    /// know: refused when critical, ignored when not.
+    #[serde(default)]
+    pub undecodable_control_as_unknown: bool,
+    /// The messages of one response leave a cleartext or TLS stream in writes of this many
+    /// octets, the last one shorter (0: a write for each message).
+    #[serde(default)]
+    pub write_gather_bytes: usize,
 }
 
 /// Rate limit for the connectionless root query.
@@ -1766,6 +2683,32 @@ pub struct CldapPolicy {
     /// the root entry is answered).
     #[serde(default)]
     pub directory: Option<CldapDirectory>,
+    /// Active Directory's netlogon ping (a root-entry search asking for the netlogon
+    /// attribute).
+    #[serde(default)]
+    pub netlogon: Option<crate::netlogon::NetlogonPolicy>,
+    /// A search of anything but the root entry is answered with
+    /// [`Outcome::CldapBadBase`] instead of being left unanswered.
+    #[serde(default)]
+    pub answer_bad_base: bool,
+    /// A search of the root entry with another scope than base is answered with
+    /// [`Outcome::CldapBadScope`] instead of being left unanswered.
+    #[serde(default)]
+    pub answer_bad_scope: bool,
+    /// A request that is no search (an abandon excepted) is answered with
+    /// [`Outcome::CldapBadRequest`] in a search result done.
+    #[serde(default)]
+    pub answer_other_requests: bool,
+    /// Bytes behind the first message of a datagram are ignored instead of spoiling it.
+    #[serde(default)]
+    pub ignores_trailing_bytes: bool,
+    /// Most answer bytes per second the responder sends, all sources together (0: no
+    /// limit). It bounds what the responder can be made to reflect.
+    #[serde(default)]
+    pub reply_bytes_per_second: u32,
+    /// Root-entry attributes the datagram service does not serve.
+    #[serde(default)]
+    pub omit_attributes: Vec<String>,
 }
 
 /// The LDAP persona.
@@ -1855,8 +2798,28 @@ pub enum Situation {
     StructuralClassConflict,
     /// A modify that would change the structural class (`{class}` to `{other}`).
     StructuralClassChange,
-    /// Delete or rename of an entry that has entries under it.
+    /// Delete or rename of an entry that has entries under it. `{index}`: how many.
     NotLeaf,
+    /// A modify without any change.
+    ModifyWithoutChanges,
+    /// An add or rename of a DN another entry has. `{other}`: that DN.
+    EntryExists,
+    /// An add under a parent that is not there.
+    AddParentMissing,
+    /// A rename of an entry that is not there.
+    RenameTargetMissing,
+    /// A rename whose target is not a DN (falls back to `dn_invalid`).
+    RenameDnInvalid,
+    /// An entry added or moved under an entry whose classes cannot hold it. `{class}`,
+    /// `{other}`: the parent's DN.
+    ChildClassNotAllowed,
+    /// The same on a rename (falls back to `child_class_not_allowed`).
+    RenameChildClassNotAllowed,
+    /// An add whose RDN attribute is not the one of its class. `{attribute}`, `{class}`.
+    RdnAttributeInvalid,
+    /// An add whose RDN value is not among the attribute's values. `{attribute}`,
+    /// `{value}`, `{other}`: the values given.
+    RdnValueMismatch,
     /// A DN that does not parse.
     DnInvalid,
     // Checks the engine makes only where the persona has an entry for them.
@@ -1908,11 +2871,26 @@ pub enum Situation {
     RenameAcrossServers,
     /// A rename of an entry under itself.
     RenameBelowItself,
+    /// A modify DN that names the entry by an attribute its class is not named by.
+    /// `{attribute}`, `{class}`.
+    RenameRdnInvalid,
+    /// An attribute option `range=` that yields no number (`search.range.scanf`).
+    RangeMalformed,
+    /// A modify operation that adds to a value (RFC 4525) where the server takes none.
+    IncrementUnsupported,
     /// Refused by `writes.access`.
     AddDenied,
     DeleteDenied,
     ModifyDenied,
     RenameDenied,
+    /// A modify of an entry that is not there.
+    ModifyTargetMissing,
+    /// A delete of an entry that is not there.
+    DeleteTargetMissing,
+    /// A modify DN that keeps the old RDN value (`writes.require_delete_old_rdn`).
+    OldRdnKept,
+    /// A search base with an RDN whose value is empty (`cn=`).
+    SearchBaseEmptyValue,
     // Password modify (RFC 3062).
     /// A new password that is empty.
     PasswordNewEmpty,
@@ -1966,6 +2944,22 @@ pub enum Situation {
     /// empty one (the search itself succeeds).
     FilterAttributeInvalid,
     FilterAttributeEmpty,
+    /// A search that met a value its bit rule cannot take (`matching.bit_rule_needs_numbers`).
+    BitRuleValue,
+    /// A sort control whose list of keys is empty.
+    SortEmptyList,
+    /// A delete of an entry `writes.objects.undeletable` keeps.
+    DeleteNotPermitted,
+    /// A tree delete by an identity that may not delete.
+    TreeDeleteDenied,
+    // Why a positional reading of a filter stopped
+    // ([`crate::ber::Tolerance::positional_search`], [`crate::positional::ParseFault`]).
+    FilterTooDeep,
+    FilterUndecodable,
+    FilterAssertionUndecodable,
+    FilterMatchingRuleUndecodable,
+    FilterMatchingValueMissing,
+    FilterDnAttributesUndecodable,
     /// A bind of version 2 or lower carrying controls.
     BindControlsNeedVersion3,
     /// An assertion control without a value, or with an empty one.
@@ -1976,6 +2970,22 @@ pub enum Situation {
     NoOperation,
     /// A cancel naming its own message ID succeeds.
     CancelSelf,
+}
+
+impl Situation {
+    /// The situation a positional reading's fault is answered as; `None` for the attribute
+    /// selection, which has its own outcome.
+    pub fn of_fault(fault: ParseFault) -> Option<Situation> {
+        Some(match fault {
+            ParseFault::FilterTooDeep => Situation::FilterTooDeep,
+            ParseFault::FilterUndecodable => Situation::FilterUndecodable,
+            ParseFault::AssertionUndecodable => Situation::FilterAssertionUndecodable,
+            ParseFault::MatchingRuleUndecodable => Situation::FilterMatchingRuleUndecodable,
+            ParseFault::MatchingValueMissing => Situation::FilterMatchingValueMissing,
+            ParseFault::MatchingDnAttributesUndecodable => Situation::FilterDnAttributesUndecodable,
+            ParseFault::Attributes => return None,
+        })
+    }
 }
 
 /// How a persona answers a [`Situation`].
@@ -2040,7 +3050,8 @@ pub fn is_oid(s: &str) -> bool {
 
 /// Checks a template's braces and placeholders.
 pub fn check_template(t: &str) -> Result<(), String> {
-    const KNOWN: [&str; 12] = [
+    const KNOWN: [&str; 14] = [
+        "parent",
         "dn",
         "user",
         "oid",
@@ -2052,6 +3063,7 @@ pub fn check_template(t: &str) -> Result<(), String> {
         "index",
         "class",
         "change",
+        "value",
         "other",
     ];
     let mut chars = t.chars().peekable();
@@ -2195,6 +3207,35 @@ impl LdapPersona {
                 check_template(u).map_err(|e| perr("results", format!("{o:?}: {e}")))?;
             }
         }
+        for c in &self.writes.checks {
+            if c.message.len() > 4096 || !(0..=i64::from(i32::MAX)).contains(&c.code) {
+                return Err(perr("writes.checks", "code or message out of range"));
+            }
+            check_template(&c.message).map_err(|e| perr("writes.checks", e))?;
+        }
+        for (o, r) in &self.sasl.results {
+            if !(0..=i64::from(i32::MAX)).contains(&r.code) || r.message.len() > 4096 {
+                return Err(perr("sasl.results", format!("{o:?}: out of range")));
+            }
+            check_template(&r.message).map_err(|e| perr("sasl.results", format!("{o:?}: {e}")))?;
+        }
+        for d in self
+            .writes
+            .access
+            .iter()
+            .flat_map(|a| &a.rules)
+            .filter_map(|r| r.refusal.as_ref())
+        {
+            if d.message.len() > 4096 {
+                return Err(perr("writes.access", "refusal message too long"));
+            }
+            check_template(&d.message).map_err(|e| perr("writes.access", e))?;
+        }
+        if let Some(c) = &self.cldap
+            && let Some(n) = &c.netlogon
+        {
+            n.validate().map_err(|e| perr("cldap.netlogon", e))?;
+        }
         for (s, d) in &self.diagnostics {
             if d.code
                 .is_some_and(|c| !(0..=i64::from(i32::MAX)).contains(&c))
@@ -2204,6 +3245,24 @@ impl LdapPersona {
             check_template(&d.message).map_err(|e| perr("diagnostics", format!("{s:?}: {e}")))?;
             if d.message.len() > 4096 {
                 return Err(perr("diagnostics", format!("{s:?}: message too long")));
+            }
+        }
+        if let Some(ids) = &self.search.object_identifiers {
+            let attributes = [
+                &ids.guid_attribute,
+                &ids.sid_attribute,
+                &ids.well_known_attribute,
+            ];
+            if attributes.iter().any(|a| a.is_empty()) {
+                return Err(perr("search.object_identifiers", "empty attribute name"));
+            }
+            for d in [
+                &ids.unknown,
+                &ids.malformed,
+                &ids.unknown_form,
+                &ids.no_container,
+            ] {
+                check_template(&d.message).map_err(|e| perr("search.object_identifiers", e))?;
             }
         }
         if self.writes.mode == WriteMode::Overlay && self.writes.access.is_none() {
@@ -2264,8 +3323,8 @@ impl LdapPersona {
         if d.max_depth == 0 || d.max_depth > 512 {
             return Err(perr("limits.decode.max_depth", "must be 1..512"));
         }
-        // Filters are decoded, evaluated and dropped recursively: the depth bounds the
-        // stack that takes.
+        // Filters are walked and dropped recursively: the depth bounds the stack that
+        // takes.
         if d.max_filter_depth > MAX_FILTER_DEPTH {
             return Err(perr("limits.decode.max_filter_depth", "at most 256"));
         }
@@ -2291,7 +3350,10 @@ impl LdapPersona {
             return Err(perr("bind.identity", "empty"));
         }
         for (i, r) in self.bind.state_rules.iter().enumerate() {
-            check_filter(&format!("bind.state_rules[{i}]"), &r.filter)?;
+            check_filter(
+                &format!("bind.state_rules[{i}]"),
+                &r.filter.replace("{now_filetime}", "0"),
+            )?;
             if !r.outcome.is_bind_failure() {
                 return Err(perr(
                     &format!("bind.state_rules[{i}]"),
@@ -2304,6 +3366,9 @@ impl LdapPersona {
         }
         if self.sasl.response_buffer_bytes > 1 << 20 {
             return Err(perr("sasl.response_buffer_bytes", "must be at most 1 MiB"));
+        }
+        if self.encoding.write_gather_bytes > 1 << 20 {
+            return Err(perr("encoding.write_gather_bytes", "must be at most 1 MiB"));
         }
         for m in &self.sasl.mechanisms {
             if m.name.is_empty() || m.name.len() > 64 {
@@ -2321,6 +3386,19 @@ impl LdapPersona {
             for d in c.texts() {
                 check_template(&d.message)
                     .map_err(|e| perr("controls", format!("{}: {e}", c.oid)))?;
+            }
+            if matches!(c.kind, ControlKind::ExtendedDn { .. })
+                && self.search.object_identifiers.is_none()
+            {
+                return Err(perr(
+                    "controls",
+                    "extended_dn needs search.object_identifiers",
+                ));
+            }
+            if let ControlKind::SdFlags { attribute } = &c.kind
+                && attribute.is_empty()
+            {
+                return Err(perr("controls", "sd_flags needs an attribute"));
             }
             if let ControlKind::ServerSort { response_oid, .. } = &c.kind
                 && !is_oid(response_oid)
@@ -2381,7 +3459,8 @@ impl LdapPersona {
                 }
                 ControlKind::Declared {
                     response: Some(r), ..
-                } => {
+                }
+                | ControlKind::DirSync { response: r, .. } => {
                     if !is_oid(&r.oid) {
                         return Err(perr("controls", format!("bad OID {:?}", r.oid)));
                     }
@@ -2397,8 +3476,15 @@ impl LdapPersona {
                 return Err(perr("extended", format!("bad OID {:?}", e.oid)));
             }
             match &e.kind {
-                ExtendedKind::WhoAmI { template, .. } => {
-                    check_template(template).map_err(|x| perr("extended", x))?;
+                ExtendedKind::WhoAmI {
+                    template, value_of, ..
+                } => {
+                    // `{value}` is the attribute `value_of` names.
+                    let checked = match value_of {
+                        Some(_) => template.replace("{value}", ""),
+                        None => template.clone(),
+                    };
+                    check_template(&checked).map_err(|x| perr("extended", x))?;
                 }
                 ExtendedKind::PasswordModify {
                     generate: Some(g), ..
@@ -2479,6 +3565,8 @@ impl LdapPersona {
                     }
                     length
                 }
+                // Its own length follows from the number.
+                CookieFormat::Handle { .. } => 1,
             };
             if len == 0 || len > 64 {
                 return Err(perr("paging.cookie", "length must be 1..64"));

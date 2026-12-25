@@ -159,6 +159,23 @@ pub struct Tolerance {
     pub non_context_filter: bool,
     pub empty_substrings: bool,
     pub wrong_tag: bool,
+    /// Not a tolerated deviation but a way of reading: a search request's filter and
+    /// attribute selection (and the filter of an assertion control) are read as a position in
+    /// one buffer, as OpenLDAP's liblber reads them, and what is wrong with them is answered
+    /// by [`crate::positional::ParseFault`] rather than rejected by the grammar
+    /// ([`crate::positional`]).
+    pub positional_search: bool,
+    /// A message that does not begin with a SEQUENCE is refused at its first octet, without
+    /// waiting for the length it claims.
+    pub sequence_only: bool,
+    /// Not a tolerated deviation but a way of reading: a message ID is read into 32 bits, so
+    /// what is above them is dropped and the request is answered with the signed number
+    /// that is left.
+    pub message_id_32_bits: bool,
+    /// Of what follows the controls position only the first element is read: what comes
+    /// after it need not be an element.
+    #[serde(default)]
+    pub first_trailing_only: bool,
 }
 
 impl Tolerance {
@@ -193,6 +210,10 @@ impl Tolerance {
             non_context_filter: true,
             empty_substrings: true,
             wrong_tag: true,
+            positional_search: false,
+            sequence_only: false,
+            message_id_32_bits: false,
+            first_trailing_only: false,
         }
     }
 }
@@ -475,6 +496,11 @@ impl<'a, 'c> Reader<'a, 'c> {
         self.pos
     }
 
+    /// Continues reading at `pos` bytes from the start.
+    pub(crate) fn seek(&mut self, pos: usize) {
+        self.pos = pos.min(self.data.len());
+    }
+
     /// Peeks at the tag of the next element.
     pub fn peek_tag(&self) -> Option<Tag> {
         parse_tag(self.data, self.pos, self.ctx)
@@ -658,6 +684,9 @@ pub fn integer_value(v: &[u8], ctx: &DecodeCtx) -> Result<i64, BerError> {
 /// `ctx.limits.max_message_bytes`, so an attacker cannot make the caller buffer more.
 pub fn frame_len(buf: &[u8], ctx: &DecodeCtx) -> Result<Option<usize>, BerError> {
     let max = ctx.limits.max_message_bytes;
+    if ctx.tolerance.sequence_only && buf.first().is_some_and(|&b| b != 0x30) {
+        return Err(BerError::malformed("message is not a sequence"));
+    }
     if let Ok((_, p)) = parse_tag(buf, 0, ctx)
         && let Some(&first) = buf.get(p)
         && first > 0x80

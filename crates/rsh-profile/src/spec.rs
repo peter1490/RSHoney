@@ -107,6 +107,56 @@ pub struct ProfileSpec {
     /// carries a body. Off by default: set it only when captures show it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub head_as_get: bool,
+    /// Spellings of a request target the reference treats as one. A request that no route
+    /// answers as it was spelled is looked up again under its canonical target. Off by
+    /// default: each step belongs in a profile only when captures show it.
+    #[serde(default, skip_serializing_if = "CanonicalSpec::is_empty")]
+    pub canonical: CanonicalSpec,
+}
+
+/// How the reference spells one request target in several ways (FORMAT.md §7.2.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalSpec {
+    /// Steps applied to the path, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<CanonicalStep>,
+    /// A target in absolute form (`http://host/path`) is read as its path.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub absolute_form: bool,
+    /// A `Host` that is an IP address is served as a host name is: the reference has a default
+    /// server that answers any name. Routes captured for a name then answer such a request,
+    /// rendered with the `Host` as sent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub address_host: bool,
+}
+
+impl CanonicalSpec {
+    /// Whether no spelling is treated as another.
+    pub fn is_empty(&self) -> bool {
+        self.path.is_empty() && !self.absolute_form && !self.address_host
+    }
+}
+
+/// One step of [`CanonicalSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalStep {
+    /// `%41` is `A`: escapes of unreserved characters are decoded.
+    PercentDecodeUnreserved,
+    /// Every well-formed escape is decoded (a decoded control character, `?`, `#` or `%`
+    /// refuses the spelling).
+    PercentDecode,
+    /// `//` is `/`.
+    MergeSlashes,
+    /// `.` and `..` segments are resolved; climbing above the root refuses the spelling.
+    DotSegments,
+    /// `\` is `/`.
+    BackslashToSlash,
+    /// ASCII case does not matter.
+    Lowercase,
+    /// A final `/` does not matter.
+    TrailingSlash,
 }
 
 /// What product and build the profile describes.
@@ -740,6 +790,10 @@ pub struct MissSpec {
     /// Route used as the degraded answer when no layer-level fallback applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// Route used in place of `fallback` over TLS, for a server whose page differs there (one
+    /// that names its port or scheme). Absent: `fallback` on both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fallback: Option<String>,
 }
 
 /// Runtime limits. Every field is optional; defaults are in [`crate::Limits`].
@@ -770,6 +824,8 @@ pub struct LimitsSpec {
     pub max_handler_state_keys: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_handler_state_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_held_bytes: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -824,6 +880,11 @@ pub struct VariableSpec {
     /// Lifetime of the value (not allowed on `counter`, which has its own).
     #[serde(default)]
     pub scope: ValueScope,
+    /// The value the captured instance of the reference had. It is what the variable renders
+    /// when the runtime stands in for that instance (`RuntimeDeps::with_reference_values`,
+    /// used to compare a replica with the captures); otherwise the generator draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ByteLit>,
 }
 
 /// How a time is written.
@@ -1127,6 +1188,14 @@ pub struct ReflectSpec {
     /// Value when the part is absent.
     #[serde(default)]
     pub default: ByteLit,
+    /// Reflect the part only when all of it matches this regular expression (over bytes): the
+    /// shapes of a value the reference was seen to write back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<String>,
+    /// Rendered when the part is absent or `only` rejects it, in place of `default`, and put
+    /// through the same encoders as the part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<TemplateSource>,
 }
 
 /// Digest algorithm.
@@ -1414,9 +1483,15 @@ pub enum ConditionSpec {
     QueryPresent(bool),
     Version(BytesMatchSpec),
     Header(HeaderCondSpec),
+    /// The first header of a name equals a value made of literals and persona facts: what a
+    /// client sends back of what the decoy told it (an `ETag` in `If-None-Match`).
+    HeaderFacts(HeaderFactsSpec),
     HeaderOrder(HeaderOrderSpec),
     /// Number of header lines.
     HeaderCount(RangeSpec),
+    /// The first header of a name asks for one part of a body of a given length, in one of the
+    /// kinds listed.
+    ByteRange(ByteRangeSpec),
     Body(BodyCondSpec),
     Field(FieldCondSpec),
     /// Connection is TLS.
@@ -1430,6 +1505,70 @@ pub enum ConditionSpec {
     Auth(AuthCondSpec),
     /// Number of requests so far in a scope, this one included (1 for the first).
     RequestCount(RequestCountSpec),
+}
+
+/// What a `Range`-like value asks of a body ([`crate::byte_range`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeAsk {
+    /// `first-last`, both inside the body.
+    Closed,
+    /// `first-last` with `last` past the end.
+    ClosedPastEnd,
+    /// `first-`.
+    Open,
+    /// `-count`, no more than the body.
+    Suffix,
+    /// `-count`, more than the body.
+    SuffixPastStart,
+    /// Nothing of the body is named (`first` past the end, or `-0`).
+    Unsatisfiable,
+}
+
+/// A condition on the part of a body a request asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByteRangeSpec {
+    /// Header name, compared without case.
+    pub header: ByteLit,
+    /// The range unit, written before `=`.
+    pub unit: String,
+    /// Length of the body asked of.
+    pub length: u64,
+    /// The kinds of value that hold.
+    pub asks: Vec<RangeAsk>,
+}
+
+/// The part of a body served in place of the whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceSpec {
+    /// Header that names the part.
+    pub header: ByteLit,
+    /// The range unit, written before `=`.
+    pub unit: String,
+}
+
+/// A header compared with a value of the decoy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderFactsSpec {
+    /// Header name, compared without case.
+    pub name: ByteLit,
+    /// The value, piece after piece; at most 16 pieces.
+    pub equals: Vec<ValuePieceSpec>,
+    /// The header is a comma-separated list, one of whose items is the value.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub list: bool,
+}
+
+/// One piece of a value: a literal or a persona fact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValuePieceSpec {
+    Literal(ByteLit),
+    /// Dotted path of a scalar fact.
+    Fact(String),
 }
 
 /// Scope of a request count.
@@ -1839,6 +1978,11 @@ pub struct BodySpec {
     /// encoder comes from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encode: Option<ContentCodingSpec>,
+    /// Serve the one part of the body the request asks for; `${range.first}`,
+    /// `${range.last}` and `${range.total}` name it in the status and headers. The whole body
+    /// when the request names no part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<SliceSpec>,
 }
 
 /// A content coding.

@@ -148,6 +148,10 @@ pub const MAX_TOMBSTONES: usize = 100_000;
 pub trait PipelineFeeds: Send + Sync + 'static {
     /// Every pipeline feed (bounded by the implementation).
     fn feeds(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>>;
+    /// The feeds consumers may read as collections: those the pipeline publishes.
+    fn collections(&self) -> BoxFuture<'_, Result<Vec<Feed>, String>> {
+        self.feeds()
+    }
     /// One page of a pipeline feed's entries (fields of [`entry_fields`]).
     fn entries<'a>(
         &'a self,
@@ -935,6 +939,110 @@ pub struct MemoryDisclosurePackager {
 /// Named files of a package.
 type PackageFiles = Vec<(String, Vec<u8>)>;
 
+/// A package of the memory packager.
+struct MemoryPackage {
+    /// Name, media type, bytes and whether the filter saw them.
+    files: Vec<(String, String, Vec<u8>, bool)>,
+    manifest: PackageManifest,
+    redactions: u32,
+    /// The title and product as they read in it.
+    title: String,
+    product: String,
+}
+
+fn memory_package(
+    c: &DisclosureContent,
+    opsec: Option<&OpsecFilter>,
+    actor: &str,
+    now: Timestamp,
+) -> MemoryPackage {
+    let mut redactions = 0u32;
+    // One document: what reading it may cost is counted over all its fields.
+    let mut session = opsec.map(OpsecFilter::session);
+    let mut t = |s: &str| match &mut session {
+        Some(f) => {
+            let (out, n) = f.scrub(s);
+            redactions = redactions.saturating_add(n);
+            out
+        }
+        None => s.to_owned(),
+    };
+    let list = |v: &[String], t: &mut dyn FnMut(&str) -> String| {
+        if v.is_empty() {
+            "- none listed\n".to_owned()
+        } else {
+            v.iter().map(|b| format!("- {}\n", t(b))).collect()
+        }
+    };
+    let title = t(&c.title);
+    let product = t(&c.product);
+    let summary = t(&c.summary);
+    let lab = t(&c.lab_result);
+    let contact = t(&c.contact);
+    let affected = list(&c.affected_builds, &mut t);
+    let unaffected = list(&c.unaffected_builds, &mut t);
+    let related = list(&c.related, &mut t);
+    let report = format!(
+        "# {title}\n\nReference: {}\nProduct: {product}\nProtocol: {}\nFirst seen: {}\n\
+         Distinct sources: {}\n\n## Summary\n\n{summary}\n\n## Affected builds\n\n\
+         {affected}\n## Unaffected builds\n\n{unaffected}\n## Lab result\n\n{lab}\n\n\
+         ## Related identifiers\n\n{related}\n## Contact\n\n{contact}\n",
+        c.reference, c.protocol, c.first_seen, c.sources,
+    );
+    let request_txt = t(&lossless_text(&c.request));
+    let details = serde_json::json!({
+        "reference": c.reference,
+        "product": product,
+        "protocol": c.protocol,
+        "affected_builds": c.affected_builds.iter().map(|b| t(b)).collect::<Vec<_>>(),
+        "unaffected_builds": c.unaffected_builds.iter().map(|b| t(b)).collect::<Vec<_>>(),
+        "first_seen": c.first_seen,
+        "sources": c.sources,
+        "related": c.related.iter().map(|b| t(b)).collect::<Vec<_>>(),
+        "request_sha256": hex::encode(Sha256::digest(&c.request)),
+        "request_bytes": c.request.len(),
+    });
+    let custody = serde_json::json!([
+        {"at": now, "actor": actor, "action": "packaged",
+         "note": if opsec.is_some() { "operational-security filter applied" } else { "internals kept by request" }}
+    ]);
+    let redacted = opsec.is_some();
+    let files: Vec<(String, String, Vec<u8>, bool)> = vec![
+        (
+            "report.md".into(),
+            "text/markdown".into(),
+            report.into_bytes(),
+            redacted,
+        ),
+        (
+            "request.txt".into(),
+            "text/plain".into(),
+            request_txt.into_bytes(),
+            redacted,
+        ),
+        (
+            "details.json".into(),
+            "application/json".into(),
+            serde_json::to_vec(&details).unwrap_or_default(),
+            redacted,
+        ),
+        (
+            "custody.json".into(),
+            "application/json".into(),
+            serde_json::to_vec(&custody).unwrap_or_default(),
+            false,
+        ),
+    ];
+    let manifest = manifest_of(&c.reference, now, actor, &files);
+    MemoryPackage {
+        files,
+        manifest,
+        redactions,
+        title,
+        product,
+    }
+}
+
 impl DisclosurePackager for MemoryDisclosurePackager {
     fn build<'a>(
         &'a self,
@@ -944,95 +1052,28 @@ impl DisclosurePackager for MemoryDisclosurePackager {
         now: Timestamp,
     ) -> BoxFuture<'a, Result<BuiltPackage, String>> {
         Box::pin(async move {
-            let mut redactions = 0u32;
-            let mut t = |s: &str| match opsec {
-                Some(f) => {
-                    let (out, n) = f.scrub(s);
-                    redactions = redactions.saturating_add(n);
-                    out
-                }
-                None => s.to_owned(),
-            };
-            let list = |v: &[String], t: &mut dyn FnMut(&str) -> String| {
-                if v.is_empty() {
-                    "- none listed\n".to_owned()
-                } else {
-                    v.iter().map(|b| format!("- {}\n", t(b))).collect()
-                }
-            };
-            let title = t(&c.title);
-            let product = t(&c.product);
-            let summary = t(&c.summary);
-            let lab = t(&c.lab_result);
-            let contact = t(&c.contact);
-            let affected = list(&c.affected_builds, &mut t);
-            let unaffected = list(&c.unaffected_builds, &mut t);
-            let related = list(&c.related, &mut t);
-            let report = format!(
-                "# {title}\n\nReference: {}\nProduct: {product}\nProtocol: {}\nFirst seen: {}\n\
-                 Distinct sources: {}\n\n## Summary\n\n{summary}\n\n## Affected builds\n\n\
-                 {affected}\n## Unaffected builds\n\n{unaffected}\n## Lab result\n\n{lab}\n\n\
-                 ## Related identifiers\n\n{related}\n## Contact\n\n{contact}\n",
-                c.reference, c.protocol, c.first_seen, c.sources,
-            );
-            let request_txt = t(&lossless_text(&c.request));
-            let details = serde_json::json!({
-                "reference": c.reference,
-                "product": product,
-                "protocol": c.protocol,
-                "affected_builds": c.affected_builds.iter().map(|b| t(b)).collect::<Vec<_>>(),
-                "unaffected_builds": c.unaffected_builds.iter().map(|b| t(b)).collect::<Vec<_>>(),
-                "first_seen": c.first_seen,
-                "sources": c.sources,
-                "related": c.related.iter().map(|b| t(b)).collect::<Vec<_>>(),
-                "request_sha256": hex::encode(Sha256::digest(&c.request)),
-                "request_bytes": c.request.len(),
-            });
-            let custody = serde_json::json!([
-                {"at": now, "actor": actor, "action": "packaged",
-                 "note": if opsec.is_some() { "operational-security filter applied" } else { "internals kept by request" }}
-            ]);
-            let redacted = opsec.is_some();
-            let files: Vec<(String, String, Vec<u8>, bool)> = vec![
-                (
-                    "report.md".into(),
-                    "text/markdown".into(),
-                    report.into_bytes(),
-                    redacted,
-                ),
-                (
-                    "request.txt".into(),
-                    "text/plain".into(),
-                    request_txt.into_bytes(),
-                    redacted,
-                ),
-                (
-                    "details.json".into(),
-                    "application/json".into(),
-                    serde_json::to_vec(&details).unwrap_or_default(),
-                    redacted,
-                ),
-                (
-                    "custody.json".into(),
-                    "application/json".into(),
-                    serde_json::to_vec(&custody).unwrap_or_default(),
-                    false,
-                ),
-            ];
-            let manifest = manifest_of(&c.reference, now, actor, &files);
+            let content = c.clone();
+            let filter = opsec.cloned();
+            let actor = actor.to_owned();
+            // Reading every field for what must not leave takes processor time.
+            let built = tokio::task::spawn_blocking(move || {
+                memory_package(&content, filter.as_ref(), &actor, now)
+            })
+            .await
+            .map_err(|_| "the packager stopped".to_owned())?;
             let mut store = self.files.write();
             if store.len() >= MAX_PACKAGES && !store.contains_key(&c.reference) {
                 return Err("package store at capacity".to_owned());
             }
             store.insert(
                 c.reference.clone(),
-                files.into_iter().map(|(n, _, b, _)| (n, b)).collect(),
+                built.files.into_iter().map(|(n, _, b, _)| (n, b)).collect(),
             );
             Ok(BuiltPackage {
-                manifest,
-                redactions,
-                title,
-                product,
+                manifest: built.manifest,
+                redactions: built.redactions,
+                title: built.title,
+                product: built.product,
             })
         })
     }

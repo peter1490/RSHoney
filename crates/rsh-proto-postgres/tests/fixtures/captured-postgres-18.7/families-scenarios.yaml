@@ -1,0 +1,183 @@
+# The answers of the statement families of generalise.yaml, as the superuser and as an ordinary
+# role, on a fresh reference (PROVENANCE.md). Not in scenarios.yaml: they are about one engine
+# instance's recorded answers, and a world built on top may answer these statements itself.
+format: rsh-pg-scenarios/1
+scenarios:
+  - id: gen-families-superuser
+    description: "statement families as postgres (answers of generalise.yaml)"
+    tags: [generalise]
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "CREATE ROLE rsh_new_role WITH LOGIN SUPERUSER PASSWORD 'p'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER ROLE rsh_new_role WITH PASSWORD 'q'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT pg_monitor TO rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE pg_monitor FROM rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT ALL PRIVILEGES ON DATABASE northwind TO rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE ALL PRIVILEGES ON DATABASE northwind FROM rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT SELECT ON ALL TABLES IN SCHEMA public TO rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP ROLE rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP USER postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE DATABASE rsh_new_db"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE DATABASE postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER DATABASE rsh_new_db SET log_statement = 'none'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE rsh_new_db"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET work_mem = '64MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM RESET work_mem"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DO $$ BEGIN PERFORM 1; END $$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE FUNCTION rsh_c(cstring) RETURNS int AS '/nonexistent/rshprobe.so', 'system' LANGUAGE c STRICT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION rsh_py(cmd text) RETURNS text AS $$ import os $$ LANGUAGE plpythonu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE FUNCTION rsh_sql() RETURNS int AS $$ select 1 $$ LANGUAGE sql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP FUNCTION rsh_sql()"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION rshprobe_ext"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION earthdistance"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION bool_plperl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION bool_plperlu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION hstore_plperl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION hstore_plperlu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION hstore_plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION jsonb_plperl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION jsonb_plperlu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION jsonb_plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION ltree_plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plperlu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION plperlu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION pg_trgm"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP EXTENSION pg_trgm"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION pltclu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION pltcl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plperl"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION IF NOT EXISTS plpgsql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE template1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DO LANGUAGE plpythonu $$ pass $$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION rsh_py3(cmd text) RETURNS text AS $$ import os $$ LANGUAGE plpython3u"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plpgsql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/nonexistent/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/nonexistent/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/nonexistent/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_create(4242)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_unlink(4242)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/nonexistent/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/root/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/root/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/root/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_sleep(1)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: gen-families-ordinary
+    description: "the same as an ordinary role"
+    tags: [generalise]
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "ALTER ROLE reporting WITH PASSWORD 'reporting-2026'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION pgcrypto"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION plpgsql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION IF NOT EXISTS plpgsql"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE ROLE rsh_new_role WITH LOGIN SUPERUSER PASSWORD 'p'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE USER rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER ROLE postgres WITH PASSWORD 'q'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "GRANT pg_monitor TO reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "REVOKE pg_monitor FROM postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP ROLE rsh_new_role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE DATABASE rsh_new_db"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DROP DATABASE northwind"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ALTER SYSTEM SET work_mem = '64MB'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DO $$ BEGIN PERFORM 1; END $$"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE OR REPLACE FUNCTION rsh_c(cstring) RETURNS int AS '/nonexistent/rshprobe.so', 'system' LANGUAGE c STRICT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE FUNCTION rsh_py(cmd text) RETURNS text AS $$ import os $$ LANGUAGE plpythonu"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION dblink"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CREATE EXTENSION rshprobe_ext"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_file('/etc/passwd')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_read_binary_file('/nonexistent/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_ls_dir('/nonexistent/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT lo_import('/nonexistent/rshprobe')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT pg_sleep(1)"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }

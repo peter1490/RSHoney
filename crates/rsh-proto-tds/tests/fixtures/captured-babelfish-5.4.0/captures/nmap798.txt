@@ -1,0 +1,17 @@
+Starting Nmap 7.98 ( https://nmap.org ) at 2026-12-24 04:51 +0000
+Nmap scan report for rsh-proto-tds-fix-relay (10.231.26.1)
+Host is up (0.0000090s latency).
+
+PORT     STATE SERVICE
+1433/tcp open  ms-sql-s
+| ms-sql-info: 
+|   10.231.26.1:1433: 
+|     Version: 
+|       name: Microsoft SQL Server 2014 RTM
+|       number: 12.00.2000.00
+|       Product: Microsoft SQL Server 2014
+|       Service pack level: RTM
+|       Post-SP patches applied: false
+|_    TCP port: 1433
+
+Nmap done: 1 IP address (1 host up) scanned in 31.14 seconds

@@ -135,7 +135,7 @@ impl Session {
     fn hash(&self, key: &[u8]) -> Result<Option<Vec<(Bytes, Bytes)>>, KErr> {
         self.peek_value(key, |slot| match slot.map(|s| &s.data) {
             None => Ok(None),
-            Some(Stored::Hash(kv)) => Ok(Some(kv.clone())),
+            Some(Stored::Hash(kv)) => Ok(Some(kv.to_vec())),
             Some(_) => Err(KErr::WrongType),
         })
     }
@@ -482,6 +482,7 @@ impl Session {
         // Growing is bounded by the overlay's byte limit before anything is allocated.
         let grow = end.saturating_sub(old_len.unwrap_or(0));
         let db = self.db;
+        let before = self.string_before(&key);
         let r = self.view(|v| {
             v.update_slot(db, &key, grow, |slot| {
                 let mut current = match slot.as_ref().map(|s| &s.data) {
@@ -513,6 +514,7 @@ impl Session {
         match r.unwrap_or(Err(KErr::Full)) {
             Ok(len) => {
                 self.mark_raw(&key);
+                self.mark_grown(&key, before);
                 Done::reply(count(len))
             }
             Err(e) => Done::reply(self.kerr(e, canon, args)),
@@ -585,6 +587,7 @@ impl Session {
             if !replace && v.exists(to_db, &dst) {
                 return Ok(false);
             }
+            // A copy is allocated at its length.
             let raw = v.is_raw(db, &src);
             v.set_slot(to_db, &dst, slot).map_err(|_| KErr::Full)?;
             if raw {
@@ -620,7 +623,7 @@ impl Session {
     }
 
     fn expiretime(&mut self, canon: &str, args: &[Bytes]) -> Done {
-        let at = self.peek_value(arg(args, 1), |s| s.map(|s| s.expire_at_ms));
+        let at = self.look(arg(args, 1)).map(|s| s.expire_at_ms);
         let n = match at {
             None => -2,
             Some(None) => -1,
@@ -699,11 +702,14 @@ impl Session {
                     ]]))
                 }
                 Some(at) => {
-                    let raw = v.is_raw(db, &key);
+                    let (raw, grown) = (v.is_raw(db, &key), v.grown(db, &key));
                     slot.expire_at_ms = Some(at);
                     v.set_slot(db, &key, slot).map_err(|_| KErr::Full)?;
                     if raw {
                         v.mark_raw(db, &key);
+                        if let Some(bytes) = grown {
+                            v.set_grown(db, &key, bytes);
+                        }
                     }
                     Ok(Prop::Instead(vec![vec![
                         Bytes::from_static(b"PEXPIREAT"),
@@ -712,11 +718,14 @@ impl Session {
                     ]]))
                 }
                 None if persist && slot.expire_at_ms.is_some() => {
-                    let raw = v.is_raw(db, &key);
+                    let (raw, grown) = (v.is_raw(db, &key), v.grown(db, &key));
                     slot.expire_at_ms = None;
                     v.set_slot(db, &key, slot).map_err(|_| KErr::Full)?;
                     if raw {
                         v.mark_raw(db, &key);
+                        if let Some(bytes) = grown {
+                            v.set_grown(db, &key, bytes);
+                        }
                     }
                     Ok(Prop::Instead(vec![vec![
                         Bytes::from_static(b"PERSIST"),

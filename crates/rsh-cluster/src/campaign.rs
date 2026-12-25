@@ -27,7 +27,7 @@ use crate::events::Change;
 use crate::evidence::{Activity, Stage};
 use crate::ids::{ActorId, CampaignId, OpId, SourceId, Timestamp, ValueDigest, map_vec};
 use crate::source::bounded_insert;
-use crate::strands::Strands;
+use crate::strands::{Evidence, Strands};
 
 /// What a campaign is about.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -165,6 +165,19 @@ pub struct CampaignRecord {
     /// What the campaign was made of before it absorbed others; empty until it does.
     #[serde(default)]
     pub strands: Strands,
+    /// Set on a campaign made of activity that left another because the evidence that tied
+    /// it there was withdrawn: it goes back if the evidence does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Left>,
+}
+
+/// Where the activity of a campaign was before the evidence for it was withdrawn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Left {
+    /// The campaign it left.
+    pub from: CampaignId,
+    /// The sources that left.
+    pub sources: BTreeSet<SourceId>,
 }
 
 /// The activity of one observation, ready for campaign matching.
@@ -215,6 +228,17 @@ impl CapDrops {
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// Keeps the first `max` of a set; returns how many went.
+fn keep_first<T: Ord>(set: &mut BTreeSet<T>, max: u32) -> u64 {
+    let max = usize::try_from(max).unwrap_or(usize::MAX);
+    let mut gone = 0u64;
+    while set.len() > max {
+        set.pop_last();
+        gone = gone.saturating_add(1);
+    }
+    gone
 }
 
 /// Most campaigns recorded in [`CampaignRecord::merged_from`].
@@ -589,19 +613,6 @@ impl Campaigns {
         None
     }
 
-    /// Kinds of evidence two campaigns have in common (artifact, actor, identifying tool).
-    fn merge_evidence(
-        a: &CampaignRecord,
-        b: &CampaignRecord,
-        actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
-        identifying_tool: &dyn Fn(&str) -> bool,
-    ) -> u32 {
-        let artifact = !a.artifacts.is_disjoint(&b.artifacts);
-        let tool = a.tools.intersection(&b.tools).any(|t| identifying_tool(t));
-        let actor = !Self::actors_of(a, actor_of).is_disjoint(&Self::actors_of(b, actor_of));
-        u32::from(artifact) + u32::from(tool) + u32::from(actor)
-    }
-
     /// Merges campaigns that are one operation. With `scope`, only pairs among those
     /// campaigns are compared; otherwise pairs sharing a theme, at most `max_merge_checks`.
     pub fn merge_pass(
@@ -646,6 +657,8 @@ impl Campaigns {
         }
         let gap = rule.quiet_gap_secs.saturating_mul(1000);
         let mut changes = Vec::new();
+        // Walking the participants once per campaign, not once per pair.
+        let mut held: BTreeMap<CampaignId, Evidence> = BTreeMap::new();
         for (x, y) in pairs.into_iter().take(budget) {
             let (Some(x), Some(y)) = (self.resolve(&x), self.resolve(&y)) else {
                 continue;
@@ -662,7 +675,16 @@ impl Campaigns {
             {
                 continue;
             }
-            if Self::merge_evidence(a, b, actor_of, identifying_tool) < rule.merge_min_evidence {
+            for (id, rec) in [(&x, a), (&y, b)] {
+                if !held.contains_key(id) {
+                    held.insert(id.clone(), Evidence::held_by(rec, actor_of));
+                }
+            }
+            let shared = held
+                .get(&x)
+                .zip(held.get(&y))
+                .map_or(0, |(a, b)| a.shared(b, identifying_tool));
+            if shared < rule.merge_min_evidence {
                 continue;
             }
             let (survivor, absorbed) = if (a.started, &a.id) <= (b.started, &b.id) {
@@ -670,6 +692,8 @@ impl Campaigns {
             } else {
                 (y, x)
             };
+            held.remove(&survivor);
+            held.remove(&absorbed);
             changes.extend(self.absorb(&survivor, &absorbed, rule, actor_of));
         }
         changes
@@ -817,6 +841,51 @@ impl Campaigns {
             last_seen: b.last_seen,
         });
         changes
+    }
+
+    /// Brings restored campaigns under the caps.
+    pub(crate) fn trim(
+        &mut self,
+        rule: &CampaignRule,
+        actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
+    ) {
+        self.evict(rule);
+        let cap = usize::try_from(rule.max_participants).unwrap_or(usize::MAX);
+        let ids: Vec<CampaignId> = self.records.keys().cloned().collect();
+        for id in ids {
+            self.unindex(&id);
+            if let Some(rec) = self.records.get_mut(&id) {
+                if rec.participants.len() > cap {
+                    let dropped = rec.refresh_participants(rule);
+                    self.drops.participants = self.drops.participants.saturating_add(dropped);
+                    rec.announced = rec.participants.keys().filter_map(actor_of).collect();
+                }
+                let max = rule.max_entries;
+                let mut cut = keep_first(&mut rec.themes, max);
+                cut += keep_first(&mut rec.products, max);
+                cut += keep_first(&mut rec.vulns, max);
+                cut += keep_first(&mut rec.decoy_groups, max);
+                cut += keep_first(&mut rec.techniques, max);
+                cut += keep_first(&mut rec.tools, max);
+                cut += keep_first(&mut rec.artifacts, max);
+                let per = rule.max_participant_entries;
+                let strands = rec.strands.values_mut().flat_map(BTreeMap::values_mut);
+                for p in rec.participants.values_mut().chain(strands) {
+                    let f = &mut p.facts;
+                    let lost = keep_first(&mut f.tools, per) + keep_first(&mut f.artifacts, per);
+                    f.partial |= lost > 0;
+                    cut += lost
+                        + keep_first(&mut f.themes, per)
+                        + keep_first(&mut f.products, per)
+                        + keep_first(&mut f.vulns, per)
+                        + keep_first(&mut f.decoy_groups, per)
+                        + keep_first(&mut f.techniques, per);
+                }
+                self.drops.values = self.drops.values.saturating_add(cut);
+            }
+            self.index(&id);
+        }
+        self.bound_aliases(rule);
     }
 
     fn bound_aliases(&mut self, rule: &CampaignRule) {

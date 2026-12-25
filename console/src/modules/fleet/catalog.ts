@@ -166,3 +166,18 @@ export const TEMPLATE_CATALOG: FieldCatalog = {
     f('description', 'text', 'Description.'),
   ],
 };
+
+export const HONEYPOT_TAG_CATALOG: FieldCatalog = {
+  operation_id: 'listHoneypotTags',
+  default_sort: '-observed_at',
+  time_field: 'observed_at',
+  fields: [
+    f('id', 'keyword', 'Identifier.'),
+    f('decoy', 'keyword', 'Decoy.'),
+    f('source', 'keyword', 'Who says so.', { sortable: true }),
+    f('tag', 'keyword', 'What they call it.'),
+    f('origin', 'keyword', 'How it got here.', { values: ['analyst', 'import'] }),
+    f('observed_at', 'date', 'When it was seen.', { sortable: true }),
+    f('standing', 'boolean', 'Whether it counts now.'),
+  ],
+};

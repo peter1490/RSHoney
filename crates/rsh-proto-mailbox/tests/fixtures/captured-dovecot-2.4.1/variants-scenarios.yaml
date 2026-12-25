@@ -1,0 +1,1355 @@
+# Variations of the captured conversations (other spellings, spacing, bad names, bad numbers,
+# broken partials and APPEND heads), recorded from the lab reference after the persona had been
+# written from scenarios.yaml, to find what it did not yet answer alike. Recorded with
+# examples/capture_reference.rs and replayed by tests/dovecot_parity.rs.
+scenarios:
+  - id: variant-pre-case
+    service: imap
+    steps:
+      - {send: "a1 capability"}
+      - {send: "a2 NoOp"}
+      - {send: "a3 logout"}
+  - id: variant-pre-spaces
+    service: imap
+    steps:
+      - {send: "a1  NOOP"}
+      - {send: "a2 NOOP "}
+      - {send: " a3 NOOP"}
+      - {send: "a4 NOOP"}
+  - id: variant-pre-login-forms
+    service: imap
+    steps:
+      - {send: "a1 SELECT INBOX"}
+      - {send: "a2 ID NIL"}
+      - {send: "a3 ENABLE CONDSTORE"}
+      - {send: "a4 IDLE"}
+      - {send: "a5 NAMESPACE"}
+  - id: variant-pre-login-quoted
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"jsmith\" \"Northwind2026!\""}
+      - {send: "a2 NOOP"}
+  - id: variant-pre-login-literal
+    service: imaps
+    steps:
+      - {raw: "a1 LOGIN {6+}\r\njsmith {14+}\r\nNorthwind2026!\r\n"}
+      - {send: "a2 NOOP"}
+  - id: variant-pre-auth-forms
+    service: imaps
+    steps:
+      - {send: "a1 AUTHENTICATE FOO"}
+      - {send: "a2 AUTHENTICATE PLAIN"}
+      - {send: "*"}
+      - {send: "a3 authenticate plain ="}
+      - {send: "a4 NOOP"}
+  - id: variant-pre-auth-missing
+    service: imaps
+    steps:
+      - {send: "a1 AUTHENTICATE"}
+      - {send: "a2 NOOP"}
+      - {send: "a3 LOGIN"}
+      - {send: "a4 NOOP"}
+  - id: variant-pre-unknown
+    service: imap
+    steps:
+      - {send: "a1 XYZZY"}
+      - {send: "a2 UID FETCH 1 FLAGS"}
+      - {send: "a3 COMPRESS DEFLATE"}
+      - {send: "a4 GETQUOTAROOT INBOX"}
+  - id: variant-pre-id
+    service: imap
+    steps:
+      - {send: "a1 ID (\"name\")"}
+      - {send: "a2 ID"}
+      - {send: "a3 ID ()"}
+      - {send: "a4 NOOP"}
+  - id: variant-pre-starttls-twice
+    service: imap
+    steps:
+      - {send: "a1 STARTTLS", starttls: true}
+      - {send: "a2 STARTTLS"}
+      - {send: "a3 CAPABILITY"}
+      - {send: "a4 LOGOUT"}
+  - id: variant-pre-long-tag
+    service: imap
+    steps:
+      - {send: "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt NOOP"}
+      - {send: "a.b-c NOOP"}
+      - {send: "1 NOOP"}
+      - {send: "A001 NOOP"}
+  - id: variant-sel-forms
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 select \"INBOX\""}
+      - {send: "a3 SELECT INBOX (CONDSTORE)"}
+      - {send: "a4 EXAMINE Archive"}
+      - {send: "a5 SELECT Archive.2025"}
+      - {send: "a6 SELECT Drafts (FOO)"}
+      - {send: "a7 SELECT"}
+      - {send: "a8 EXAMINE Trash"}
+  - id: variant-list-forms
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 LIST \"\" \"\""}
+      - {send: "a3 LIST \"\" *"}
+      - {send: "a4 LIST \"\" %"}
+      - {send: "a5 LIST \"Archive.\" %"}
+      - {send: "a6 LIST \"\" Arch*"}
+      - {send: "a7 LIST (SUBSCRIBED) \"\" \"*\""}
+      - {send: "a8 LIST \"\" \"*\" RETURN (CHILDREN)"}
+      - {send: "a9 LIST \"\" inbox"}
+      - {send: "b1 LSUB \"\" %"}
+      - {send: "b2 LIST \"\" \"*\" RETURN (SPECIAL-USE)"}
+      - {send: "b3 LIST \"Archive\" \"\""}
+      - {send: "b4 LIST \"\" (\"INBOX\" \"Sent\")"}
+  - id: variant-status-forms
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 STATUS Archive (MESSAGES UNSEEN)"}
+      - {send: "a3 STATUS nope (MESSAGES)"}
+      - {send: "a4 STATUS INBOX (FOO)"}
+      - {send: "a5 STATUS INBOX ()"}
+      - {send: "a6 STATUS INBOX"}
+      - {send: "a7 status inbox (messages)"}
+      - {send: "a8 STATUS INBOX (SIZE HIGHESTMODSEQ)"}
+  - id: variant-fetch-macros
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1 ALL"}
+      - {send: "a4 FETCH 1 FAST"}
+      - {send: "a5 FETCH 1 FULL"}
+      - {send: "a6 FETCH 1 BODY"}
+      - {send: "a7 FETCH 1 (FOO)"}
+      - {send: "a8 FETCH 100 FLAGS"}
+      - {send: "a9 FETCH 0 FLAGS"}
+      - {send: "b1 FETCH 1:3 (UID)"}
+      - {send: "b2 UID FETCH 100:* (FLAGS)"}
+      - {send: "b3 FETCH 1"}
+      - {send: "b4 FETCH abc FLAGS"}
+      - {send: "b5 fetch 1 flags"}
+  - id: variant-fetch-sections
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1 BODY.PEEK[1]"}
+      - {send: "a4 FETCH 4 BODY.PEEK[2.1]"}
+      - {send: "a5 FETCH 4 BODY.PEEK[2.HEADER]"}
+      - {send: "a6 FETCH 2 BODY.PEEK[1.MIME]"}
+      - {send: "a7 FETCH 1 BODY.PEEK[9]"}
+      - {send: "a8 FETCH 1 BODY.PEEK[HEADER.FIELDS.NOT (FROM TO)]"}
+      - {send: "a9 FETCH 1 (RFC822.HEADER)"}
+      - {send: "b1 FETCH 1 RFC822.TEXT"}
+      - {send: "b2 FETCH 1 BODY.PEEK[TEXT]<10000.10>"}
+      - {send: "b3 FETCH 1 BODY.PEEK[]<0.0>"}
+      - {send: "b4 FETCH 4 BODY.PEEK[2.TEXT]"}
+      - {send: "b5 FETCH 2 BODY.PEEK[2]"}
+      - {send: "b6 FETCH 1 BODY.PEEK[FOO]"}
+      - {send: "b7 FETCH 3 BODY.PEEK[1.2.3]"}
+  - id: variant-fetch-structures
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1:* (BODYSTRUCTURE)"}
+      - {send: "a4 FETCH 1:* (ENVELOPE)"}
+      - {send: "a5 FETCH 1:* (BODY)"}
+  - id: variant-search-forms
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SEARCH FROM maria"}
+      - {send: "a4 SEARCH HEADER Message-ID \"\""}
+      - {send: "a5 SEARCH OR SEEN FLAGGED"}
+      - {send: "a6 SEARCH NOT SEEN"}
+      - {send: "a7 SEARCH SINCE 1-Jan-2026"}
+      - {send: "a8 SEARCH BEFORE 1-Jan-2020"}
+      - {send: "a9 SEARCH LARGER 500"}
+      - {send: "b1 SEARCH CHARSET UTF-8 TEXT supplier"}
+      - {send: "b2 SEARCH CHARSET FOO TEXT x"}
+      - {send: "b3 SEARCH FOOBAR"}
+      - {send: "b4 SEARCH 1:3 UNSEEN"}
+      - {send: "b5 SEARCH RETURN (MIN MAX COUNT) ALL"}
+      - {send: "b6 SEARCH"}
+      - {send: "b7 SEARCH (SEEN ANSWERED)"}
+      - {send: "b8 SEARCH KEYWORD $Forwarded"}
+      - {send: "b9 SEARCH UID 1:*"}
+      - {send: "c1 SEARCH SENTON 18-Mar-2026"}
+      - {send: "c2 SEARCH DRAFT RECENT"}
+  - id: variant-sort-thread
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SORT (ARRIVAL) UTF-8 ALL"}
+      - {send: "a4 SORT (REVERSE SUBJECT) US-ASCII ALL"}
+      - {send: "a5 SORT (FOO) UTF-8 ALL"}
+      - {send: "a6 THREAD ORDEREDSUBJECT UTF-8 ALL"}
+      - {send: "a7 UID SORT (SIZE FROM) UTF-8 ALL"}
+      - {send: "a8 SORT () UTF-8 ALL"}
+      - {send: "a9 SORT (DATE) FOO ALL"}
+      - {send: "b1 THREAD FOO UTF-8 ALL"}
+  - id: variant-store-forms
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 EXAMINE INBOX"}
+      - {send: "a3 STORE 1 FLAGS (\\Deleted)"}
+      - {send: "a4 SELECT INBOX"}
+      - {send: "a5 STORE 1 +FLAGS.SILENT \\Seen"}
+      - {send: "a6 STORE 1 FLAGS (\\Foo)"}
+      - {send: "a7 STORE 1 -FLAGS ($Forwarded)"}
+      - {send: "a8 STORE 1 FLAGS"}
+      - {send: "a9 STORE 1 XFLAGS (\\Seen)"}
+      - {send: "b1 STORE 100 FLAGS (\\Seen)"}
+      - {send: "b2 UID STORE 100 FLAGS (\\Seen)"}
+      - {send: "b3 STORE 3 +FLAGS ($Label1 Junk)"}
+  - id: variant-folders
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 CREATE Test"}
+      - {send: "a3 CREATE Test"}
+      - {send: "a4 CREATE INBOX"}
+      - {send: "a5 CREATE a..b"}
+      - {send: "a6 CREATE \"a*b\""}
+      - {send: "a7 DELETE nope"}
+      - {send: "a8 DELETE INBOX"}
+      - {send: "a9 RENAME Test Test2"}
+      - {send: "b1 RENAME nope x"}
+      - {send: "b2 SUBSCRIBE Test2"}
+      - {send: "b3 UNSUBSCRIBE nope"}
+      - {send: "b4 DELETE Test2"}
+      - {send: "b5 CREATE \"\""}
+      - {send: "b6 RENAME INBOX Old"}
+      - {send: "b7 STATUS Old (MESSAGES)"}
+      - {send: "b8 CREATE Sub."}
+      - {send: "b9 DELETE Archive"}
+  - id: variant-copy-move
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 COPY 1 INBOX"}
+      - {send: "a4 MOVE 1 Trash"}
+      - {send: "a5 UID COPY 99 Trash"}
+      - {send: "a6 UID EXPUNGE 1"}
+      - {send: "a7 COPY 1"}
+      - {send: "a8 COPY 0 Trash"}
+      - {send: "a9 UID MOVE 2 nope"}
+      - {send: "b1 EXPUNGE"}
+      - {send: "b2 FETCH 1:* (UID)"}
+  - id: variant-state
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 CHECK"}
+      - {send: "a3 CLOSE"}
+      - {send: "a4 UNSELECT"}
+      - {send: "a5 FETCH 1 FLAGS"}
+      - {send: "a6 EXPUNGE"}
+      - {send: "a7 SEARCH ALL"}
+      - {send: "a8 LOGIN jsmith Northwind2026!"}
+      - {send: "a9 STARTTLS"}
+      - {send: "b1 AUTHENTICATE PLAIN"}
+  - id: variant-odd
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 UNKNOWN"}
+      - {send: "a3 UID FOO"}
+      - {send: "a4 UID"}
+      - {send: "a5 NAMESPACE x"}
+      - {send: "a6 GETQUOTAROOT INBOX"}
+      - {send: "a7 GETQUOTA \"\""}
+      - {send: "a8 GETMETADATA \"\" (/shared/comment)"}
+      - {send: "a9 GETACL INBOX"}
+      - {send: "b1 XLIST \"\" *"}
+      - {send: "b2 SETACL INBOX a lr"}
+      - {send: "b3 NOOP x"}
+      - {send: "b4 CHECK x"}
+      - {send: "b5 LOGOUT x"}
+  - id: variant-enable
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 ENABLE UTF8=ACCEPT"}
+      - {send: "a3 ENABLE FOO BAR"}
+      - {send: "a4 ENABLE CONDSTORE"}
+      - {send: "a5 SELECT INBOX"}
+      - {send: "a6 FETCH 1 (MODSEQ)"}
+      - {send: "a7 STORE 1 (UNCHANGEDSINCE 0) +FLAGS (\\Flagged)"}
+  - id: variant-append-forms
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {raw: "a2 APPEND nope {3+}\r\nabc\r\n"}
+      - {raw: "a3 APPEND INBOX (\\Foo) {3+}\r\nabc\r\n"}
+      - {raw: "a4 APPEND INBOX \"31-Feb-2026 10:00:00 +0000\" {3+}\r\nabc\r\n"}
+      - {send: "a5 APPEND INBOX"}
+      - {raw: "a6 APPEND INBOX {0+}\r\n\r\n"}
+      - {send: "a7 NOOP"}
+  - id: variant-idle-forms
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 IDLE"}
+      - {send: "DONE"}
+      - {send: "a3 SELECT INBOX"}
+      - {send: "a4 IDLE x"}
+      - {send: "a5 IDLE"}
+      - {send: "done"}
+      - {send: "a6 NOOP"}
+  - id: variant-idle-garbage
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 IDLE"}
+      - {send: "a3 NOOP"}
+      - {send: "a4 NOOP"}
+  - id: variant-pop-pre
+    service: pop3
+    steps:
+      - {send: "user jsmith"}
+      - {send: "PASS x"}
+      - {send: "APOP a b"}
+      - {send: "AUTH"}
+      - {send: "AUTH FOO"}
+      - {send: "CAPA extra"}
+      - {send: "STAT"}
+  - id: variant-pop-pre2
+    service: pop3
+    steps:
+      - {send: "  CAPA"}
+      - {send: "CAPA "}
+      - {send: "NOOP"}
+      - {send: "UTF8"}
+      - {send: "LAST"}
+  - id: variant-pop-pre3
+    service: pop3s
+    steps:
+      - {send: "PASS before-user"}
+      - {send: "USER"}
+      - {send: "PASS"}
+      - {send: "QUIT now"}
+  - id: variant-pop-pre4
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "USER mlopez"}
+      - {send: "PASS Welcome123"}
+      - {send: "STAT"}
+  - id: variant-pop-pre5
+    service: pop3s
+    steps:
+      - {send: "AUTH PLAIN"}
+      - {send: "*"}
+      - {send: "AUTH PLAIN ="}
+      - {send: "auth plain AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="}
+      - {send: "STAT"}
+  - id: variant-pop-pre6
+    service: pop3s
+    steps:
+      - {send: "STLS"}
+      - {send: "USER  jsmith"}
+      - {send: "PASS  Northwind2026!"}
+      - {send: "STAT"}
+  - id: variant-pop-trans
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "STAT x"}
+      - {send: "LIST 1"}
+      - {send: "LIST 99"}
+      - {send: "LIST 0"}
+      - {send: "LIST abc"}
+      - {send: "UIDL 1"}
+      - {send: "UIDL 99"}
+      - {send: "RETR 0"}
+      - {send: "RETR"}
+      - {send: "TOP 1 0"}
+      - {send: "TOP 1"}
+      - {send: "TOP 1 -1"}
+      - {send: "TOP 99 0"}
+  - id: variant-pop-dele
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "DELE 1"}
+      - {send: "RETR 1"}
+      - {send: "LIST"}
+      - {send: "UIDL"}
+      - {send: "STAT"}
+      - {send: "DELE 1"}
+      - {send: "DELE"}
+      - {send: "RSET"}
+      - {send: "STAT"}
+      - {send: "NOOP"}
+      - {send: "NOOP x"}
+  - id: variant-pop-after
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "LAST"}
+      - {send: "XYZZY"}
+      - {send: "stat"}
+      - {send: "list  1"}
+      - {send: "CAPA"}
+      - {send: "USER x"}
+      - {send: "AUTH"}
+      - {send: "APOP a b"}
+      - {send: "STLS"}
+      - {send: "list 1 2"}
+      - {send: "retr 01"}
+      - {send: "retr +1"}
+      - {send: "top 1 2 3"}
+      - {send: "LIST -1"}
+  - id: variant-pop-retr-all
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "RETR 1"}
+      - {send: "RETR 2"}
+      - {send: "RETR 3"}
+      - {send: "RETR 4"}
+      - {send: "RETR 5"}
+      - {send: "RETR 6"}
+      - {send: "TOP 2 3"}
+      - {send: "TOP 4 100"}
+      - {send: "UIDL"}
+      - {send: "LIST"}
+  - id: variant-pop-mlopez
+    service: pop3s
+    steps:
+      - {send: "USER mlopez"}
+      - {send: "PASS Welcome123"}
+      - {send: "STAT"}
+      - {send: "UIDL"}
+      - {send: "LIST"}
+      - {send: "QUIT"}
+  - id: variant-tag-long
+    service: imaps
+    steps:
+      - {send: "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt NOOP"}
+      - {send: "ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt NOOP"}
+      - {send: "a NOOP"}
+      - {send: "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt CAPABILITY"}
+      - {send: "a NOOP"}
+      - {send: "ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt NOOP"}
+      - {send: "a NOOP"}
+  - id: variant-tag-long-post
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt NOOP"}
+  - id: variant-id-pre
+    service: imaps
+    steps:
+      - {send: "a1 ID (\"a\" \"b\" \"c\")"}
+      - {send: "a2 ID foo"}
+      - {send: "a3 ID (a b)"}
+      - {send: "a4 ID NIL x"}
+      - {send: "a5 ID (\"a\""}
+      - {send: "a6 ID \"x\""}
+      - {send: "a7 NOOP"}
+  - id: variant-id-pre2
+    service: imaps
+    steps:
+      - {send: "a1 ID ((\"a\"))"}
+      - {send: "a2 ID (NIL NIL)"}
+      - {send: "a3 ID (\"a\") x"}
+      - {send: "a4 ID nil"}
+      - {send: "a5 ID"}
+  - id: variant-id-post
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 ID (\"a\")"}
+      - {send: "a3 ID foo"}
+      - {send: "a4 ID (a b)"}
+      - {send: "a5 ID (\"a\""}
+      - {send: "a6 ID ((\"a\"))"}
+      - {send: "a7 ID (\"a\") x"}
+  - id: variant-select-options
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SELECT Drafts (FOO)"}
+      - {send: "a4 FETCH 1 FLAGS"}
+      - {send: "a5 SELECT INBOX"}
+      - {send: "a6 SELECT Drafts (CONDSTORE"}
+      - {send: "a7 FETCH 1 FLAGS"}
+      - {send: "a8 EXAMINE Sent FOO"}
+      - {send: "a9 SELECT Drafts ()"}
+      - {send: "b1 SELECT Drafts (QRESYNC (1 1))"}
+      - {send: "b2 FETCH 1 FLAGS"}
+  - id: variant-select-fail
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SELECT a..b"}
+      - {send: "a4 FETCH 1 FLAGS"}
+      - {send: "a5 SELECT INBOX"}
+      - {send: "a6 SELECT"}
+      - {send: "a7 FETCH 1 FLAGS"}
+      - {send: "a8 SELECT INBOX"}
+      - {send: "a9 SELECT a/b"}
+      - {send: "b1 FETCH 1 FLAGS"}
+      - {send: "b2 SELECT INBOX"}
+      - {send: "b3 EXAMINE nope"}
+      - {send: "b4 CHECK"}
+      - {send: "b5 SELECT (CONDSTORE)"}
+      - {send: "b6 SELECT INBOX FOO BAR"}
+  - id: variant-status-echo
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 STATUS InBox (MESSAGES)"}
+      - {send: "a3 STATUS \"inbox\" (MESSAGES)"}
+      - {send: "a4 STATUS archive (MESSAGES)"}
+      - {send: "a5 STATUS \"Archive\" (messages unseen)"}
+      - {raw: "a6 STATUS {5+}\r\nINBOX (MESSAGES)\r\n"}
+      - {send: "a7 LIST \"\" iNbOx"}
+      - {send: "a8 LIST (SUBSCRIBED) \"\" inbox"}
+      - {send: "a9 SELECT InBoX"}
+      - {send: "b1 LIST \"\" Inbox RETURN (STATUS (MESSAGES))"}
+      - {send: "b2 STATUS INBOX ()"}
+      - {send: "b3 STATUS INBOX MESSAGES"}
+      - {send: "b4 STATUS INBOX (MESSAGES) x"}
+  - id: variant-zero-partial
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1 BODY.PEEK[TEXT]<0.0>"}
+      - {send: "a4 FETCH 1 BODY.PEEK[HEADER]<5.0>"}
+      - {send: "a5 FETCH 1 BINARY.PEEK[1]<0.0>"}
+      - {send: "a6 FETCH 1 BODY.PEEK[]<1.0x>"}
+      - {send: "a7 FETCH 1 BODY.PEEK[]<a.1>"}
+      - {send: "a8 FETCH 1 BODY.PEEK[]<1>"}
+      - {send: "a9 FETCH 1 BODY.PEEK[]<.1>"}
+      - {send: "b1 FETCH 1 BODY.PEEK[]<1.>"}
+      - {send: "b2 FETCH 1 BODY.PEEK[]<1.1"}
+      - {send: "b3 FETCH 1 BODY.PEEK["}
+      - {send: "b4 FETCH 1 BODY[] junk"}
+      - {send: "b5 FETCH 1 (BODY[]"}
+      - {send: "b6 FETCH 1 ()"}
+  - id: variant-create-names
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 CREATE a..b"}
+      - {send: "a3 CREATE \"a*b\""}
+      - {send: "a4 CREATE \"a%b\""}
+      - {send: "a5 CREATE a/b"}
+      - {send: "a6 CREATE .a"}
+      - {send: "a7 CREATE a."}
+      - {send: "a8 CREATE ~a"}
+      - {send: "a9 CREATE \"a b\""}
+      - {send: "b1 CREATE \"\""}
+      - {send: "b2 CREATE ."}
+      - {send: "b3 CREATE \"..a\""}
+      - {send: "b4 CREATE a...b"}
+      - {send: "b5 RENAME inbox INBOX"}
+      - {send: "b6 RENAME Sent a..b"}
+      - {send: "b7 CREATE Archive"}
+      - {send: "b8 CREATE iNBOX"}
+      - {send: "c1 SUBSCRIBE a..b"}
+      - {send: "c2 SELECT a..b"}
+      - {send: "c3 STATUS a/b (MESSAGES)"}
+      - {send: "c4 DELETE a/b"}
+      - {send: "c5 RENAME Sent a/b"}
+      - {send: "c6 RENAME nope a..b"}
+      - {send: "c7 CREATE INBOX.sub"}
+      - {send: "c8 LIST \"\" *"}
+  - id: variant-create-names2
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 RENAME INBOX x"}
+      - {send: "a3 CREATE a.b.c.d"}
+      - {send: "a4 DELETE a."}
+      - {send: "a5 RENAME Sent .x"}
+      - {send: "a6 RENAME Sent ~x"}
+      - {send: "a7 RENAME Sent \"\""}
+      - {send: "a8 RENAME Sent Archive"}
+      - {send: "a9 RENAME Sent Sent"}
+      - {send: "b1 DELETE Sent."}
+      - {send: "b2 CREATE Sent."}
+      - {send: "b3 UNSUBSCRIBE a..b"}
+      - {send: "b4 SUBSCRIBE nope"}
+      - {send: "b5 LIST \"\" a..b"}
+      - {send: "b6 DELETE \"\""}
+      - {send: "b7 STATUS \"\" (MESSAGES)"}
+      - {send: "b8 SELECT \"\""}
+      - {send: "b9 APPEND \"\" {1+}\r\nx"}
+  - id: variant-no-messages
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 UID COPY 99 Trash"}
+      - {send: "a4 UID MOVE 99 Trash"}
+      - {send: "a5 UID STORE 99 +FLAGS (\\Seen)"}
+      - {send: "a6 UID FETCH 99 FLAGS"}
+      - {send: "a7 COPY 100 Trash"}
+      - {send: "a8 UID COPY 99 nope"}
+      - {send: "a9 UID EXPUNGE 99"}
+      - {send: "b1 STORE 100 FLAGS x"}
+      - {send: "b2 MOVE 100 Trash"}
+      - {send: "b3 UID SEARCH UID 99"}
+      - {send: "b4 SEARCH 100"}
+      - {send: "b5 UID SORT (DATE) UTF-8 UID 99"}
+      - {send: "b6 SORT () UTF-8 ALL"}
+      - {send: "b7 THREAD ORDEREDSUBJECT UTF-8 UID 99"}
+      - {send: "b8 UID MOVE 99 nope"}
+      - {send: "b9 COPY 1 nope"}
+  - id: variant-idle-lines
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 IDLE"}
+      - {send: "done"}
+      - {send: "a3 IDLE"}
+      - {send: "DONE x"}
+      - {send: "a4 IDLE"}
+      - {send: " DONE"}
+      - {send: "a5 IDLE"}
+      - {send: "DONE "}
+      - {send: "a6 IDLE"}
+      - {send: ""}
+      - {send: "a7 IDLE"}
+      - {send: "a8 NOOP"}
+      - {send: "a9 NOOP"}
+  - id: variant-idle-args
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 IDLE x y"}
+      - {send: "DONE"}
+      - {send: "a3 idle"}
+      - {send: "Done"}
+      - {send: "a4 NOOP"}
+  - id: variant-append-errors
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 APPEND INBOX (\\Foo) {3}"}
+      - {send: "a3 NOOP"}
+      - {send: "a4 APPEND nope {3}"}
+      - {send: "a5 NOOP"}
+      - {raw: "a6 APPEND INBOX (\\Recent) {3+}\r\nabc\r\n"}
+      - {raw: "a7 APPEND INBOX \"1-Mar-2026 10:00:00 +0000\" {3+}\r\nabc\r\n"}
+      - {raw: "a8 APPEND INBOX foo {3+}\r\nabc\r\n"}
+      - {raw: "a9 APPEND INBOX (\\Seen) \"bad\" {3+}\r\nabc\r\n"}
+      - {send: "b1 APPEND"}
+      - {send: "b2 APPEND INBOX (\\Seen)"}
+      - {raw: "b3 APPEND a..b {3+}\r\nabc\r\n"}
+      - {raw: "b4 APPEND INBOX {3+}\r\nabc x\r\n"}
+      - {send: "b5 NOOP"}
+      - {send: "b6 APPEND INBOX {3x}"}
+      - {send: "b7 APPEND INBOX (\\Seen {3}"}
+      - {send: "b8 NOOP"}
+  - id: variant-append-errors2
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {raw: "a2 APPEND INBOX \"01-Mar-2026 10:00:00\" {3+}\r\nabc\r\n"}
+      - {raw: "a3 APPEND INBOX (Label) \" 1-Mar-2026 10:00:00 +0100\" {3+}\r\nabc\r\n"}
+      - {send: "a4 APPEND INBOX {0}"}
+      - {send: "a5 NOOP"}
+      - {raw: "a6 APPEND INBOX () {3+}\r\nabc\r\n"}
+      - {send: "a7 SELECT INBOX"}
+      - {send: "a8 FETCH 7:* (FLAGS RFC822.SIZE INTERNALDATE)"}
+  - id: variant-pop-numbers
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "list  1"}
+      - {send: "list 1 "}
+      - {send: "retr  1"}
+      - {send: "uidl  1"}
+      - {send: "top  1  0"}
+      - {send: "dele  2"}
+      - {send: "STAT "}
+      - {send: " STAT"}
+      - {send: "NOOP "}
+      - {send: "RSET x"}
+      - {send: "LIST 1x"}
+      - {send: "LIST  "}
+      - {send: "UIDL "}
+      - {send: "RETR 1 "}
+      - {send: "TOP 1 0 "}
+      - {send: "TOP  1"}
+      - {send: "TOP 1 0x"}
+      - {send: "UIDL 1 2"}
+      - {send: "DELE 1 2"}
+  - id: variant-pop-numbers2
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "LIST 4294967295"}
+      - {send: "LIST 4294967296"}
+      - {send: "LIST 4294967297 x"}
+      - {send: "LIST 18446744073709551615"}
+      - {send: "LIST 18446744073709551616"}
+      - {send: "LIST 184467440737095516150 x"}
+      - {send: "TOP 1 4294967297"}
+      - {send: "TOP 1 18446744073709551615"}
+      - {send: "TOP 1 18446744073709551616 y"}
+      - {send: "TOP 4294967296 1"}
+      - {send: "RETR 4294967296"}
+      - {send: "DELE 4294967296"}
+      - {send: "UIDL 4294967296"}
+      - {send: "TOP 0 1"}
+      - {send: "LIST 00"}
+      - {send: "LIST +1"}
+      - {send: "LIST  x y"}
+      - {send: "TOP 1 "}
+      - {send: "RETR"}
+      - {send: "RETR "}
+      - {send: "DELE "}
+      - {send: "RETR 99x"}
+      - {send: "LIST 99 "}
+      - {send: "DELE 99 2"}
+      - {send: "TOP 99"}
+      - {send: "TOP 99 x"}
+  - id: variant-pop-words
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: ""}
+      - {send: " "}
+      - {send: "XYZ  abc"}
+      - {send: "Uidl 1"}
+      - {send: "lIsT 1"}
+      - {send: "LIST\t1"}
+      - {send: "LIST 01"}
+      - {send: "LAST"}
+      - {send: "last 1"}
+      - {send: "RPOP x"}
+      - {send: "TURN"}
+      - {send: " LIST 1"}
+      - {send: "STAT\t"}
+      - {send: "NOOP"}
+      - {send: "STAT"}
+  - id: variant-pop-spaces-user
+    service: pop3s
+    steps:
+      - {send: "USER  jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "STAT"}
+  - id: variant-pop-spaces-user2
+    service: pop3s
+    steps:
+      - {send: "USER jsmith "}
+      - {send: "PASS Northwind2026!"}
+      - {send: "STAT"}
+  - id: variant-pop-spaces-pass
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS  Northwind2026!"}
+      - {send: "STAT"}
+  - id: variant-pop-spaces-pass2
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026! "}
+      - {send: "STAT"}
+  - id: variant-pop-empty-user
+    service: pop3s
+    steps:
+      - {send: "USER "}
+      - {send: "USER"}
+      - {send: "PASS"}
+      - {send: "USER a b"}
+      - {send: "PASS x"}
+  - id: variant-pop-auth-spaces
+    service: pop3s
+    steps:
+      - {send: "AUTH  "}
+      - {send: "AUTH PLAIN "}
+      - {send: "*"}
+      - {send: "AUTH  PLAIN"}
+      - {send: "AUTH plain  x"}
+      - {send: "QUIT  "}
+  - id: variant-pop-auth-spaces2
+    service: pop3s
+    steps:
+      - {send: "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ== "}
+      - {send: "STAT"}
+  - id: variant-pop-auth-empty
+    service: pop3s
+    steps:
+      - {send: "AUTH PLAIN  AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="}
+      - {send: "STAT"}
+  - id: variant-pop-quit-pre
+    service: pop3
+    steps:
+      - {send: "quit"}
+  - id: variant-pop-pre-words
+    service: pop3
+    steps:
+      - {send: "LAST"}
+      - {send: " USER jsmith"}
+      - {send: "  CAPA"}
+      - {send: "CAPA x y"}
+      - {send: "XYZ  abc"}
+      - {send: "STLS x"}
+  - id: variant-pop-pre-words2
+    service: pop3
+    steps:
+      - {send: "APOP  a  b"}
+      - {send: "PASS"}
+      - {send: "USER a b"}
+      - {send: ""}
+      - {send: " "}
+      - {send: "CAPA\t"}
+      - {send: "CAPA"}
+  - id: variant-search-keys
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SEARCH ANSWERED"}
+      - {send: "a4 SEARCH BCC x"}
+      - {send: "a5 SEARCH BODY \"supplier\""}
+      - {send: "a6 SEARCH CC maria"}
+      - {send: "a7 SEARCH DELETED"}
+      - {send: "a8 SEARCH FLAGGED"}
+      - {send: "a9 SEARCH NEW"}
+      - {send: "b1 SEARCH OLD"}
+      - {send: "b2 SEARCH ON 18-Mar-2026"}
+      - {send: "b3 SEARCH SENTBEFORE 1-Apr-2026"}
+      - {send: "b4 SEARCH SENTSINCE 18-Mar-2026"}
+      - {send: "b5 SEARCH SMALLER 600"}
+      - {send: "b6 SEARCH SUBJECT invoice"}
+      - {send: "b7 SEARCH TO jsmith"}
+      - {send: "b8 SEARCH UNANSWERED UNDELETED UNDRAFT UNFLAGGED"}
+      - {send: "b9 SEARCH UNKEYWORD $Forwarded"}
+      - {send: "c1 SEARCH OLDER 100"}
+      - {send: "c2 SEARCH YOUNGER 100"}
+      - {send: "c3 SEARCH MODSEQ 1"}
+      - {send: "c4 SEARCH ALL"}
+      - {send: "c5 search unseen"}
+      - {send: "c6 SEARCH SINCE 32-Mar-2026"}
+      - {send: "c7 SEARCH SINCE yesterday"}
+      - {send: "c8 SEARCH LARGER x"}
+      - {send: "c9 SEARCH OR SEEN"}
+      - {send: "d1 SEARCH NOT"}
+      - {send: "d2 SEARCH ("}
+      - {send: "d3 SEARCH ()"}
+      - {send: "d4 SEARCH HEADER Subject"}
+      - {send: "d5 SEARCH KEYWORD \\Seen"}
+      - {send: "d6 UID SEARCH 2:4"}
+      - {send: "d7 SEARCH 5:2"}
+      - {send: "d8 SEARCH *"}
+      - {send: "d9 SEARCH UID *:1"}
+  - id: variant-list-extended
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 LIST (RECURSIVEMATCH) \"\" \"*\""}
+      - {send: "a3 LIST (REMOTE) \"\" \"*\""}
+      - {send: "a4 LIST (FOO) \"\" \"*\""}
+      - {send: "a5 LIST () \"\" \"*\""}
+      - {send: "a6 LIST \"\" \"*\" RETURN ()"}
+      - {send: "a7 LIST \"\" \"*\" RETURN (FOO)"}
+      - {send: "a8 LIST \"\" \"*\" RETURN (SUBSCRIBED CHILDREN)"}
+      - {send: "a9 LIST \"\" \"*\" RETURN (STATUS (MESSAGES UNSEEN))"}
+      - {send: "b1 LIST (SPECIAL-USE) \"\" \"*\""}
+      - {send: "b2 LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"%\""}
+      - {send: "b3 LIST \"\" \"Archive*\""}
+      - {send: "b4 LIST \"\" \"%.%\""}
+      - {send: "b5 LIST \"Archive.\" \"*\""}
+      - {send: "b6 LIST INBOX \"%\""}
+      - {send: "b7 LIST \"\" \"nope\""}
+      - {send: "b8 LIST \"\""}
+      - {send: "b9 LIST"}
+      - {send: "c1 LSUB \"\" \"*\""}
+      - {send: "c2 LSUB \"Archive.\" \"%\""}
+      - {send: "c3 NAMESPACE"}
+      - {send: "c4 XLIST \"\" *"}
+  - id: variant-store-more
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 STORE 1:3 +FLAGS (\\Flagged)"}
+      - {send: "a4 STORE 1:3 -FLAGS.SILENT (\\Flagged)"}
+      - {send: "a5 UID STORE 2 +FLAGS ($Junk)"}
+      - {send: "a6 STORE 1 FLAGS \\Seen \\Draft"}
+      - {send: "a7 STORE 1 +FLAGS (\\Recent)"}
+      - {send: "a8 STORE 1 +FLAGS (bad("}
+      - {send: "a9 STORE 1 +FLAGS"}
+      - {send: "b1 STORE 1"}
+      - {send: "b2 STORE"}
+      - {send: "b3 STORE * FLAGS (\\Seen)"}
+      - {send: "b4 STORE 1 FLAGS (\\Seen) x"}
+      - {send: "b5 UID STORE 1 (UNCHANGEDSINCE 100) +FLAGS (\\Answered)"}
+      - {send: "b6 FETCH 1:* (FLAGS)"}
+  - id: variant-fetch-more
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1 (FLAGS UID)"}
+      - {send: "a4 FETCH 2 (BODY.PEEK[1] BODY.PEEK[2] RFC822.SIZE)"}
+      - {send: "a5 FETCH 1 BODY.PEEK[HEADER.FIELDS (\"Subject\" date X-None)]"}
+      - {send: "a6 FETCH 1 BODY.PEEK[HEADER.FIELDS ()]"}
+      - {send: "a7 FETCH 1 BODY.PEEK[0]"}
+      - {send: "a8 FETCH 1 BODY.PEEK[MIME]"}
+      - {send: "a9 FETCH 1 (PREVIEW)"}
+      - {send: "b1 FETCH 1 (SAVEDATE)"}
+      - {send: "b2 FETCH 1 (MODSEQ)"}
+      - {send: "b3 FETCH 1 (BINARY.SIZE[1])"}
+      - {send: "b4 FETCH 1 (ENVELOPE BODY) "}
+      - {send: "b5 FETCH 1 FLAGS (CHANGEDSINCE 0)"}
+      - {send: "b6 FETCH 1 FLAGS (CHANGEDSINCE 1)"}
+      - {send: "b7 FETCH 1 FLAGS (FOO)"}
+      - {send: "b8 FETCH -1 FLAGS"}
+      - {send: "b9 FETCH 1: FLAGS"}
+      - {send: "c1 FETCH 1,2,3 UID"}
+      - {send: "c2 FETCH 3:1 UID"}
+      - {send: "c3 FETCH 1 (UID"}
+      - {send: "c4 UID FETCH * (UID)"}
+  - id: variant-sort-thread-more
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SORT RETURN (MIN MAX) (DATE) UTF-8 ALL"}
+      - {send: "a4 UID SORT (CC TO FROM) UTF-8 ALL"}
+      - {send: "a5 THREAD REFS UTF-8 ALL"}
+      - {send: "a6 UID THREAD REFERENCES US-ASCII UNSEEN"}
+      - {send: "a7 SORT (REVERSE) UTF-8 ALL"}
+      - {send: "a8 SORT (DATE) UTF-8"}
+      - {send: "a9 SORT"}
+      - {send: "b1 THREAD"}
+      - {send: "b2 SORT DATE UTF-8 ALL"}
+      - {send: "b3 SEARCH CHARSET US-ASCII ALL"}
+      - {send: "b4 SEARCH RETURN (SAVE) 1:2"}
+      - {send: "b5 FETCH $ UID"}
+      - {send: "b6 SEARCH RETURN (ALL) UNSEEN"}
+      - {send: "b7 UID SEARCH RETURN () ALL"}
+  - id: variant-misc-cmds
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 COMPRESS FOO"}
+      - {send: "a3 COMPRESS"}
+      - {send: "a4 ENABLE"}
+      - {send: "a5 NAMESPACE"}
+      - {send: "a6 UNSELECT"}
+      - {send: "a7 NOTIFY NONE"}
+      - {send: "a8 NOTIFY SET"}
+      - {send: "a9 NOTIFY"}
+      - {send: "b1 SUBSCRIBE Sent"}
+      - {send: "b2 SUBSCRIBE"}
+      - {send: "b3 CREATE"}
+      - {send: "b4 DELETE"}
+      - {send: "b5 RENAME Sent"}
+      - {send: "b6 SELECT INBOX"}
+      - {send: "b7 CHECK"}
+      - {send: "b8 EXPUNGE"}
+      - {send: "b9 UID EXPUNGE"}
+      - {send: "c1 UID EXPUNGE x"}
+      - {send: "c2 CLOSE"}
+      - {send: "c3 CLOSE"}
+      - {send: "c4 REPLACE 1 INBOX {3}"}
+      - {send: "c5 LOGOUT"}
+  - id: variant-auth-cont
+    service: imaps
+    steps:
+      - {send: "a1 AUTHENTICATE PLAIN"}
+      - {send: ""}
+      - {send: "a2 AUTHENTICATE PLAIN"}
+      - {send: "AA=="}
+      - {send: "a3 AUTHENTICATE PLAIN AA=="}
+      - {send: "a4 NOOP"}
+  - id: variant-auth-cont2
+    service: imaps
+    steps:
+      - {send: "a1 AUTHENTICATE PLAIN"}
+      - {send: "AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ== x"}
+      - {send: "a2 AUTHENTICATE PLAIN"}
+      - {send: "  AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="}
+      - {send: "a3 NOOP"}
+  - id: variant-login-quoting
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"js\\mith\" \"x\""}
+      - {send: "a2 LOGIN jsmith \"Northwind2026!\" extra"}
+      - {send: "a3 NOOP"}
+  - id: variant-login-quoting2
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith \"Northwind2026!\"x"}
+      - {send: "a2 NOOP"}
+  - id: variant-starttls-plain
+    service: imap
+    steps:
+      - {send: "a1 STARTTLS", starttls: true}
+      - {send: "a2 LOGIN jsmith Northwind2026!"}
+      - {send: "a3 STARTTLS"}
+      - {send: "a4 LOGOUT"}
+  - id: variant-pop-top-uidl
+    service: pop3s
+    steps:
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "TOP 3 1"}
+      - {send: "TOP 4 2"}
+      - {send: "DELE 2"}
+      - {send: "UIDL"}
+      - {send: "LIST 2"}
+      - {send: "UIDL 2"}
+      - {send: "TOP 2 1"}
+      - {send: "STAT"}
+      - {send: "RSET"}
+      - {send: "RSET"}
+      - {send: "STAT"}
+      - {send: "NOOP"}
+      - {send: "CAPA"}
+      - {send: "STLS"}
+      - {send: "UTF8"}
+      - {send: "LANG"}
+      - {send: "APOP x y"}
+      - {send: "QUIT"}
+  - id: variant-pop-stls
+    service: pop3
+    steps:
+      - {send: "CAPA"}
+      - {send: "STLS", starttls: true}
+      - {send: "CAPA"}
+      - {send: "STLS"}
+      - {send: "USER jsmith"}
+      - {send: "PASS Northwind2026!"}
+      - {send: "STAT"}
+      - {send: "QUIT"}
+  - id: variant-pop-pre-misc
+    service: pop3
+    steps:
+      - {send: "TOP 1 1"}
+      - {send: "RETR 1"}
+      - {send: "DELE 1"}
+      - {send: "LIST"}
+      - {send: "UIDL"}
+      - {send: "RSET"}
+      - {send: "STAT x"}
+  - id: variant-pop-pre-misc2
+    service: pop3s
+    steps:
+      - {send: "AUTH LOGIN"}
+      - {send: "AUTH CRAM-MD5"}
+      - {send: "AUTH XOAUTH2 x"}
+      - {send: "AUTH plain ="}
+      - {send: "NOOP"}
+  - id: variant-pop-pre-auth-cont
+    service: pop3s
+    steps:
+      - {send: "AUTH PLAIN"}
+      - {send: ""}
+      - {send: "AUTH PLAIN"}
+      - {send: "AA=="}
+      - {send: "CAPA"}
+  - id: variant-replace
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {raw: "a3 REPLACE 1 INBOX {3+}\r\nabc\r\n"}
+      - {send: "a4 FETCH 1:* (UID FLAGS)"}
+      - {raw: "a5 UID REPLACE 3 Archive (\\Seen) {3+}\r\nxyz\r\n"}
+      - {send: "a6 FETCH 1:* (UID)"}
+      - {raw: "a7 REPLACE 99 INBOX {3+}\r\nabc\r\n"}
+      - {raw: "a8 UID REPLACE 99 INBOX {3+}\r\nabc\r\n"}
+      - {raw: "a9 REPLACE 1 Nope {3+}\r\nabc\r\n"}
+      - {send: "b1 REPLACE 1"}
+      - {send: "b2 REPLACE"}
+      - {send: "b3 REPLACE x INBOX {3}"}
+      - {send: "b4 REPLACE 1:2 INBOX {3}"}
+      - {send: "b5 NOOP"}
+  - id: variant-replace-sync
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 REPLACE 2 INBOX {3}"}
+      - {send: "abc"}
+      - {send: "a4 REPLACE 2 Nope {3}"}
+      - {send: "a5 EXAMINE INBOX"}
+      - {send: "a6 REPLACE 1 INBOX {3}"}
+      - {send: "a7 NOOP"}
+  - id: variant-savedate
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1:6 (SAVEDATE INTERNALDATE)"}
+      - {send: "a4 SEARCH SAVEDBEFORE 1-Jan-2027"}
+      - {send: "a5 SEARCH SAVEDON 23-Dec-2026"}
+      - {send: "a6 SEARCH SAVEDSINCE 1-Jan-2027"}
+      - {send: "a7 SEARCH SAVEDATESUPPORTED"}
+      - {send: "a8 STATUS INBOX (SIZE)"}
+      - {send: "a9 SORT (SAVEDATE) UTF-8 ALL"}
+  - id: variant-modseq
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1:6 (MODSEQ)"}
+      - {send: "a4 FETCH 1:6 (MODSEQ FLAGS)"}
+      - {send: "a5 STATUS Sent (HIGHESTMODSEQ)"}
+      - {send: "a6 SEARCH MODSEQ 3"}
+  - id: variant-within
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SEARCH OLDER 15000000"}
+      - {send: "a4 SEARCH YOUNGER 40000000"}
+      - {send: "a5 SEARCH OLDER 0"}
+      - {send: "a6 SEARCH YOUNGER x"}
+      - {send: "a7 SEARCH OLDER"}
+  - id: variant-esearch
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SEARCH RETURN (CONTEXT COUNT) ALL"}
+      - {send: "a4 SEARCH RETURN (UPDATE) ALL"}
+      - {send: "a5 CANCELUPDATE \"a4\""}
+      - {send: "a6 SEARCH RETURN (PARTIAL 1:2) ALL"}
+      - {send: "a7 UID SEARCH RETURN (PARTIAL -1:-2) ALL"}
+      - {send: "a8 SEARCH RETURN (FOO) ALL"}
+      - {send: "a9 SEARCH RETURN (RELEVANCY ALL) FUZZY SUBJECT invoice"}
+      - {send: "b1 SEARCH FUZZY SUBJECT invoic"}
+      - {send: "b2 SEARCH INTHREAD REFS SUBJECT invoice"}
+  - id: variant-sortmore
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SORT (DISPLAYFROM) UTF-8 ALL"}
+      - {send: "a4 SORT (DISPLAYTO DATE) UTF-8 ALL"}
+      - {send: "a5 THREAD REFS UTF-8 ALL"}
+      - {send: "a6 THREAD ORDEREDSUBJECT UTF-8 ALL"}
+      - {send: "a7 THREAD FOO UTF-8 ALL"}
+      - {send: "a8 SORT (RELEVANCY) UTF-8 ALL"}
+      - {send: "a9 SORT (SIZE) KOI8-R ALL"}
+  - id: variant-preview-snippet
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1 (PREVIEW (LAZY))"}
+      - {send: "a4 FETCH 1 (PREVIEW (FUZZY))"}
+      - {send: "a5 FETCH 1 (SNIPPET (FUZZY))"}
+      - {send: "a6 FETCH 1 (SNIPPET (LAZY=FUZZY))"}
+      - {send: "a7 FETCH 1 (BODY.PEEK[0] BODY.PEEK[0.MIME])"}
+      - {send: "a8 FETCH 1 (ENVELOPE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (subject \"from\" {2}"}
+      - {send: "a9 NOOP"}
+  - id: variant-fetch-order
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 FETCH 1 (BODY.PEEK[TEXT] ENVELOPE FLAGS)"}
+      - {send: "a4 FETCH 1 (RFC822.HEADER INTERNALDATE BODY.PEEK[1] UID)"}
+      - {send: "a5 FETCH 1 (BODYSTRUCTURE BINARY.PEEK[1] BINARY.SIZE[1] RFC822.SIZE)"}
+      - {send: "a6 FETCH 1 (BODY.PEEK[HEADER.FIELDS (\"X-Foo Bar\" \"a\\\"b\" Subject)])"}
+      - {send: "a7 UID FETCH 1 (BODY.PEEK[1] FLAGS)"}
+  - id: variant-catenate
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 APPEND INBOX CATENATE (URL \"/INBOX/;UID=1\")"}
+      - {send: "a4 APPEND INBOX CATENATE (TEXT {3+}"}
+      - {send: "abc)"}
+      - {send: "a5 APPEND INBOX CATENATE (URL \"/Nope/;UID=1\")"}
+      - {send: "a6 APPEND INBOX CATENATE ()"}
+      - {send: "a7 APPEND INBOX CATENATE (URL \"x\")"}
+      - {send: "a8 FETCH 7:* (UID RFC822.SIZE)"}
+  - id: variant-specialuse
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 CREATE Spam (USE (\\Junk))"}
+      - {send: "a3 CREATE Old (USE (\\Archive))"}
+      - {send: "a4 LIST (SPECIAL-USE) \"\" \"*\""}
+      - {send: "a5 CREATE X (USE (\\Nope))"}
+      - {send: "a6 CREATE Y (FOO)"}
+      - {send: "a7 LIST \"\" Old"}
+  - id: variant-unmarked
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 LIST \"\" \"*\""}
+      - {send: "a3 STATUS Sent (MESSAGES)"}
+      - {send: "a4 LIST \"\" \"*\""}
+      - {send: "a5 SELECT Drafts"}
+      - {send: "a6 CLOSE"}
+      - {send: "a7 LIST \"\" \"*\""}
+      - {send: "a8 SELECT INBOX"}
+      - {send: "a9 UNSELECT"}
+      - {send: "b1 LIST \"\" \"*\""}
+      - {send: "b2 LSUB \"\" \"*\""}
+  - id: variant-notify
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 NOTIFY SET (selected (MessageNew MessageExpunge))"}
+      - {send: "a3 NOTIFY SET STATUS (personal (MessageNew MessageExpunge))"}
+      - {send: "a4 NOTIFY SET (inboxes (FOO))"}
+      - {send: "a5 NOTIFY NONE"}
+      - {send: "a6 GETMETADATA INBOX /shared/comment"}
+      - {send: "a7 GETQUOTAROOT INBOX"}
+      - {send: "a8 GETACL INBOX"}
+      - {send: "a9 URLFETCH x"}
+      - {send: "b1 GENURLAUTH x INTERNAL"}
+      - {send: "b2 XAPPLEPUSHSERVICE"}
+      - {send: "b3 MYRIGHTS INBOX"}
+  - id: variant-extra-args
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 CHECK x"}
+      - {send: "a3 SELECT INBOX"}
+      - {send: "a4 CHECK x"}
+      - {send: "a5 CLOSE x"}
+      - {send: "a6 SELECT INBOX"}
+      - {send: "a7 UNSELECT x"}
+      - {send: "a8 SELECT INBOX"}
+      - {send: "a9 EXPUNGE x"}
+      - {send: "b1 CREATE zz x"}
+      - {send: "b2 DELETE zz x"}
+      - {send: "b3 SUBSCRIBE Sent x"}
+      - {send: "b4 UNSUBSCRIBE Sent x"}
+      - {send: "b5 RENAME Sent Sent2 x"}
+      - {send: "b6 LIST \"\" % x"}
+      - {send: "b7 LSUB \"\" % x"}
+      - {send: "b8 ENABLE CONDSTORE x"}
+      - {send: "b9 COMPRESS DEFLATE x"}
+  - id: variant-extra-args2
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN jsmith Northwind2026!"}
+      - {send: "a2 SELECT INBOX"}
+      - {send: "a3 SEARCH ALL x"}
+      - {send: "a4 COPY 1 Sent x"}
+      - {send: "a5 MOVE 1 Sent x"}
+      - {send: "a6 FETCH 1 FLAGS x"}
+      - {send: "a7 SORT (DATE) UTF-8 ALL x"}
+      - {send: "a8 THREAD REFERENCES UTF-8 ALL x"}
+      - {send: "a9 UID FETCH 1 FLAGS x"}
+      - {send: "b1 NAMESPACE x"}
+      - {send: "b2 STORE 1 +FLAGS \\Seen x"}
+      - {send: "b3 STORE 1 +FLAGS \\Seen \\Draft"}
+      - {send: "b4 FETCH 1 FLAGS"}
+  - id: variant-quoting
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"js\\mith\" \"x\""}
+      - {send: "a2 LOGIN \"a\\\"b\" \"x\""}
+      - {send: "a3 LOGIN \"a\\\\b\" \"x\""}
+      - {send: "a4 LOGIN jsmith \"a\\nb\""}
+      - {send: "a5 LOGIN jsmith {1+}"}
+      - {send: "x"}
+      - {send: "a6 LOGIN jsmith \"\\\""}
+  - id: variant-user-plus
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a+b\" x"}
+  - id: variant-user-space
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a b\" x"}
+  - id: variant-user-dollar
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a$b\" x"}
+  - id: variant-user-bang
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a!b\" x"}
+  - id: variant-user-hash
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a#b\" x"}
+  - id: variant-user-eq
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a=b\" x"}
+  - id: variant-user-slash
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a/b\" x"}
+  - id: variant-user-percent
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a%b\" x"}
+  - id: variant-user-quote
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a'b\" x"}
+  - id: variant-user-star
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a*b\" x"}
+  - id: variant-user-at
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a@b\" x"}
+  - id: variant-user-dot
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a.-_b\" x"}
+  - id: variant-user-amp
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a&b\" x"}
+  - id: variant-user-tilde
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a~b\" x"}
+  - id: variant-user-colon
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a:b\" x"}
+  - id: variant-user-tab
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN \"a\tb\" x"}
+  - id: variant-pop-user-plus
+    service: pop3s
+    steps:
+      - {send: "USER a+b"}
+      - {send: "PASS x"}
+  - id: variant-pop-user-quote
+    service: pop3s
+    steps:
+      - {send: "USER a'b"}
+      - {send: "PASS x"}
+  - id: variant-pop-user-plain
+    service: pop3s
+    steps:
+      - {send: "USER nobody.x"}
+      - {send: "PASS x"}

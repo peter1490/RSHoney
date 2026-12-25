@@ -79,6 +79,11 @@ pub struct SshPersona {
     /// own for it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub account_umasks: std::collections::BTreeMap<String, u32>,
+    /// Which connections the server takes at all, as observed on the reference. The engine
+    /// is given one connection and does not apply it: whoever accepts connections does, with
+    /// [`Admission`](crate::admission::Admission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::admission::AdmissionPolicy>,
 }
 
 /// Line terminator of lines the server sends before the binary protocol.
@@ -548,6 +553,10 @@ pub struct PublicKeyPolicy {
     /// verify). Others are captured and rejected.
     #[serde(default)]
     pub accepted_algorithms: Vec<String>,
+    /// Shortest RSA modulus, in bits, a key may have (sshd's `RequiredRSASize`). A shorter
+    /// key is captured and refused, and its request is no login attempt.
+    #[serde(default = "default_rsa_bits")]
+    pub minimum_rsa_bits: u32,
     /// Answer USERAUTH_PK_OK to a query (no signature) for a key the policy accepts.
     #[serde(default = "yes")]
     pub answer_queries: bool,
@@ -561,6 +570,11 @@ pub struct PublicKeyPolicy {
     /// Security keys (`sk-*`; the algorithms must also be in `accepted_algorithms`).
     #[serde(default)]
     pub security_keys: SecurityKeyPolicy,
+    /// SSH_MSG_DEBUG the client gets after USERAUTH_SUCCESS, once for each of its earlier
+    /// publickey requests (queries included) whose plain key the policy accepted, as a
+    /// server that reads `authorized_keys` notes what a line permits. `{user}`: the account.
+    #[serde(default)]
+    pub accepted_key_debug: Option<String>,
 }
 
 /// When a user certificate may authenticate (besides the policy's verdict and a valid
@@ -650,14 +664,20 @@ fn yes() -> bool {
     true
 }
 
+fn default_rsa_bits() -> u32 {
+    1024
+}
+
 impl Default for PublicKeyPolicy {
     fn default() -> Self {
         Self {
             accepted_algorithms: Vec::new(),
+            minimum_rsa_bits: default_rsa_bits(),
             answer_queries: true,
             count_queries: true,
             certificates: CertificatePolicy::default(),
             security_keys: SecurityKeyPolicy::default(),
+            accepted_key_debug: None,
         }
     }
 }
@@ -716,6 +736,11 @@ pub struct AuthBehaviour {
     /// `failure_delay` (no verification takes place).
     #[serde(default)]
     pub refuse_password_change: bool,
+    /// An empty password never authenticates and fails without `failure_delay`, as with a
+    /// server that does not permit empty passwords and refuses one before it verifies
+    /// anything.
+    #[serde(default)]
+    pub refuse_empty_password: bool,
     /// Reaction to SERVICE_REQUEST and USERAUTH_REQUEST after authentication. `None`:
     /// USERAUTH_REQUEST is ignored and SERVICE_REQUEST gets `violations.unknown_service`.
     #[serde(default)]
@@ -726,6 +751,44 @@ pub struct AuthBehaviour {
     /// `on_unknown_service` applies as soon as the request arrives.
     #[serde(default)]
     pub unknown_service_fails_auth: bool,
+    /// The user name is followed by optional suffixes the account lookup ignores
+    /// (`user:style`, `user/role`, as OpenSSH reads them). `None`: the name is the account.
+    #[serde(default)]
+    pub user_name_suffixes: Option<UserNameSuffixes>,
+    /// A `gssapi-with-mic` request that lists mechanisms, none of which is taken up, fails
+    /// without counting towards `max_attempts`.
+    #[serde(default)]
+    pub unusable_gssapi_uncounted: bool,
+    /// The accounts whose `gssapi-with-mic` exchange is taken up: a server takes one up
+    /// only for an account that exists. Empty: any name.
+    #[serde(default)]
+    pub gssapi_accounts: Vec<String>,
+    /// The accounts that exist, as far as a source is held to account: a `publickey` or
+    /// `hostbased` request for another name fails like any other but is not an attempt
+    /// ([`crate::admission::Outcome`]), as with a server that never looks at the key of an
+    /// account it does not have. Empty: every name exists.
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    /// Numbers of the authentication method range (60 to 79) that end the connection,
+    /// without a word, when they arrive after the first USERAUTH_REQUEST and no exchange is
+    /// waiting for them: the reference has taken their handlers away. Others get
+    /// `violations.unexpected_message`.
+    #[serde(default)]
+    pub close_on_stray_messages: Vec<u8>,
+}
+
+/// Suffixes of a user name. The account is the name up to the first `role` character and,
+/// before it, the first `style` character. A public-key signature covers the account, with
+/// the style of the connection's first request when it had one; a role is never covered.
+/// An empty style (`user:`) on a signature that would be accepted closes the connection, as
+/// the reference's two processes then disagree about the signed message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserNameSuffixes {
+    /// Introduces the style (`:`).
+    pub style: char,
+    /// Introduces the role (`/`).
+    pub role: char,
 }
 
 fn reaction_ignore() -> Reaction {
@@ -826,11 +889,20 @@ pub struct CloseOrder {
     /// (before it counts too); absent: any time.
     #[serde(default)]
     pub client_eof_within_ms: Option<u64>,
+    /// Only when the program's last output came (`true`) or did not come (`false`) within
+    /// [`SessionPolicy::output_at_end_ms`] of its end, so that it was still on its way when
+    /// the program exited; a program that wrote nothing did not. Absent: both.
+    #[serde(default)]
+    pub output_at_end: Option<bool>,
     /// Relative weight among the matching orders.
     #[serde(default = "weight_one")]
     pub weight: u32,
     /// The order.
     pub sequence: Vec<CloseStep>,
+}
+
+fn default_output_at_end_ms() -> u64 {
+    5
 }
 
 fn weight_one() -> u32 {
@@ -864,6 +936,10 @@ pub struct SessionPolicy {
     /// session. None matching (or empty): `close_sequence_pty` / `close_sequence`.
     #[serde(default)]
     pub close_orders: Vec<CloseOrder>,
+    /// How long before its end a program's output still counts as written at the end, for
+    /// [`CloseOrder::output_at_end`].
+    #[serde(default = "default_output_at_end_ms")]
+    pub output_at_end_ms: u64,
     /// Client software patterns (`*`, `?`; matched against the identification text after
     /// `SSH-x.y-`) that receive `CloseStep::Eow`. Empty: every client.
     #[serde(default)]
@@ -884,10 +960,21 @@ pub struct SessionPolicy {
     /// a short command ends.
     #[serde(default)]
     pub backend_delay: DelayRange,
-    /// Request types refused once the channel runs its program (a server that hands them to
-    /// no one by then). They are reported all the same.
+    /// Request types refused once the channel has started its program, without a look at
+    /// what follows their name (a server that hands them to no one by then, so that nothing
+    /// in them can end the connection). What can be read of them is reported all the same.
     #[serde(default)]
     pub refuse_after_start: Vec<String>,
+    /// Request types the server knows and reads to their end, so that bytes after the last
+    /// field are a violation, but refuses.
+    #[serde(default)]
+    pub read_and_refused: Vec<String>,
+    /// A client's `eow@openssh.com` stops the program's standard output: what waits for the
+    /// window is dropped, no EOF follows, and a program without a terminal that writes
+    /// afterwards is ended by `close_while_running.broken_pipe_signal`. The request itself is
+    /// answered as refused.
+    #[serde(default)]
+    pub eow_stops_output: bool,
     /// Reaction to a second `pty-req` on one channel. `None`: it is answered like the first.
     #[serde(default)]
     pub second_pty: Option<Reaction>,
@@ -906,6 +993,35 @@ pub struct SessionPolicy {
     /// server's listening socket is a channel).
     #[serde(default)]
     pub agent_listener_channels: u32,
+    /// What a client's CLOSE does to a session whose program still runs. `None`: the CLOSE
+    /// is answered at once and the program wound down (`limits.close_grace_ms`).
+    #[serde(default)]
+    pub close_while_running: Option<CloseWhileRunning>,
+    /// What precedes EOF in the close sequence (`exit_status`, `eow`) goes out as soon as
+    /// the program returns, while output of its still waits for the client's window; EOF and
+    /// CLOSE follow that output.
+    #[serde(default)]
+    pub exit_status_before_held_output: bool,
+    /// A session whose output used up the client's window to the last byte keeps its EOF
+    /// and CLOSE until the window is opened again, as it does while output waits.
+    #[serde(default)]
+    pub eof_waits_for_window: bool,
+}
+
+/// A server that keeps a session after the client's CLOSE until its program has ended: the
+/// program's input ends, what it writes goes nowhere, and `exit-status` (or `exit-signal`)
+/// then CLOSE are sent, without EOF.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseWhileRunning {
+    /// A session with a terminal is hung up at once and reports this signal (`HUP`); its
+    /// program is wound down. `None`: it is treated as one without a terminal.
+    #[serde(default)]
+    pub terminal_signal: Option<String>,
+    /// Signal reported by a program that wrote after the CLOSE (`PIPE`). `None`: its own
+    /// status.
+    #[serde(default)]
+    pub broken_pipe_signal: Option<String>,
 }
 
 fn reply_success() -> RequestReply {
@@ -926,17 +1042,23 @@ impl Default for SessionPolicy {
             close_sequence: default_close_sequence(),
             close_sequence_pty: None,
             close_orders: Vec::new(),
+            output_at_end_ms: default_output_at_end_ms(),
             eow_client_software: Vec::new(),
             window_on_start: None,
             x11_refusal_debug: None,
             start_delay: DelayRange::default(),
             backend_delay: DelayRange::default(),
             refuse_after_start: Vec::new(),
+            read_and_refused: Vec::new(),
+            eow_stops_output: false,
             second_pty: None,
             agent_once: false,
             signal_names: Vec::new(),
             break_needs_pty: false,
             agent_listener_channels: 0,
+            close_while_running: None,
+            exit_status_before_held_output: false,
+            eof_waits_for_window: false,
         }
     }
 }
@@ -984,6 +1106,21 @@ pub struct StreamlocalForward {
     /// leaves its socket file behind).
     #[serde(default)]
     pub rebind_after_cancel: bool,
+    /// The path is looked up before it is granted: it is given to
+    /// [`crate::files::SshFileSystem::bind_socket`], or, where that is not implemented, its
+    /// directory must exist and be writable by the user and nothing may be there. Relative
+    /// paths start from `/`. Without a file system every path passes.
+    #[serde(default)]
+    pub check_path: bool,
+    /// An empty path is granted (Linux takes it for an abstract socket, which goes with the
+    /// connection).
+    #[serde(default)]
+    pub grant_empty_path: bool,
+    /// A `direct-streamlocal@openssh.com` open of a path this connection forwards reaches
+    /// that forward: the server opens `forwarded-streamlocal@openssh.com` to the client and
+    /// joins the two channels.
+    #[serde(default)]
+    pub loop_back: bool,
 }
 
 /// Channel numbers held by the listeners of one granted remote forward, by the address the
@@ -1175,6 +1312,53 @@ pub struct ConnectionBehaviour {
     /// Host-key announcement sent after authentication (`hostkeys-00@openssh.com`).
     #[serde(default)]
     pub hostkeys_announcement: Option<HostKeysAnnouncement>,
+    /// Data beyond the window is taken up to a share of the window before the reaction
+    /// (`violations.window_exceeded`), and a packet larger than `max_packet_size` is dropped
+    /// without one. Data for a session with no program yet is dropped. `None`: any excess,
+    /// and any oversized packet, gets the reaction.
+    #[serde(default)]
+    pub window_overrun: Option<WindowOverrun>,
+    /// Bytes a program's input takes before the program reads them (a pipe's buffer): they
+    /// count as consumed for window adjustments.
+    #[serde(default)]
+    pub program_input_buffer: u32,
+    /// Adjust as OpenSSH does: once `window_adjust_threshold` of the window is used, or less
+    /// than half of it is left, with whatever has been consumed by then. Off: once that much
+    /// has been consumed.
+    #[serde(default)]
+    pub adjust_window_by_use: bool,
+    /// Refusal of `direct-streamlocal@openssh.com` opens, which the engine never connects.
+    /// `None`: `unknown_channel_type`.
+    #[serde(default)]
+    pub direct_streamlocal: Option<Refusal>,
+    /// A forwarding channel whose far end has ended gets EOF only: CLOSE follows once the
+    /// client has sent EOF, sends data there is nobody to take, or closes the channel, as
+    /// with a server that closes a channel when both its directions are done. Off: EOF and
+    /// CLOSE go together.
+    #[serde(default)]
+    pub relay_close_waits_for_client: bool,
+    /// Extended data the client sends on an open channel goes nowhere, is not read past its
+    /// type and costs no window (a server that writes standard error and never takes it).
+    /// Off: it is input like any other data on a forwarding channel, and discarded on a
+    /// session.
+    #[serde(default)]
+    pub ignore_client_extended_data: bool,
+}
+
+/// The slack a server gives a client that sends more than the window allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowOverrun {
+    /// Excess tolerated, in percent of the channel's largest window. The count starts again
+    /// with each packet that fits.
+    pub grace_percent: u32,
+    /// What the server holds for a channel, in bytes its program or relay has not read
+    /// (beyond a pipe's worth, `program_input_buffer`), before it ends the connection
+    /// without a word: OpenSSH's channel output buffer, 128 MiB. `None`: the connection
+    /// goes on. The engine itself keeps no more than the window, a pipe and the grace for
+    /// a channel; what a client sends beyond that is counted here and dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_bytes: Option<u64>,
 }
 
 /// Global request listing the server's host keys, sent after USERAUTH_SUCCESS (OpenSSH
@@ -1336,6 +1520,12 @@ impl Default for ConnectionBehaviour {
             global_requests_success: Vec::new(),
             session_after_no_more_sessions: None,
             hostkeys_announcement: None,
+            window_overrun: None,
+            program_input_buffer: 0,
+            adjust_window_by_use: false,
+            direct_streamlocal: None,
+            relay_close_waits_for_client: false,
+            ignore_client_extended_data: false,
         }
     }
 }
@@ -1353,6 +1543,9 @@ pub struct Timeouts {
     /// Time allowed from connection to successful authentication.
     #[serde(default = "default_grace")]
     pub login_grace_ms: Option<u64>,
+    /// Added to `login_grace_ms` for each connection: a uniform value below this.
+    #[serde(default)]
+    pub login_grace_jitter_ms: u64,
     /// Reaction when it expires.
     #[serde(default)]
     pub on_login_grace: Reaction,
@@ -1374,6 +1567,7 @@ impl Default for Timeouts {
             identification_ms: None,
             on_identification_timeout: Reaction::Close,
             login_grace_ms: default_grace(),
+            login_grace_jitter_ms: 0,
             on_login_grace: Reaction::Close,
             idle_ms: None,
             on_idle: Reaction::Close,
@@ -1423,6 +1617,15 @@ pub struct RekeyPolicy {
     /// authentication.
     #[serde(default)]
     pub before_auth: Option<Reaction>,
+    /// A client's re-key with no algorithm in common ends before the server's KEXINIT is
+    /// sent (it was queued and never flushed).
+    #[serde(default)]
+    pub silent_on_no_common_algorithm: bool,
+    /// While a re-key is under way, connection messages are served as at any time and what
+    /// they call for is held until NEWKEYS; a program's output waits in the channel, so its
+    /// `exit-status` goes first; a `ping@openssh.com` gets no answer.
+    #[serde(default)]
+    pub serve_during_kex: bool,
 }
 
 impl Default for RekeyPolicy {
@@ -1434,6 +1637,8 @@ impl Default for RekeyPolicy {
             accept_client_rekey: true,
             rekey_kexinit: None,
             before_auth: None,
+            silent_on_no_common_algorithm: false,
+            serve_during_kex: false,
         }
     }
 }
@@ -1546,6 +1751,18 @@ pub struct ViolationPolicy {
     /// instead of getting `trailing_bytes`.
     #[serde(default)]
     pub trailing_bytes_refused_requests: Vec<String>,
+    /// Per message number, the reaction to a channel message that cannot be read, instead
+    /// of `malformed_message` (93 window adjust, 95 extended data without its type).
+    #[serde(default)]
+    pub malformed_by_message: std::collections::BTreeMap<u8, Reaction>,
+    /// Per message number, the reaction to an open answer (91, 92) for a channel that was
+    /// not waiting for one, instead of `unexpected_message` (placeholder `{channel_id}`).
+    #[serde(default)]
+    pub unexpected_by_message: std::collections::BTreeMap<u8, Reaction>,
+    /// Extended data on an open channel after the client's EOF (placeholder
+    /// `{channel_id}`). `None`: it is treated like any other.
+    #[serde(default)]
+    pub extended_data_after_eof: Option<Reaction>,
     /// A WINDOW_ADJUST that takes the window beyond 2^32 - 1 (`None`: the window stays
     /// there).
     #[serde(default)]
@@ -1603,6 +1820,9 @@ impl Default for ViolationPolicy {
             window_exceeded: Reaction::Close,
             unknown_channel: Reaction::Close,
             unknown_channel_by_message: std::collections::BTreeMap::new(),
+            malformed_by_message: std::collections::BTreeMap::new(),
+            unexpected_by_message: std::collections::BTreeMap::new(),
+            extended_data_after_eof: None,
             compression_error: Reaction::Close,
             resource_limit: Reaction::Close,
             non_transport_before_kex: None,
@@ -1660,6 +1880,11 @@ pub struct SftpPersona {
     /// Allow `extensions` to name requests the engine cannot answer.
     #[serde(default)]
     pub allow_unimplemented_extensions: bool,
+    /// Linux `fs.protected_hardlinks`: a user other than root hard-links another's file only
+    /// when it is a regular file, not set-uid or set-gid-executable, that the user can read
+    /// and write; a directory is never linked. Refused with the permission status.
+    #[serde(default)]
+    pub protected_hardlinks: bool,
     /// Message text of SSH_FXP_STATUS by status code (absent: empty).
     #[serde(default)]
     pub status_messages: BTreeMap<u32, String>,
@@ -2024,9 +2249,24 @@ pub struct ScpPersona {
     /// Exit status after errors.
     #[serde(default = "default_scp_failure")]
     pub exit_failure: u32,
+    /// What the command does when its input ends before the transfer does. `None`: it ends
+    /// as after a transfer.
+    #[serde(default)]
+    pub lost_connection: Option<ScpLostConnection>,
     /// Bounds.
     #[serde(default)]
     pub limits: ScpLimits,
+}
+
+/// An `scp` whose input ends while it waits for an acknowledgement or inside a file's data:
+/// it exits with `exit_failure`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScpLostConnection {
+    /// Warning sent when the input ends inside the data of a file being received
+    /// (`\x01`, newline appended); placeholder `{program}`. Empty: nothing is sent.
+    #[serde(default)]
+    pub file_cut: String,
 }
 
 impl ScpPersona {
@@ -2375,6 +2615,11 @@ impl SshPersona {
                 message,
             });
         };
+        if let Some(admission) = &self.admission
+            && let Err(e) = admission.check()
+        {
+            issue("admission", e.to_string());
+        }
         if self
             .account_umasks
             .iter()

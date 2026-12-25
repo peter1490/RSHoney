@@ -13,8 +13,7 @@ use super::api::download;
 use super::evidence::is_sha256;
 use super::workflows::object;
 use super::{
-    Call, ListResult, fetch_etag, fetch_list, list_query, normalize_etag, print_list, print_object,
-    send,
+    Call, ListResult, fetch_etag, fetch_list, normalize_etag, print_list, print_object, send,
 };
 use crate::Ctx;
 use crate::cli::{
@@ -148,6 +147,14 @@ fn view_table(v: &Value, extra: &[(&str, String)]) -> Table {
     for (k, x) in extra {
         t.row(vec![(*k).to_owned(), x.clone()]);
     }
+    // Whatever else the API says of the record itself (a newer contract adds `enforced`).
+    if let Value::Object(m) = v {
+        for (k, x) in m {
+            if !matches!(k.as_str(), "id" | "spec" | "meta") {
+                t.row(vec![k.clone(), table::cell(Some(x))]);
+            }
+        }
+    }
     t.row(vec!["revision".into(), table::at(v, "/meta/revision")]);
     t.row(vec!["etag".into(), table::at(v, "/meta/etag")]);
     t
@@ -212,7 +219,7 @@ fn print_rows(
     Ok(())
 }
 
-async fn list_rows(
+pub(crate) async fn list_rows(
     ctx: &mut Ctx<'_>,
     op_id: &str,
     l: &ListArgs,
@@ -220,14 +227,13 @@ async fn list_rows(
     computed: &[ComputedColumn<'_>],
 ) -> Result<Exit, CliError> {
     let op = ctx.op(op_id)?;
-    let mut call = Call::new(op);
-    call.query = list_query(l);
+    let call = Call::new(op).list_args(l);
     let r = fetch_list(ctx, call, l.all, l.max_items).await?;
     print_rows(ctx, &r, l.all, cols, computed)?;
     Ok(Exit::Success)
 }
 
-async fn get_view(
+pub(crate) async fn get_view(
     ctx: &mut Ctx<'_>,
     op_id: &str,
     id: &str,
@@ -240,13 +246,13 @@ async fn get_view(
 }
 
 /// Reads a JSON specification (`@FILE` or `-`).
-fn read_spec(ctx: &mut Ctx<'_>, spec: &str) -> Result<Value, CliError> {
+pub(crate) fn read_spec(ctx: &mut Ctx<'_>, spec: &str) -> Result<Value, CliError> {
     let bytes = ctx.read_input(spec)?;
     serde_json::from_slice(&bytes).map_err(|e| CliError::usage(format!("--spec is not JSON: {e}")))
 }
 
 /// Checks a body, confirms, sends it without `If-Match` and prints the answer.
-async fn create(
+pub(crate) async fn create(
     ctx: &mut Ctx<'_>,
     op_id: &str,
     body: &Value,
@@ -263,20 +269,20 @@ async fn create(
 }
 
 /// The entity a replace or delete acts on.
-struct ReplaceTarget<'a> {
+pub(crate) struct ReplaceTarget<'a> {
     /// The replace or delete operation.
-    op_id: &'a str,
+    pub op_id: &'a str,
     /// The read operation that serves the entity tag.
-    get_id: &'a str,
+    pub get_id: &'a str,
     /// The entity's id.
-    id: &'a str,
+    pub id: &'a str,
     /// The entity tag given on the command line.
-    if_match: Option<&'a str>,
+    pub if_match: Option<&'a str>,
 }
 
 /// Checks a replace (or delete, without body), confirms, reads the entity tag unless given,
 /// sends it and prints the answer.
-async fn replace(
+pub(crate) async fn replace(
     ctx: &mut Ctx<'_>,
     target: ReplaceTarget<'_>,
     body: Option<&Value>,
@@ -821,12 +827,17 @@ pub async fn reports(ctx: &mut Ctx<'_>, c: ReportsCmd) -> Result<Exit, CliError>
             create(ctx, "createReportSchedule", &body, &what, None).await?;
             Ok(Exit::Success)
         }
+        other => super::content::schedule_changes(ctx, other).await,
     }
 }
 
 /// `rsh admin`.
 pub async fn admin(ctx: &mut Ctx<'_>, c: AdminCmd) -> Result<Exit, CliError> {
     match c {
+        AdminCmd::ApiKeys(c) => super::platform::api_keys(ctx, c).await,
+        AdminCmd::Grants(c) => super::platform::grants(ctx, c).await,
+        AdminCmd::Integrations(c) => super::platform::integrations(ctx, c).await,
+        AdminCmd::Retention(c) => super::platform::retention(ctx, c).await,
         AdminCmd::Quarantines { code, limit } => {
             let op = ctx.op("listQuarantines")?;
             let limit = limit.map(|n| n.to_string());

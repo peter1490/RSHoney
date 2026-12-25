@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DateFormat, FinalToken, Identity, LineEnding, MechanismKind, PersonaError, Pop3Reply,
-    SessionLimits, StartTlsPipelined, ViolationAction, check_mechanisms, check_range, check_verbs,
-    perr,
+    DateFormat, FinalToken, Identity, LineEnding, LoginPenalty, MechanismKind, PersonaError,
+    Pop3Reply, SessionLimits, StartTlsPipelined, ViolationAction, check_mechanisms, check_range,
+    check_verbs, perr,
 };
 use crate::template::Template;
 
@@ -23,6 +23,10 @@ pub const POP3_VERBS: &[&str] = &[
 pub struct Pop3Persona {
     /// Who the host is.
     pub identity: Identity,
+    /// What differs in AUTHORIZATION, for products that serve the login phase separately and
+    /// answer differently there. Absent: nothing differs.
+    #[serde(default)]
+    pub not_authenticated: Option<Pop3NotAuthenticated>,
     /// Format of `{date}`. Absent: `{date}` renders empty.
     #[serde(default)]
     pub date_format: Option<DateFormat>,
@@ -50,6 +54,33 @@ pub struct Pop3Persona {
     pub replies: Pop3Replies,
     /// When responses are written.
     pub pipelining: Pop3Pipelining,
+}
+
+/// What differs before authentication. Every field left out keeps the value of the main
+/// section.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pop3NotAuthenticated {
+    /// Replaces `errors.unknown_command`.
+    #[serde(default)]
+    pub unknown_command: Option<Pop3Reply>,
+    /// Unknown or disabled verbs in a row after which the connection is closed. Only those
+    /// count in this phase, and the count does not carry over to the authenticated one.
+    #[serde(default)]
+    pub bad_limit: Option<u32>,
+    /// Replaces `errors.bad_limit_reply` when `bad_limit` above is reached.
+    #[serde(default)]
+    pub bad_limit_reply: Option<Pop3Reply>,
+    /// Replaces `limits.line_max`.
+    #[serde(default)]
+    pub line_max: Option<usize>,
+    /// Longest AUTH line, initial response included, where `line_max` above is shorter.
+    /// Absent: `line_max` holds for it too.
+    #[serde(default)]
+    pub sasl_line_max: Option<usize>,
+    /// Replaces `limits.over_long_line`.
+    #[serde(default)]
+    pub over_long_line: Option<Pop3Reply>,
 }
 
 /// The greeting.
@@ -98,10 +129,29 @@ impl Pop3Capabilities {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pop3Syntax {
+    /// Spaces before the first argument of LIST, UIDL, RETR, TOP and DELE are passed over
+    /// (`list  1`), so that `LIST  ` asks for the whole list.
+    #[serde(default)]
+    pub arguments_skip_spaces: bool,
+    /// AUTH takes the mechanism up to the next space and all behind it as the initial
+    /// response: `AUTH  PLAIN`, with two spaces, names no mechanism.
+    #[serde(default)]
+    pub auth_splits_once: bool,
     /// Line endings accepted.
     pub line_ending: LineEnding,
     /// Verbs are matched case-insensitively (RFC behaviour). If false, only upper case.
     pub verbs_case_insensitive: bool,
+    /// A NUL byte ends the command line: what follows it is not looked at.
+    #[serde(default)]
+    pub nul_ends_line: bool,
+    /// A line over the limit is answered as soon as it is that long, without waiting for
+    /// its end.
+    #[serde(default)]
+    pub over_long_at_once: bool,
+    /// `{arg}` of `errors.unknown_command` and `errors.already_authenticated` is the word as
+    /// the client sent it, control and 8-bit bytes included.
+    #[serde(default)]
+    pub echo_bytes_unchanged: bool,
 }
 
 /// Limits.
@@ -177,12 +227,51 @@ pub struct Pop3Errors {
     pub bad_limit_reply: Pop3Reply,
     /// Line sent when the service shuts down.
     pub shutdown: Pop3Reply,
+    /// A command that succeeds sets the `-ERR` count back to zero, so `bad_limit` counts
+    /// consecutive errors.
+    #[serde(default)]
+    pub bad_count_resets_on_success: bool,
+    /// Text after the message number where none belongs (`{arg}` is all of it, its leading
+    /// space included). When set, message numbers are read the way the product reads them: the
+    /// digits first, then whatever is left; a number that is not followed by a space or the
+    /// end of the line, or is missing, gets `invalid_number` with the whole argument as
+    /// `{arg}`. Absent: arguments are split at spaces and surplus ones ignored.
+    #[serde(default)]
+    pub trailing_noise: Option<Pop3Reply>,
+    /// The `{arg}` of `trailing_noise` and `size_noise` keeps a bare CR (a line ended
+    /// with CR CR LF). Other control characters are dropped either way.
+    #[serde(default)]
+    pub noise_keeps_cr: bool,
+    /// TOP with a line count that is not a number (`{arg}`), with `trailing_noise`. Absent:
+    /// `invalid_number`.
+    #[serde(default)]
+    pub invalid_size: Option<Pop3Reply>,
+    /// Text after the line count of TOP (`{arg}`), with `trailing_noise`. Absent:
+    /// `trailing_noise`.
+    #[serde(default)]
+    pub size_noise: Option<Pop3Reply>,
+    /// With `trailing_noise`: a message number above 32 bits (`{arg}`: what follows the
+    /// digits, or the whole argument above 64 bits). Absent: it is a number like any other.
+    #[serde(default)]
+    pub number_too_large: Option<Pop3Reply>,
+    /// With `trailing_noise`: a TOP line count above 64 bits (`{arg}`: the argument). With it
+    /// set, the largest 64-bit count asks for the whole message, as RETR does.
+    #[serde(default)]
+    pub size_too_large: Option<Pop3Reply>,
+    /// Command words of the transaction state that are known and refused (`LAST`), with the
+    /// answer to each.
+    #[serde(default)]
+    pub refused_commands: std::collections::BTreeMap<String, Pop3Reply>,
 }
 
 /// USER/PASS, APOP and AUTH.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pop3Auth {
+    /// The characters a user name may hold; one with another is refused without asking the
+    /// password database, as `rejected_early` is. Absent: any.
+    #[serde(default)]
+    pub username_chars: Option<String>,
     /// USER accepted (`{user}`).
     pub user_ok: Pop3Reply,
     /// PASS without a preceding USER.
@@ -227,12 +316,38 @@ pub struct Pop3Auth {
     pub cancelled: Pop3Reply,
     /// SASL response that is not valid base64.
     pub bad_base64: Pop3Reply,
+    /// An initial response that is not base64. Absent: `bad_base64`.
+    #[serde(default)]
+    pub bad_base64_initial: Option<Pop3Reply>,
     /// Failed logins allowed per connection. Absent: no limit.
     #[serde(default)]
     pub max_failures: Option<u32>,
     /// Line sent after the failure that reaches the limit. Absent: silent close.
     #[serde(default)]
     pub too_many_failures: Option<Pop3Reply>,
+    /// Mechanisms answered with `plaintext_disabled`, not `unsupported`, while the current
+    /// CAPA list offers no `USER` and they are not advertised.
+    #[serde(default)]
+    pub plaintext_disabled_mechanisms: Vec<String>,
+    /// `USER` takes everything after the space as the name, an empty one included, instead of
+    /// refusing a missing name and ignoring what follows the first word.
+    #[serde(default)]
+    pub user_takes_rest: bool,
+    /// Up to this many random milliseconds are added to the delay of a failed login.
+    #[serde(default)]
+    pub failure_jitter_ms: u64,
+    /// The per-address penalty applied before an attempt is answered.
+    #[serde(default)]
+    pub penalty: Option<LoginPenalty>,
+    /// The answer to an attempt the server refuses without asking its password database: a
+    /// PLAIN response that does not have three fields, an empty user name, or a refused
+    /// authorization identity. Its delay is used (with the jitter) instead of that of the
+    /// other failures, and it counts for the penalty. Absent: `auth_failed` or `failed`.
+    #[serde(default)]
+    pub rejected_early: Option<Pop3Reply>,
+    /// A PLAIN authorization identity other than the user name is refused.
+    #[serde(default)]
+    pub foreign_authzid_refused: bool,
 }
 
 /// STLS.
@@ -273,12 +388,21 @@ pub struct Pop3Maildrop {
     pub dele_ok: Pop3Reply,
     /// RETR and TOP mark the message `\Seen` in the store.
     pub retr_marks_seen: bool,
+    /// With `retr_marks_seen`: only RETR marks, and the marks are stored when the session
+    /// ends with QUIT, not as the messages are sent.
+    #[serde(default)]
+    pub seen_at_quit: bool,
     /// Error after a successful authentication when another session holds the maildrop
     /// (`{user}`; RFC 2449 `[IN-USE]`). The maildrop is locked through the store
     /// ([`crate::MailStore::lock_maildrop`]) for the whole transaction. Absent: sessions do
     /// not lock.
     #[serde(default)]
     pub locked: Option<Pop3Reply>,
+    /// RETR and TOP of a message which another session removed (`{msg}`). With it, a QUIT
+    /// whose deleted messages are already gone succeeds. Absent: both answer
+    /// `errors.server_failure`.
+    #[serde(default)]
+    pub expunged: Option<Pop3Reply>,
 }
 
 /// Responses of commands with a single outcome.
@@ -295,6 +419,9 @@ pub struct Pop3Replies {
     pub quit_ok: Pop3Reply,
     /// QUIT in TRANSACTION (deletions are applied first).
     pub quit_update_ok: Pop3Reply,
+    /// QUIT in TRANSACTION when messages were removed. Absent: `quit_update_ok`.
+    #[serde(default)]
+    pub quit_deleted_ok: Option<Pop3Reply>,
 }
 
 /// When responses are flushed.
@@ -362,10 +489,30 @@ impl Pop3Persona {
             &self.auth.mechanisms,
             self.auth.cram_md5_challenge.is_some(),
         )?;
+        self.stls
+            .pipelined_input
+            .check_alert("stls.pipelined_input")?;
+        if let Some(pen) = &self.auth.penalty {
+            pen.check("auth.penalty")?;
+        }
+        check_range(
+            "auth.failure_jitter_ms",
+            self.auth.failure_jitter_ms,
+            0,
+            600_000,
+        )?;
         let l = &self.limits;
         check_range("limits.line_max", l.line_max as u64, 32, 1 << 20)?;
         check_range("limits.auth_line_max", l.auth_line_max as u64, 64, 1 << 20)?;
         check_range("limits.auth_legs_max", u64::from(l.auth_legs_max), 1, 64)?;
+        if let Some(n) = &self.not_authenticated {
+            if let Some(v) = n.line_max {
+                check_range("not_authenticated.line_max", v as u64, 32, 1 << 20)?;
+            }
+            if let Some(v) = n.sasl_line_max {
+                check_range("not_authenticated.sasl_line_max", v as u64, 64, 1 << 20)?;
+            }
+        }
         l.session.check("limits.session")?;
         let t = &self.timeouts;
         for (p, v) in [
@@ -392,6 +539,33 @@ impl Pop3Persona {
 
     /// Calls `f` for every response line in the persona, with its path.
     pub fn visit_replies(&self, f: &mut dyn FnMut(&str, &Pop3Reply)) {
+        if let Some(n) = &self.not_authenticated {
+            for (p, r) in [
+                ("not_authenticated.unknown_command", &n.unknown_command),
+                ("not_authenticated.bad_limit_reply", &n.bad_limit_reply),
+                ("not_authenticated.over_long_line", &n.over_long_line),
+            ] {
+                if let Some(r) = r {
+                    f(p, r);
+                }
+            }
+        }
+        for (p, r) in [
+            ("errors.trailing_noise", &self.errors.trailing_noise),
+            ("errors.invalid_size", &self.errors.invalid_size),
+            ("errors.size_noise", &self.errors.size_noise),
+            ("errors.number_too_large", &self.errors.number_too_large),
+            ("errors.size_too_large", &self.errors.size_too_large),
+            ("replies.quit_deleted_ok", &self.replies.quit_deleted_ok),
+            ("maildrop.expunged", &self.maildrop.expunged),
+        ] {
+            if let Some(r) = r {
+                f(p, r);
+            }
+            for r in self.errors.refused_commands.values() {
+                f("errors.refused_commands", r);
+            }
+        }
         f("greeting.reply", &self.greeting.reply);
         if let ViolationAction::Reject { reply } = &self.greeting.early_talker {
             f("greeting.early_talker.reply", reply);
@@ -454,6 +628,12 @@ impl Pop3Persona {
         }
         if let Some(r) = &a.too_many_failures {
             f("auth.too_many_failures", r);
+        }
+        if let Some(r) = &a.rejected_early {
+            f("auth.rejected_early", r);
+        }
+        if let Some(r) = &a.bad_base64_initial {
+            f("auth.bad_base64_initial", r);
         }
         if let Some(r) = &self.maildrop.locked {
             f("maildrop.locked", r);

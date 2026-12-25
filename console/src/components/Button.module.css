@@ -67,7 +67,8 @@
 
 .danger {
   background: var(--color-danger-fg);
-  color: #fff;
+  /* White on the light theme's red, near black on the dark theme's. */
+  color: var(--color-text-inverse);
 }
 
 .danger:hover:not(:disabled) {

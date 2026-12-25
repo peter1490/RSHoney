@@ -61,6 +61,7 @@ describe('cross-module links', () => {
         seeds: [
           '/exploits',
           '/exploits/novelty',
+          '/exploits/assets',
           '/credentials',
           '/credentials/patterns',
           '/credentials/directory',
@@ -73,6 +74,7 @@ describe('cross-module links', () => {
           '/honeytokens?view=trips',
           '/fleet',
           '/fleet/kill-switches',
+          '/fleet/honeypot-tags',
           '/fleet/sensors',
           '/fleet/farm-nodes',
           '/fleet/twin-pools',

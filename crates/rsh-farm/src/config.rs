@@ -798,9 +798,19 @@ pub struct TwinsSection {
     pub driver: TwinDriverConfig,
     /// Pool configuration (kinds, warm counts, limits).
     pub pool: rsh_twin::PoolConfig,
+    /// How long what an actor showed on a decoy (a honey login, a command) is remembered
+    /// for its next connection, after its last change, in the state store: at least 1
+    /// second.
+    #[serde(default = "d_actor_memory")]
+    pub actor_memory_secs: u64,
     /// Desired-state pool name → twin kind (default: the same name).
     #[serde(default)]
     pub kind_by_pool: BTreeMap<String, String>,
+    /// What each kind runs, where its spec does not say it (`kind` → identity). A desired
+    /// pool whose `hypervisor`, `image`, `image_sha256`, `profile` or `dressed` the node's
+    /// kind cannot honour gives no twin (`twin::pool_conflicts`).
+    #[serde(default)]
+    pub identities: BTreeMap<String, KindIdentity>,
     /// Node rules evaluated before the decoy's policy (deny rules go here).
     #[serde(default)]
     pub node_rules: Vec<rsh_twin::Rule>,
@@ -827,6 +837,25 @@ pub struct TwinsSection {
     /// `handover`).
     #[serde(default)]
     pub stream: Option<crate::handover::StreamHandoverConfig>,
+}
+
+/// What a twin kind runs, as far as its spec does not say it. The node states it; the desired
+/// state's pool must agree with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KindIdentity {
+    /// Image reference of a virtual-machine kind, as the pool names it (a container kind's
+    /// is in its spec).
+    pub image: Option<String>,
+    /// SHA-256 of that image (virtual-machine kinds). Declared, not measured.
+    pub image_sha256: Option<rsh_core::Sha256Digest>,
+    /// The profile the twin is built to look like.
+    pub profile: Option<rsh_core::ProfileRef>,
+    /// Whether the twin is an appliance look-alike rather than the real software.
+    pub dressed: bool,
+    /// For a container kind used where the desired state wants a virtual machine
+    /// (development only): the monitor it stands in for. Without it such a pool is refused.
+    pub stands_in_for: Option<rsh_core::fleet::Hypervisor>,
 }
 
 fn d_exchange() -> rsh_twin::ExchangeLimits {
@@ -1067,12 +1096,10 @@ pub struct HandlerStateSection {
     /// Largest text or bytes value, bytes; a longer one is dropped.
     #[serde(default = "d_handler_value")]
     pub max_value_bytes: usize,
-    /// Accepted for compatibility, no longer used: handler variables are kept by the profile
-    /// runtime (`handler/<name>` in the state store) and live as long as its session state.
+    /// How long a session's variables live after their last change, at least 1 second.
     #[serde(default = "d_handler_session_ttl")]
     pub session_ttl_secs: u64,
-    /// Accepted for compatibility, no longer used: actor variables live as long as the
-    /// runtime's actor state.
+    /// The same for an actor's variables.
     #[serde(default = "d_handler_actor_ttl")]
     pub actor_ttl_secs: u64,
 }
@@ -1090,6 +1117,9 @@ impl Default for HandlerStateSection {
     }
 }
 
+fn d_actor_memory() -> u64 {
+    90 * 24 * 3600
+}
 fn d_handler_vars() -> usize {
     64
 }
@@ -1362,6 +1392,12 @@ impl NodeConfig {
         if !(8..=64).contains(&self.honeytokens.derived_hex_digits) {
             return bad("honeytokens.derived_hex_digits must be 8-64".into());
         }
+        let state = &self.http.handler_state;
+        if state.session_ttl_secs == 0 || state.actor_ttl_secs == 0 {
+            return bad(
+                "http.handler_state.session_ttl_secs and actor_ttl_secs must be at least 1".into(),
+            );
+        }
         if self.desired_state.file.is_none() && self.desired_state.url.is_none() {
             return bad("desired_state: set `file` or `url`".into());
         }
@@ -1484,6 +1520,16 @@ impl NodeConfig {
             t.pool
                 .validate()
                 .map_err(|e| FarmError::Config(format!("twins.pool: {e}")))?;
+            if t.actor_memory_secs == 0 {
+                return bad("twins.actor_memory_secs must be at least 1".into());
+            }
+            for kind in t.identities.keys() {
+                if !t.pool.kinds.iter().any(|k| k.spec.kind.as_str() == kind) {
+                    return bad(format!(
+                        "twins.identities.{kind}: no such kind in twins.pool.kinds"
+                    ));
+                }
+            }
             t.exchange
                 .validate()
                 .map_err(|e| FarmError::Config(format!("twins.exchange: {e}")))?;

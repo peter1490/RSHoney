@@ -1,0 +1,40 @@
+# Lab target (krb5-kdc-1.21.3, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh krb5-kdc-1.21.3; see lab/refs/krb5-kdc-1.21.3/README.md.
+# No probe set speaks Kerberos: the captures are made by capture/run.sh.
+ref: krb5-kdc-1.21.3
+variant: A
+description: "MIT krb5 KDC 1.21.3 (Debian 13), persona northwind (kdc01.northwind-trading.example)"
+product:
+  name: krb5-kdc
+  version: "1.21.3"
+  package: "krb5-kdc 1.21.3-5+deb13u2, krb5-admin-server 1.21.3-5+deb13u2"
+  image: "rshlab/krb5-kdc:1.21.3-5-deb13u2 (local build, lab/refs/krb5-kdc-1.21.3/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13 (trixie), container"
+  config: "Debian postinst kdc.conf and krb5.conf (realm from debconf); principals from seed.sh"
+  deployment:
+    compose: lab/refs/krb5-kdc-1.21.3/compose.yaml
+    service: kdc
+    network: rshlab-krb5-kdc-1-21-3_lab
+    published_via: "socat gateway (TCP only); the server sees every client as the gateway address"
+    internal_kerberos: kdc:88
+    internal_kpasswd: kdc:464
+host: kdc01.northwind-trading.example
+services:
+  kerberos: { host: "127.0.0.1", port: 18220 }
+facts:
+  hostname: kdc01
+  fqdn: kdc01.northwind-trading.example
+  domain: northwind-trading.example
+  realm: NORTHWIND-TRADING.EXAMPLE
+  organisation: "Northwind Trading Ltd"
+  users: [jsmith, mlopez, dpatel, pw.change, legacy.scan, old.admin, temp.contractor, pw.expired, locked.user, locked.tool, multi.etypes, rc4.only, old.nopreauth]
+  services:
+    - HTTP/intranet.northwind-trading.example
+    - MSSQLSvc/db01.northwind-trading.example:1433
+    - MSSQLSvc/legacy01.northwind-trading.example:1433
+    - svc-backup
+    - HTTP/old.northwind-trading.example
+    - host/fs01.northwind-trading.example
+  addresses: { server: "10.231.22.10", client_seen_by_server: "10.231.22.2" }

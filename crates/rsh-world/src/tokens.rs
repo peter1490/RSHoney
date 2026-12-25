@@ -106,7 +106,8 @@ impl TokenMinter for DeterministicMinter {
         let token_ref = format!("tok-{}", &hex(&self.digest(id, "ref"))[..16]);
         let value = match slot.kind {
             TokenKind::Password => self.chars(id, PASSWORD, 14),
-            TokenKind::PasswordHash => format!("synthetic-hash:{}", hex(&self.digest(id, "hash"))),
+            // The value is one field of a shadow line, so it has no colon.
+            TokenKind::PasswordHash => format!("$synthetic-hash${}", hex(&self.digest(id, "hash"))),
             TokenKind::PreSharedKey => self.chars(id, PASSWORD, 24),
             TokenKind::SnmpCommunity => self.chars(id, LOWER, 12),
             TokenKind::SshPrivateKey => {

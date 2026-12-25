@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{EchoSpec, HexBytes, OptionLayout, RateLimit, ReplyClass, TosRule};
+use super::{EchoSpec, HexBytes, OptionLayout, RateLimit, ReplyClass, TosRule, WindowRule};
 
 /// Which bytes win where two fragments (IP) or two segments (TCP) cover the same range.
 ///
@@ -112,6 +112,19 @@ pub struct FragmentSpec {
     /// (0 accepts any length).
     #[serde(default)]
     pub min_fragment_payload: u16,
+    /// A fragment other than the last whose payload length is no multiple of 8 is cut to one
+    /// (IPv4 Linux); otherwise it is dropped.
+    #[serde(default)]
+    pub trim_unaligned: bool,
+    /// A fragment with no data, or none left after `trim_unaligned`, drops its datagram
+    /// (Linux). Off: it is ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_discards: bool,
+    /// The ECN bits of the fragments are combined (RFC 3168 §5.3): a datagram that mixes
+    /// not-ECN-capable fragments with others is dropped, and one with a "congestion
+    /// experienced" fragment carries that mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub combine_ecn: bool,
 }
 
 /// Learning the path MTU to a peer from ICMP "fragmentation needed" (IPv4, RFC 1191). Later
@@ -129,6 +142,21 @@ pub struct PathMtuSpec {
     pub clear_df_below_min: bool,
     /// Believe a quoted UDP datagram whatever its source port; otherwise only an open one.
     pub udp_any_port: bool,
+    /// A TCP quote of the sequence number that would be sent next also counts, not only one
+    /// of data in flight.
+    #[serde(default)]
+    pub quote_next_byte: bool,
+    /// The same report arriving in the second half of an entry's life starts the life again.
+    #[serde(default)]
+    pub renew_after_half: bool,
+    /// New connections to a peer with a learned path MTU advertise the MSS that fits it
+    /// (Linux), not the link's.
+    #[serde(default)]
+    pub advertise_learned: bool,
+    /// SYN-ACKs keep the don't-fragment bit after a report below `min_mtu`, although
+    /// `clear_df_below_min` clears it on everything else (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_df_on_syn_ack: bool,
 }
 
 /// Treatment of data carried by a SYN to an open port.
@@ -201,6 +229,26 @@ pub struct HalfOpenSpec {
     /// challenge ACK (off: silence).
     #[serde(default)]
     pub challenge_rst: bool,
+    /// Any RST inside the window removes the half-open connection (Linux).
+    #[serde(default)]
+    pub reset_on_rst: bool,
+    /// The acknowledgment that would complete the handshake is refused, and answered with an
+    /// ACK, when it echoes a timestamp the SYN-ACK did not carry (Linux). A zero echo is
+    /// accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_tsecr: bool,
+    /// Segments are judged in the order of a listener (Linux). First the acknowledgment
+    /// number: one that does not complete the handshake gets `open_port.ack`'s reset,
+    /// nothing if the segment is a reset itself, and the connection stays. Then the
+    /// timestamps and the window, for any flags: a segment that fails one is answered as
+    /// unacceptable (with `check_tsecr`, a foreign echo fails too) and a reset is dropped.
+    /// Only then do the reset and SYN rules apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ack_number_first: bool,
+    /// Acknowledgments of a half-open connection carry the DSCP of the segment they answer,
+    /// without its ECN bits (Linux).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ack_echoes_dscp: bool,
 }
 
 /// Stateless SYN-ACKs whose initial sequence number encodes the handshake (SYN cookies).
@@ -233,6 +281,11 @@ pub struct SynCookieSpec {
     /// restores them. Without it a cookie connection negotiates none of them.
     #[serde(default)]
     pub options_in_timestamp: bool,
+    /// The receive window of a connection rebuilt from a cookie, evaluated with the peer's
+    /// MSS from the cookie and without the deduction for timestamps (Linux chooses it again
+    /// when the final ACK arrives). Absent: the SYN-ACK's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established_window: Option<WindowRule>,
 }
 
 /// Where an emitted urgent pointer points, and what a received one designates.
@@ -258,6 +311,14 @@ pub struct UrgentSpec {
     /// `Stack::recv_urgent`) instead of staying inline.
     #[serde(default)]
     pub out_of_band: bool,
+    /// Under `after_last`, a received pointer of zero designates the first byte of the segment
+    /// (Linux); otherwise it designates nothing.
+    #[serde(default)]
+    pub zero_is_first: bool,
+    /// A read returns no further than the place the out-of-band byte was taken from; the next
+    /// one carries on (Linux).
+    #[serde(default)]
+    pub read_stops_at_mark: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -274,6 +335,11 @@ pub enum FlowLabelRule {
     Echo,
     /// A keyed hash of the addresses, protocol and ports: constant per flow.
     PerFlow,
+    /// Linux's automatic labels. A connection has one of its own, drawn when it is created
+    /// and again at each repetition of its SYN-ACK and each retransmission timeout. Other
+    /// packets carry a keyed hash of the addresses, the protocol and the ports, or, for
+    /// ICMPv6, the type and code.
+    PerConnection,
     /// Random per packet.
     Random,
 }
@@ -323,6 +389,10 @@ pub struct NeighborSpec {
     /// address).
     #[serde(default)]
     pub answer_dad: bool,
+    /// A unicast solicitation is answered without the override flag and without the
+    /// link-layer address option (Linux).
+    #[serde(default)]
+    pub bare_unicast_reply: bool,
 }
 
 /// IPv6 behaviour of a host. Hosts with an IPv6 address require it.
@@ -341,12 +411,30 @@ pub struct Ipv6Behaviour {
     /// MSS of SYN-ACKs and active opens over IPv6 (`tcp.syn_ack.mss.value` when absent).
     #[serde(default)]
     pub mss: Option<u16>,
+    /// MSS assumed over IPv6 for a peer that names none
+    /// (`tcp.syn_validation.default_peer_mss` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_peer_mss: Option<u16>,
+    /// MSS values a SYN cookie encodes over IPv6 (`tcp.syn_cookies.mss_table` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_mss_table: Option<Vec<u16>>,
     /// Echo replies.
     pub echo: EchoSpec,
     /// Error messages.
     pub errors: Icmp6ErrorSpec,
     /// Answer packets whose next header is not handled with a parameter problem (code 1).
     pub unknown_next_header: bool,
+    /// Next headers that are taken without a word, however `unknown_next_header` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent_next_headers: Vec<u8>,
+    /// Extension headers the system does not process: each counts as the upper layer (51:
+    /// a system with no AH treats it as an unknown protocol).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprocessed_headers: Vec<u8>,
+    /// With segments left in a routing header: the types that are dropped in silence, any
+    /// other being reported as an erroneous header field. Absent: every one is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_routing_types: Option<Vec<u8>>,
     /// Neighbour discovery; solicitations are reported and not answered when absent.
     #[serde(default)]
     pub neighbor: Option<NeighborSpec>,
@@ -357,6 +445,19 @@ pub struct Ipv6Behaviour {
     /// resend (RFC 8201). Ignored when false (the default).
     #[serde(default)]
     pub path_mtu_discovery: bool,
+    /// MTU of the link, at least 1280: a longer datagram leaves as fragments, and TCP
+    /// segments are kept within it. Absent: nothing is split.
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    /// Remember a Packet Too Big per peer (RFC 8201), for everything sent to it, when it
+    /// quotes a packet the host can have sent. Takes the place of `path_mtu_discovery`.
+    /// `min_mtu` is at least 1280; `clear_df_below_min` has no meaning in IPv6.
+    #[serde(default)]
+    pub path_mtu: Option<PathMtuSpec>,
+    /// A first fragment too short to hold the upper-layer header gets a parameter problem,
+    /// code 3 (RFC 7112).
+    #[serde(default)]
+    pub header_chain_errors: bool,
     /// Processing of Hop-by-Hop and Destination Options; their contents are not looked at
     /// when absent.
     #[serde(default)]
@@ -378,6 +479,19 @@ pub struct Ipv6OptionSpec {
     /// Option types accepted besides Pad1 and PadN.
     #[serde(default)]
     pub recognised: Vec<u8>,
+    /// A header with more than this many bytes of padding in a row is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_padding: Option<u8>,
+    /// A header whose PadN holds anything but zeroes is dropped.
+    #[serde(default)]
+    pub zero_padding: bool,
+    /// A header with more than this many options other than padding is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_options: Option<u8>,
+    /// A Jumbo Payload option (RFC 2675) in a Hop-by-Hop header that says 65,535 or less is
+    /// reported as an erroneous header field, pointing at its value.
+    #[serde(default)]
+    pub report_small_jumbo: bool,
 }
 
 pub(crate) fn check_fragments(f: &FragmentSpec) -> Result<(), String> {
@@ -387,16 +501,22 @@ pub(crate) fn check_fragments(f: &FragmentSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// An MSS table a cookie can encode: 1 to 16 values of at least 64, strictly ascending.
+fn check_mss_table(name: &str, table: &[u16]) -> Result<(), String> {
+    if table.is_empty() || table.len() > 16 {
+        return Err(format!("{name} needs 1..=16 entries"));
+    }
+    if table.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(format!("{name} must be strictly ascending"));
+    }
+    if table.iter().any(|m| *m < 64) {
+        return Err(format!("{name} entries must be at least 64"));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_cookies(c: &SynCookieSpec) -> Result<(), String> {
-    if c.mss_table.is_empty() || c.mss_table.len() > 16 {
-        return Err("mss_table needs 1..=16 entries".into());
-    }
-    if c.mss_table.windows(2).any(|w| w[0] >= w[1]) {
-        return Err("mss_table must be strictly ascending".into());
-    }
-    if c.mss_table.iter().any(|m| *m < 64) {
-        return Err("mss_table entries must be at least 64".into());
-    }
+    check_mss_table("mss_table", &c.mss_table)?;
     if c.counter_bits == 0 || c.counter_bits > 8 {
         return Err("counter_bits must be 1..=8".into());
     }
@@ -427,6 +547,12 @@ pub(crate) fn check_ipv6(v: &Ipv6Behaviour) -> Result<(), String> {
     {
         return Err("mss below 64".into());
     }
+    if v.default_peer_mss == Some(0) {
+        return Err("default_peer_mss must be positive".into());
+    }
+    if let Some(t) = &v.cookie_mss_table {
+        check_mss_table("cookie_mss_table", t)?;
+    }
     if v.errors.max_reply_len < 96 || v.errors.max_reply_len > 1280 {
         return Err("errors.max_reply_len must be 96..=1280".into());
     }
@@ -446,6 +572,9 @@ pub(crate) fn check_ipv6(v: &Ipv6Behaviour) -> Result<(), String> {
     }
     if let Some(f) = &v.fragments {
         check_fragments(f).map_err(|p| format!("fragments: {p}"))?;
+    }
+    if v.mtu.is_some_and(|m| m < 1280) || v.path_mtu.is_some_and(|p| p.min_mtu < 1280) {
+        return Err("an IPv6 MTU is at least 1280".into());
     }
     Ok(())
 }

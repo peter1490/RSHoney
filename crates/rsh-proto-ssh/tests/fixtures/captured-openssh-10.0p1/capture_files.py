@@ -614,4 +614,5 @@ def main():
     print("sftp:", len(session["exchanges"]), "exchanges, exit", session["exit"])
 
 
-main()
+if __name__ == "__main__":
+    main()

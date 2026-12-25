@@ -1,0 +1,12 @@
+Return-Path: <ops@northwind-trading.example>
+Date: Mon, 23 Mar 2026 07:58:41 +0000
+From: Operations <ops@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Subject: Re: Q3 shipping schedule
+Message-ID: <20260323075841.1122@northwind-trading.example>
+In-Reply-To: <20260317140251.C3D4@northwind-trading.example>
+References: <20260317140251.C3D4@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Confirmed with the haulier: Rotterdam loads on the 6th.

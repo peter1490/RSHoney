@@ -65,6 +65,8 @@ pub struct Lexed {
     pub truncated: bool,
     /// An unterminated string, identifier or comment ran to the end.
     pub unterminated: bool,
+    /// It was a comment, of which no token is left.
+    pub open_comment: bool,
 }
 
 fn is_word_start(c: char) -> bool {
@@ -118,6 +120,7 @@ pub fn lex(sql: &str, max_tokens: usize) -> Lexed {
             }
             if !closed {
                 out.unterminated = true;
+                out.open_comment = true;
             }
             continue;
         }
@@ -265,9 +268,34 @@ fn simple_identifier(s: &str) -> bool {
     chars.next().is_some_and(is_word_start) && chars.all(is_word_char)
 }
 
+/// Whether a quoted token was closed; `raw` still starts with its opening quote.
+fn closed(t: &Token, close: char) -> bool {
+    let mut chars = t.raw.chars().skip(1 + usize::from(t.national)).peekable();
+    while let Some(c) = chars.next() {
+        if c == close && chars.next_if_eq(&close).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The canonical text of a lexed batch. A comment that is never closed leaves its opening,
+/// so that the text never reads like one without it.
+pub fn normalize_lexed(lexed: &Lexed) -> String {
+    let mut out = normalize(&lexed.tokens);
+    if lexed.open_comment {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("/*");
+    }
+    out
+}
+
 /// Canonical text of a batch for matching: comments dropped, whitespace collapsed, names and
 /// keywords upper-cased, simple delimited identifiers unwrapped, literals kept verbatim,
-/// trailing semicolons removed.
+/// trailing semicolons removed. A quote that is never closed is kept as written, so that the
+/// text never reads like the closed one.
 pub fn normalize(tokens: &[Token]) -> String {
     let mut parts: Vec<String> = tokens
         .iter()
@@ -277,12 +305,15 @@ pub fn normalize(tokens: &[Token]) -> String {
             }
             Kind::Binary => t.value.clone(),
             Kind::Delimited => {
-                if simple_identifier(&t.value) {
+                if !closed(t, if t.raw.starts_with('[') { ']' } else { '"' }) {
+                    t.raw.to_uppercase()
+                } else if simple_identifier(&t.value) {
                     t.value.clone()
                 } else {
                     format!("[{}]", t.value.replace(']', "]]"))
                 }
             }
+            Kind::String if !closed(t, '\'') => t.raw.clone(),
             Kind::String => format!(
                 "{}'{}'",
                 if t.national { "N" } else { "" },
@@ -309,6 +340,21 @@ pub fn normalize(tokens: &[Token]) -> String {
         prev = Some(p);
     }
     out
+}
+
+/// The names given with `AS`, as written (delimiters taken off), in order.
+pub fn aliases(tokens: &[Token]) -> Vec<&str> {
+    tokens
+        .windows(2)
+        .filter_map(|w| match w {
+            [word, name] if word.is_word("AS") && name.kind == Kind::Word => Some(&*name.raw),
+            [word, name] if word.is_word("AS") && name.kind == Kind::Delimited => {
+                let close = if name.raw.starts_with('[') { ']' } else { '"' };
+                name.raw.get(1..)?.strip_suffix(close)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Splits tokens into statements at `;`.
@@ -381,6 +427,22 @@ mod tests {
             normalize(&lex("exec sp_who( 1 , 2 )", 100).tokens),
             "EXEC SP_WHO(1, 2)"
         );
+    }
+
+    #[test]
+    fn unterminated_quotes_do_not_read_like_closed_ones() {
+        let n = |text: &str| normalize(&lex(text, 100).tokens);
+        for (open, closed) in [
+            ("SELECT 'abc", "SELECT 'abc'"),
+            ("SELECT N'abc", "SELECT N'abc'"),
+            ("SELECT 'it''", "SELECT 'it'''"),
+            ("SELECT [abc", "SELECT [abc]"),
+            ("SELECT \"abc", "SELECT \"abc\""),
+        ] {
+            assert_ne!(n(open), n(closed), "{open}");
+        }
+        assert_eq!(n("SELECT 'it'''"), "SELECT 'it'''");
+        assert_eq!(n("select 'abc"), "SELECT 'abc");
     }
 
     #[test]

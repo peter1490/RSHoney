@@ -26,6 +26,8 @@ pub struct Obs<'a> {
     pub step: usize,
     /// Wall-clock time of the response (Unix seconds).
     pub t: f64,
+    /// When the request began to arrive, when known (Unix seconds).
+    pub began: Option<f64>,
     pub unit_meta: UnitMeta,
     /// Fields of earlier responses of the same connection: (field id, value).
     pub earlier: &'a [(String, Vec<u8>)],
@@ -217,7 +219,13 @@ fn time_class(obs: &[Obs<'_>], tol: f64) -> Option<FieldClass> {
             let now = o.t.rem_euclid(86_400.0);
             (d.seconds_of_day() as f64 - now + 43_200.0).rem_euclid(86_400.0) - 43_200.0
         } else {
-            d.unix(year_of(o.t))? - o.t
+            let date = d.unix(year_of(o.t))?;
+            // A server may stamp its answer when it has the head (Apache) while the client
+            // sends the rest later: that date is its clock read on time.
+            match o.began {
+                Some(b) if b < o.t - 0.5 && date < o.t && (date - b).abs() < o.t - date => date - b,
+                _ => date - o.t,
+            }
         };
         offsets.push(off);
     }

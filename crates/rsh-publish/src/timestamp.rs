@@ -99,6 +99,13 @@ impl Timestamp {
         format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z")
     }
 
+    /// `YYYY-MM-DDTHH:MM:SS.ssssssZ`: six decimals, as TAXII 2.1 writes its own timestamps
+    /// (the value is kept to the millisecond).
+    pub fn to_rfc3339_micros(self) -> String {
+        let (y, mo, d, h, mi, s, ms) = self.civil();
+        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}000Z")
+    }
+
     /// `YYYY-MM-DD`.
     pub fn date_string(self) -> String {
         let (y, mo, d, ..) = self.civil();

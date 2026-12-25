@@ -1,0 +1,36 @@
+# Lab target (net-snmp-5.9.4, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh net-snmp-5.9.4; see lab/refs/net-snmp-5.9.4/README.md.
+# facts: identity-bearing values only (what the variability analysis binds
+# varying bytes to). Lab and build details live under product.deployment.
+ref: net-snmp-5.9.4
+variant: A
+description: "net-snmp 5.9.4 snmpd, persona northwind (snmp.northwind-trading.example)"
+product:
+  name: net-snmp
+  version: "5.9.4"
+  package: "snmpd 5.9.4+dfsg-2+deb13u1, libsnmp40t64 5.9.4+dfsg-2+deb13u1, libsnmp-base 5.9.4+dfsg-2+deb13u1"
+  image: "rshlab/net-snmp:5.9.4-dfsg-2-deb13u1 (local build, lab/refs/net-snmp-5.9.4/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13.8 (trixie), container"
+  config: "the package's snmpd.conf with agentaddress udp:161,tcp:161, plus communities monitor (ro) and private (rw) and four v3 users"
+  deployment:
+    compose: lab/refs/net-snmp-5.9.4/compose.yaml
+    service: snmpd
+    network: rshlab-net-snmp-5-9-4_lab
+    published_via: "socat gateway, TCP only; UDP is used from containers on the lab network"
+    internal_udp: snmpd:161
+    internal_tcp: snmpd:161
+host: snmp.northwind-trading.example
+services:
+  snmp_tcp: { host: "127.0.0.1", port: 18230 }
+facts:
+  hostname: nwt-mon01
+  fqdn: nwt-mon01.northwind-trading.example
+  domain: northwind-trading.example
+  service_name: snmp.northwind-trading.example
+  sys_location: "Sitting on the Dock of the Bay"
+  sys_contact: "Me <me@example.org>"
+  communities: [public, monitor, private]
+  users: [noauthuser, shauser, sha256user, rwuser]
+  addresses: { server: "10.231.23.10", client_seen_by_server: "10.231.23.2" }

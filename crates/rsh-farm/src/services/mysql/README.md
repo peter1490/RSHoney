@@ -115,7 +115,9 @@ Build-time warnings:
   5. otherwise the persona's `miss` error. A miss after a honey login, on a decoy whose
      policy grants a twin, qualifies the actor for the twin on its next connection
      (`TwinManager::qualify_actor`); `twins.stream` listing `mysql` then hands that
-     connection over from its first byte.
+     connection over from its first byte. An answer the dialect marks `escalate` (recorded
+     table rows, statements that write) qualifies the actor the same way, under its own
+     reason.
 - **LOCAL INFILE is never requested.** The service never sends the `0xFB` file request,
   whatever the client announces. `LOAD DATA LOCAL INFILE` gets the persona's
   `local_infile_refused` error and a `LocalInfileRequest` db event with `refused: true`. The
@@ -139,7 +141,7 @@ Build-time warnings:
 | SSL request | `rshoney.db` `SSLRequest` |
 | TLS handshake | `rshoney.tls` (ClientHello stored) |
 | handshake response | `rshoney.db` `HandshakeResponse`: `client_version` (connector name and version from attributes), `application_name` (`program_name`), `database`, `user`, `capabilities` and names, unadvertised bits, `max_packet`, `charset`, `plugin`, `attributes` in order, filler and trailing anomalies, the raw packet stored (`handshake_packet`) |
-| credential | `rshoney.credential`: mechanism = plugin, `verified`, `password_path` for clear-text paths (`tls`, `plain`, `rsa`), auth switch and public-key request folded in, `honey_account` |
+| credential | `rshoney.credential`, one per login: mechanism = plugin, `verified`, `password_path` for clear-text paths (`tls`, `plain`, `rsa`), auth switch and public-key request folded in, `honey_account`. What the client sent for its own plugin before the server asked it to switch is `initial_response` on the same event (`plugin`, `kind`, `verified`, `challenge`; the response itself is a restricted object with `access: credential`, or `secret_redacted` when it is an account's password) |
 | other command | `rshoney.db` `COM_PING`, `COM_INIT_DB`, `COM_CHANGE_USER`, … (unknown ones kept as `command_0x..`) |
 | statement | `rshoney.command`: interface `sql`, `normalized`, `classes`, `targets`, `outcome`, `error`, prepared `params`, `rshoney.response.basis` (`exact` recorded, `class` captured, limit or refusal, `degraded` miss) |
 | LOCAL INFILE attempt | `rshoney.db` `LocalInfileRequest` (`kind`, `path`, `refused: true`) |
@@ -185,8 +187,11 @@ checked), `password_path: statement`. An account's password is redacted in that 
 
 ## Gaps
 
-- No per-actor state: tables an actor creates are not remembered (the PostgreSQL service has
-  this).
+- What an actor writes is kept by the engine for one connection only (with a descriptor that
+  has a `catalog` section, as `captured-mysql-8.4.13` does): the tables, rows, accounts and
+  grants are gone on the next one. The PostgreSQL service keeps them per actor.
+- The response sent before a plugin switch is not a credential event of its own, so it is not
+  counted or matched as one; offline cracking of it needs the stored object and the challenge.
 - The engine also verifies scrambles itself, via `known_password`, so each attempt is
   checked twice. This is cheap: SHA1/SHA-256 only.
 - Error answers and captured-file names now use the classifier's path targets first (`INTO

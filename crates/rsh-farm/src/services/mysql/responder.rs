@@ -251,11 +251,22 @@ impl SessionResponder {
         self.recorded(req).await
     }
 
-    /// The dialect's answer. A miss (no exchange, or an exchange marked `miss`) after a
-    /// honey login qualifies the actor for the decoy's twin on its next connection.
+    /// The dialect's answer. After a honey login the actor is qualified for the decoy's
+    /// twin (on its next connection) by a miss (no exchange, or an exchange marked `miss`) and
+    /// by an answer the dialect marks `escalate`: the recorded tables and the statements that
+    /// write, which only a server with state answers faithfully.
     async fn recorded(&self, req: &QueryRequest<'_>) -> Answer {
         let answer = self.recorded.respond(req).await;
-        if matches!(answer, Answer::Miss)
+        let reason = match &answer {
+            Answer::Miss => Some("mysql statement without a recorded answer"),
+            Answer::Results(results)
+                if results.iter().any(|r| self.recorded.escalates(&r.source)) =>
+            {
+                Some("mysql statement answered from records that a stateful server owns")
+            }
+            Answer::Results(_) => None,
+        };
+        if let Some(reason) = reason
             && let Some(twin) = &self.twin
             && req.session.principal.is_some()
             && let Some(actor) = &self.ctx.actor
@@ -265,7 +276,7 @@ impl SessionResponder {
                 actor,
                 crate::twin::QualifiedActor {
                     honey_credential_used: true,
-                    reason: "mysql statement without a recorded answer".into(),
+                    reason: reason.into(),
                     ..crate::twin::QualifiedActor::default()
                 },
             );

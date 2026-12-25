@@ -1,5 +1,6 @@
-//! `schemas/event.schema.json` must match the types. Regenerate with
-//! `RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh`.
+//! `schemas/event.schema.json` must match the types, and the OCSF table the exporter is built
+//! with (`data/ocsf-mapping.yaml`) the published one (`schemas/ocsf-mapping.yaml`). Regenerate
+//! both with `RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh`.
 
 use std::path::PathBuf;
 
@@ -27,6 +28,26 @@ fn checked_in_event_schema_is_fresh() {
     assert!(
         on_disk == event_schema(),
         "schemas/event.schema.json is stale; run `RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh` in crates/rsh-core"
+    );
+}
+
+/// The exporter is built from a copy inside the crate (images are built from `crates/` alone);
+/// the copy is generated from the published table.
+#[test]
+fn bundled_ocsf_table_is_the_published_one() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let published = root.join("../../schemas/ocsf-mapping.yaml");
+    let bundled = root.join("data/ocsf-mapping.yaml");
+    let source = std::fs::read_to_string(&published).expect("schemas/ocsf-mapping.yaml");
+    if std::env::var_os("RSH_UPDATE_SCHEMAS").is_some() {
+        std::fs::write(&bundled, &source).expect("write the bundled table");
+        return;
+    }
+    let copy = std::fs::read_to_string(&bundled).expect("data/ocsf-mapping.yaml");
+    assert!(
+        copy == source && rsh_core::ocsf::BUNDLED_MAPPING_YAML == source,
+        "crates/rsh-core/data/ocsf-mapping.yaml differs from schemas/ocsf-mapping.yaml; edit \
+         the latter and run `RSH_UPDATE_SCHEMAS=1 cargo test --test schema_fresh`"
     );
 }
 

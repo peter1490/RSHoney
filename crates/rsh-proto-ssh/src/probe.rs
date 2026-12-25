@@ -25,7 +25,10 @@ use zeroize::Zeroizing;
 
 use crate::algorithms::{self, KexInit};
 use crate::backend::SessionRequest;
-use crate::backend::{BackendRefusal, ExitStatus, SessionBackend, SessionIo, SessionKind};
+use crate::backend::{
+    BackendRefusal, ChannelWriter, ExitStatus, SessionBackend, SessionIo, SessionKind,
+    SessionSignal,
+};
 use crate::cipher::{Direction, Protection, cipher_spec, mac_spec};
 use crate::hostkey::HostKey;
 use crate::kex::{self, HashAlg, SharedSecret};
@@ -511,6 +514,18 @@ impl Probe {
             .encode(payload, self.env.as_ref(), &mut out)
             .ok_or_else(|| ProbeError::Protocol("encode".into()))?;
         self.record_packet(Dir::Client, payload, 0);
+        self.send_raw(&out).await
+    }
+
+    /// Sends several messages in one write, so that the server finds them together.
+    pub async fn send_together(&mut self, payloads: &[Vec<u8>]) -> ProbeResult<()> {
+        let mut out = Vec::new();
+        for payload in payloads {
+            self.enc
+                .encode(payload, self.env.as_ref(), &mut out)
+                .ok_or_else(|| ProbeError::Protocol("encode".into()))?;
+            self.record_packet(Dir::Client, payload, 0);
+        }
         self.send_raw(&out).await
     }
 
@@ -1418,6 +1433,22 @@ pub fn probe_user_key() -> HostKey {
     HostKey::ed25519_from_seed(&[0x5a; 32])
 }
 
+/// A 2048-bit RSA public key blob whose private half was thrown away: the second line of the
+/// reference's `authorized_keys` for the scenarios that only query with it.
+pub fn probe_rsa_public_blob() -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(PROBE_RSA_PUBLIC_BLOB)
+        .unwrap_or_default()
+}
+
+const PROBE_RSA_PUBLIC_BLOB: &str = "\
+    AAAAB3NzaC1yc2EAAAADAQABAAABAQCNn0I8DlrXXbL6yrIqAuiyB6hApTEZ/fo7wcD9/rrWWO9K\
+    bIVuzzyBGaihmqKEPkn3cvQ2wJD0FnwYka6mVslSTK9IZ0GTYzS7LDf8Mksi0MvsgTs7mLMs0zMJ\
+    YOXdREsNoz1bELinNethDSnv3Tp14RuRcrUCVfIm4xVHT0zFFAvtaTUTkj7g7mnmrIgvVVMqwLU9\
+    SLBI29vB2f21ewUvgEYCHOuBvB2FLS2XIDvM0DBQnD0GXVOq/1H0XXpmv4P8RciNSNpEtr8ZzDoo\
+    dUnYkSLjjEuc2wna57+XEb1l3l/WLur3kjk74b9lsuUs5MKkzB0wFfRWwpsOgblpdWzv";
+
 async fn authed(p: &mut Probe, a: &ScenarioParams) -> bool {
     if p.handshake().await.is_err() || !p.userauth_service().await {
         return false;
@@ -1590,9 +1621,11 @@ macro_rules! scenario {
     };
 }
 
+mod conversations;
+
 /// The scenario catalogue (order is stable).
 pub fn scenarios() -> Vec<Scenario> {
-    vec![
+    let mut all = vec![
         scenario!(
             "kex-curve25519",
             "Identification, curve25519 key exchange with ext-info-c and strict KEX, what follows NEWKEYS",
@@ -2811,7 +2844,9 @@ pub fn scenarios() -> Vec<Scenario> {
                 }
             }
         ),
-    ]
+    ];
+    all.extend(conversations::scenarios());
+    all
 }
 
 /// Runs `scenario` on `io` and returns the transcript.
@@ -2879,11 +2914,45 @@ impl AuthPolicy for AccountPolicy {
 }
 
 /// Answers the scenario commands the way the reference's shell did (lab harness only; a
-/// production decoy uses a twin or an emulator): `echo X` prints `X`, `echo X >&2; exit N`
-/// prints `X` on stderr and exits `N`, `cat` echoes stdin; everything else exits 127 with
-/// bash's message. Subsystems are refused.
+/// production decoy uses a twin or an emulator): `echo X` prints `X`, `echo X >&2` prints it
+/// on stderr, `cat` echoes stdin, `sleep N` waits, `yes` writes until it cannot; `a; b` runs
+/// those one after the other, `exit N` ends with `N`; a signal the client sends ends a
+/// waiting program, as it does a process; everything else exits 127 with bash's message.
+/// Subsystems are refused.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScriptedBackend;
+
+/// Waits `seconds`, or until the client sends a signal: the status it ended the program with.
+async fn nap(
+    signals: &mut tokio::sync::mpsc::Receiver<SessionSignal>,
+    seconds: f64,
+) -> Option<ExitStatus> {
+    let end = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 60.0));
+    let mut open = true;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(end) => return None,
+            signal = signals.recv(), if open => match signal {
+                Some(SessionSignal::Signal { name }) => {
+                    return Some(ExitStatus::Signal {
+                        name,
+                        core_dumped: false,
+                        message: String::new(),
+                    });
+                }
+                Some(_) => {}
+                None => open = false,
+            },
+        }
+    }
+}
+
+/// `text` and a line end to `out`; whether it was taken.
+async fn say(out: &mut ChannelWriter, text: &str, nl: &[u8]) -> bool {
+    let mut line = text.as_bytes().to_vec();
+    line.extend_from_slice(nl);
+    out.write_all(&line).await.is_ok()
+}
 
 impl SessionBackend for ScriptedBackend {
     fn start(
@@ -2895,6 +2964,7 @@ impl SessionBackend for ScriptedBackend {
             mut stdin,
             mut stdout,
             mut stderr,
+            signals,
             ..
         } = io;
         let pty = request.pty.is_some();
@@ -2902,6 +2972,7 @@ impl SessionBackend for ScriptedBackend {
         match request.kind {
             SessionKind::Exec { command } => {
                 let cmd = String::from_utf8_lossy(&command).into_owned();
+                let mut signals = signals;
                 Ok(Box::pin(async move {
                     if cmd == "cat >/dev/null" {
                         let mut buf = [0u8; 4096];
@@ -2927,27 +2998,40 @@ impl SessionBackend for ScriptedBackend {
                         }
                         return ExitStatus::Code { code: 0 };
                     }
-                    if let Some((left, code)) = cmd.split_once(" >&2; exit ")
-                        && let (Some(text), Ok(code)) =
-                            (left.strip_prefix("echo "), code.trim().parse::<u32>())
-                    {
-                        let mut line = text.as_bytes().to_vec();
-                        line.extend_from_slice(nl);
-                        let _ = stderr.write_all(&line).await;
-                        return ExitStatus::Code { code };
+                    if cmd == "yes" {
+                        // A block at a time, as `yes` writes.
+                        let block = b"y\n".repeat(2048);
+                        while stdout.write_all(&block).await.is_ok() {}
+                        return ExitStatus::Code { code: 1 };
                     }
-                    if let Some(text) = cmd.strip_prefix("echo ") {
-                        let mut line = text.as_bytes().to_vec();
-                        line.extend_from_slice(nl);
-                        let _ = stdout.write_all(&line).await;
-                        return ExitStatus::Code { code: 0 };
+                    for step in cmd.split("; ") {
+                        let step = step.trim();
+                        if let Some(text) = step.strip_prefix("echo ") {
+                            let written = match text.strip_suffix(" >&2") {
+                                Some(text) => say(&mut stderr, text, nl).await,
+                                None => say(&mut stdout, text, nl).await,
+                            };
+                            if !written {
+                                return ExitStatus::Code { code: 1 };
+                            }
+                        } else if let Some(seconds) = step.strip_prefix("sleep ")
+                            && let Ok(seconds) = seconds.trim().parse::<f64>()
+                        {
+                            if let Some(status) = nap(&mut signals, seconds).await {
+                                return status;
+                            }
+                        } else if let Some(code) = step.strip_prefix("exit ")
+                            && let Ok(code) = code.trim().parse::<u32>()
+                        {
+                            return ExitStatus::Code { code };
+                        } else {
+                            let first = step.split_whitespace().next().unwrap_or("").to_owned();
+                            let msg = format!("bash: line 1: {first}: command not found");
+                            say(&mut stderr, &msg, nl).await;
+                            return ExitStatus::Code { code: 127 };
+                        }
                     }
-                    let first = cmd.split_whitespace().next().unwrap_or("").to_owned();
-                    let msg = format!("bash: line 1: {first}: command not found");
-                    let mut line = msg.into_bytes();
-                    line.extend_from_slice(nl);
-                    let _ = stderr.write_all(&line).await;
-                    ExitStatus::Code { code: 127 }
+                    ExitStatus::Code { code: 0 }
                 }))
             }
             SessionKind::Shell => Ok(Box::pin(async move {

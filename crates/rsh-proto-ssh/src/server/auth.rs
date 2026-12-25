@@ -8,7 +8,7 @@ use tokio::time::{Duration, Instant};
 use super::{Flow, Session, msg, pause};
 use crate::events::{AnomalyKind, AuthAttempt, GssapiOffer, HostbasedClient, SshEvent};
 use crate::hostkey::fingerprint_sha256;
-use crate::persona::BannerTiming;
+use crate::persona::{BannerTiming, Reaction, UserNameSuffixes};
 use crate::userkey::{self, SignatureCheck};
 use crate::wire::{Reader, Writer};
 
@@ -95,6 +95,30 @@ fn keyboard_attempt(pending: KbdPending, raw: &[Vec<u8>], secret_prompt: usize) 
         security_key: None,
         hostbased: None,
         gssapi: None,
+    }
+}
+
+/// The account and the style of a user name: the role is cut off first, then the style is
+/// looked for in what is left and, when there is none there, in the role (`None`: there is
+/// no style, or the persona knows no suffixes).
+fn split_user_name(name: &[u8], suffixes: Option<UserNameSuffixes>) -> (&[u8], Option<&[u8]>) {
+    let Some(x) = suffixes else {
+        return (name, None);
+    };
+    // What comes before the first `c` of `s`, and what follows it.
+    fn cut(s: &[u8], c: char) -> Option<(&[u8], &[u8])> {
+        let mut b = [0u8; 4];
+        let needle = c.encode_utf8(&mut b).as_bytes();
+        let at = s.windows(needle.len()).position(|w| w == needle)?;
+        Some((s.get(..at)?, s.get(at.checked_add(needle.len())?..)?))
+    }
+    let (user, role) = cut(name, x.role).map_or((name, None), |(u, r)| (u, Some(r)));
+    match cut(user, x.style) {
+        Some((account, style)) => (account, Some(style)),
+        None => (
+            user,
+            role.and_then(|r| cut(r, x.style)).map(|(_, style)| style),
+        ),
     }
 }
 
@@ -439,11 +463,16 @@ impl Session {
         let user = self.c_string("the user name", user, &mut bad_nul);
         let service = self.c_string("the service name", service, &mut bad_nul);
         let method = self.c_string("the method name", method, &mut bad_nul);
-        let (user_raw, service_raw) = (user.to_vec(), service.to_vec());
+        let service_raw = service.to_vec();
+        let suffixes = self.persona.auth.user_name_suffixes;
+        let (account_raw, style) = split_user_name(user, suffixes);
+        let (user_raw, account_raw) = (user.to_vec(), account_raw.to_vec());
+        let style = style.map(<[u8]>::to_vec);
         let username = String::from_utf8_lossy(user).into_owned();
+        let account = String::from_utf8_lossy(&account_raw).into_owned();
         let service = String::from_utf8_lossy(service).into_owned();
         let method = String::from_utf8_lossy(method).into_owned();
-        self.auth.last_user = Some(username.clone());
+        self.auth.last_user = Some(account.clone());
         self.auth.last_service = Some(service.clone());
         // A new request abandons the one still open: it is reported first, under its own
         // number.
@@ -465,8 +494,11 @@ impl Session {
         }
         let first_request = self.auth.first.is_none();
         match &self.auth.first {
-            None => self.auth.first = Some((user_raw.clone(), service_raw.clone())),
-            Some((u, s)) if *u != user_raw || *s != service_raw => {
+            None => {
+                self.auth.first = Some((account_raw.clone(), service_raw.clone()));
+                self.auth.first_style = style;
+            }
+            Some((u, s)) if *u != account_raw || *s != service_raw => {
                 let reaction = self.persona.auth.on_user_change.clone();
                 // A request the connection ends on is not weighed: what it offered is
                 // recorded here.
@@ -477,7 +509,7 @@ impl Session {
                 self.react(
                     AnomalyKind::UserChange,
                     reaction,
-                    format!("user or service changed to {username}/{service}"),
+                    format!("user or service changed to {account}/{service}"),
                 )
                 .await?;
             }
@@ -512,6 +544,9 @@ impl Session {
             secret,
         };
         let mut publickey_readable = false;
+        // A signed request whose style is empty, which ends the connection if the key
+        // would do.
+        let mut empty_style = false;
         // A `password` change without its new password; a `publickey-hostbound` request
         // for another host key.
         let mut password_change_cut = false;
@@ -556,17 +591,22 @@ impl Session {
                 };
                 password_change_cut = change && new_password.is_none();
                 let refused_change = change && persona.auth.refuse_password_change;
+                let refused_empty = persona.auth.refuse_empty_password && password.is_empty();
+                // A change the server does not support, or cannot read, is refused before
+                // anybody looks at the password.
+                self.auth.attempted |=
+                    offered("password") && !refused_change && !password_change_cut;
                 Attempt {
                     method: method.clone(),
                     service,
                     credential: base("password", secret_from_bytes(password)),
-                    persona_ok: offered("password") && !refused_change,
+                    persona_ok: offered("password") && !refused_change && !refused_empty,
                     with_signature: None,
                     signature: None,
                     new_password,
                     responses: Vec::new(),
                     query: None,
-                    work: !refused_change,
+                    work: !refused_change && !refused_empty,
                     invalid_service,
                     certificate: None,
                     security_key: None,
@@ -609,21 +649,26 @@ impl Session {
                 let key_type = userkey::blob_key_type(blob).unwrap_or_default();
                 let parsed_cert = userkey::certificate_base_type(&key_type)
                     .map(|_| userkey::parse_certificate(blob));
-                publickey_readable = !key_type.is_empty()
-                    && !matches!(parsed_cert, Some(None))
-                    && (userkey::VERIFIABLE.contains(&alg_s.as_str())
-                        || accepted_algs.contains(&alg_s));
+                // A key that is read in full, fits an algorithm the server takes and is not
+                // too short: only then does the reference check it, count the request as a
+                // login attempt and read the request to its end.
+                let usable = alg_ok
+                    && userkey::usable_key(blob, &alg_s, persona.auth.publickey.minimum_rsa_bits);
+                publickey_readable = usable;
+                let accounts = &persona.auth.accounts;
+                let account_exists = accounts.is_empty() || accounts.contains(&account);
+                self.auth.attempted |= offered("publickey") && usable && account_exists;
                 if !has_sig {
                     let cert_ok = match &parsed_cert {
                         None => true,
                         Some(None) => false,
-                        Some(Some(c)) => self.certificate_acceptable(c, &username, None),
+                        Some(Some(c)) => self.certificate_acceptable(c, &account, None),
                     };
                     Attempt {
                         method: method.clone(),
                         service,
                         credential,
-                        persona_ok: offered("publickey") && alg_ok && hostbound_ok && cert_ok,
+                        persona_ok: offered("publickey") && usable && hostbound_ok && cert_ok,
                         with_signature: Some(false),
                         signature: None,
                         new_password: None,
@@ -637,12 +682,28 @@ impl Session {
                         gssapi: None,
                     }
                 } else {
+                    // With user name suffixes the signature covers the account and the
+                    // style of the connection's first request, not the name as sent.
+                    let first_style = self.auth.first_style.clone();
+                    let signed_user = match suffixes {
+                        Some(x) => {
+                            let mut name = account_raw.clone();
+                            if let Some(s) = &first_style {
+                                let mut c = [0u8; 4];
+                                name.extend_from_slice(x.style.encode_utf8(&mut c).as_bytes());
+                                name.extend_from_slice(s);
+                            }
+                            name
+                        }
+                        None => user_raw.clone(),
+                    };
+                    empty_style = suffixes.is_some() && first_style.is_some_and(|s| s.is_empty());
                     let verification = match (sig, &self.session_id) {
                         (Some(sig), Some(sid)) => {
                             let mut data = Writer::new();
                             data.string(sid)
                                 .u8(msg::USERAUTH_REQUEST)
-                                .string(&user_raw)
+                                .string(&signed_user)
                                 .string(&service_raw)
                                 .str(&method)
                                 .bool(true)
@@ -669,7 +730,7 @@ impl Session {
                         (None, _) => true,
                         (Some(_), Some(c)) => self.certificate_acceptable(
                             c,
-                            &username,
+                            &account,
                             verification.security_key.as_ref(),
                         ),
                         (Some(_), None) => false,
@@ -678,10 +739,12 @@ impl Session {
                         method: method.clone(),
                         service,
                         credential,
+                        // With an empty style the reference gives up before it looks at
+                        // the signature, so only what the key itself allows counts.
                         persona_ok: offered("publickey")
-                            && alg_ok
+                            && usable
                             && hostbound_ok
-                            && check == SignatureCheck::Valid
+                            && (check == SignatureCheck::Valid || empty_style)
                             && sk_ok
                             && cert_ok,
                         with_signature: Some(true),
@@ -699,6 +762,7 @@ impl Session {
                 }
             }
             "keyboard-interactive" if offered("keyboard-interactive") => {
+                self.auth.attempted = true;
                 let kbd = persona.auth.keyboard_interactive.clone();
                 let mut w = Writer::message(msg::USERAUTH_INFO_REQUEST);
                 w.str(&kbd.name)
@@ -737,6 +801,9 @@ impl Session {
                         r.string().ok()?,
                     ))
                 })();
+                let accounts = &persona.auth.accounts;
+                self.auth.attempted |=
+                    offered("hostbased") && (accounts.is_empty() || accounts.contains(&account));
                 let mut credential = base("hostbased", CapturedSecret::None);
                 let mut claim = None;
                 let mut signature = None;
@@ -792,8 +859,13 @@ impl Session {
                 let taken = mechanisms
                     .iter()
                     .find(|oid| mechanism_listed(&persona.auth.gssapi_mechanisms, oid))
-                    .filter(|_| offered("gssapi-with-mic"));
+                    .filter(|_| {
+                        let accounts = &persona.auth.gssapi_accounts;
+                        offered("gssapi-with-mic")
+                            && (accounts.is_empty() || accounts.contains(&account))
+                    });
                 if let Some(oid) = taken {
+                    self.auth.attempted = true;
                     let mut w = Writer::message(msg::USERAUTH_GSSAPI_RESPONSE);
                     w.string(oid);
                     self.auth.gss_pending = Some(GssPending {
@@ -882,7 +954,7 @@ impl Session {
                 return Err(stop);
             }
         }
-        self.decide(attempt, started).await
+        self.decide(attempt, started, empty_style).await
     }
 
     /// The token that follows our choice of a GSSAPI mechanism. It is captured and the
@@ -894,7 +966,7 @@ impl Session {
         let mut r = Reader::new(&payload);
         let _ = r.u8();
         let token = r.string().map(<[u8]>::to_vec).unwrap_or_default();
-        self.decide(gssapi_attempt(pending, token), Instant::now())
+        self.decide(gssapi_attempt(pending, token), Instant::now(), false)
             .await
     }
 
@@ -994,26 +1066,54 @@ impl Session {
             self.report_undecided(attempt);
             return Err(stop);
         }
-        self.decide(attempt, Instant::now()).await
+        self.decide(attempt, Instant::now(), false).await
     }
 
-    async fn decide(&mut self, attempt: Attempt, started: Instant) -> Flow {
+    /// The account a user name names (`auth.user_name_suffixes`).
+    fn account_of(&self, name: &str) -> String {
+        let (account, _) = split_user_name(name.as_bytes(), self.persona.auth.user_name_suffixes);
+        String::from_utf8_lossy(account).into_owned()
+    }
+
+    /// The policy's verdict, and what happens on the wire. `gives_up`: a credential that
+    /// would be accepted ends the connection instead (see [`UserNameSuffixes`]).
+    async fn decide(&mut self, attempt: Attempt, started: Instant, gives_up: bool) -> Flow {
+        let typed = attempt.credential.username.clone().unwrap_or_default();
+        let username = self.account_of(&typed);
+        // The policy knows the account, whatever followed its name.
+        let mut credential = attempt.credential.clone();
+        credential.username = credential.username.map(|_| username.clone());
         let policy = self
             .handler
             .auth_policy()
-            .check(&self.conn, "ssh", &attempt.credential)
+            .check(&self.conn, "ssh", &credential)
             .await;
         let would_accept = matches!(policy, AuthDecision::Accept { .. }) && attempt.persona_ok;
         let principal = match &policy {
             AuthDecision::Accept { principal }
-                if attempt.persona_ok && !attempt.invalid_service =>
+                if attempt.persona_ok && !attempt.invalid_service && !gives_up =>
             {
                 Some(principal.clone())
             }
             _ => None,
         };
-        let username = attempt.credential.username.clone().unwrap_or_default();
+        // A plain key the policy accepts is noted, whatever its signature turns out to be.
+        if attempt.certificate.is_none()
+            && matches!(attempt.credential.secret, CapturedSecret::PublicKey { .. })
+            && matches!(policy, AuthDecision::Accept { .. })
+        {
+            self.auth.key_debugs = self.auth.key_debugs.saturating_add(1);
+        }
         self.report_attempt(&attempt, policy, principal.is_some());
+        if gives_up && would_accept && attempt.query.is_none() {
+            return self
+                .react(
+                    AnomalyKind::UserChange,
+                    Reaction::Close,
+                    "signed request for a name with an empty style".to_owned(),
+                )
+                .await;
+        }
         if attempt.invalid_service && would_accept && attempt.query.is_none() {
             // The credential is right but the service is not: the reference gives up.
             pause(self.pick_duration(self.persona.auth.success_delay)).await;
@@ -1050,16 +1150,43 @@ impl Session {
                 }
                 let options = attempt.certificate.as_ref().map(granted_options);
                 self.succeed(username, principal, attempt.method).await?;
+                self.send_key_debugs()?;
                 self.send_options_debug(options)
             }
             None => {
                 let a = &self.persona.auth;
                 let free_none = a.none_free_on_first_request && self.auth.requests == 1;
-                let counts = attempt.method != "none" || (a.count_none && !free_none);
+                // A GSSAPI request naming only mechanisms the server does not take up.
+                let unusable = a.unusable_gssapi_uncounted
+                    && a.methods.iter().any(|m| m == "gssapi-with-mic")
+                    && attempt.gssapi.as_ref().is_some_and(|g| {
+                        !g.mechanisms.is_empty()
+                            && !g
+                                .mechanisms
+                                .iter()
+                                .any(|m| mechanism_listed(&a.gssapi_mechanisms, m))
+                    });
+                let counts =
+                    !unusable && (attempt.method != "none" || (a.count_none && !free_none));
                 self.fail(&attempt.method, counts, attempt.work, started)
                     .await
             }
         }
+    }
+
+    /// The persona's DEBUG messages about the keys that were looked up.
+    fn send_key_debugs(&mut self) -> Flow {
+        let owed = std::mem::take(&mut self.auth.key_debugs);
+        let Some(text) = self.persona.auth.publickey.accepted_key_debug.clone() else {
+            return Ok(());
+        };
+        let text = self.render(&text, "");
+        for _ in 0..owed {
+            let mut w = Writer::message(msg::DEBUG);
+            w.bool(false).str(&text).str("");
+            self.send(w.into_vec())?;
+        }
+        Ok(())
     }
 
     /// The persona's DEBUG message that tells a certificate's holder what it may do.

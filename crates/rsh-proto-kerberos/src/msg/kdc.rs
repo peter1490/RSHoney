@@ -325,7 +325,7 @@ impl KdcReqBody {
                 .get(6)
                 .map(|t| KerberosTime::decode(dec, &t, AT))
                 .transpose()?,
-            nonce: dec.uint32(&f.req(7)?, AT)?,
+            nonce: dec.nonce(&f.req(7)?, AT)?,
             etypes,
             addresses: f
                 .get(9)
@@ -531,16 +531,32 @@ pub struct EncKdcRepPart {
     pub extra: Vec<RawField>,
 }
 
+/// The INTEGER of a nonce: unsigned, or the same 32 bits read as signed.
+pub(crate) fn nonce_integer(nonce: u32, signed: bool) -> Vec<u8> {
+    let v = if signed {
+        i64::from(i32::from_ne_bytes(nonce.to_ne_bytes()))
+    } else {
+        i64::from(nonce)
+    };
+    der::integer(v)
+}
+
 impl EncKdcRepPart {
     /// DER element.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(false)
+    }
+
+    /// DER element; `signed_nonce` writes a nonce above 2³¹−1 as the negative number it came
+    /// as.
+    pub fn encode_with(&self, signed_nonce: bool) -> Vec<u8> {
         der::application(
             self.app_tag,
             &der::explicit_sequence(
                 &[
                     (0, Some(self.key.encode())),
                     (1, Some(encode_last_req(&self.last_req))),
-                    (2, Some(der::integer(i64::from(self.nonce)))),
+                    (2, Some(nonce_integer(self.nonce, signed_nonce))),
                     (3, self.key_expiration.as_ref().map(KerberosTime::encode)),
                     (4, Some(self.flags.encode())),
                     (5, Some(self.authtime.encode())),

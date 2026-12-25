@@ -61,11 +61,15 @@ fn image_present(image: &str) -> bool {
 
 /// Runs one net-snmp command in a throw-away container; (success, stdout, stderr).
 async fn in_container(label: &str, command: &[&str]) -> (bool, String, String) {
+    in_image(IMAGE, label, command).await
+}
+
+async fn in_image(image: &str, label: &str, command: &[&str]) -> (bool, String, String) {
     let name = format!("rsh-proto-snmp-{label}-{}", std::process::id());
     let mut cmd = Command::new("docker");
     cmd.args(["run", "--rm", "--name", &name, "-m", "128m", "-e", "MIBS="])
         .args(network_args())
-        .arg(IMAGE)
+        .arg(image)
         .args(command)
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await;
@@ -597,6 +601,106 @@ async fn container_net_snmp_sha2_aes256() {
     agent.shutdown().await;
 }
 
+/// The lab's capture client (`lab/refs/net-snmp-5.9.4/client`): Debian 13's net-snmp,
+/// which also has the Reeder variants of the AES-192 and AES-256 key extension.
+const CLIENT_IMAGE: &str = "rsh-proto-snmp-client:1";
+
+/// The Reeder key extension against net-snmp's own, and that it is not Blumenthal's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn container_net_snmp_reeder_keys() {
+    if !image_present(CLIENT_IMAGE) {
+        eprintln!("SKIPPED: net-snmp Reeder keys: docker or image {CLIENT_IMAGE} not available");
+        return;
+    }
+    use rsh_proto_snmp::persona::{
+        KeyDesc, Octets, SecurityLevel, UserAuthDesc, UserDesc, UserPrivDesc,
+    };
+    use rsh_proto_snmp::usm::{AuthProtocol, PrivProtocol};
+    // (user, auth, tool auth name, privacy, tool Reeder name, tool Blumenthal name)
+    let users = [
+        (
+            "r192",
+            AuthProtocol::HmacSha1,
+            "SHA",
+            PrivProtocol::Aes192Reeder,
+            "AES-192-C",
+            "AES-192",
+        ),
+        (
+            "r256",
+            AuthProtocol::HmacSha1,
+            "SHA",
+            PrivProtocol::Aes256Reeder,
+            "AES-256-C",
+            "AES-256",
+        ),
+    ];
+    let agent = start_with("127.0.0.1:0", |p| {
+        let v3 = p.v3.as_mut().unwrap();
+        for (name, a, _, x, _, _) in users {
+            v3.priv_protocols.push(x);
+            v3.users.push(UserDesc {
+                name: Octets::Text(name.into()),
+                auth: Some(UserAuthDesc {
+                    protocol: a,
+                    key: KeyDesc::Password(format!("{name}-auth-pass")),
+                }),
+                privacy: Some(UserPrivDesc {
+                    protocol: x,
+                    key: KeyDesc::Password(format!("{name}-priv-pass")),
+                }),
+                min_level: SecurityLevel::AuthPriv,
+                read_view: "all".into(),
+                write_view: None,
+            });
+        }
+    })
+    .await;
+    let target = format!("udp:{}:{}", host_from_container(), agent.addr.port());
+    for (user, _, a, _, reeder, blumenthal) in users {
+        let (apw, xpw) = (format!("{user}-auth-pass"), format!("{user}-priv-pass"));
+        let ask = |cipher| {
+            [
+                "snmpget",
+                "-v3",
+                "-l",
+                "authPriv",
+                "-u",
+                user,
+                "-a",
+                a,
+                "-A",
+                &apw,
+                "-x",
+                cipher,
+                "-X",
+                &xpw,
+                "-On",
+                "-t",
+                "3",
+                "-r",
+                "1",
+                &target,
+                "1.3.6.1.2.1.1.5.0",
+            ]
+        };
+        let (ok, stdout, stderr) = in_image(CLIENT_IMAGE, user, &ask(reeder)).await;
+        if !ok && !cfg!(target_os = "linux") && stderr.contains("Timeout") {
+            eprintln!("SKIPPED: net-snmp container cannot reach the host loopback ({stderr})");
+            agent.shutdown().await;
+            return;
+        }
+        assert!(ok, "{user} {reeder}: {stderr}");
+        assert!(
+            stdout.starts_with(".1.3.6.1.2.1.1.5.0 = STRING: "),
+            "{stdout}"
+        );
+        let (ok, stdout, _) = in_image(CLIENT_IMAGE, user, &ask(blumenthal)).await;
+        assert!(!ok, "{user} accepted the other key extension: {stdout}");
+    }
+    agent.shutdown().await;
+}
+
 /// RowStatus handling and the TCP entry point, driven by net-snmp.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn container_net_snmp_creates_rows_and_walks_over_tcp() {
@@ -623,11 +727,31 @@ async fn container_net_snmp_creates_rows_and_walks_over_tcp() {
                 column: 2,
                 value_type: ValueType::OctetString,
                 required: true,
+                default: None,
+                checks: Vec::new(),
+                missing_row: None,
+                read_only: false,
+                from_index: None,
+                copy_of: None,
+                row_checks: Vec::new(),
+                ends_at_nul: false,
+                error: None,
+                cases: Vec::new(),
             }],
             max_index_arcs: 1,
             inconsistent_value: VersionedError { v1: 3, v2: 12 },
             wrong_value: VersionedError { v1: 3, v2: 10 },
             no_creation: VersionedError { v1: 2, v2: 11 },
+            unknown_column: None,
+            incomplete_create_and_go: false,
+            repeated_status: false,
+            clone: None,
+            first_status_counts: false,
+            wait_status: None,
+            stays_not_ready: false,
+            active_not_in_service: None,
+            destroy_missing: None,
+            index: None,
         }];
     })
     .await;

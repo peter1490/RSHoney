@@ -68,9 +68,29 @@ pub enum StreamError {
 /// Length of the BER SEQUENCE at the start of `buf`: `Ok(None)` until the header is
 /// complete, `Err(end)` when it is not a definite-length SEQUENCE or exceeds `max`.
 pub fn frame_len(buf: &[u8], max: usize) -> Result<Option<usize>, StreamEnd> {
+    frame_len_with(buf, max, false, 4)
+}
+
+/// [`frame_len`]; with `wait`, nothing is judged before two octets have arrived, and an
+/// indefinite length or one of more than `max_octets` length octets is awaited for ever
+/// (`safety.stream.wait_on_unfinished_header`).
+fn frame_len_with(
+    buf: &[u8],
+    max: usize,
+    wait: bool,
+    max_octets: usize,
+) -> Result<Option<usize>, StreamEnd> {
     let Some(&first) = buf.first() else {
         return Ok(None);
     };
+    if wait && (buf.len() < 2 || (first == 0x30 && buf.get(1) == Some(&0x80))) {
+        // An unfinished header still counts against the bound.
+        return if buf.len() > max {
+            Err(StreamEnd::Oversized)
+        } else {
+            Ok(None)
+        };
+    }
     if first != 0x30 {
         return Err(StreamEnd::Unframeable);
     }
@@ -81,7 +101,14 @@ pub fn frame_len(buf: &[u8], max: usize) -> Result<Option<usize>, StreamEnd> {
         (2usize, usize::from(l0))
     } else {
         let n = usize::from(l0 & 0x7f);
-        if n == 0 || n > 4 {
+        if n > max_octets && wait {
+            return if buf.len() > max {
+                Err(StreamEnd::Oversized)
+            } else {
+                Ok(None)
+            };
+        }
+        if n == 0 || n > max_octets {
             return Err(StreamEnd::Unframeable);
         }
         let Some(octets) = buf.get(2..2 + n) else {
@@ -109,10 +136,11 @@ pub async fn serve_connection(
     env: Arc<dyn Env>,
 ) -> Result<StreamSummary, StreamError> {
     let (bounds, max) = match agent.lock() {
-        Ok(a) => (
-            a.persona().safety.stream,
-            a.persona().limits.max_request_size,
-        ),
+        Ok(a) => {
+            let p = a.persona();
+            let s = p.safety.stream;
+            (s, s.max_request_size.unwrap_or(p.limits.max_request_size))
+        }
         Err(_) => {
             return Ok(StreamSummary {
                 peer: conn.peer,
@@ -141,7 +169,8 @@ pub async fn serve_connection(
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = vec![0u8; 4096];
     loop {
-        match frame_len(&buf, max) {
+        let octets = usize::from(bounds.max_length_octets.unwrap_or(4));
+        match frame_len_with(&buf, max, bounds.wait_on_unfinished_header, octets) {
             Err(end) => {
                 s.end = end;
                 s.unframed = buf.iter().take(64).copied().collect();

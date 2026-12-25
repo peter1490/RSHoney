@@ -1,4 +1,6 @@
-"""Puts `lab_probe` captures into `probe-views.json`, which `captured_openssh.rs` replays.
+"""Puts `lab_probe` captures into a views fixture, which `captured_openssh.rs` replays:
+`probe-views.json`, or `gap-views.json` for scenarios that need a server set up for them
+(`rsh-farm` replays the former against its own shell and files).
 
     cargo run --example lab_probe -- --target 127.0.0.1:18120 --out DIR --reps 10 \
         --scenario NAME ...
@@ -34,6 +36,35 @@ def comparable(entry):
     raise SystemExit("unknown kind " + kind)
 
 
+# The part of a socket path that is new in every run of these scenarios
+# (`captured_openssh.rs` zeroes it too): `rsh-<stem>-` and 24 hex digits.
+STEMS = ("own", "rel", "ref", "early", "gone", "half")
+
+
+def key(view):
+    """What makes two views one: all of it but the random part of socket paths."""
+    out = []
+    for entry in view:
+        for stem in STEMS:
+            marker = "rsh-%s-" % stem
+            start = entry.find(marker.encode().hex())
+            if start >= 0:
+                start += 2 * len(marker)
+                entry = entry[:start] + "30" * 12 + entry[start + 24:]
+        out.append(entry)
+    return json.dumps(out)
+
+
+def merge(views):
+    """`(count, view)` pairs, one for each distinct view, most frequent first."""
+    counts, kept = collections.Counter(), {}
+    for count, view in views:
+        k = key(view)
+        counts[k] += count
+        kept.setdefault(k, view)
+    return [{"count": c, "view": kept[k]} for k, c in sorted(counts.items(), key=lambda kv: -kv[1])]
+
+
 def main(fixture, args):
     with open(fixture) as f:
         doc = json.load(f)
@@ -53,18 +84,16 @@ def main(fixture, args):
             if capture["params"] != doc["params"]:
                 raise SystemExit(name + ": other parameters")
             scenario = capture["scenario"]
-            counts = collections.Counter()
+            views = []
             if mode == "add" or scenario in replaced:
-                for v in doc["scenarios"].get(scenario, {}).get("views", []):
-                    counts[json.dumps(v["view"])] += v["count"]
+                old = doc["scenarios"].get(scenario, {}).get("views", [])
+                views = [(v["count"], v["view"]) for v in old]
             replaced.add(scenario)
             for run in capture["runs"]:
-                view = [c for c in map(comparable, run["entries"]) if c is not None]
-                counts[json.dumps(view)] += 1
-            views = sorted(counts.items(), key=lambda kv: -kv[1])
+                views.append((1, [c for c in map(comparable, run["entries"]) if c is not None]))
             doc["scenarios"][scenario] = {
-                "reps": sum(counts.values()),
-                "views": [{"count": c, "view": json.loads(v)} for v, c in views],
+                "reps": sum(count for count, _ in views),
+                "views": merge(views),
             }
     doc["scenarios"] = dict(sorted(doc["scenarios"].items()))
     with open(fixture, "w") as f:

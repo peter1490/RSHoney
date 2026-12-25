@@ -132,8 +132,9 @@ pub fn build_store(
 
 /// Adds what the stages take from rsh-store to `services` (the object store for the malware
 /// stage, the delivery ledger for the publish stage, the keyed documents holding the cluster
-/// stage's analyst operation queue, the alert stage's first-seen memory and the analysts'
-/// verdicts the novelty stage applies), unless `services` already has them.
+/// stage's analyst operation queue, the alert stage's first-seen memory and exposure
+/// documents, and the analysts' verdicts the novelty stage applies), unless `services`
+/// already has them.
 pub fn store_services(
     mut services: Services,
     cfg: &WorkersConfig,
@@ -162,6 +163,13 @@ pub fn store_services(
     {
         let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
         services.insert(crate::stages::alert::AlertStateStore(docs));
+    }
+    if services
+        .get::<crate::stages::alert::EstateExposureStore>()
+        .is_none()
+    {
+        let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
+        services.insert(crate::stages::alert::EstateExposureStore(docs));
     }
     if services.get::<crate::console::ConsoleFeed>().is_none() {
         services.insert(crate::console::ConsoleFeed::new(
@@ -210,6 +218,16 @@ pub fn render_store_metrics(sinks: &StoreSinks) -> String {
         e.rejected.load(Relaxed),
     );
     c(
+        "events_replays_skipped_total",
+        "Replayed events found stored and not written again.",
+        e.replays_skipped.load(Relaxed),
+    );
+    c(
+        "events_replay_lookups_failed_total",
+        "Lookups for replayed events that failed (the events were written).",
+        e.replay_lookups_failed.load(Relaxed),
+    );
+    c(
         "ingest_inserts_total",
         "Inserts sent to the event store (retries included).",
         i.inserts,
@@ -256,6 +274,11 @@ pub fn render_store_metrics(sinks: &StoreSinks) -> String {
         d.misses_left_out_records.load(Relaxed),
     );
     c(
+        "misses_purged_total",
+        "Miss records removed after the retention.",
+        d.misses_purged.load(Relaxed),
+    );
+    c(
         "misses_failed_total",
         "Missed requests the state store refused to count.",
         d.misses_failed.load(Relaxed),
@@ -280,6 +303,21 @@ pub fn render_store_metrics(sinks: &StoreSinks) -> String {
         "State-store rows refused (kept as documents).",
         d.rows_refused.load(Relaxed),
     );
+    let by_product = d.left_out_by_product();
+    if !by_product.is_empty() {
+        o.push_str(
+            "# HELP rsh_workers_store_misses_left_out_total New shapes left out (counted only on the overflow record), by product and limit.\n# TYPE rsh_workers_store_misses_left_out_total counter\n",
+        );
+        for (product, counts) in by_product {
+            // Profile names are letters, digits, `.`, `_` and `-` (rsh-core).
+            for (limit, n) in crate::sinks::store::LEFT_OUT_LIMITS.iter().zip(counts) {
+                o.push_str(&format!(
+                    "rsh_workers_store_misses_left_out_total{{product=\"{product}\",limit=\"{limit}\"}} {n}\n"
+                ));
+            }
+        }
+    }
+
     o
 }
 

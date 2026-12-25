@@ -32,9 +32,9 @@ export function TransactionDetail({ detail, tx }: { detail: SessionDetail; tx: T
   return (
     <section className={styles.panel} aria-label={`Transaction ${tx.seq}`}>
       <div className={styles.txHead}>
-        <h3 className={styles.txTitle}>
+        <h2 className={styles.txTitle}>
           #{tx.seq} {tx.summary}
-        </h3>
+        </h2>
         {r?.source && <ResponseSourceBadge source={r.source} />}
         {r?.fidelity && <FidelityBadge fidelity={r.fidelity} />}
         {tx.markers.stage && <StageBadge stage={tx.markers.stage} />}

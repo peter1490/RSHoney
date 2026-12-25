@@ -1,0 +1,44 @@
+# Dropping bytes without a download tool: echo and printf escapes, base64, heredocs.
+group: dropper_echo
+cases:
+  - echo -e "\x7f\x45\x4c\x46" > /tmp/.d; od -An -tx1 /tmp/.d
+  - echo -ne '\x7f\x45\x4c\x46\x01\x01\x01' > /tmp/.e; wc -c /tmp/.e; od -c /tmp/.e
+  - printf '\x7f\x45\x4c\x46' > /tmp/.f; hexdump -C /tmp/.f
+  - printf '\177ELF\001' | od -An -c
+  - echo -e "\x41\x42\x43"
+  - echo -e '\101\102'
+  - echo -e '\0101\0102'
+  - echo '\x41'
+  - /bin/echo -e '\x41'
+  - echo -en '\x23\x21\x2f\x62\x69\x6e\x2f\x73\x68\x0a' > /tmp/s; echo -en 'echo dropped\n' >> /tmp/s; chmod +x /tmp/s; /tmp/s
+  - printf "\\x68\\x69\\n"
+  - echo -e "\x45\x43\x48\x4f\x54\x45\x53\x54" && echo -e '\x6f\x6b'
+  - "echo aWQK | base64 -d | sh"
+  - echo "aWQK" | base64 --decode | bash
+  - 'base64 -d <<< aWQK | sh'
+  - echo "ZWNobyBoZWxsbwo=" | base64 -d
+  - echo hello | base64
+  - echo hello | base64 -w0; echo
+  - base64 /etc/hostname
+  - echo '!!!' | base64 -d; echo $?
+  - echo -n abc | md5sum
+  - echo -n abc | sha1sum
+  - echo -n abc | sha256sum
+  - echo -n | md5sum | cut -d' ' -f1
+  - echo abc | rev
+  - echo abc | tac
+  - echo 'ZWNobyBvaw==' | base64 -d | sh -x
+  - printf 'echo p\n' | sh
+  - echo 'echo from-pipe' | bash
+  - "cat > /tmp/h <<EOF\nline $((1+1))\n$HOME\nEOF\ncat /tmp/h"
+  - "cat > /tmp/h <<'EOF'\n$HOME `id`\nEOF\ncat /tmp/h"
+  - "cat <<-EOF | sh\n\techo tabbed\n\tEOF"
+  - "cat >> /tmp/h2 << END\nappended\nEND\nwc -l < /tmp/h2"
+  - "sh <<EOF\necho in-sh $((2*3))\nEOF"
+  - "bash << 'EOF'\nfor i in 1 2 3; do echo $i; done\nEOF"
+  - xxd /etc/hostname
+  - echo 41424344 | xxd -r -p
+  - "printf '%b' '\\x41\\t\\x42\\n'"
+  - printf '%s\n' "$(echo -e '\x61')"
+  - tr 'a-zA-Z' 'n-za-mN-ZA-M' <<< uryyb
+  - echo uggc | tr a-z n-za-m

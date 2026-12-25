@@ -194,6 +194,37 @@ const SYN_COLUMNS: &[(ColumnInfo, SynValue)] = &[
         "Client SYN: payload bytes carried.", |s| number(s.payload_len)),
 ];
 
+/// The expression that reads a derived column out of `event_json`: the column's `DEFAULT` in
+/// ClickHouse, so that a row written before the column existed has its value too. `None` for
+/// a column that is not derived.
+pub(crate) fn derived_default(c: &ColumnInfo) -> Option<String> {
+    if c.origin != ColumnOrigin::Derived {
+        return None;
+    }
+    let field = c.name.strip_prefix("rshoney_connection_client_syn_")?;
+    let path = match field.strip_prefix("ip_") {
+        Some(f) => format!("'ip', '{f}'"),
+        // The two values of the timestamp option are an array in the document.
+        None if field == "timestamp_value" => "'timestamp', 1".to_owned(),
+        None if field == "timestamp_echo" => "'timestamp', 2".to_owned(),
+        None => format!("'{field}'"),
+    };
+    let ty = match c.ty {
+        ColumnType::String | ColumnType::Json => "String",
+        ColumnType::UInt16 => "UInt16",
+        ColumnType::UInt32 => "UInt32",
+        ColumnType::UInt64 => "UInt64",
+        ColumnType::Int64 => "Int64",
+        ColumnType::Float64 => "Float64",
+        ColumnType::Bool => "Bool",
+        _ => return None,
+    };
+    Some(format!(
+        "JSONExtract(`event_json`, 'rshoney', 'connection', 'client_syn', {path}, \
+         'Nullable({ty})')"
+    ))
+}
+
 /// The values of the derived columns, in registry order, read from an event document. All
 /// null when it has no client SYN, or one this build cannot read.
 pub(crate) fn derived_values(event_json: &str) -> Vec<FlatValue> {

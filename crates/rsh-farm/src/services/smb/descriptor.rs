@@ -32,11 +32,32 @@ pub struct SmbDescriptor {
     /// gets a world of its own built from this. Absent: a home share cannot be connected.
     #[serde(default)]
     pub homes: Option<ShareSpec>,
+    /// Disk shares made from the share trees of the persona's world, on top of the
+    /// persona's own.
+    #[serde(default)]
+    pub world_shares: Option<WorldShares>,
     /// Filesystem errors the virtual filesystem distinguishes and SMB has no single answer
     /// for: which engine error (and so which persona status) each one becomes.
     pub errors: ErrorMap,
     /// Bounds of the service around the engine (the engine's own bounds are in its persona).
     pub limits: ServiceLimits,
+}
+
+/// Disk shares made from a world: one per share tree that `spec.world.roots` selects, named
+/// after it. A persona share of the same name wins.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldShares {
+    /// The persona disk share whose settings (access, flags, volume, security) each takes.
+    pub like: String,
+    /// The share's remark (`{name}`).
+    pub remark: String,
+    /// The local path `srvsvc` reports (`{name}`). Empty: that of `like`.
+    #[serde(default)]
+    pub path: String,
+    /// The share's filesystem, as in `shares`: its `world.share` says where the tree is
+    /// mounted (`\\` for the share's root). The `fs_id` gets the tree's name.
+    pub spec: ShareSpec,
 }
 
 /// The file tree of one disk share.
@@ -47,6 +68,10 @@ pub struct ShareSpec {
     /// Entries with a `honeytoken` are honey files: opening or reading one emits the token
     /// event.
     pub manifest: String,
+    /// What the share takes from the persona's world (file trees and log streams). The
+    /// manifest's own entries keep priority.
+    #[serde(default)]
+    pub world: Option<crate::catalog::world::files::WorldFiles>,
     /// rsh-vfs configuration: world mode (an overlay per actor, or one shared world),
     /// read-only, quotas (written bytes, files, size of one file), expiry, metadata of new
     /// entries and the host-protection limits.

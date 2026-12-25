@@ -1,0 +1,5 @@
+# ILLUSTRATIVE — the persona values of reference phpmyadmin-5.2.3, extracted from its target
+# definition. For lab replays only: a deployed decoy must use its own persona.
+addresses:
+  server: 10.231.31.10
+server_name: db.northwind-trading.example

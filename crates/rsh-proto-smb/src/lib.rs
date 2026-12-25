@@ -17,14 +17,17 @@
 #![forbid(unsafe_code)]
 
 mod crypto;
+mod ea;
 pub mod events;
 pub mod fs;
 pub mod host;
+mod kept;
 mod locks;
 mod notify;
 pub mod persona;
 mod rpc;
 mod scope;
+mod secdesc;
 mod server;
 mod shortname;
 mod smb2;

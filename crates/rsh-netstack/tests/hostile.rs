@@ -26,10 +26,21 @@ fn limits() -> StackLimits {
     }
 }
 
+/// The persona compiled from a capture of Linux, as the farm loads it.
+fn captured() -> NetPersona {
+    let text = include_str!("../../../profiles/tcpip/linux-6.18/persona.yaml");
+    serde_yaml_ng::with::singleton_map_recursive::deserialize(
+        serde_yaml_ng::Deserializer::from_str(text),
+    )
+    .expect("the captured persona")
+}
+
 fn stacks() -> Vec<Stack> {
     ["illustrative-alpha", "illustrative-beta"]
         .iter()
-        .map(|n| common::stack_with(common::persona(n), DECOY, common::surface(), limits(), 11))
+        .map(|n| common::persona(n))
+        .chain(std::iter::once(captured()))
+        .map(|p| common::stack_with(p, DECOY, common::surface(), limits(), 11))
         .collect()
 }
 
@@ -360,11 +371,23 @@ fn everything_on(cookies_always: bool) -> Stack {
     let mut v6 = typed.expect("ipv6 fixture");
     v6.path_mtu_discovery = true;
     v6.fragment_errors = true;
+    v6.flow_label = rsh_netstack::persona::FlowLabelRule::PerConnection;
+    v6.default_peer_mss = Some(1220);
+    v6.cookie_mss_table = Some(vec![1220, 1420]);
     v6.options = Some(rsh_netstack::persona::Ipv6OptionSpec {
         recognised: vec![5],
+        max_padding: Some(7),
+        zero_padding: true,
+        max_options: Some(8),
+        report_small_jumbo: true,
     });
+    v6.silent_next_headers = vec![136];
+    v6.unprocessed_headers = vec![51];
+    v6.silent_routing_types = Some(vec![2, 3, 4]);
     let mut p = common::persona("illustrative-alpha");
     v6.fragments = v6.fragments.map(|mut f| {
+        f.empty_discards = true;
+        f.combine_ecn = true;
         f.overlap = rsh_netstack::persona::OverlapPolicy::DiscardPartial;
         f
     });
@@ -375,6 +398,10 @@ fn everything_on(cookies_always: bool) -> Stack {
         lifetime_ms: 500,
         clear_df_below_min: true,
         udp_any_port: true,
+        quote_next_byte: false,
+        renew_after_half: false,
+        advertise_learned: false,
+        keep_df_on_syn_ack: true,
     });
     p.ipv6 = Some(v6);
     p.tcp.connection.sack_recovery = true;
@@ -386,12 +413,107 @@ fn everything_on(cookies_always: bool) -> Stack {
         ack_unacceptable: true,
         reset_on_syn: true,
         challenge_rst: true,
+        reset_on_rst: false,
+        check_tsecr: true,
+        ack_echoes_dscp: true,
+        ack_number_first: true,
     };
     p.tcp.connection.ignore_data_after_fin = true;
+    p.tcp.connection.fin_on_last_data = true;
+    p.tcp.connection.retransmit_as_sent = true;
+    p.tcp.connection.retransmit_collapse = true;
+    p.tcp.connection.ts_recent_from_duplicates = true;
+    p.tcp.syn_validation.zero_mss_is_absent = true;
     p.tcp.connection.silent_rst_in_time_wait = true;
     p.tcp.connection.half_window_segments_above = Some(536);
     p.tcp.connection.urgent.out_of_band = true;
+    p.tcp.connection.urgent.read_stops_at_mark = true;
+    p.tcp.connection.urgent.zero_is_first = true;
+    // Every option the captured Linux persona turns on.
+    p.tcp.connection.half_open.reset_on_rst = true;
+    p.tcp.connection.quick_acks = 4;
+    p.tcp.connection.ack_on_read = true;
+    p.tcp.connection.interactive_ack = true;
+    p.tcp.connection.invalid_ack_interval_ms = 200;
+    p.tcp.connection.ignore_unsent_ack = true;
+    p.tcp.connection.tail_loss_probe = true;
+    p.tcp.connection.probe_floor_ms = 8;
+    p.tcp.connection.push_every_segments = 2;
+    p.tcp.connection.dsack = true;
+    p.tcp.connection.sack_covers_fin = true;
+    p.tcp.connection.slow_start_after_idle = true;
+    p.tcp.connection.reset_at_sack_edge = true;
+    p.tcp.connection.reset_after_peer_fin = true;
+    p.tcp.connection.hold_window_limited = true;
+    p.tcp.connection.reset_window_current = true;
+    p.tcp.connection.reset_with_options = true;
+    p.tcp.connection.keepalive_timeout_resets = true;
+    p.tcp.connection.delay_fin_ack = true;
+    p.tcp.connection.nagle_minshall = true;
+    p.tcp.connection.unscaled_window_in_segments = true;
+    p.tcp.connection.window_growth = Some(rsh_netstack::persona::WindowGrowth {
+        per_segment: 2,
+        ceiling: 80_000,
+        capacity: 90_000,
+        min_segment: 100,
+        quick_ack: true,
+    });
+    p.tcp.connection.rto.sample_handshake = true;
+    p.tcp.connection.rto.variance_min_ms = 200;
+    p.tcp.syn_validation.ignore_wrong_sized_options = true;
+    p.ip.ip_id_generators.insert(
+        "ticks".into(),
+        rsh_netstack::persona::IpIdMode::PerDestinationTicks {
+            hz: 1000,
+            buckets: 4,
+        },
+    );
+    p.ip.ip_id_generators.insert(
+        "flow".into(),
+        rsh_netstack::persona::IpIdMode::PerFlow {
+            step: 1,
+            buckets: 4,
+        },
+    );
+    p.ip.ip_id = "flow".into();
+    p.ip.fragment_ip_id = Some("ticks".into());
+    if let Some(f) = p.ip.fragments.as_mut() {
+        f.trim_unaligned = true;
+    }
+    if let Some(m) = p.ip.path_mtu.as_mut() {
+        m.advertise_learned = true;
+        m.quote_next_byte = true;
+        m.renew_after_half = true;
+    }
+    if let Some(six) = p.ipv6.as_mut() {
+        six.mtu = Some(1280);
+        six.path_mtu = p.ip.path_mtu.map(|mut m| {
+            m.min_mtu = 1280;
+            m
+        });
+        six.header_chain_errors = true;
+    }
     p.tcp.syn_data = rsh_netstack::persona::SynDataPolicy::Accept;
+    p.tcp.option_filter = Some(rsh_netstack::persona::OptionFilter {
+        min_remaining: 5,
+        drop_kinds: vec![19, 29],
+        drop_bad_length: true,
+    });
+    let ecn = &mut p.tcp.syn_ack.ecn;
+    ecn.setup_reply = rsh_netstack::wire::tcp::TcpFlags(rsh_netstack::wire::tcp::TcpFlags::ECE);
+    ecn.mark_data_ect = true;
+    ecn.echo_congestion = true;
+    ecn.window_on_echo_percent = Some(70);
+    ecn.retransmissions_not_ect = true;
+    p.tcp.connection.retransmit_into_zero_window = true;
+    p.tcp.connection.undo_spurious_recovery = true;
+    p.tcp.connection.window_grows_by_acked = true;
+    p.tcp.connection.accept_straddling_window = true;
+    p.tcp.connection.half_open_icmp_aborts = vec![[3, 0], [3, 1], [11, 0], [12, 0]];
+    p.tcp.connection.half_open_icmp6_aborts = vec![[1, 1], [1, 4], [4, 0], [4, 1]];
+    p.icmp.silent_protocols = vec![2, 136];
+    p.ip.drop_source_routed = true;
+    p.ip.report_bad_options = true;
     p.tcp.syn_cookies = serde_yaml_ng::from_value(yaml(&format!(
         "when: {}\nmss_table: [536, 1300, 1440]\ncounter_bits: 5\nmss_bits: 2\nperiod_ms: 1000\n\
          valid_periods: 2\noptions_in_timestamp: true",
