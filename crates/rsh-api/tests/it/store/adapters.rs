@@ -202,9 +202,15 @@ fn seed(
         let start = Timestamp::now(env);
         let mut evs: Vec<(TransactionId, Event)> = events
             .iter()
-            .map(|e| (TransactionId::generate(env), event_of(sid, start, e)))
+            .map(|e| {
+                let id = TransactionId::generate(env);
+                let mut event = event_of(sid, start, e);
+                event.event.id = Some(id.to_string());
+                (id, event)
+            })
             .collect();
-        evs.sort_by_key(|(_, e)| e.timestamp);
+        // As the store reads them: by time, then by the event's identifier.
+        evs.sort_by_key(|(id, e)| (e.timestamp, *id));
         let rec: SessionRecord = record_from_events(sid, evs).unwrap();
         common::seed_events(backend, &rec);
         memory.insert(rec).unwrap();
