@@ -19,6 +19,41 @@ use std::sync::Arc;
 
 use scenario::{Transcript, Transcripts};
 
+/// The clock of the domain controller when it was recorded, going on from there: the answers
+/// depend on it (a password set less than a day before may not be changed).
+struct RecordedClock {
+    started: std::time::Instant,
+    system: rsh_base::SystemEnv,
+}
+
+impl RecordedClock {
+    /// 2026-12-24 01:30:00 UTC, just after the last change in `directory.yaml`.
+    const RECORDED: u64 = 1_798_075_800;
+
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            system: rsh_base::SystemEnv::new(),
+        }
+    }
+}
+
+impl rsh_base::Env for RecordedClock {
+    fn now(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(Self::RECORDED)
+            + self.started.elapsed()
+    }
+
+    fn monotonic(&self) -> std::time::Duration {
+        self.system.monotonic()
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) {
+        self.system.fill_random(buf);
+    }
+}
+
 fn read(name: &str) -> String {
     std::fs::read_to_string(fixture::fixture_dir().join(name)).expect("fixture")
 }
@@ -135,7 +170,7 @@ async fn replay(
     known: &[(&str, &str)],
 ) -> Vec<String> {
     let fx = Arc::new(fixture::load());
-    let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+    let env: Arc<dyn rsh_base::Env> = Arc::new(RecordedClock::new());
     let (handler, tls) = fixture::handler(&fx, env.clone());
     let scenarios = scenario::parse_scenarios(&read(scenarios)).expect("scenarios");
     let reference: Transcripts = serde_json::from_str(&read(recording)).expect("recording");
@@ -334,7 +369,7 @@ async fn replay_in_order(
     unordered: &str,
 ) -> Vec<String> {
     let fx = Arc::new(fixture::load());
-    let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+    let env: Arc<dyn rsh_base::Env> = Arc::new(RecordedClock::new());
     let (handler, tls) = fixture::handler(&fx, env.clone());
     let scenarios = scenario::parse_scenarios(&read(scenarios)).expect("scenarios");
     let reference: Transcripts = serde_json::from_str(&read(recording)).expect("recording");
@@ -531,7 +566,7 @@ fn the_engine_answers_cldap_as_the_samba_domain_controller_did() {
     let fixes: std::collections::BTreeMap<String, Probe> =
         serde_json::from_str(&read("cldap-fixes.json")).expect("probes");
     probes.extend(fixes);
-    let env = rsh_base::SystemEnv::new();
+    let env = RecordedClock::new();
     let peer: std::net::SocketAddr = "10.231.28.2:40000".parse().expect("address");
     let normal = |hexed: &str| {
         let mut bytes = hex::decode(hexed).expect("hex");
@@ -574,7 +609,7 @@ fn the_engine_answers_cldap_as_the_samba_domain_controller_did() {
 /// attributes.
 async fn entries_read_by_an_add(extra: &str) -> usize {
     let fx = Arc::new(fixture::load());
-    let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
+    let env: Arc<dyn rsh_base::Env> = Arc::new(RecordedClock::new());
     let store = Arc::new(counting::CountingStore::new(fx.directory.clone()));
     let (handler, tls) = fixture::handler_over(&fx, env.clone(), store.clone());
     let yaml = format!(
