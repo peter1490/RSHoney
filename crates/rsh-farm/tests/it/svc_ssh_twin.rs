@@ -1790,6 +1790,44 @@ async fn a_twin_taken_back_drops_the_connection_as_a_machine_that_went_away() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_channel_ends_with_the_twin_it_leads_to() {
+    let twin = engine_twin().await;
+    let forwarding = "forwarding:\n  direct_tcpip:\n    rules:\n      - { ports: [2222], action: !twin { service: ssh } }\n";
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            more: forwarding.into(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    let mut forwarded = ssh
+        .channel_open_direct_tcpip("127.0.0.1", 2222, "127.0.0.1", 40000)
+        .await
+        .unwrap();
+    let mut run = Run::default();
+    read_until(&mut forwarded, &mut run, "SSH-2.0-OpenSSH").await;
+    let events = farm
+        .wait_for("the relay", |v| !twin_events(v, "attached").is_empty())
+        .await;
+    let session = opened(&events)[0].clone();
+    farm.node().twins().unwrap().kill_session(&session);
+    // The twin here still runs: the output ends because it was taken back.
+    loop {
+        let message = tokio::time::timeout(WAIT, forwarded.wait())
+            .await
+            .expect("the channel stays as it was");
+        match message {
+            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    // The server the client logged in to was not that twin: it is still there.
+    assert!(!ssh.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_passes_on_a_twin_session_keeps_it_from_being_idle() {
     let twin = engine_twin().await;
     let (farm, _dir) = twin_farm(

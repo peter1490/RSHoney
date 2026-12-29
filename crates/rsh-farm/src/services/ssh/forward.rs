@@ -32,6 +32,7 @@ use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::auth::HoneyAuth;
 use crate::twin::{DecoyTwin, TwinManager, TwinShare};
 use rsh_twin::ActivityHandle;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// Longest host name matched against the rules' patterns (longer ones match only `*`).
 const MAX_MATCHED_HOST: usize = 1024;
@@ -271,8 +272,11 @@ impl ConnForward {
         );
         let event = self.ctx.emitter.event(Payload::Twin(detail));
         self.ctx.emitter.emit(event).await;
+        let revoked = slot.lease().revoked();
         Some(Box::new(TwinChannel {
             stream,
+            gone: Box::pin(revoked.clone().cancelled_owned()),
+            revoked,
             activity: slot.lease().activity(),
             slot: Some(slot),
             emitter: self.ctx.emitter.clone(),
@@ -320,6 +324,9 @@ struct TwinChannel {
     stream: TcpStream,
     /// What passes either way keeps the twin's session from being idle.
     activity: ActivityHandle,
+    /// The twin was taken back: the channel ends, though the machine may say nothing more.
+    revoked: CancellationToken,
+    gone: Pin<Box<WaitForCancellationFutureOwned>>,
     slot: Option<Arc<TwinShare>>,
     emitter: Arc<Emitter>,
     pool: String,
@@ -352,6 +359,10 @@ impl AsyncRead for TwinChannel {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // The token first: a future that has resolved is not polled again.
+        if self.revoked.is_cancelled() || self.gone.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         let read = Pin::new(&mut self.stream).poll_read(cx, buf);
         if buf.filled().len() > before {
@@ -367,6 +378,9 @@ impl AsyncWrite for TwinChannel {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.revoked.is_cancelled() {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
         let written = Pin::new(&mut self.stream).poll_write(cx, buf);
         if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
             self.activity.touch();
