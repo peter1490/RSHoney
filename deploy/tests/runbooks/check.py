@@ -70,6 +70,9 @@ def snippets(text: str):
         if language in ("hcl", "text"):
             continue
         joined = re.sub(r"\\\n\s*", " ", block)
+        # An inline script (`-c '` alone on its line, to a line that starts with
+        # the closing quote) is an argument of that command, not commands.
+        joined = re.sub(r"-c '\n(?:(?!').*\n)*'", lambda m: " ".join(m[0].split("\n")), joined)
         for line in joined.splitlines():
             line = line.split(" #")[0].strip()
             if line and not line.startswith("#"):

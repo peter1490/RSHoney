@@ -31,9 +31,15 @@ The dashboards are in deploy/dashboards, and [this](missing.md) is linked.
 - `ansible-playbook playbooks/no-such.yml`
 - `GET /api/v1/no-such-route`
 - `RshNoSuchAlert`
+
+```sh
+python3 -c '
+import json
+' && nosuchtool --after-a-script
+```
 MD
 wanted=$(grep -c '^- ' "$planted/planted.md")
-wanted=$((wanted + 2)) # the prose path and the link
+wanted=$((wanted + 3)) # the prose path, the link and the command after a script
 out=$(python3 -B "$HERE/check.py" --bin-dir "$BIN" "$planted" || true)
 found=$(printf '%s\n' "$out" | grep -c '^FAIL ')
 if [ "$found" != "$wanted" ]; then

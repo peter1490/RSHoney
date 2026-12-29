@@ -204,9 +204,20 @@ def digest(path):
     return {"sha256": total.hexdigest(), "bytes": os.path.getsize(path)}
 
 
+def image_files(directory):
+    """Every file of the image, by its path in it: what the manifest lists, so that
+    whoever checks the manifest checks the whole directory."""
+    files = {}
+    for top, _, names in os.walk(directory):
+        for name in names:
+            path = os.path.join(top, name)
+            files[os.path.relpath(path, directory)] = digest(path)
+    return dict(sorted(files.items()))
+
+
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("--root", "--persona", "--persona-source", "--out", "--install-dir", "--arch", "--snapshot", "--root-uuid", "--packages"):
+    for name in ("--root", "--persona", "--persona-source", "--host-keys", "--out", "--install-dir", "--arch", "--snapshot", "--root-uuid", "--packages"):
         parser.add_argument(name, required=True)
     parser.add_argument("--started", required=True, type=int)
     args = parser.parse_args()
@@ -246,6 +257,14 @@ def main():
             "# The lines of deploy/twinhost/twin-net.conf that follow from the persona.\n"
             f"GUEST_ADDRESS={net['address']}\nGUEST_PREFIX={net['prefix']}\nGATEWAY={net['gateway']}\nSERVICE_PORTS=22\n"
         )
+    # They are part of the image, so they are in it before the manifest is written.
+    persona_out = os.path.join(args.out, "persona.json")
+    shutil.copyfile(args.persona, persona_out)
+    os.chmod(persona_out, 0o600)
+    keys_out = os.path.join(args.out, "host-keys")
+    shutil.copytree(args.host_keys, keys_out)
+    os.chmod(keys_out, 0o700)
+
     with open(args.packages, encoding="utf-8") as fh:
         packages = [dict(zip(("name", "version", "arch"), line.rstrip("\n").split("\t"))) for line in fh if line.strip()]
     manifest = {
@@ -258,7 +277,7 @@ def main():
         "persona_sha256": digest(args.persona_source)["sha256"],
         "ssh_banner": persona["ssh"]["banner"],
         "kernel": {"version": version, "format": kernel_format},
-        "files": {name: digest(os.path.join(args.out, name)) for name in ("vmlinuz", "initrd.img", "disk.img")},
+        "files": image_files(args.out),
         "packages": packages,
     }
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:

@@ -6,8 +6,9 @@
 # Run it as root on a Debian 13 host (the KVM VM of lab/kvm, or a twin host). The image is for
 # the host's own architecture, arm64 or amd64. It needs the network to reach
 # snapshot.debian.org. The output directory gets vmlinuz, initrd.img, disk.img, kind.yaml,
-# manifest.json, host-keys/, persona.json (the checked persona) and twin-net.conf (the lines of
-# deploy/twinhost's configuration that follow from the persona).
+# host-keys/, persona.json (the checked persona), twin-net.conf (the lines of
+# deploy/twinhost's configuration that follow from the persona) and manifest.json, which lists
+# every one of them with its digest.
 #
 # Environment: SNAPSHOT (another snapshot.debian.org date; recorded in the manifest),
 # INSTALL_DIR (where the output will live on the twin host, for the paths in kind.yaml),
@@ -82,14 +83,11 @@ unshare --mount --propagation private -- \
 
 echo "== disk, kernel, manifest"
 python3 -I "$here/lib/assemble.py" --root "$work/root" --persona "$work/persona.json" \
-  --persona-source "$persona" --out "$work/out" --install-dir "$install_dir" --arch "$arch" \
+  --persona-source "$persona" --host-keys "$work/host-keys" --out "$work/out" \
+  --install-dir "$install_dir" --arch "$arch" \
   --snapshot "$SNAPSHOT" --root-uuid "$uuid" --started "$started" --packages "$work/packages.tsv"
 
 # Put the new files in place of the old ones only once everything has worked.
-chmod 0600 "$work/persona.json"
-mv "$work/persona.json" "$work/out/persona.json"
-mv "$work/host-keys" "$work/out/host-keys"
-chmod 0700 "$work/out/host-keys"
 chmod 0640 "$work/out/disk.img"
 chgrp "$JAIL_GID" "$work/out/disk.img"
 rm -rf --one-file-system "$out/host-keys"

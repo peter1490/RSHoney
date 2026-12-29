@@ -286,7 +286,8 @@ c_twin_slots() {
   if [ "$(uname -s)" != Linux ] || [ "$(id -u)" != 0 ]; then
     skip "needs root on Linux (the KVM VM of lab/kvm)"
   fi
-  python3 "$DEPLOY/tests/twin-slots/test_zone_slots.py" -v
+  python3 "$DEPLOY/tests/twin-slots/test_zone_slots.py" -v &&
+    python3 "$DEPLOY/twinhost/tests/test_check_unit.py" -v
 }
 # The runbook's commands against compose.yaml, with stand-in images.
 c_rotate_bundle_key() { "$DEPLOY/tests/rotate-bundle-key/run.sh"; }

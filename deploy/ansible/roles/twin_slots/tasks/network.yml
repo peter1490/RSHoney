@@ -6,6 +6,18 @@
     install_recommends: false
   when: not twin_slots_container_test
 
+- name: Directory of the configuration
+  ansible.builtin.file:
+    path: /etc/rsh
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Take the slots down first, when their script or configuration changes
+  ansible.builtin.import_tasks: quiesce.yml
+  when: not twin_slots_container_test
+
 - name: Install the slot script
   ansible.builtin.copy:
     src: "{{ twin_slots_twinhost_dir }}/twin-net.sh"
@@ -14,14 +26,6 @@
     group: root
     mode: "0755"
   notify: Restart the twin slots
-
-- name: Directory of the configuration
-  ansible.builtin.file:
-    path: /etc/rsh
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
 
 # `slots` reads the configuration and prints the slots, without touching anything.
 - name: Write the slot configuration

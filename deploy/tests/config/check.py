@@ -345,9 +345,9 @@ def check_guide_image_copy() -> None:
     def built(tag: str) -> str:
         image = build / "debian"
         shutil.rmtree(image, ignore_errors=True)
-        image.mkdir()
+        (image / "host-keys").mkdir(parents=True)
         files = {}
-        for part in ("vmlinuz", "initrd.img", "disk.img"):
+        for part in ("vmlinuz", "initrd.img", "disk.img", "kind.yaml", "host-keys/ssh_host_ed25519_key"):
             data = f"{part} of build {tag}\n".encode()
             (image / part).write_bytes(data)
             files[part] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
@@ -360,10 +360,10 @@ def check_guide_image_copy() -> None:
 
     problems: list[str] = []
 
-    def deliver(tag: str, in_use: str, corrupt=False, pinned=None) -> int:
+    def deliver(tag: str, in_use: str, spoil=None, pinned=None) -> int:
         digest = built(tag)
-        if corrupt:
-            (build / "debian/disk.img").write_text("half of a disk\n")
+        if spoil:
+            (build / "debian" / spoil).write_text("not what the build wrote\n")
         status, out, err = run(["bash", "-c", copy], env=env)
         if status:
             problems.append(f"the copy of build {tag} failed: {out}{err}")
@@ -380,7 +380,9 @@ def check_guide_image_copy() -> None:
         problems.append(f"the first image is not in place: {disk('debian')!r}")
     if deliver("two", disk("debian")) or (place and (disk("debian"), disk("next/debian")) != ("two", "one")):
         problems.append(f"after the second: in use {disk('debian')!r}, beside it {disk('next/debian')!r}")
-    for label, extra in (("a disk that is not the build's", {"corrupt": True}),
+    for label, extra in (("a disk that is not the build's", {"spoil": "disk.img"}),
+                         ("a host key that is not the build's", {"spoil": "host-keys/ssh_host_ed25519_key"}),
+                         ("a file the manifest does not list", {"spoil": "host-keys/ssh_host_rsa_key"}),
                          ("a manifest that is not the pinned one", {"pinned": "0" * 64})):
         before = disk("debian")
         if deliver("three", before, **extra) == 0 and place:
@@ -505,10 +507,11 @@ TWIN_IMAGE = Path("/var/lib/rsh-twin/debian")
 TWIN_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 
 
-def twin_image(change=None) -> dict:
-    """A stand-in for the output of twins/debian/build.sh: its kind.yaml is written
-    by the build's own code from its persona, the kernel and disk are random bytes
-    and the host keys real ones. Returns the manifest."""
+def twin_image(change=None, then=None) -> dict:
+    """A stand-in for the output of twins/debian/build.sh: its kind.yaml and the
+    manifest's list are made by the build's own code, the kernel and disk are
+    random bytes and the host keys real ones. `change` alters the manifest before
+    it is written, `then` the directory afterwards. Returns the manifest."""
     spec = importlib.util.spec_from_file_location("assemble", REPO / "twins/debian/lib/assemble.py")
     assemble = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(assemble)
@@ -519,8 +522,7 @@ def twin_image(change=None) -> dict:
     if status != 0:
         raise SystemExit(f"twins/debian/lib/persona.py: {err}")
     persona = json.loads((TWIN_IMAGE / "persona.json").read_text())
-    names = ("vmlinuz", "initrd.img", "disk.img")
-    for name in names:
+    for name in ("vmlinuz", "initrd.img", "disk.img"):
         (TWIN_IMAGE / name).write_bytes(os.urandom(4096))
     (TWIN_IMAGE / "kind.yaml").write_text(assemble.kind_yaml(persona, TWIN_ARCH, str(TWIN_IMAGE)))
     net = persona["network"]
@@ -537,16 +539,58 @@ def twin_image(change=None) -> dict:
         (TWIN_IMAGE / "host-keys" / f"ssh_host_{kind}_key").write_bytes(
             key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
                               serialization.NoEncryption()))
+        (TWIN_IMAGE / "host-keys" / f"ssh_host_{kind}_key.pub").write_bytes(
+            key.public_key().public_bytes(serialization.Encoding.OpenSSH,
+                                          serialization.PublicFormat.OpenSSH))
     manifest = {
         "builder": "twins/debian",
         "kind": persona["kind"],
         "arch": TWIN_ARCH,
-        "files": {name: assemble.digest(TWIN_IMAGE / name) for name in names},
+        "files": assemble.image_files(str(TWIN_IMAGE)),
     }
     if change:
         change(manifest)
     (TWIN_IMAGE / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    if then:
+        then()
     return manifest
+
+
+def check_twin_image_files() -> None:
+    """The role puts an image to use only if every file of the directory is the one
+    its manifest lists: the kind, the persona and the host keys as much as the disk."""
+    def other(name: str):
+        def rewrite() -> None:
+            path = TWIN_IMAGE / name
+            path.write_bytes(path.read_bytes() + b"\n# edited after the build\n")
+        return rewrite
+
+    def boot_files_only(manifest) -> None:
+        manifest["files"] = {k: v for k, v in manifest["files"].items() if k in ("vmlinuz", "initrd.img", "disk.img")}
+
+    edited = [(f"{n} edited after the build", None, other(n), "does not match its manifest.json")
+              for n in ("kind.yaml", "twin-net.conf", "persona.json", "host-keys/ssh_host_ed25519_key",
+                        "host-keys/ssh_host_rsa_key.pub")]
+    for label, change, then, message in (
+        ("as built", None, None, None),
+        *edited,
+        ("a file the build did not write", None, lambda: (TWIN_IMAGE / "host-keys/extra").write_text("x\n"),
+         "does not list exactly"),
+        ("a manifest that lists the boot files only", boot_files_only, None, "does not list exactly"),
+    ):
+        twin_image(change, then)
+        problems = ansible_render("twin_slots", "farm-1.rsh.internal.example",
+                                  {"rsh_tasks_from": "image", "rsh_gather_facts": True},
+                                  Path("/tmp/secrets/twin-image"), inventory="gcp")
+        output = "\n".join(problems)
+        name = f"ansible twin_slots, the image: {label}"
+        if message is None:
+            report(name, [e[-1500:] for e in problems])
+        elif not problems:
+            report(name, ["the role accepted it"])
+        else:
+            # Ansible folds a long message over several lines.
+            report(name, [] if message in " ".join(output.split()) else [output[-1500:]])
 
 
 def twin_variables(seed: str) -> dict:
@@ -695,6 +739,86 @@ def check_a_failed_check_contains() -> None:
     report("containment: a failed slot check or self-test starts it", problems)
 
 
+def check_slot_files_change_with_the_slots_down() -> None:
+    """The timer's check contains the twins for good when the slot script or its
+    configuration is not what made the slots: before either is replaced, a running check
+    is let finish and the slots are stopped, and only then. A `systemctl` that records
+    what it is asked stands in for systemd."""
+    name = "ansible twin_slots: the slots are down before their script or configuration changes"
+    host = "farm-1.rsh.internal.example"
+    network = yaml.safe_load((DEPLOY / "ansible/roles/twin_slots/tasks/network.yml").read_text())
+    order = [task.get("ansible.builtin.import_tasks")
+             or (task.get("ansible.builtin.copy") or task.get("ansible.builtin.template") or {}).get("dest")
+             for task in network]
+    writes = ("/usr/local/sbin/twin-net.sh", "/etc/rsh/twin-net.conf")
+    if "quiesce.yml" not in order or any(order.index(w) < order.index("quiesce.yml") for w in writes):
+        return report(name, [f"network.yml does not stop the slots before it writes {writes}"])
+
+    base = Path("/tmp/render/quiesce")
+    shutil.rmtree(base, ignore_errors=True)
+    calls, fake = base / "calls", Path("/usr/local/sbin/systemctl")
+    write(base / "placeholder", "")
+    # `is-active`: the slots answer what the file says, the check is running as many
+    # times as the count says.
+    write(fake, f"""#!/bin/sh
+echo "$*" >>{calls}
+case "$*" in
+    "is-active rsh-twin-net.service") cat {base}/net ;;
+    "is-active rsh-twin-net-check.service")
+        n=$(cat {base}/checking)
+        if [ "$n" -gt 0 ]; then echo $((n - 1)) >{base}/checking; echo activating; else echo inactive; fi ;;
+    show*) printf 'LoadState=loaded\\nActiveState=active\\nSubState=exited\\nUnitFileState=enabled\\n' ;;
+esac
+""", 0o755)
+    script = DEPLOY / "twinhost/twin-net.sh"
+    variables = {"rsh_tasks_from": "quiesce", "twin_slots_count": 4,
+                 "twin_slots_guest": {"GUEST_ADDRESS": "10.20.4.12", "GUEST_PREFIX": "24",
+                                      "GATEWAY": "10.20.4.1", "SERVICE_PORTS": "22"}}
+
+    def quiesce(net="active", checking=0, count=4) -> list[str]:
+        """What systemctl was asked, the play's failure first if it failed."""
+        calls.unlink(missing_ok=True)
+        (base / "net").write_text(f"{net}\n")
+        (base / "checking").write_text(f"{checking}\n")
+        errors = ansible_render("twin_slots", host, {**variables, "twin_slots_count": count},
+                                Path("/tmp/secrets/quiesce"), inventory="gcp")
+        return [e[-600:] for e in errors] + (calls.read_text().splitlines() if calls.is_file() else [])
+
+    try:
+        # The files as the role writes them (without its services).
+        Path("/etc/systemd/system").mkdir(parents=True, exist_ok=True)
+        errors = ansible_render("twin_slots", host,
+                                {**variables, "rsh_tasks_from": "network", "twin_slots_container_test": True},
+                                Path("/tmp/secrets/quiesce"), inventory="gcp")
+        if errors:
+            return report(name, [e[-600:] for e in errors])
+        conf, installed = Path("/etc/rsh/twin-net.conf"), Path("/usr/local/sbin/twin-net.sh")
+        written = conf.read_text()
+        stop, look = "stop rsh-twin-net.service", "is-active rsh-twin-net-check.service"
+        problems = []
+
+        asked = quiesce()
+        if stop in asked or look in asked:
+            problems.append(f"nothing changes and the slots are stopped: {asked}")
+        # One of the two files differs at a time.
+        for label, earlier, kwargs, looks in (
+            ("another script", "#!/bin/sh\n# earlier\n", {}, 1),
+            ("another slot count, during a check", None, {"count": 3, "checking": 2}, 3),
+        ):
+            write(installed, earlier or script.read_text(), 0o755)
+            asked = quiesce(**kwargs)
+            if stop not in asked or asked[:asked.index(stop)].count(look) != looks:
+                problems.append(f"{label}: not stopped after {looks} look(s) at the check: {asked}")
+        if conf.read_text() != written:
+            problems.append("the guard writes the configuration itself")
+        asked = quiesce(net="inactive", count=3)
+        if stop in asked:
+            problems.append(f"slots that are not up are stopped: {asked}")
+    finally:
+        fake.unlink(missing_ok=True)
+    report(name, problems)
+
+
 def check_contained_twins_are_not_started() -> None:
     """No task of role twin_slots starts, restarts or checks the slots or the
     agent of a contained host."""
@@ -705,7 +829,8 @@ def check_contained_twins_are_not_started() -> None:
             service = task.get("ansible.builtin.systemd_service") or {}
             command = str(task.get("ansible.builtin.command", ""))
             units = [service.get("name"), *(task.get("loop") or [] if service else [])]
-            starts = service.get("state") and any("rsh-twin" in str(unit) for unit in units)
+            # Stopping is allowed: it is what a contained host already is.
+            starts = service.get("state") not in (None, "stopped") and any("rsh-twin" in str(unit) for unit in units)
             if starts or "twin-net.sh check" in command:
                 seen += 1
                 if "twin_slots_contained" not in f"{service.get('state')} {task.get('when')}":
@@ -867,6 +992,12 @@ def check_twin_agent_follows_the_image() -> None:
             report(name, ["the stand-in kind.yaml has no max_pids: 128 to change"])
             return
         write(kind, changed, 0o644)
+        # As a build leaves it: the manifest lists the kind it wrote.
+        listed = TWIN_IMAGE / "manifest.json"
+        manifest = json.loads(listed.read_text())
+        data = changed.encode()
+        manifest["files"]["kind.yaml"] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        listed.write_text(json.dumps(manifest, indent=2))
         limit = render()
         twin_image()  # the same persona, another disk: only the manifest differs
         image = render()
@@ -1939,6 +2070,8 @@ def main() -> int:
     check_twin_agent_follows_the_image()
     check_ansible_twin_slots_on_a_twin_host()
     check_twin_slot_refusals()
+    check_twin_image_files()
+    check_slot_files_change_with_the_slots_down()
     check_contained_twins_are_not_started()
     check_a_failed_check_contains()
     check_upgrade_restarts_once()
