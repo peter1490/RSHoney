@@ -62,3 +62,15 @@ docker rm -f rsh-farm-capture
 
 `read -s` turns the echo off and drops what is already waiting, so an answer pasted with its
 command is lost, and the next thing typed is what `read` takes: the recording shows it.
+
+`bash-corrected-input.json` (corrected, completed and recalled lines: hidden, echoed, and typed
+ahead of the shell) was recorded the same way later that day, in a container of
+`debian:trixie-slim` (sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0),
+Debian 13.8 with `bash` 5.2.37-2+b10 and nothing added:
+
+```sh
+docker run -d --name rsh-farm-capture -h twin-host --entrypoint sh debian:trixie-slim -c 'sleep 900'
+docker exec -u root rsh-farm-capture useradd -m -s /bin/bash admin
+python3 -I capture-hidden-input.py rsh-farm-capture sessions bash-corrected-input
+docker rm -f rsh-farm-capture
+```

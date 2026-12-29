@@ -5,7 +5,7 @@ SSH twin hand-over: what it must never report as a command, and what it still mu
 Drives `docker exec -it` of this machine on a pseudo-terminal against a real bash and keeps
 both directions in the order the terminal saw them. See PROVENANCE.md for the container.
 
-    python3 capture-hidden-input.py CONTAINER OUTPUT_DIRECTORY
+    python3 capture-hidden-input.py CONTAINER OUTPUT_DIRECTORY [SESSION ...]
 
 Each session is one JSON file, as capture-shell-sessions.py writes them. Every secret is
 made up, and holds "Zq7" so that a test can look for it everywhere.
@@ -22,8 +22,8 @@ import termios
 import time
 
 COLS, ROWS = 80, 24
-ENTER, BACK, CTRL_C, CTRL_D, ESC, TAB, UP, LEFT = (
-    "\r", "\x7f", "\x03", "\x04", "\x1b", "\t", "\x1b[A", "\x1b[D",
+ENTER, BACK, CTRL_C, CTRL_D, CTRL_W, ESC, TAB, UP, LEFT = (
+    "\r", "\x7f", "\x03", "\x04", "\x17", "\x1b", "\t", "\x1b[A", "\x1b[D",
 )
 
 
@@ -98,10 +98,42 @@ ALTERNATE = [
     *line("exit"),
 ]
 
+# What the program reads is shown by its length, on the row where it was typed.
+READS = "read -s PW; echo is-${#PW}"
+CORRECTED = [
+    *line(READS), *pasted("wrong" + CTRL_W + "Zq7-whole" + ENTER), *line("id -un"),
+    *line(READS), *keys("wrong"), CTRL_W, *line("Zq7-keyed"), *line("id -un"),
+    *line(READS), *pasted("Zq7-t" + TAB + "ab" + ENTER), *line("id -un"),
+    *line(READS), *pasted("Zq7-le" + LEFT + "ft" + ENTER), *line("id -un"),
+    *line("read -sp 'PIN: ' PW; echo is-${#PW}"),
+    *pasted("wrong" + CTRL_W + "Zq7-prompted" + ENTER), *line("id -un"),
+    *line("read -sp 'PIN: ' PW; echo is-${#PW}"),
+    *pasted("Zq7-q" + TAB + "x" + ENTER), *line("id -un"),
+    *line("read -s A; read -s B; echo ${#A}-${#B}"), *line("Zq7-first"),
+    *keys("wrong"), CTRL_W, *line("Zq7-second"), *line("id -un"),
+    # The echo is on: what was corrected is a line like another.
+    *line("read A; echo it-is-$A"), *pasted("wrong" + CTRL_W + "shown-whole" + ENTER),
+    *line("read A; echo it-is-$A"), *keys("wrong"), CTRL_W, *line("shown-keyed"),
+    *line("cat > /tmp/edited"), *keys("one"), TAB, *line("two"), *line("three"),
+    *keys("fo"), LEFT, *line("ur"), CTRL_D,
+    # A question with a line editor of its own.
+    *line("read -e -p 'file: ' F"), *keys("/etc/hostn"), TAB, ENTER,
+    *line("read -e -p 'file: ' F"), *pasted("/etc/hostn" + TAB + ENTER),
+    *line("read -e -p 'name: ' N"), *keys("bo"), LEFT, *line("x"),
+    # Ahead of the shell, which draws it as it reads it.
+    *line("sleep 2"), UP, UP, ENTER, Wait(2.5), CTRL_C,
+    *line("sleep 2"), *keys("cat /etc/hostn"), TAB, ENTER, Wait(2.5),
+    *line("sleep 2"), *keys("cat /etc/hostn"), TAB, Wait(2.5), ENTER,
+    *line("sleep 2"), *keys("echo not-this"), CTRL_W, *line("this"), Wait(2.5),
+    *pasted("cd /tmp" + ENTER + UP + UP + ENTER),
+    *line("exit"),
+]
+
 SESSIONS = {
     "bash-hidden-input": HIDDEN,
     "bash-echoed-input": ECHOED,
     "bash-alternate-input": ALTERNATE,
+    "bash-corrected-input": CORRECTED,
 }
 
 
@@ -110,8 +142,8 @@ class Session:
         self.pid, self.master = pty.fork()
         if self.pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-            os.execvp("docker", [
-                "docker", "exec", "-it", "-u", "admin", "-w", "/home/admin",
+            os.execvp("env", [
+                "env", "DOCKER_CLI_HINTS=false", "docker", "exec", "-it", "-u", "admin", "-w", "/home/admin",
                 "-e", "TERM=xterm-256color", "-e", "HOME=/home/admin", container, "bash", "-i",
             ])
         self.events = []
@@ -160,8 +192,10 @@ class Session:
 
 
 def main():
-    container, out = sys.argv[1], sys.argv[2]
+    container, out, *names = sys.argv[1:]
     for name, script in SESSIONS.items():
+        if names and name not in names:
+            continue
         session = Session(container)
         session.run(script)
         with open(os.path.join(out, name + ".json"), "w") as f:

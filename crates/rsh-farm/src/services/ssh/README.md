@@ -360,7 +360,8 @@ twin image have to agree.
   - **the echo decides what is a command.** A line is one only if the terminal showed what
     was typed: where it was typed, or behind the shell's prompt that drew it again (typed
     ahead of a slow command, or of the shell). A line typed with a key that edits, recalls or
-    completes is only ever what the screen shows: where it was typed, or behind a shell's
+    completes at a shell's prompt is only ever what the screen shows: where it was typed, or
+    behind a shell's
     prompt, also one that changed with the directory or the user (`user@host:/tmp$ `,
     `root@host:~# `, `[user@host dir]$ `, `bash-5.2# `, `> `); the prompt is no part of the
     text. A prompt drawn after such a line was entered is left to a line typed behind it when
@@ -370,9 +371,11 @@ twin image have to agree.
     it (`read -s`, `stty -echo`, `getpass`, `sudo`, a masked `****`, a twin that draws what
     was not typed): a `rshoney.credential` event as the emulator's prompts give. So are
     further answers typed behind a hidden one with nothing drawn in between, and the
-    credential holds what the program was given where the answer was corrected: Backspace, Ctrl-W and Ctrl-U apply
-    as the terminal driver applies them (Tab and the arrows are left out). `context` is
-    what stood before the cursor when it was typed, empty when nothing did; `command` is the
+    credential holds what the program was given where the answer was corrected: Backspace,
+    Ctrl-W and Ctrl-U apply as the terminal driver applies them (Tab and the arrows are left
+    out). What a program writes on the row of such an answer is not taken for it: at the
+    first column only the driver's own echo of the keys is (`^[[A` for an arrow), or what the
+    shell draws of them behind its next prompt. `context` is what stood before the cursor when it was typed, empty when nothing did; `command` is the
     command line that was running, when known. `in_session`, `channel`, `twin: true`, no
     `result` (whether the machine took it is not known), the account only when the context
     names it. Nothing of it is in a command event, an argument or an anomaly, and what follows
@@ -388,8 +391,8 @@ twin image have to agree.
   - lines given up unread (more than 512 waiting, an interrupt, a program that takes the
     screen over, when no later prompt says they had their chance to show), and lines with
     editing keys of which nothing was typed or read (a recall the screen did not show), are
-    counted and their text withheld: the anomaly `twin_input_withheld` gives the number. What was typed is
-    still in `typed_data` and in the recording. Without a terminal there is no echo to see:
+    counted and their text withheld: the anomaly `twin_input_withheld` gives the number. What
+    was typed is still in `typed_data` and in the recording. Without a terminal there is no echo to see:
     the line after `su`, `sudo -S`, or the two after `passwd`, are taken for secrets;
   - a shell without a terminal: each line of its input, without output.
   Lines over `max_commands` are counted in the anomaly `twin_commands_not_reported`.
@@ -502,12 +505,18 @@ The line reader is tested on sessions recorded from OpenSSH with `bash` 5.2 and 
 (`tests/fixtures/twin/sessions/`, `PROVENANCE.md`): completion, history, Ctrl-R, editing,
 wrapped lines, pastes, `less` and `vi`, password prompts. Hidden input is tested on
 `bash` 5.2 in a container, with `python3`'s `getpass`, `screen` and `vim`
-(`capture-hidden-input.py`). Several answers in a row, a changed prompt and editing keys in a
-hidden answer are tested on streams written as `bash` draws them, not on recordings. Other
-shells (`zsh`, `fish`, a Windows `cmd` over SSH), customised prompts and `set -o vi` are not: a
-line their screen does not show as typed is taken for hidden input.
+(`capture-hidden-input.py`), and so are corrected answers, hidden and echoed, and lines
+recalled or completed ahead of the shell. The other cases of several answers in a row and of a
+changed prompt are tested on streams written as `bash` draws them, and one case of each in the
+Debian machine below. Other shells (`zsh`, `fish`, a Windows `cmd` over SSH), customised prompts
+and `set -o vi` are not: a line their screen does not show as typed is taken for hidden input.
 
-Not verified: a Firecracker twin end to end, and an image other than the lab's.
+`a_login_ends_in_a_real_debian` (`tests/it/svc_ssh_firecracker.rs`) is the whole of it: an
+unprivileged farm, the twin agent, and the Debian of `twins/debian` in a Firecracker machine. It
+is skipped without KVM and a built image (its first lines say what it needs): `cargo test` does not
+say anything of it. It has run on arm64 only.
+
+Not verified: an image other than the lab's and that one, and x86_64.
 
 ## Known gaps
 
@@ -538,7 +547,9 @@ Not verified: a Firecracker twin end to end, and an image other than the lab's.
   event); a hidden answer sent whole (pasted), that a program then writes by itself before the
   next prompt, is taken for echoed (a later answer is not, when the one before it was typed
   key by key); lines sent key by key faster than the terminal answers, in a shell that does
-  not draw them again behind its prompt (`dash`), are taken for hidden input; and an intruder
+  not draw them again behind its prompt (`dash`), are taken for hidden input; so is an answer
+  sent whole to a question with a line editor of its own (`read -e -p 'name: '`) when an arrow
+  moved within it; and an intruder
   who turns the echo off has the lines that follow reported as hidden input, not as commands.
 - A prompt of another form than those above (`user@host ~ $ `, one without a blank) is not
   told from the line when it changes: a recalled or completed line typed ahead of it may then

@@ -267,6 +267,39 @@ async fn a_login_ends_in_a_real_debian() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         typed(&mut channel, &mut run, answer, "got-12").await;
     }
+    // Two in a row, typed key by key with nothing drawn in between; and one that is corrected.
+    let two = "read -s A; read -s B; echo $B; echo both-${#A}";
+    typed(&mut channel, &mut run, two, "both-${#A}").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for answer in ["hunter2-one\r", "hunter2-two\r"] {
+        for key in answer.bytes() {
+            channel.data_bytes(vec![key]).await.unwrap();
+            // As fast as nobody types, but not one packet.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Between the two, bash turns the echo on and off again.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    read_until(&mut channel, &mut run, "both-11").await;
+    let corrected = "read -s PW; echo is-${#PW}";
+    typed(&mut channel, &mut run, corrected, "is-${#PW}").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    typed(&mut channel, &mut run, "wrong\x17hunter2-kept", "is-12").await;
+    // A line recalled behind a prompt that has changed, sent with the one that changes it.
+    typed(
+        &mut channel,
+        &mut run,
+        "echo recalled-$((40+2))",
+        "recalled-42",
+    )
+    .await;
+    typed(
+        &mut channel,
+        &mut run,
+        "cd /tmp\r\x1b[A\x1b[A",
+        "recalled-42",
+    )
+    .await;
     // Something that goes on after the intruder has left.
     let late =
         "(sleep 4; curl -s -m 5 http://late.example/beacon) >/dev/null 2>&1 & disown; echo started";
@@ -291,6 +324,14 @@ async fn a_login_ends_in_a_real_debian() {
         .await;
     since("the beacon was seen");
     farm.wait_summaries(2).await;
+    // What was read, for a run that goes wrong.
+    for e in &events {
+        match str_at(e, "/event/dataset") {
+            "rshoney.command" => eprintln!("command: {}", str_at(e, "/process/command_line")),
+            "rshoney.credential" => eprintln!("credential: {}", e["rshoney"]["credential"]),
+            _ => {}
+        }
+    }
     let sessions = opened(&events);
     assert_eq!(sessions.len(), 2, "{sessions:?}");
     assert_events_valid(&events);
@@ -318,6 +359,20 @@ async fn a_login_ends_in_a_real_debian() {
             assert_eq!(str_at(e, "/event/dataset"), "rshoney.credential", "{e}");
         }
     }
+
+    command(&events, two);
+    command(&events, corrected);
+    for answer in ["hunter2-one", "hunter2-two", "hunter2-kept"] {
+        secret(&events, answer);
+    }
+    // The second answer is in the output of the command that shows it, and in no command line.
+    let lines: Vec<&str> = (events.iter())
+        .map(|e| str_at(e, "/process/command_line"))
+        .collect();
+    assert!(!lines.iter().any(|l| l.contains("hunter2")), "{lines:?}");
+    let recalled = lines.iter().filter(|l| **l == "echo recalled-$((40+2))");
+    assert_eq!(recalled.count(), 2, "{lines:?}");
+    command(&events, "cd /tmp");
 
     // Whose the traffic was.
     for url in ["evil.example/stage2.sh", "203.0.113.9"] {

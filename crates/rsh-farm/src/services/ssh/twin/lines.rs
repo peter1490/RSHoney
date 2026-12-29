@@ -116,6 +116,18 @@ struct Typing {
     mute: bool,
     /// The line before, not yet read, was entered at a shell's prompt: it is a command.
     follows_command: bool,
+    /// A word was erased (Ctrl-W), as the terminal driver and a line editor both do.
+    word_erased: bool,
+    /// The length of `plain` when the first key that only a line editor takes was typed.
+    stem: usize,
+    /// An edited line typed at the first column, where no line editor was reading: what the
+    /// terminal driver shows of its keys.
+    driver: Option<String>,
+    /// It showed that.
+    driver_showed: bool,
+    /// An edited answer to a program's question, and nothing was drawn while it was typed:
+    /// what is drawn there later is the program's unless it starts with what was typed.
+    doubted: bool,
 }
 
 /// Where the typed bytes are inside an escape sequence.
@@ -161,6 +173,9 @@ enum Seen {
     Here(Option<String>),
     /// As the end of a line that fills the screen, its start gone.
     Tail,
+    /// As the terminal driver shows keys: a shell will draw what it makes of them, a program
+    /// takes them as they are.
+    Keys,
 }
 
 /// What a terminal draws of typed text: what takes no cell is dropped.
@@ -335,6 +350,12 @@ impl Terminal {
             let from = line.text.len().saturating_sub(after.len());
             let drawn_since = from > 0 || !self.announces || self.prompts > typing.prompts;
             match prompt_length(&line.text).filter(|end| drawn_since && *end > from) {
+                None if typing.driver.is_some() => {
+                    if let Some(seen) = self.seen_ahead(typing, after) {
+                        return Some(seen);
+                    }
+                }
+                None if typing.doubted && !starts_as_typed(typing, after) => {}
                 None => return here(after),
                 Some(end) => {
                     let rest = line.text.get(end..).filter(|r| !r.is_empty());
@@ -346,17 +367,17 @@ impl Terminal {
         }
         // Drawn again after a prompt: the one before this line, or another one, as a shell's
         // changes with its directory and its user.
-        let own = typing.anchor.as_ref().map(|a| a.prompt.as_str());
-        let prompt = own
-            .filter(|p| !p.is_empty() && !typing.alternate)
-            .unwrap_or(&self.prompt);
+        let own = (typing.anchor.as_ref().map(|a| a.prompt.as_str()))
+            .filter(|p| !p.is_empty() && !typing.alternate);
+        let prompt = own.unwrap_or(&self.prompt);
         let behind = hidden.and_then(|at| line.text_from(at.row, at.col));
         let known = (!prompt.is_empty() && (!typing.alternate || shell_prompt(prompt)))
             .then(|| {
                 let whole = line.text.strip_prefix(prompt);
                 whole.or_else(|| behind.as_deref()?.strip_prefix(prompt))
             })
-            .flatten();
+            .flatten()
+            .filter(|rest| own.is_none() || !typing.doubted || starts_as_typed(typing, rest));
         // Another one only where the shell reads a line, as far as it says.
         let another = !typing.alternate && (!self.announces || self.reading);
         let rest = known.or_else(|| {
@@ -368,6 +389,19 @@ impl Terminal {
         });
         rest.filter(|r| !r.is_empty() && !self.of_a_later_line(at, r))
             .and_then(here)
+    }
+
+    /// An edited line typed at the first column, `row` being what stands there: its keys as the
+    /// terminal driver shows them, or these and then the shell's prompt with what it made of
+    /// them. Anything else a program wrote.
+    fn seen_ahead(&self, typing: &Typing, row: &str) -> Option<Seen> {
+        let keys = typing.driver.as_deref()?;
+        if row == keys.trim_end() {
+            return Some(Seen::Keys);
+        }
+        let prompt = Some(self.prompt.as_str()).filter(|p| shell_prompt(p))?;
+        let (before, rest) = row.split_once(prompt)?;
+        (keys.starts_with(before) && !rest.is_empty()).then(|| Seen::Here(Some(rest.to_owned())))
     }
 
     /// Whether a prompt drawn since the line at `at` was entered is that of a line waiting
@@ -458,6 +492,13 @@ impl Terminal {
             }
             return;
         };
+        if matches!(seen, Seen::Keys) {
+            // The shell's prompt, or the next line, says what became of it.
+            if let Some(w) = self.waiting.get_mut(at) {
+                w.typing.driver_showed = true;
+            }
+            return;
+        }
         // Those typed before it never showed.
         for _ in 0..at {
             if let Some(w) = self.waiting.pop_front() {
@@ -517,11 +558,18 @@ impl Terminal {
                 let text = typing.plain.clone();
                 self.finish(typing, text, false, None);
             }
+            Seen::Keys => self.hidden(typing),
         }
     }
 
-    /// A line whose characters the terminal never showed: hidden input, and no command.
-    fn hidden(&mut self, typing: Typing) {
+    /// A line whose characters the terminal never showed: hidden input, and no command. Keys
+    /// that it did show, and that no shell drew again, were a program's to read.
+    fn hidden(&mut self, mut typing: Typing) {
+        if let Some(keys) = typing.driver.take_if(|_| typing.driver_showed) {
+            let text = keys.trim_end().as_bytes().to_vec();
+            self.finish(typing, text, true, None);
+            return;
+        }
         let context = typing.anchor.as_ref().map(|a| a.prompt.clone());
         let context = context.unwrap_or_default();
         if typing.alternate && context.trim().is_empty() {
@@ -622,7 +670,8 @@ impl Terminal {
     /// others nothing is known.
     fn abandon(&mut self) {
         while let Some(w) = self.waiting.pop_front() {
-            if w.typing.prompts < self.prompts && w.shown.is_empty() {
+            let had_its_chance = w.typing.prompts < self.prompts || w.typing.driver_showed;
+            if had_its_chance && w.shown.is_empty() {
                 self.hidden(w.typing);
             } else {
                 self.withhold(&w.typing);
@@ -1138,7 +1187,10 @@ impl LineReader {
                 typing.cut = true;
             }
         }
-        typing.edited |= edits;
+        if edits && !typing.edited {
+            typing.edited = true;
+            typing.stem = typing.plain.len();
+        }
     }
 
     /// The alternate screen is gone. What was typed there and not entered is left behind,
@@ -1175,11 +1227,20 @@ impl LineReader {
         // line before and nothing has been drawn since.
         let still =
             typing.anchor.is_none() && before.is_some_and(|b| b.mute && b.heard == self.outputs);
-        typing.mute =
-            program && typing.heard == self.outputs && (typing.first_input != self.inputs || still);
+        let silent = program && typing.heard == self.outputs;
+        typing.mute = silent && (typing.first_input != self.inputs || still);
         typing.follows_command = before
             .and_then(|b| b.anchor.as_ref())
             .is_some_and(|a| a.at.col > 0 && shell_prompt(&a.prompt));
+        // Where no line editor reads, the terminal driver erases the word, and what is left is
+        // known. Elsewhere only the screen has the line.
+        let place = typing.anchor.as_ref().filter(|_| program);
+        typing.edited |= typing.word_erased && place.is_none();
+        if typing.edited && place.is_some_and(|a| a.at.col == 0) {
+            typing.driver = Some(driver_echo(&typing.typed));
+            terminal.touch(typing.typed.len());
+        }
+        typing.doubted = typing.edited && silent;
         typing.entered = terminal.prompts;
         let mut bytes: usize = terminal.waiting.iter().map(|w| held(&w.typing)).sum();
         while terminal.waiting.len() >= MAX_WAITING
@@ -1249,11 +1310,10 @@ impl LineReader {
                             t.typed.truncate(self.terminal.limits.line_bytes);
                         }
                     }
-                    // Erase a word: the line editor's line is read off the screen, what a
-                    // program that echoes nothing is given follows the terminal driver.
                     0x17 => {
-                        self.key(&[b], None, true);
+                        self.key(&[b], None, false);
                         if let Some(t) = &mut self.current {
+                            t.word_erased = true;
                             erase_word(&mut t.plain);
                         }
                     }
@@ -1330,6 +1390,50 @@ impl LineReader {
         self.current = None;
         self.settle()
     }
+}
+
+/// Whether `shown` starts with what was typed before the first key for a line editor.
+fn starts_as_typed(typing: &Typing, shown: &str) -> bool {
+    let stem = typing.plain.get(..typing.stem).unwrap_or(&typing.plain);
+    shown.as_bytes().starts_with(stem)
+}
+
+/// What the terminal driver shows of `typed` from the first column, with its echo on: a control
+/// character as `^X`, a tab as blanks, and nothing of what was erased.
+fn driver_echo(typed: &[u8]) -> String {
+    let mut kept: Vec<u8> = Vec::new();
+    for &b in typed {
+        match b {
+            0x7f | 0x08 => pop_char(&mut kept),
+            0x15 => kept.clear(),
+            0x17 => erase_word(&mut kept),
+            _ => kept.push(b),
+        }
+    }
+    let mut shown = String::new();
+    let mut column = 0_usize;
+    for c in String::from_utf8_lossy(&kept).chars() {
+        let mut put = |c: char| {
+            shown.push(c);
+            column = column.saturating_add(c.width().unwrap_or(0));
+        };
+        match c {
+            '\t' => {
+                put(' ');
+                while !column.is_multiple_of(8) {
+                    shown.push(' ');
+                    column = column.saturating_add(1);
+                }
+            }
+            '\0'..='\x1f' => {
+                put('^');
+                put(char::from(u8::try_from(u32::from(c)).unwrap_or(0) | 0x40));
+            }
+            _ if c.width().is_some_and(|w| w > 0) => put(c),
+            _ => {}
+        }
+    }
+    shown
 }
 
 /// The terminal driver's word erase: the blanks and marks that end the line, then the word.
@@ -1767,6 +1871,80 @@ mod tests {
                 "exit"
             ]
         );
+    }
+
+    #[test]
+    fn captured_corrections_are_read_as_the_program_or_the_shell_got_them() {
+        let lines = session!("bash-corrected-input");
+        let secret = |text: &str, context: &str| (format!("{MARK}-{text}"), context.to_owned());
+        assert_eq!(
+            secrets(&lines),
+            [
+                secret("whole", ""),
+                secret("keyed", ""),
+                // A tab and an arrow are left out.
+                secret("tab", ""),
+                secret("left", ""),
+                secret("prompted", "PIN:"),
+                secret("qx", "PIN:"),
+                secret("first", ""),
+                secret("second", ""),
+            ]
+        );
+        let reads = "read -s PW; echo is-${#PW}";
+        let asks = "read -sp 'PIN: ' PW; echo is-${#PW}";
+        let two = "read -s A; read -s B; echo ${#A}-${#B}";
+        let commands = commands(&lines);
+        let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+        assert_eq!(
+            commands,
+            [
+                reads,
+                "id -un",
+                reads,
+                "id -un",
+                reads,
+                "id -un",
+                reads,
+                "id -un", // Hidden.
+                asks,
+                "id -un",
+                asks,
+                "id -un",
+                two,
+                "id -un",
+                // Echoed: what is left of the word, on the row where it was typed.
+                "read A; echo it-is-$A",
+                "shown-whole",
+                "read A; echo it-is-$A",
+                "shown-keyed",
+                // A program that takes the keys as they are.
+                "cat > /tmp/edited",
+                "one     two",
+                "three",
+                "fo^[[Dur",
+                // A question with a line editor.
+                "read -e -p 'file: ' F",
+                "/etc/hostname",
+                "read -e -p 'file: ' F",
+                "/etc/hostname",
+                "read -e -p 'name: ' N",
+                "bxo",
+                // Typed ahead of the shell: what it made of the keys.
+                "sleep 2",
+                "read -e -p 'name: ' N",
+                "sleep 2",
+                "cat /etc/hostname",
+                "sleep 2",
+                "cat /etc/hostname",
+                "sleep 2",
+                "echo not-this",
+                "cd /tmp",
+                "echo not-this",
+                "exit",
+            ]
+        );
+        assert!(lines.iter().all(|l| !l.withheld), "{lines:?}");
     }
 
     #[test]
