@@ -198,13 +198,69 @@ Driver configuration (operator side, not per kind): `DockerDriverConfig` (`insta
 `gateway: { upstream, dns_upstream, udp_upstream, uplink_network, uplink_masquerade,
 relay_port, egress_port, dns_port, udp_relay_port (15002), udp_agent_port (15054),
 max_connections, idle_timeout_secs, memory_mib }`,
-`shape_bandwidth`), `FirecrackerDriverConfig` (binary, runtime directory, pre-provisioned
-`tap_devices`, `jailer: { jailer_binary, chroot_base_dir, uid, gid, cgroup_version,
-cgroup_root, parent_cgroup, netns, memory_overhead_mib, cpu_period_us, max_open_files }`;
-per kind `scratch_drive_id` and `jail_files`), and `QemuDriverConfig` (binary, runtime
+`shape_bandwidth`), `FirecrackerDriverConfig` (below), and `QemuDriverConfig` (binary, runtime
 directory, `network: { mode: tap, devices: [...] }` or `{ mode: user_restricted, bind:
 127.0.0.1 }`, QMP, job-poll and restore timeouts, `qemu_img_binary`, `bounded_overlays`
 (true), `tc_binary`).
+
+### Firecracker
+
+```yaml
+# Driver (operator side).
+firecracker_binary: /usr/local/bin/firecracker
+runtime_dir: /run/rsh-twin        # API sockets and runtime files, one directory per twin
+enable_pci: true                  # virtio over PCI: the guest looks like an ordinary cloud VM
+disk_reserve_mib: 2048            # default: free space that twins' disks never eat into
+api_timeout_ms: 10000             # default
+health_hold_ms: 300               # default
+# Exactly one of `slots` and `tap_devices`.
+slots:                            # one network namespace per twin; needs the jailer
+  - { netns: /run/netns/rshtw0, tap: tap0, address: 10.99.0.2 }
+# tap_devices: [rshtap0]          # pre-made taps in the driver's own network namespace
+jailer:
+  jailer_binary: /usr/local/bin/jailer
+  chroot_base_dir: /srv/rsh-jail
+  uid: 65010
+  gid: 65010
+  # cgroup_version 2, cgroup_root /sys/fs/cgroup, parent_cgroup (the VMM's file name),
+  # netns (not with slots), memory_overhead_mib 64, cpu_period_us 100000, max_open_files 1024
+---
+# A kind's `backend`.
+driver: firecracker
+source:
+  from: boot
+  kernel_path: /var/lib/rsh-twin/debian/vmlinuz
+  initrd_path: /var/lib/rsh-twin/debian/initrd.img   # optional
+  rootfs_path: /var/lib/rsh-twin/debian/disk.img
+  rootfs: private_copy          # read_only (default) | private_copy
+  network_setup: guest          # kernel_argument (default: the driver appends ip=) | guest
+  base_boot_args: "root=/dev/vda1 ro console=tty0 console=ttyS0,115200"
+iface_id: eth0                  # default
+guest_mac: null                 # default: a locally administered address made from the twin id
+scratch_drive_id: null          # not with private_copy
+jail_files: []                  # { host_path, jail_name, mode: read_only | private_copy }
+```
+
+`from: snapshot` takes `snapshot_path`, `mem_path` and the `network` it was taken with. The
+disks a snapshot names are `jail_files`; one that the guest writes is `mode: private_copy`.
+
+- **Slots.** Slot `i` is a namespace with one tap that holds the gateway address and forwards the
+  kind's ports to the guest address; something outside the driver makes it, as root, before the
+  farm starts. The driver gives a slot to one twin at a time and takes it back only when the twin
+  is confirmed gone. The twin's endpoints and its `network_identity` (`twin_address` and
+  `source_addresses`) are the slot's `address`, so twins of one kind can run side by side. The
+  guest's own address is the kind's `network.twin_address`, the same in every slot.
+- **Taps** share the driver's network namespace, so two twins of one kind would claim one
+  address: the driver refuses the second and says to use `slots`.
+- **A private copy** (`private_copy`) is made inside the jail or the runtime directory, owned by
+  the jail uid. It shares blocks when the file system can (`FICLONE`: XFS, btrfs) and otherwise
+  keeps the image's holes. The image is only read. The image must be no larger than
+  `limits.disk_mib`. Before copying, the driver checks that the file system can hold this disk,
+  every disk that other twins may still fill, and `disk_reserve_mib`; a shared copy counts in
+  full, because every write to it can take new space. Without reflink, allow `prepare_ms` for
+  the copy of the image's data.
+- **A root device** named in `base_boot_args` (`root=`) is not declared to Firecracker, which
+  would otherwise append its own `root=/dev/vda`.
 
 ## How each driver contains a twin
 
@@ -306,21 +362,28 @@ it completes) destroys twins of an earlier run or of an interrupted destroy; obj
 instance whose twin label is missing or invalid are removed by `sweep_unattributed()`.
 
 **Firecracker** (`cfg(target_os = "linux")`):
-- one `firecracker --api-sock` process per twin, on a pre-provisioned tap device; with
-  `jailer`, the jailer runs it chrooted at `<chroot_base_dir>/firecracker/<id>/root` as an
-  unprivileged uid/gid, in a cgroup with `cpu.max` from `cpu_millis`, `memory.max` and
-  `pids.max`, and with `RLIMIT_FSIZE` / `RLIMIT_NOFILE`; images are hard-linked into the jail
-  (they must be readable by that uid or gid) or copied;
-- an optional scratch drive (`scratch_drive_id`) is a sparse file of exactly `disk_mib`,
-  the guest's only writable disk;
+- one `firecracker --api-sock` process per twin, on a slot or a tap. With `jailer` it runs
+  chrooted at `<chroot_base_dir>/firecracker/<id>/root` as an unprivileged uid/gid, in the
+  slot's network namespace, in a cgroup with `cpu.max` from `cpu_millis`, `memory.max`
+  (`memory_mib` plus `memory_overhead_mib`), no swap and `pids.max`, and with `RLIMIT_FSIZE` /
+  `RLIMIT_NOFILE`. Kernel, initrd and read-only images are hard-linked into the jail when the
+  jail uid can read them and cannot write them, and copied otherwise;
+- writable disks are the twin's own: a private copy of the image, or a sparse scratch drive of
+  `disk_mib`. They go with the twin;
+- the guest is told nothing about the platform: its command line is `base_boot_args` (plus
+  `ip=`), its MAC is the kind's or a locally administered one, and there is no MMDS, vsock or
+  logger. The serial console writes to the VMM's standard output, which is `/dev/null`;
+- the network interface has a `bandwidth_kbit` rate limiter in each direction, and the vCPU
+  count is `cpu_millis` rounded up to whole CPUs;
+- a VMM that exits is seen at once (`watch`), and a destroyed twin's slot is reused only when
+  its process, files and cgroup are gone;
 - the orphan sweep and `sweep()` kill `firecracker`/`jailer` processes of an earlier run
-  (found in `/proc` by `--id <twin id>` plus this driver's API socket path or jail root;
-  signalled through a pidfd after re-reading the command line) and remove leftover runtime
-  directories, jails and cgroups;
+  (found in `/proc` by `--id <twin id>` plus this driver's API socket path or jail root, also
+  after the jailer's `pivot_root`; signalled through a pidfd after re-reading the command line)
+  and remove leftover runtime directories, jails, disks and cgroups;
 - the twin is created from a snapshot (`/snapshot/load` with `network_overrides`, then a
-  rate-limit patch) or by a cold boot (machine config, boot source with the kernel `ip=`
-  argument built from the descriptor, drive, network interface with rate limiters, then
-  `InstanceStart`);
+  rate-limit patch) or by a cold boot (machine config, boot source, drives, network interface,
+  then `InstanceStart`);
 - a snapshot must declare the network it was taken with, and that network must match the
   kind's network.
 
@@ -415,11 +478,38 @@ The containment tests need `rsh-twin-gateway:latest` (built by `gateway/build.sh
 `docker build` image also works, and then the UDP test checks that datagrams are dropped) or
 `RSH_TWIN_HELPER_IMAGE`; without Docker or the images they print why and pass.
 
+**Firecracker**, 1.19.0 with its jailer, arm64 (a Debian 13 VM with nested `/dev/kvm`, cgroup
+v2), Debian 13 guests (`tests/firecracker_real.rs`, through `TwinPool`):
+
+- two twins of one kind at once, each in its own slot, answer `SSH-2.0-` on their own
+  addresses, with `network_setup: kernel_argument` and with `guest`;
+- the VMM runs as the jail uid in its slot's namespace and cgroup, with `cpu.max`,
+  `memory.max`, `memory.swap.max` and `pids.max` as read back from the kernel, and with its
+  standard streams on `/dev/null`; a guest that wrote 300 MiB to memory and 300 MiB to disk
+  stayed within its memory limit;
+- a file written in one twin is not in the other, nor in a later twin of the same slot; the
+  image's SHA-256 and modification time do not change;
+- from inside a guest, the other slot, the host's addresses and services of its own namespace
+  are unreachable (the namespace and host firewall rules are the test's own);
+- session end and shutdown leave no process, jail, runtime directory or cgroup; a second driver
+  finds and removes the VMMs of one that was dropped with them running;
+- the copy with holes (ext4) and the shared copy (`FICLONE`, btrfs on a loop device).
+
+The API calls of a cold boot are the ones above. The test needs root, KVM and an image, and
+prints why it skips when they are missing:
+
+```sh
+# Cross-compiled on the Mac, run as root in the KVM VM (lab/kvm/kvm.sh).
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo test --no-run --target aarch64-unknown-linux-musl --test firecracker_real
+sudo RSH_TWIN_FC_DIR=/var/tmp/spike ./firecracker_real-* --nocapture
+```
+
 Not verified against a real system:
-- **Firecracker:** no VMM, no jailer. The API shapes come from the Firecracker API
-  documentation and are tested against a mock Unix-socket server; the driver's life cycle,
-  the jail layout (as an unprivileged user) and the leftover sweep are tested with a fake
-  launcher and stand-in processes (`tests/vm_drivers.rs`).
+- **Firecracker:** x86_64 and the production hosts; snapshot restore, pause and resume (mock
+  API only); XFS; cgroup v1; taps without slots; the farm's use of slots. The life cycle, the
+  refusals and the sweep are also tested with a fake launcher and stand-in processes
+  (`tests/vm_drivers.rs`, Linux).
 - **QEMU:** no QEMU. QMP against a mock endpoint; life cycle, leftover sweep and the
   overlay's `RLIMIT_FSIZE` with a fake launcher and stand-in processes. The command line,
   `qemu-img` and `tc` arguments have not met the real tools: check them against the deployed
@@ -441,7 +531,7 @@ Not verified against a real system:
   `isolated_gateway_mode: false` the host's address on the twin bridge is reachable.
 - **Ends** are seen through the Docker events stream: while it is being reopened after a break
   (about a second) a death waits for the reopening, and the health check remains the backstop.
-  A hung process that does not exit is a health matter. The VM drivers have no `watch`: their
+  A hung process that does not exit is a health matter. The QEMU driver has no `watch`: its
   deaths show at the next health check.
 - **The forwarder's network**: the forwarder is our container and the twin cannot reach its
   listener, but its access network is an ordinary bridge; host firewalling is advised (on
@@ -449,9 +539,15 @@ Not verified against a real system:
 - **UDP relay:** IPv4 only; no relay for VM drivers; no rate limit of its own beyond the
   bandwidth shaper and rsh-fakenet's event budget. `rsh-farm` does not check that
   `udp_upstream` names a datagram listener.
-- **Firecracker:** without the jailer there is no CPU quota or pids limit; a snapshot with a
-  scratch drive needs the jailer (the drive path is recorded in the snapshot); jail images are
-  linked, not chowned, so their permissions must allow the jail uid or gid.
+- **Firecracker:** without the jailer there is no CPU quota or pids limit, and no slots; a
+  snapshot with a scratch drive needs the jailer (the drive path is recorded in the snapshot);
+  linked images are not chowned, so their permissions must allow the jail uid or gid.
+  Disks have no I/O rate limit. Every jail has the same uid and gid. The free-space check counts
+  this driver's own disks only: anything else on the file system can still fill it, and after a
+  restart the disks of an earlier run's twins are not counted until the sweep has removed them.
+  A guest can see that it is a virtual machine, and a careful one that it is Firecracker (on
+  arm64: no DMI, and the `earlycon` argument it appends). No entropy device: on arm64 it did
+  not shorten the boot, and no capture says that cloud VMs have one.
 - **QEMU:** `RLIMIT_FSIZE` needs Linux (elsewhere only the health check bounds the overlay);
   `internal_snapshot` slots are bounded by the image size, not `disk_mib`; user-mode
   networking has no bandwidth limit (development only); `-incoming file:` needs QEMU 8.2 or
