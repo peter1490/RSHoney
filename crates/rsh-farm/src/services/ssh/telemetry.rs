@@ -435,6 +435,7 @@ impl Pump {
                 bytes: cfg.capture.max_queued_bytes,
                 timeout: Duration::from_millis(cfg.capture.store_timeout_ms),
             },
+            ctx.cancel.clone(),
         );
         Self {
             ctx,
@@ -549,7 +550,7 @@ impl Pump {
             || self.stored_bytes.saturating_add(size) > self.cfg.capture.max_session_bytes
         {
             let nowhere = Place::default();
-            let _ = nowhere.set(None);
+            nowhere.set(None);
             return nowhere;
         }
         self.stored_bytes = self.stored_bytes.saturating_add(size);

@@ -3047,6 +3047,29 @@ mod tests {
         twins.shutdown().await;
     }
 
+    /// A twin taken back with nothing said of it, and one the pool found unhealthy.
+    #[tokio::test]
+    async fn why_a_twin_was_taken_back_is_said_only_when_known() {
+        let env = Arc::new(TestEnv::default());
+        let store = Arc::new(rsh_profile::MemoryStateStore::new(env.clone(), 100));
+        let twins = memory_manager(env.clone(), store).await;
+        let id = rsh_twin::TwinId::generate(env.as_ref());
+        let name = id.to_string();
+        let said = twins.why_taken(&name, "s1").await;
+        assert_eq!(said, "no cause reported");
+        twins
+            .causes
+            .pool_event(&rsh_twin::TwinEvent::HealthFailure {
+                subject: rsh_twin::events::HealthSubject::Twin {
+                    twin_id: id,
+                    kind: rsh_twin::TwinKind::new("debian").unwrap_or_else(|e| panic!("{e}")),
+                },
+                detail: "no answer".into(),
+            });
+        assert_eq!(twins.why_taken(&name, "s1").await, "VM gone");
+        twins.shutdown().await;
+    }
+
     /// A node's manager over `store`, with the decoy `d1` taking twins.
     async fn memory_manager(env: Arc<TestEnv>, store: Arc<dyn StateStore>) -> Arc<TwinManager> {
         let cfg: TwinsSection = serde_json::from_value(serde_json::json!({

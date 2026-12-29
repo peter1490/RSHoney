@@ -269,7 +269,9 @@ twin image have to agree.
   `stored: false` with `body_sha256` and `body_size` (a file event: `stored: false` beside its
   own hash and size), and the session ends with the anomaly `bodies_not_stored` and their
   number. When the session ends, what is queued has `store_timeout_ms` in all; then it is
-  given up, and its events leave as above.
+  given up, and its events leave as above. A cancelled session (a node that stops, a kill
+  switch) has one second for its objects, whatever `store_timeout_ms` says, so that its events
+  and its summary still leave.
 - **Cancellation.** When `ctx.cancel` fires, SSH and Telnet sessions stop. Running command lines get
   `cancel_grace_ms` to save the world, then the connection is dropped and the session ends with
   `cancelled`.
@@ -358,12 +360,18 @@ twin image have to agree.
   - **the echo decides what is a command.** A line is one only if the terminal showed what
     was typed: where it was typed, or behind the shell's prompt that drew it again (typed
     ahead of a slow command, or of the shell). A line typed with a key that edits, recalls or
-    completes is only ever what the screen shows. A program that writes something else there
-    after the echo leaves the command, with what stood there in `shown` and
-    `disagrees: true`.
+    completes is only ever what the screen shows: where it was typed, or behind a shell's
+    prompt, also one that changed with the directory or the user (`user@host:/tmp$ `,
+    `root@host:~# `, `[user@host dir]$ `, `bash-5.2# `, `> `); the prompt is no part of the
+    text. A prompt drawn after such a line was entered is left to a line typed behind it when
+    it shows that line. A program that writes something else there after the echo leaves the
+    command, with what stood there in `shown` and `disagrees: true`.
   - **hidden input is no command.** Anything else was never echoed, whatever the words around
     it (`read -s`, `stty -echo`, `getpass`, `sudo`, a masked `****`, a twin that draws what
-    was not typed): a `rshoney.credential` event as the emulator's prompts give. `context` is
+    was not typed): a `rshoney.credential` event as the emulator's prompts give. So are
+    further answers typed behind a hidden one with nothing drawn in between, and the
+    credential holds what the program was given where the answer was corrected: Backspace, Ctrl-W and Ctrl-U apply
+    as the terminal driver applies them (Tab and the arrows are left out). `context` is
     what stood before the cursor when it was typed, empty when nothing did; `command` is the
     command line that was running, when known. `in_session`, `channel`, `twin: true`, no
     `result` (whether the machine took it is not known), the account only when the context
@@ -378,8 +386,9 @@ twin image have to agree.
     withheld. So **text typed into an editor appears as command events** so marked, and keys
     typed to a pager behind its prompt as credential events;
   - lines given up unread (more than 512 waiting, an interrupt, a program that takes the
-    screen over, when no later prompt says they had their chance to show) are counted and
-    their text withheld: the anomaly `twin_input_withheld` gives the number. What was typed is
+    screen over, when no later prompt says they had their chance to show), and lines with
+    editing keys of which nothing was typed or read (a recall the screen did not show), are
+    counted and their text withheld: the anomaly `twin_input_withheld` gives the number. What was typed is
     still in `typed_data` and in the recording. Without a terminal there is no echo to see:
     the line after `su`, `sudo -S`, or the two after `passwd`, are taken for secrets;
   - a shell without a terminal: each line of its input, without output.
@@ -493,9 +502,10 @@ The line reader is tested on sessions recorded from OpenSSH with `bash` 5.2 and 
 (`tests/fixtures/twin/sessions/`, `PROVENANCE.md`): completion, history, Ctrl-R, editing,
 wrapped lines, pastes, `less` and `vi`, password prompts. Hidden input is tested on
 `bash` 5.2 in a container, with `python3`'s `getpass`, `screen` and `vim`
-(`capture-hidden-input.py`). Other shells (`zsh`, `fish`, a Windows `cmd` over SSH),
-customised prompts and `set -o vi` are not: a line their screen does not show as typed is
-taken for hidden input.
+(`capture-hidden-input.py`). Several answers in a row, a changed prompt and editing keys in a
+hidden answer are tested on streams written as `bash` draws them, not on recordings. Other
+shells (`zsh`, `fish`, a Windows `cmd` over SSH), customised prompts and `set -o vi` are not: a
+line their screen does not show as typed is taken for hidden input.
 
 Not verified: a Firecracker twin end to end, and an image other than the lab's.
 
@@ -523,11 +533,16 @@ Not verified: a Firecracker twin end to end, and an image other than the lab's.
 - On a terminal, what a command shows is told apart from the next prompt by what the shell
   announces (bracketed paste) or by the prompt's text; keys typed ahead of a slow command
   may have their output attributed to the line before or after.
-- What is taken for an echo is what the screen shows. Three cases are read wrong: a command
+- What is taken for an echo is what the screen shows. These cases are read wrong: a command
   interrupted by the output of a background job may be taken for hidden input (a credential
-  event); a hidden answer pasted with its command, that a program then writes by itself on a
-  line before the next prompt, is taken for echoed; and an intruder who turns the echo off has
-  the lines that follow reported as hidden input, not as commands.
+  event); a hidden answer sent whole (pasted), that a program then writes by itself before the
+  next prompt, is taken for echoed (a later answer is not, when the one before it was typed
+  key by key); lines sent key by key faster than the terminal answers, in a shell that does
+  not draw them again behind its prompt (`dash`), are taken for hidden input; and an intruder
+  who turns the echo off has the lines that follow reported as hidden input, not as commands.
+- A prompt of another form than those above (`user@host ~ $ `, one without a blank) is not
+  told from the line when it changes: a recalled or completed line typed ahead of it may then
+  carry the prompt, or be counted, or be taken for hidden input.
 - SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
   persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb
