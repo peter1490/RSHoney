@@ -161,6 +161,9 @@ class Vm:
         if os.path.exists(f"/run/netns/{self.host_ns}"):
             self.net("down")
             subprocess.run(["ip", "netns", "del", self.host_ns], check=False)
+        # twin-net.sh's lock of this run's own prefix.
+        if os.path.exists(f"/run/twin-net-{self.prefix}.lock"):
+            os.unlink(f"/run/twin-net-{self.prefix}.lock")
 
     def options(self):
         return [
