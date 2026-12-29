@@ -41,11 +41,13 @@ impl Causes {
         said.oldest.push_back(twin.to_owned());
     }
 
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
     pub(crate) fn of(&self, twin: &str) -> Option<&'static str> {
         self.said.lock().by_twin.get(twin).copied()
     }
 
     /// Whether the pool is frozen, which takes every twin.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
     pub(crate) fn frozen(&self) -> bool {
         self.said.lock().frozen
     }

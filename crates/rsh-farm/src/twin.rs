@@ -66,7 +66,9 @@ pub use keep::TwinShare;
 pub(crate) const NODE_KILL_SWITCH: &str = "node kill switch";
 /// How long the cause of a take-back is waited for: the pool says it just after it takes a
 /// twin, which a connection may see first.
+#[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
 const CAUSE_WAIT: Duration = Duration::from_millis(10);
+#[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
 const CAUSE_ROUNDS: u32 = 10;
 
 /// The node's twin gate: closed when it has [tripped](Self::trip) (an operator re-arms it) or
@@ -134,6 +136,7 @@ impl TwinGate {
     }
 
     /// Why the gate is closed, in the words of a session's events.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
     fn cause(&self) -> Option<&'static str> {
         if self.recorder_failed.load(Ordering::Acquire) {
             return Some("recorder failure");
@@ -1970,11 +1973,13 @@ impl TwinManager {
         self.draining.store(true, Ordering::Release);
     }
 
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
     fn stopping(&self) -> bool {
         self.draining.load(Ordering::Acquire) || self.cancel.is_cancelled()
     }
 
     /// Why session `session` was cancelled, when a kill switch or the node's stop did it.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
     pub(crate) async fn why_stopped(&self, session: &str) -> Option<&'static str> {
         for _ in 0..CAUSE_ROUNDS {
             if self.stopping() {
@@ -1991,6 +1996,7 @@ impl TwinManager {
 
     /// Why twin `twin`, whose lease is revoked, was taken back from `session`: the farm's
     /// own words, nothing of the guest's.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
     pub(crate) async fn why_taken(&self, twin: &str, session: &str) -> &'static str {
         for _ in 0..CAUSE_ROUNDS {
             if let Some(cause) = self.cause_of(twin, session) {
@@ -2001,6 +2007,7 @@ impl TwinManager {
         "no cause reported"
     }
 
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
     fn cause_of(&self, twin: &str, session: &str) -> Option<&'static str> {
         if self.stopping() {
             return Some("node shutdown");
