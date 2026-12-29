@@ -62,6 +62,16 @@ struct Activity {
 enum Failure {
     Twin(TwinError),
     Busy(&'static str),
+    /// The caller counted on another instance.
+    Restarted,
+}
+
+/// A name for one run of twins: 128 bits of the system's randomness.
+fn instance() -> Result<String, TwinError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| TwinError::config(format!("the system gives no randomness: {e}")))?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
 }
 
 impl From<TwinError> for Failure {
@@ -80,6 +90,8 @@ struct Inner {
     requests: Semaphore,
     watches: Semaphore,
     activity: Mutex<Activity>,
+    /// Renewed when the agent destroys its twins unasked (see [`Description::instance`]).
+    instance: Mutex<String>,
     /// Set for good once the agent stops: nothing more is made.
     stopping: AtomicBool,
 }
@@ -146,6 +158,7 @@ impl Server {
                     last: Instant::now(),
                     busy: 0,
                 }),
+                instance: Mutex::new(instance()?),
                 stopping: AtomicBool::new(false),
                 options,
             }),
@@ -469,6 +482,11 @@ impl Server {
                 warn!(op, twin, kind, ms, outcome = "refused", why);
                 Reply::Error(WireError::new(ErrorKind::Busy, why))
             }
+            Err(Failure::Restarted) => {
+                let why = "the twin agent was restarted";
+                warn!(op, twin, kind, ms, outcome = "refused", why);
+                Reply::Error(WireError::new(ErrorKind::Restarted, why))
+            }
             Err(Failure::Twin(e)) => {
                 warn!(op, twin, kind, ms, outcome = "failed", error = %e);
                 Reply::Error(WireError::from_twin(&e))
@@ -489,7 +507,12 @@ impl Server {
         let t = &self.inner.options.timeouts;
         Ok(match request {
             Request::Describe => Reply::Description(self.describe()),
-            Request::Prepare { id, spec } => self.prepare(id, &spec).await?,
+            Request::Prepare { id, spec, instance } => {
+                if instance != *self.inner.instance.lock() {
+                    return Err(Failure::Restarted);
+                }
+                self.prepare(id, &spec).await?
+            }
             Request::Start { id } => {
                 let _turn = self.turn().await?;
                 bounded("start", t.start_ms, driver.start(&id)).await?;
@@ -540,6 +563,7 @@ impl Server {
     fn describe(&self) -> Description {
         let driver = &self.inner.driver;
         Description {
+            instance: self.inner.instance.lock().clone(),
             driver: driver.name().to_owned(),
             kinds: self
                 .inner
@@ -702,6 +726,12 @@ impl Server {
                     after_secs = after.as_secs_f64(),
                     "no request for too long: destroying every twin"
                 );
+                // Before the slots are free: a caller that wakes up is refused until it has
+                // let go of these twins.
+                match instance() {
+                    Ok(new) => *self.inner.instance.lock() = new,
+                    Err(e) => warn!(error = %e, "the instance could not be renewed"),
+                }
                 let busy = self.begin();
                 self.destroy_all().await;
                 drop(busy);

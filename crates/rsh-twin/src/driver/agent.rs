@@ -9,15 +9,19 @@
 //!   succeeds. Without that, an absent agent would leave the pool with a twin it cannot
 //!   destroy, and the pool would freeze.
 //! * A `destroy` rides through a restart of the agent ([`AgentDriverConfig::retry_ms`]).
-//! * A `watch` outlives the agent: when it is back, a new agent knows no twin of the old
-//!   one, and the watch says so.
+//! * A restarted agent gives its slots out again from the first, while the pool may still
+//!   hold leases on twins that were in them: another session's traffic would bear the same
+//!   address. Each agent therefore names itself
+//!   ([`Description::instance`](crate::agent::protocol::Description::instance)). On a new name
+//!   every watch of a twin of the one before ends, and nothing is made until the pool has
+//!   destroyed them all.
 //!
 //! While twins live, the driver asks the agent to describe itself now and then, so that the
 //! agent knows its farm is there ([`ServerOptions::abandon_after`]).
 //!
 //! [`ServerOptions::abandon_after`]: crate::agent::ServerOptions::abandon_after
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +32,7 @@ use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, info, warn};
 
@@ -209,13 +214,15 @@ struct State {
     never_sent: Ids,
     /// Destroys that found no agent: asked once more, not waited for again.
     given_up: Ids,
-    /// Twins made here and not destroyed.
-    live: HashSet<TwinId>,
+    /// Twins made here and not destroyed, each with the instance of the agent that made it.
+    live: HashMap<TwinId, String>,
 }
 
 struct Shared {
     config: AgentDriverConfig,
     state: Mutex<State>,
+    /// The agent's instance, as last described. Empty before the first description.
+    instance: watch::Sender<String>,
     /// Whether the last call reached the agent, to say once when that changes.
     reachable: AtomicBool,
     heartbeat: AtomicBool,
@@ -354,6 +361,16 @@ impl Shared {
         match self.call(&Request::Describe, Some(wait)).await? {
             Reply::Description(d) => {
                 self.state.lock().described = Some((d.clone(), Instant::now()));
+                self.instance.send_if_modified(|seen| {
+                    let new = *seen != d.instance;
+                    if new {
+                        if !seen.is_empty() {
+                            warn!("the twin agent was restarted: its twins of before are gone");
+                        }
+                        seen.clone_from(&d.instance);
+                    }
+                    new
+                });
                 Ok(d)
             }
             _ => Err(CallError::Lost("not a description".into())),
@@ -422,6 +439,7 @@ impl AgentDriver {
             shared: Arc::new(Shared {
                 config,
                 state: Mutex::new(State::default()),
+                instance: watch::Sender::new(String::new()),
                 // So that a first failure is said.
                 reachable: AtomicBool::new(true),
                 heartbeat: AtomicBool::new(false),
@@ -458,14 +476,42 @@ impl AgentDriver {
                 shared.name()
             )));
         }
-        let request = Request::Prepare {
-            id: id.clone(),
-            spec: Box::new(spec.clone()),
-        };
+        let mut instance = description.instance;
         let wait = Duration::from_millis(shared.config.timeouts.prepare_ms).saturating_add(MARGIN);
-        match shared.call(&request, Some(wait)).await {
+        // Twice at most: an agent restarted since it was last described refuses the first.
+        let mut again = true;
+        let reply = loop {
+            if shared.state.lock().live.values().any(|of| *of != instance) {
+                shared.state.lock().never_sent.insert(id);
+                return Err(TwinError::driver(
+                    shared.name(),
+                    "prepare",
+                    "the twin agent was restarted: the twins of before are destroyed first",
+                ));
+            }
+            let request = Request::Prepare {
+                id: id.clone(),
+                spec: Box::new(spec.clone()),
+                instance: instance.clone(),
+            };
+            match shared.call(&request, Some(wait)).await {
+                Err(CallError::Wire(w)) if w.kind == ErrorKind::Restarted => {
+                    shared.state.lock().described = None;
+                    // Described at once, so that the watches of the twins of before end.
+                    match shared.describe().await {
+                        Ok(now) if again => (again, instance) = (false, now.instance),
+                        _ => {
+                            shared.state.lock().never_sent.insert(id);
+                            return Err(shared.error("prepare", CallError::Wire(w)));
+                        }
+                    }
+                }
+                reply => break reply,
+            }
+        };
+        match reply {
             Ok(Reply::Done) => {
-                shared.state.lock().live.insert(id.clone());
+                shared.state.lock().live.insert(id.clone(), instance);
                 heartbeat(shared);
                 Ok(())
             }
@@ -495,9 +541,14 @@ impl AgentDriver {
             }
         };
         let request = Request::Destroy { id: id.clone() };
-        let result = shared
+        let result = match shared
             .done(&request, shared.config.timeouts.destroy_ms, within)
-            .await;
+            .await
+        {
+            // It holds nothing of the twin.
+            Err(TwinError::UnknownTwin(_)) => Ok(()),
+            result => result,
+        };
         let mut st = shared.state.lock();
         match &result {
             Ok(()) => {
@@ -667,20 +718,27 @@ impl TwinDriver for AgentDriver {
 
     fn watch<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, String> {
         Box::pin(async move {
-            let request = Request::Watch { id: id.clone() };
-            let mut pause = Duration::from_millis(100);
-            loop {
-                match self.shared.call(&request, None).await {
-                    Ok(Reply::Ended(reason)) => return reason,
-                    Err(CallError::Wire(w)) if w.kind == ErrorKind::UnknownTwin => {
-                        return "the twin agent has no twin of this id".to_owned();
+            let made_by = self.shared.state.lock().live.get(id).cloned();
+            let mut current = self.shared.instance.subscribe();
+            let restarted = async move {
+                match made_by {
+                    Some(of) => {
+                        let _ = current.wait_for(|now| *now != of).await;
                     }
-                    // Away, restarting or busy: asked again. The health checks go on
-                    // meanwhile.
-                    other => debug!(twin = %id, ?other, "watch again"),
+                    None => std::future::pending().await,
                 }
-                sleep(pause).await;
-                pause = pause.saturating_mul(2).min(Duration::from_secs(5));
+            };
+            let restarted_reason = || "the twin agent was restarted".to_owned();
+            let reason = tokio::select! {
+                () = restarted => return restarted_reason(),
+                reason = self.ask_until_ended(id) => reason,
+            };
+            // Who says so may be another agent than the one that made the twin.
+            let _ = self.shared.describe().await;
+            let now = self.shared.instance.borrow().clone();
+            match self.shared.state.lock().live.get(id) {
+                Some(of) if *of != now => restarted_reason(),
+                _ => reason,
             }
         })
     }
@@ -689,26 +747,51 @@ impl TwinDriver for AgentDriver {
         &'a self,
         id: &'a TwinId,
     ) -> BoxFuture<'a, Option<TwinNetworkIdentity>> {
-        Box::pin(async move {
-            let shared = &self.shared;
-            let wait = Duration::from_millis(shared.config.timeouts.health_ms);
-            let request = Request::NetworkIdentity { id: id.clone() };
-            let identity = match shared.call_within(&request, wait, BRIEF_RETRY).await {
-                Ok(Reply::Identity(identity)) => identity?,
-                _ => return None,
-            };
-            // A driver with slots names a twin's traffic by its slot: an identity that is not
-            // one of them would attribute it to nothing, or to another.
-            let description = shared.described().await.ok()?;
-            let in_slot = |ip: &IpAddr| description.slots.contains(ip);
-            if !description.slots.is_empty()
-                && (identity.source_addresses.is_empty()
-                    || !identity.source_addresses.iter().all(in_slot))
-            {
-                warn!(twin = %id, "the twin agent gave an identity that is no slot's");
-                return None;
+        Box::pin(self.identity_inner(id))
+    }
+}
+
+impl AgentDriver {
+    /// `watch`, on as many connections as it takes.
+    async fn ask_until_ended(&self, id: &TwinId) -> String {
+        let request = Request::Watch { id: id.clone() };
+        let mut pause = Duration::from_millis(100);
+        loop {
+            match self.shared.call(&request, None).await {
+                Ok(Reply::Ended(reason)) => return reason,
+                Err(CallError::Wire(w)) if w.kind == ErrorKind::UnknownTwin => {
+                    return "the twin agent has no twin of this id".to_owned();
+                }
+                // Away, restarting or busy: asked again. The health checks go on
+                // meanwhile.
+                other => debug!(twin = %id, ?other, "watch again"),
             }
-            Some(identity)
-        })
+            sleep(pause).await;
+            pause = pause.saturating_mul(2).min(Duration::from_secs(5));
+            // Another agent may be answering by now: the other watches hear of it too.
+            let _ = self.shared.describe().await;
+        }
+    }
+
+    async fn identity_inner(&self, id: &TwinId) -> Option<TwinNetworkIdentity> {
+        let shared = &self.shared;
+        let wait = Duration::from_millis(shared.config.timeouts.health_ms);
+        let request = Request::NetworkIdentity { id: id.clone() };
+        let identity = match shared.call_within(&request, wait, BRIEF_RETRY).await {
+            Ok(Reply::Identity(identity)) => identity?,
+            _ => return None,
+        };
+        // A driver with slots names a twin's traffic by its slot: an identity that is not
+        // one of them would attribute it to nothing, or to another.
+        let description = shared.described().await.ok()?;
+        let in_slot = |ip: &IpAddr| description.slots.contains(ip);
+        if !description.slots.is_empty()
+            && (identity.source_addresses.is_empty()
+                || !identity.source_addresses.iter().all(in_slot))
+        {
+            warn!(twin = %id, "the twin agent gave an identity that is no slot's");
+            return None;
+        }
+        Some(identity)
     }
 }

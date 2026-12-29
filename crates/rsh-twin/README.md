@@ -153,14 +153,23 @@ others in.
 
 **Protocol.** One connection carries one request and one reply, each a 4-byte big-endian
 length and a JSON object `{"v":1,"request":…}` / `{"v":1,"reply":…}`. The requests are the
-`TwinDriver` operations and `describe` (driver, capabilities per kind, slot addresses,
-`abandon_after_ms`); `watch` answers when the twin ends. Errors keep the `TwinError` kind,
-with host paths removed (the agent's log has the whole text).
+`TwinDriver` operations and `describe` (instance, driver, capabilities per kind, slot
+addresses, `abandon_after_ms`); `watch` answers when the twin ends. Errors keep the
+`TwinError` kind, with host paths removed (the agent's log has the whole text).
+
+**Instances.** A restarted agent gives its slots out again from the first, while the farm may
+still hold a lease on a twin that was in one: another session's traffic would bear the same
+address. So each agent names itself with 128 random bits (`instance`), and renews the name
+when it destroys its twins unasked (abandonment). A `prepare` carries the instance its caller
+counts on, and another is refused: no restart can slip between `describe` and `prepare`. On a
+new name the client ends every watch of a twin of the one before at once, so the pool revokes
+those leases, and it makes nothing until the pool has destroyed them all.
 
 **What the agent refuses.** A connection from a user id not in `allow_uids` (`SO_PEERCRED`);
 a frame that is too large, truncated, of another version or not a request; a `prepare` of a
 kind it does not have, or whose spec is not equal to its own (the error names the parts that
-differ; limits may be lower, never higher); a second twin of a live id; more twins than `max_twins`. Ids are `TwinId`s, so
+differ; limits may be lower, never higher), or that counts on another instance; a second twin
+of a live id; more twins than `max_twins`. Ids are `TwinId`s, so
 nothing a caller sends becomes a path or an argument. Connections, operations at once, watches,
 the time to send a request and each operation's time are bounded. A destroy waits for no turn.
 
@@ -176,8 +185,9 @@ before the first one it claims only what the kind says of its image. It connects
 call, so there is nothing to reconnect. What it tells the pool is what is true: a `prepare`
 that never reached the agent made nothing, so the `destroy` that follows succeeds (else a
 missing agent would leave a twin that cannot be destroyed, and a frozen pool); any other
-`destroy` is retried for `retry_ms` and then fails; a `watch` outlives the agent and ends
-when a new one says it has no such twin. An identity that names no slot of the agent is
+`destroy` is retried for `retry_ms` and then fails, and one the agent knows nothing of has
+succeeded; a `watch` outlives a break in the connection, and ends as "the twin agent was
+restarted" when another instance answers. An identity that names no slot of the agent is
 withheld. While it holds twins it describes the agent every third of `abandon_after`, so that a
 farm that has frozen its pool, and asks nothing of its paused twins, is not taken for gone.
 

@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use proptest::prelude::*;
 use rsh_base::{BoxFuture, TestEnv};
 use rsh_twin::agent::protocol::{
-    ErrorKind, Reply, Request, decode_reply, decode_request, encode_request, read_frame,
-    write_frame,
+    Description, ErrorKind, Reply, Request, WireError, decode_reply, decode_request, encode_reply,
+    encode_request, read_frame, write_frame,
 };
 use rsh_twin::agent::{Server, ServerOptions, SocketConfig};
 use rsh_twin::driver::agent::{AgentBackend, AgentDriver, AgentDriverConfig};
@@ -186,7 +186,7 @@ struct Agent {
 }
 
 impl Agent {
-    fn start(options: ServerOptions, driver: Arc<TestDriver>) -> Self {
+    fn start(options: ServerOptions, driver: Arc<dyn TwinDriver>) -> Self {
         let server = Server::new(
             options,
             driver,
@@ -290,10 +290,19 @@ async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("never: {what}"));
 }
 
-fn prepare_of(n: u32) -> Request {
+async fn instance_of(socket: &Path) -> String {
+    match ask(socket, &Request::Describe).await {
+        Reply::Description(d) => d.instance,
+        other => panic!("not a description: {other:?}"),
+    }
+}
+
+/// A `prepare` for the agent that answers on `socket` now.
+async fn prepare_of(socket: &Path, n: u32) -> Request {
     Request::Prepare {
         id: id(n),
         spec: Box::new(docker_spec("web")),
+        instance: instance_of(socket).await,
     }
 }
 
@@ -656,7 +665,7 @@ async fn a_twin_made_for_a_caller_that_left_is_destroyed() {
     let agent = Agent::start(options(&socket), driver.clone());
 
     let mut io = UnixStream::connect(&socket).await.expect("connect");
-    let body = encode_request(&prepare_of(1)).expect("request");
+    let body = encode_request(&prepare_of(&socket, 1).await).expect("request");
     write_frame(&mut io, &body, MAX).await.expect("sent");
     until("the prepare runs", || {
         driver.preparing.load(Ordering::SeqCst) == 1
@@ -706,12 +715,20 @@ async fn without_requests_every_twin_is_destroyed() {
     o.abandon_after = Duration::from_millis(400);
     let agent = Agent::start(o, driver.clone());
     // No client that says it is there.
-    assert_eq!(ask(&socket, &prepare_of(1)).await, Reply::Done);
+    let before = instance_of(&socket).await;
+    assert_eq!(
+        ask(&socket, &prepare_of(&socket, 1).await).await,
+        Reply::Done
+    );
     assert_eq!(driver.memory.live_twins(), [id(1)]);
     until("abandoned", || {
         driver.memory.live_twins().is_empty() && agent.server.twins().is_empty()
     })
     .await;
+
+    // Its slots are free again, so it is another instance: who counted on the one before is
+    // told so.
+    assert_ne!(instance_of(&socket).await, before);
 
     // A farm that holds a twin and asks nothing about it still says it is there.
     let farm = client(&socket);
@@ -876,7 +893,7 @@ async fn a_client_rides_through_a_restart_of_the_agent() {
     ));
     assert_eq!(
         watching.await.expect("watch"),
-        "the twin agent has no twin of this id"
+        "the twin agent was restarted"
     );
     client.destroy(&id(1)).await.expect("nothing to destroy");
     client.prepare(&id(3), &spec).await.expect("prepare");
@@ -1072,6 +1089,145 @@ async fn a_dropped_pool_lets_go_of_its_client_and_its_watches() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     client(&socket).describe().await.expect("a place is free");
+}
+
+/// The reviewer's case: the agent restarts and gives its slots out from the first again,
+/// while the pool still holds a lease on a twin that was in one.
+#[tokio::test]
+async fn after_a_restart_no_slot_is_given_again_while_its_lease_lives() {
+    // Every twin of this agent is in its only slot.
+    let slot_driver = || {
+        let driver = Arc::new(TestDriver::default());
+        *driver.identity.lock() = Some(TwinNetworkIdentity {
+            source_addresses: vec!["10.99.0.2".parse().expect("address")],
+            ..Default::default()
+        });
+        driver
+    };
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let agent = Agent::start(options(&socket), slot_driver());
+    let mut on_demand = kind_config("web", 0, 4);
+    on_demand.on_demand = true;
+    let rig = pool_over(&socket, pool_config(vec![on_demand], 4));
+    let web = kind("web");
+    rig.pool.maintain().await;
+    let x = rig.pool.acquire(&web, "intruder-x").await.expect("x");
+    let address = rig.pool.driver().network_identity(x.twin_id()).await;
+    assert!(address.is_some());
+
+    drop(agent);
+    until("the socket is dead", || {
+        std::os::unix::net::UnixStream::connect(&socket).is_err()
+    })
+    .await;
+    // Long enough for the watch of x to be asking the agent only now and then.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let _agent = Agent::start(options(&socket), slot_driver());
+
+    let y = timeout(Duration::from_secs(20), async {
+        loop {
+            match rig.pool.acquire(&web, "intruder-y").await {
+                Ok(y) => break y,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("the pool serves again");
+    assert_eq!(
+        rig.pool.driver().network_identity(y.twin_id()).await,
+        address
+    );
+    assert!(x.is_revoked(), "y is in the slot of a lease that lives");
+    assert_eq!(rig.pool.mode(), PoolMode::Running);
+}
+
+#[tokio::test]
+async fn a_prepare_that_counts_on_another_instance_is_refused() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let agent = Agent::start(options(&socket), driver.clone());
+    let stale = prepare_of(&socket, 1).await;
+    let first = instance_of(&socket).await;
+    assert_eq!(first.len(), 32);
+
+    agent.stop().await.expect("stops");
+    let fresh = Arc::new(TestDriver::default());
+    let _agent = Agent::start(options(&socket), fresh.clone());
+    assert_ne!(instance_of(&socket).await, first);
+    let (why, _) = refused(ask(&socket, &stale).await);
+    assert_eq!(why, ErrorKind::Restarted);
+    assert_eq!(fresh.calls.load(Ordering::SeqCst), 0);
+}
+
+/// An agent whose answers the test chooses. It never answers a watch.
+fn scripted_agent(socket: &Path, instance: Arc<Mutex<String>>) {
+    let listener = tokio::net::UnixListener::bind(socket).expect("bind");
+    tokio::spawn(async move {
+        let mut watched = Vec::new();
+        loop {
+            let (mut io, _) = listener.accept().await.expect("accept");
+            let body = read_frame(&mut io, MAX).await.expect("a request");
+            let reply = match decode_request(&body).expect("decodes") {
+                Request::Describe => Reply::Description(Description {
+                    instance: instance.lock().clone(),
+                    driver: "memory".into(),
+                    abandon_after_ms: 600_000,
+                    ..Default::default()
+                }),
+                Request::Prepare { .. } => Reply::Done,
+                Request::Destroy { .. } => {
+                    Reply::Error(WireError::new(ErrorKind::UnknownTwin, "no such twin"))
+                }
+                _ => {
+                    watched.push(io);
+                    continue;
+                }
+            };
+            let body = encode_reply(&reply).expect("reply");
+            write_frame(&mut io, &body, MAX).await.expect("sent");
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_new_instance_ends_the_watches_and_is_given_nothing_until_the_old_twins_are_destroyed() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let instance = Arc::new(Mutex::new("first".to_owned()));
+    scripted_agent(&socket, instance.clone());
+    let client = Arc::new(client(&socket));
+    let spec = docker_spec("web");
+    let mut watches = Vec::new();
+    for n in 1..=2 {
+        client.prepare(&id(n), &spec).await.expect("prepare");
+        let client = client.clone();
+        watches.push(tokio::spawn(async move { client.watch(&id(n)).await }));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(watches.iter().all(|w| !w.is_finished()));
+
+    // The agent's watch connections are still open: the new name alone ends the watches.
+    *instance.lock() = "second".to_owned();
+    client.describe().await.expect("describe");
+    for watch in watches {
+        let reason = timeout(Duration::from_secs(5), watch)
+            .await
+            .expect("ends at once")
+            .expect("watch");
+        assert_eq!(reason, "the twin agent was restarted");
+    }
+
+    let e = client.prepare(&id(3), &spec).await.expect_err("held");
+    assert!(e.to_string().contains("destroyed first"), "{e}");
+    client.destroy(&id(3)).await.expect("nothing was made");
+    // An agent that does not know a twin holds nothing of it.
+    client.destroy(&id(1)).await.expect("destroyed");
+    assert!(client.prepare(&id(4), &spec).await.is_err());
+    client.destroy(&id(2)).await.expect("destroyed");
+    client.prepare(&id(5), &spec).await.expect("prepare");
 }
 
 #[test]
