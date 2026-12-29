@@ -163,6 +163,16 @@ impl Observations {
         self.verdicts.set_cap(limits.max_verdicts);
     }
 
+    /// Takes clients back out of the own addresses. Earlier releases learned the source of
+    /// outbound events, which is the client that asked for the connection.
+    pub(super) fn forget_clients_as_own(&mut self) {
+        let clients: BTreeSet<IpAddr> =
+            self.sessions.iter().filter_map(|(_, s)| s.source).collect();
+        for a in &clients {
+            self.own_addrs.remove(a);
+        }
+    }
+
     fn learn_ident(&mut self, cfg: &PublishStageConfig, s: Option<&String>) {
         if !cfg.own.learn_identifiers {
             return;
@@ -211,8 +221,8 @@ impl Observations {
         let src = ev.source.as_ref().and_then(|s| s.ip);
         let dst = ev.destination.as_ref().and_then(|d| d.ip);
         let attacker = if outbound {
-            // The decoy is the source of its own outbound flows.
-            self.learn_addr(cfg, src);
+            // What a client had the decoy ask for. The farm names the client as its source,
+            // which is not one of ours; the decoy's address comes with the inbound events.
             None
         } else {
             self.learn_addr(cfg, dst);
@@ -429,5 +439,19 @@ mod tests {
         );
         assert_eq!(canonical_url("ftp://example.com/"), None);
         assert_eq!(canonical_url(&"a".repeat(5000)), None);
+    }
+
+    #[test]
+    fn a_client_learned_as_our_own_is_let_go_and_a_decoy_is_not() {
+        let [client, decoy] = ["198.18.9.1", "198.18.60.1"].map(|a| a.parse::<IpAddr>().unwrap());
+        let mut obs = Observations::new(&StateLimits::default());
+        obs.own_addrs.insert(client, ());
+        obs.own_addrs.insert(decoy, ());
+        if let Some(s) = obs.sessions.entry_or("s".into(), SessionObs::default) {
+            s.source = Some(client);
+        }
+        obs.forget_clients_as_own();
+        assert!(!obs.own_addrs.contains(&client));
+        assert!(obs.own_addrs.contains(&decoy));
     }
 }
