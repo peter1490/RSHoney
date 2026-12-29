@@ -96,10 +96,11 @@ impl Entry {
             .or_else(|| self.members.last())
     }
 
-    /// The twin's traffic is the latest connection's.
-    fn attribute(&self) {
-        if let (Some(slot), Some(member)) = (self.slot(), self.latest()) {
-            slot.attribute(&member.session);
+    /// Says who holds the twin now.
+    fn holders_changed(&self) {
+        if let Some(slot) = self.slot() {
+            let sessions: Vec<&str> = self.members.iter().map(|m| m.session.as_str()).collect();
+            slot.held_by(&sessions, self.latest().map(|m| m.session.as_str()));
         }
     }
 }
@@ -176,7 +177,7 @@ impl TwinShare {
                 if let Some(member) = entry.members.iter_mut().find(|m| m.id == id) {
                     member.failed = true;
                 }
-                entry.attribute();
+                entry.holders_changed();
             });
         }
     }
@@ -214,7 +215,7 @@ impl TwinManager {
             .ok()
             .and_then(|g| g.clone());
         let slot = got.unwrap_or_else(|| Err(Refusal::Pool("twin acquisition failed".into())))?;
-        membership.entry(|entry, _| entry.attribute());
+        membership.entry(|entry, _| entry.holders_changed());
         Ok(TwinShare {
             slot,
             membership: Some(membership),
@@ -335,6 +336,7 @@ impl TwinManager {
             Ok(slot) if !nobody => {
                 self.watch_kept(key.clone(), id, slot, max_session);
                 done.send_replace(Some(got));
+                entry.holders_changed();
             }
             // Refused, or nobody waited for it.
             _ => {
@@ -389,8 +391,8 @@ impl TwinManager {
             return;
         };
         entry.members.retain(|m| m.id != member);
+        entry.holders_changed();
         if !entry.members.is_empty() {
-            entry.attribute();
             return;
         }
         // The acquisition still runs: what it gives is released unless somebody came back.
@@ -448,9 +450,9 @@ impl TwinManager {
                     let had = entry.members.iter().any(|m| m.session == session);
                     entry.members.retain(|m| m.session != session);
                     let last = entry.members.is_empty()
-                        && (had || entry.slot().is_some_and(|s| s.attributed_to() == session));
-                    if had && !last {
-                        entry.attribute();
+                        && (had || entry.slot().is_some_and(|s| s.tagged() == session));
+                    if had {
+                        entry.holders_changed();
                     }
                     last.then(|| key.clone())
                 })

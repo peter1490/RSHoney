@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the twin network slots, and take them down when they are not as made
+After=rsh-twin-net.service
+Requisite=rsh-twin-net.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/twin-net.sh check
+# Fail closed: a slot that cannot be proved is removed.
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || systemctl stop --no-block rsh-twin-net.service'

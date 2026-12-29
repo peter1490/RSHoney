@@ -778,9 +778,9 @@ pub struct JailerConfig {
     /// directory of its own per driver instance: `sweep()` removes every jail under it.
     #[serde(default = "d_chroot_base")]
     pub chroot_base_dir: PathBuf,
-    /// Unprivileged user the VMM runs as (not 0).
+    /// Unprivileged user the VMM runs as (not 0), unless its slot names another.
     pub uid: u32,
-    /// Unprivileged group the VMM runs as (not 0).
+    /// Unprivileged group the VMM runs as (not 0), unless its slot names another.
     pub gid: u32,
     /// cgroup version (1 or 2).
     #[serde(default = "d_cgroup_version")]
@@ -788,8 +788,8 @@ pub struct JailerConfig {
     /// cgroup mount point, for removing per-twin cgroups.
     #[serde(default = "d_cgroup_root")]
     pub cgroup_root: PathBuf,
-    /// Parent cgroup of the per-twin cgroups (the jailer's default is the firecracker file
-    /// name).
+    /// Parent cgroup of the per-twin cgroups. The driver takes the cgroups under it for its
+    /// own, so it is one per driver instance. Default: a name made from `chroot_base_dir`.
     #[serde(default)]
     pub parent_cgroup: Option<String>,
     /// Network namespace to join (`/var/run/netns/<name>`), where the tap devices live.
@@ -818,7 +818,7 @@ impl JailerConfig {
                 "jailer paths must be safe absolute paths",
             ));
         }
-        if self.uid == 0 || self.gid == 0 {
+        if !usable_id(self.uid) || !usable_id(self.gid) {
             return Err(TwinError::config("the jailer uid and gid must not be 0"));
         }
         if !matches!(self.cgroup_version, 1 | 2) {
@@ -934,10 +934,15 @@ impl JailerConfig {
     }
 }
 
+/// Neither root nor the value that `chown` reads as "leave it".
+fn usable_id(id: u32) -> bool {
+    id != 0 && id != u32::MAX
+}
+
 /// A network namespace made for one twin at a time, with its tap device (owned by the
-/// jailer's uid and gid) and the address the host reaches its guest at. Slots are set up
-/// outside the driver: the namespace forwards the services' ports from `address` to the
-/// guest and has the guest's traffic leave with it.
+/// uid and gid of the slot's VMM) and the address the host reaches its guest at. Slots are
+/// set up outside the driver: the namespace forwards the services' ports from `address` to
+/// the guest and has the guest's traffic leave with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkSlot {
@@ -947,6 +952,14 @@ pub struct NetworkSlot {
     pub tap: String,
     /// The slot's address as the host sees it.
     pub address: Ipv4Addr,
+    /// The user of the slot's VMM, jail and disks, in place of the jailer's: with a user per
+    /// slot, one compromised VMM can neither signal another nor open its files. No two slots
+    /// share a user that one of them names.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// The group of the slot's VMM, in place of the jailer's. Slots may share it.
+    #[serde(default)]
+    pub gid: Option<u32>,
 }
 
 /// Configuration of the Firecracker driver (parsed on every platform, used on Linux).
@@ -957,7 +970,8 @@ pub struct FirecrackerDriverConfig {
     /// Absolute path of the `firecracker` binary.
     #[serde(default = "d_fc_binary")]
     pub firecracker_binary: PathBuf,
-    /// Directory holding one sub-directory (API socket) per twin.
+    /// Directory holding one sub-directory (API socket) per twin. One driver instance holds
+    /// it, and the jailer's `chroot_base_dir`, for as long as it lives.
     pub runtime_dir: PathBuf,
     /// Pre-provisioned tap devices on one isolated twin bridge, one per concurrent twin.
     /// Twins on one bridge must differ in address, so this serves one twin per address.
@@ -1048,7 +1062,7 @@ impl FirecrackerDriverConfig {
         if self.slots.is_empty() {
             return Ok(());
         }
-        match &self.jailer {
+        let jailer = match &self.jailer {
             None => {
                 return Err(TwinError::config(
                     "slots need the jailer, which enters the namespace",
@@ -1059,8 +1073,8 @@ impl FirecrackerDriverConfig {
                     "jailer.netns and slots exclude each other: each slot names its namespace",
                 ));
             }
-            Some(_) => {}
-        }
+            Some(j) => j,
+        };
         if self.slots.len() > 1024 {
             return Err(TwinError::config("at most 1024 slots"));
         }
@@ -1072,8 +1086,18 @@ impl FirecrackerDriverConfig {
                 || a.is_loopback()
                 || a.is_multicast()
                 || a.is_broadcast()
+                || s.uid.is_some_and(|id| !usable_id(id))
+                || s.gid.is_some_and(|id| !usable_id(id))
             {
                 return Err(TwinError::config(format!("invalid slot {i}")));
+            }
+            if self.slots.iter().take(i).any(|o| {
+                (o.uid.is_some() || s.uid.is_some())
+                    && o.uid.unwrap_or(jailer.uid) == s.uid.unwrap_or(jailer.uid)
+            }) {
+                return Err(TwinError::config(format!(
+                    "slot {i}: its uid is another slot's"
+                )));
             }
             if self
                 .slots
@@ -1277,6 +1301,46 @@ source:
             },
             "socket",
         );
+    }
+
+    #[test]
+    fn a_user_a_slot_names_is_that_slots_alone() {
+        let with = |first: Option<u32>, second: Option<u32>| {
+            let mut c = driver_config();
+            c.slots[0].uid = first;
+            c.slots[1].uid = second;
+            c.validate().map_err(|e| e.to_string())
+        };
+        let jailer = driver_config().jailer.expect("jailer").uid;
+        // Unnamed slots share the jailer's user; named ones differ from every other.
+        with(None, None).expect("both the jailer's");
+        with(Some(70000), Some(70001)).expect("one each");
+        with(Some(70000), None).expect("one named");
+        for (first, second) in [
+            (Some(70000), Some(70000)),
+            (Some(jailer), None),
+            (None, Some(jailer)),
+        ] {
+            let e = with(first, second).expect_err("shared");
+            assert!(e.contains("slot 1: its uid"), "{first:?} {second:?}: {e}");
+        }
+        for id in [0, u32::MAX] {
+            assert!(with(Some(id), None).is_err(), "uid {id}");
+            let mut c = driver_config();
+            c.slots[0].gid = Some(id);
+            assert!(c.validate().is_err(), "gid {id}");
+        }
+        // The group may be everyone's: it owns the images.
+        let mut c = driver_config();
+        for s in &mut c.slots {
+            s.gid = Some(70000);
+        }
+        c.validate().expect("one group");
+        let slot: NetworkSlot = serde_yaml_ng::from_str(
+            "{ netns: /run/netns/rshtw3, tap: tap0, address: 10.99.3.2, uid: 65013 }",
+        )
+        .expect("as twin-net.sh prints it");
+        assert_eq!((slot.uid, slot.gid), (Some(65013), None));
     }
 
     #[test]

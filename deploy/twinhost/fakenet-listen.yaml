@@ -1,0 +1,17 @@
+# The listeners twin-net.sh sends a twin's traffic to: merge into `fakenet.config` of the
+# farm's configuration (crates/rsh-fakenet/README.md). This is where the fake internet
+# listens, not a fake internet: it has no banners, DNS answers or HTTP responses.
+# The ports are FAKENET_TCP_PORT and FAKENET_DNS_PORT of twin-net.conf.
+listen:
+  # Redirected DNS. The reply leaves with the queried resolver's address; the events of the
+  # fake internet name this listener, not that resolver.
+  dns_udp: ["0.0.0.0:19053"]
+  tcp:
+    # Every TCP connection of every twin, told apart by what it asked for.
+    - address: 0.0.0.0
+      ports: [19000]
+      original_destination: netfilter
+tcp:
+  rules:
+    - ports: [53]
+      dns: true

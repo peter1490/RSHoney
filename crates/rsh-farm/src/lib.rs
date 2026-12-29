@@ -38,6 +38,7 @@ pub mod metrics;
 pub mod node;
 pub mod objects;
 pub mod ops;
+pub mod outbound;
 pub mod reconcile;
 pub mod refusals;
 pub mod safety;
