@@ -553,6 +553,12 @@ gateway names in its PROXY header (`TwinDirectory`); a fetch it cannot tie to a 
 is refused. `controlled_callback` is not provided: the farm opens no path out of a twin network
 (build warning `twin egress: …`, like every part of an egress policy a twin cannot have).
 
+**What a twin does on the network** is recorded for every service alike (`outbound`; see
+`README.md`, "What a twin does on the network"). A service has nothing to do: the pipeline
+registers each session, and the twin manager attaches it to its twin. Code that gives a
+second session a twin that already serves one must call `Outbound::attach` for it too and
+keep the `Attachment` as long as the session holds the twin.
+
 A refused session goes to the engine untouched (`on_refusal: engine`, the default; it has
 read nothing) or is closed (`close`, and always when there is no engine). Events: `rshoney.twin`
 `attached` (marked `rshoney.response.basis: twin`), `detached` (duration and byte counts),

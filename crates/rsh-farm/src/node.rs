@@ -63,6 +63,7 @@ use crate::kill_list::{self, KillListManager, KillListSource, KillReport, KillSt
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::objects::{ObjectUploader, SpoolingObjectSink, StoreUploader, s3_store};
 use crate::ops::{self, OpsSource};
+use crate::outbound::Binding;
 use crate::reconcile::{ReconcileReport, Reconciler, node_entry, node_stopped, select};
 use crate::refusals::{RefusalNotice, RefusalReporter, RefusedBy};
 use crate::safety::Safety;
@@ -753,6 +754,7 @@ impl Node {
             Some(t) => Arc::new(crate::twin::ActorFactsSink::new(sink, t.clone())),
             None => sink,
         };
+        let pipeline_metrics = metrics.clone();
         let pipeline = Arc::new(Pipeline::new(
             config.node.name.clone(),
             sink,
@@ -785,6 +787,18 @@ impl Node {
             );
         }
         pipeline.set_safety(safety.clone());
+        if let Some(t) = &twins {
+            t.outbound().bind(
+                config.outbound.clone(),
+                Binding {
+                    sink: pipeline.sink().clone(),
+                    recorder: recorder.clone(),
+                    node: config.node.name.clone(),
+                    metrics: pipeline_metrics,
+                },
+            );
+            pipeline.set_outbound(t.outbound().clone());
+        }
         let plan = config.kill_list_plan().or_else(|| {
             options.kill_source.as_ref().map(|_| {
                 config

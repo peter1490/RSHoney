@@ -52,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{FakeNetSection, KindIdentity, TwinDriverConfig, TwinsSection};
 use crate::error::FarmError;
 use crate::metrics::Metrics;
+use crate::outbound::{Attachment, Outbound};
 use rsh_fakenet::{FetchPolicy, FetchProxy, Selector, SessionDirectory, SessionTag};
 
 /// The node's twin gate: closed when it has [tripped](Self::trip) (an operator re-arms it) or
@@ -208,6 +209,8 @@ impl ContainmentProbe for RecorderProbe {
 pub struct FakeNetProbe {
     addr: SocketAddr,
     timeout: Duration,
+    /// Told the probe's own connections, which are not twin traffic.
+    outbound: Arc<Outbound>,
 }
 
 impl ContainmentProbe for FakeNetProbe {
@@ -220,7 +223,13 @@ impl ContainmentProbe for FakeNetProbe {
             match tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(self.addr))
                 .await
             {
-                Ok(Ok(_)) => ProbeStatus::Healthy,
+                Ok(Ok(stream)) => {
+                    // Before the connection is closed, which is when it is reported.
+                    if let Ok(local) = stream.local_addr() {
+                        self.outbound.ignore(local);
+                    }
+                    ProbeStatus::Healthy
+                }
                 Ok(Err(e)) => ProbeStatus::Failed {
                     reason: format!("fake internet unreachable: {e}"),
                 },
@@ -340,6 +349,8 @@ pub struct TwinSlot {
     gateway_tag: String,
     /// The session may use the fetch proxy.
     fetch: bool,
+    /// Names the twin's traffic for this session while the slot is held.
+    _attachment: Attachment,
     /// The lease.
     pub lease: TwinLease,
 }
@@ -403,6 +414,8 @@ pub struct TwinManager {
     in_use: Mutex<HashMap<String, usize>>,
     /// Twin addresses of running sessions, for the fake internet.
     directory: Arc<TwinDirectory>,
+    /// What the twins do on the network.
+    outbound: Arc<Outbound>,
     /// The fake internet's fetch proxy and the node's fetch policy (its upper bound).
     fetch: Option<(Arc<FetchProxy>, FetchPolicy)>,
     /// Desired-state fetch grants and the sessions they cover.
@@ -1603,11 +1616,15 @@ impl TwinManager {
         let mut fakenet_handle = None;
         let directory = Arc::new(TwinDirectory::default());
         let mut fetch = None;
+        let outbound = Outbound::new(env.clone());
         if let Some(f) = fakenet {
+            outbound.set_sinks(f.config.dns.sink.clone());
             let handle = rsh_fakenet::FakeNet::start(
                 f.config.clone(),
                 rsh_fakenet::FakeNetDeps {
                     sessions: directory.clone(),
+                    observer: outbound.clone(),
+                    artifacts: outbound.clone(),
                     ..rsh_fakenet::FakeNetDeps::default()
                 },
                 env.clone(),
@@ -1624,6 +1641,7 @@ impl TwinManager {
                 Some(addr) => probes.push(Arc::new(FakeNetProbe {
                     addr,
                     timeout: Duration::from_millis(f.probe_timeout_ms),
+                    outbound: outbound.clone(),
                 })),
                 None => tracing::warn!("the fake internet has no TCP listener to probe"),
             }
@@ -1642,7 +1660,7 @@ impl TwinManager {
             cfg.pool.clone(),
             driver,
             env.clone(),
-            Arc::new(LogObserver),
+            outbound.clone(),
             probes,
         )
         .map_err(|e| FarmError::Twin(e.to_string()))?;
@@ -1664,6 +1682,7 @@ impl TwinManager {
             twin_decoys: parking_lot::RwLock::new(HashSet::new()),
             in_use: Mutex::new(HashMap::new()),
             directory,
+            outbound,
             fetch,
             fetch_state: Mutex::new(FetchState::default()),
             killed: Mutex::new(KilledSessions::default()),
@@ -1709,6 +1728,20 @@ impl TwinManager {
     /// The pool.
     pub fn pool(&self) -> &Arc<TwinPool> {
         &self.pool
+    }
+
+    /// The record of what the twins do on the network.
+    pub fn outbound(&self) -> &Arc<Outbound> {
+        &self.outbound
+    }
+
+    /// The addresses the fake internet listens on, while it runs.
+    pub async fn fakenet_addrs(&self) -> Option<rsh_fakenet::BoundAddrs> {
+        self.fakenet
+            .lock()
+            .await
+            .as_ref()
+            .map(|f| f.bound().clone())
     }
 
     /// Pool metrics.
@@ -2428,6 +2461,13 @@ impl TwinManager {
                     self.directory.add(*ip, tag.clone());
                 }
                 self.directory.add_twin(&gateway_tag, tag);
+                let attachment = self.outbound.attach(
+                    &lease.twin_id().to_string(),
+                    &dt.decoy_id,
+                    &facts.session_id,
+                    &addresses,
+                    &gateway_tag,
+                );
                 let fetch = self.fetch_session_started(&dt.decoy_id, &facts.session_id);
                 Ok(TwinSlot {
                     manager: self.clone(),
@@ -2437,6 +2477,7 @@ impl TwinManager {
                     addresses,
                     gateway_tag,
                     fetch,
+                    _attachment: attachment,
                     lease,
                 })
             }
@@ -2508,6 +2549,8 @@ impl TwinManager {
         if let Some(f) = self.fakenet.lock().await.take() {
             f.shutdown().await;
         }
+        // Once the fake internet has said all it will: what it saw is written.
+        self.outbound.shutdown().await;
         self.memory.flush().await;
     }
 }

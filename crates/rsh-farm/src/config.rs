@@ -53,6 +53,9 @@ pub struct NodeConfig {
     /// Fake internet for twins.
     #[serde(default)]
     pub fakenet: Option<FakeNetSection>,
+    /// Bounds of the record of what twins do on the network.
+    #[serde(default)]
+    pub outbound: crate::outbound::OutboundLimits,
     /// Kill switches.
     #[serde(default)]
     pub safety: SafetySection,
@@ -1236,6 +1239,7 @@ impl NodeConfig {
             state: StateSection::default(),
             twins: None,
             fakenet: None,
+            outbound: crate::outbound::OutboundLimits::default(),
             safety: SafetySection::default(),
             ops: OpsSection::default(),
             http: HttpSection {
@@ -1397,6 +1401,9 @@ impl NodeConfig {
         }
         if !(8..=64).contains(&self.honeytokens.derived_hex_digits) {
             return bad("honeytokens.derived_hex_digits must be 8-64".into());
+        }
+        if let Err(e) = self.outbound.validate() {
+            return bad(e);
         }
         let state = &self.http.handler_state;
         if state.session_ttl_secs == 0 || state.actor_ttl_secs == 0 {
