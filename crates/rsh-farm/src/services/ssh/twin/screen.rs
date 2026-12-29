@@ -222,33 +222,57 @@ impl Screen {
                 .max(self.height())
                 .saturating_mul(cols.max(self.cols)),
         );
-        if cols != self.cols {
-            self.cols = cols;
-            for row in &mut self.rows {
-                row.cells.resize(cols, ' ');
-                row.wrapped = false;
-            }
+        let narrower_or_wider = cols != self.cols;
+        self.cols = cols;
+        let mut shown = std::mem::take(&mut self.rows);
+        let mut at = self.row;
+        let gone = self.fit(&mut shown, &mut at, height, narrower_or_wider);
+        self.rows = shown;
+        self.row = at;
+        self.scrolled = self.scrolled.saturating_add(gone);
+        // The screen behind the alternate one changes size with it.
+        if let Some((mut main, mut row, col)) = self.main.take() {
+            self.fit(&mut main, &mut row, height, narrower_or_wider);
+            self.main = Some((main, row, col.min(cols.saturating_sub(1))));
         }
-        while self.height() > height {
-            // Rows above the cursor go first, as a terminal scrolls them away.
-            if self.row > 0 {
-                self.rows.pop_front();
-                self.row -= 1;
-                self.scrolled = self.scrolled.saturating_add(1);
-            } else {
-                self.rows.pop_back();
-            }
-        }
-        while self.height() < height {
-            let row = self.blank();
-            self.rows.push_back(row);
-        }
-        self.main = None;
         self.top = 0;
         self.bottom = height.saturating_sub(1);
         self.col = self.col.min(cols.saturating_sub(1));
-        self.row = self.row.min(height.saturating_sub(1));
         self.pending_wrap = false;
+    }
+
+    /// Gives `rows`, whose cursor is on row `at`, the screen's width and `height` rows; how
+    /// many rows left at the top.
+    fn fit(
+        &mut self,
+        rows: &mut VecDeque<Row>,
+        at: &mut usize,
+        height: usize,
+        rewidth: bool,
+    ) -> u64 {
+        let mut gone = 0;
+        if rewidth {
+            for row in rows.iter_mut() {
+                row.cells.resize(self.cols, ' ');
+                row.wrapped = false;
+            }
+        }
+        while rows.len() > height {
+            // Rows above the cursor go first, as a terminal scrolls them away.
+            if *at > 0 {
+                rows.pop_front();
+                *at -= 1;
+                gone += 1;
+            } else {
+                rows.pop_back();
+            }
+        }
+        while rows.len() < height {
+            let row = self.blank();
+            rows.push_back(row);
+        }
+        *at = (*at).min(height.saturating_sub(1));
+        gone
     }
 
     fn scroll_up(&mut self, n: usize) {
@@ -631,6 +655,27 @@ mod tests {
         write(&mut s, "x");
         s.repeat(u16::MAX);
         assert_eq!(s.logical_line().text, "x".repeat(11));
+    }
+
+    #[test]
+    fn a_new_size_keeps_the_alternate_screen_and_the_one_behind_it() {
+        let mut s = Screen::new(20, 4);
+        write(&mut s, "one\r\ntwo\r\n$ vi");
+        s.show_alternate(true);
+        write(&mut s, "junk");
+        s.resize(30, 2);
+        assert!(s.alternate());
+        s.resize(10, 6);
+        assert!(s.alternate());
+        s.show_alternate(false);
+        assert_eq!(s.logical_line().text, "$ vi");
+        assert_eq!(
+            s.cursor_row(),
+            0,
+            "scrolled with the screen it was resized behind"
+        );
+        write(&mut s, "\r\n\r\n\r\n\r\n\r\nend");
+        assert_eq!((s.cursor_row(), s.logical_line().text.as_str()), (5, "end"));
     }
 
     #[test]
