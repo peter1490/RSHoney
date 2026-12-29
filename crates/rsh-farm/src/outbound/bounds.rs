@@ -131,7 +131,7 @@ impl Bounds {
         let mut who = who.clone();
         if !self.windows.contains_key(&key) && self.windows.len() >= limits.max_windows {
             key = OVERFLOW.to_owned();
-            who = Who::unknown();
+            who = Who::unattributed();
         }
         let length = Duration::from_millis(limits.window_ms);
         let mut closed = None;
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_window_writes_its_first_events_and_counts_the_rest() {
-        let (mut b, l, who) = (Bounds::default(), limits(), Who::unknown());
+        let (mut b, l, who) = (Bounds::default(), limits(), Who::unattributed());
         let written = (0..10)
             .filter(|_| b.admit(&l, at(0), "t", &who, item("a", false)).0)
             .count();
@@ -295,7 +295,7 @@ mod tests {
     fn the_node_has_a_rate_of_its_own() {
         let mut l = limits();
         l.node_event_burst = 2;
-        let (mut b, who) = (Bounds::default(), Who::unknown());
+        let (mut b, who) = (Bounds::default(), Who::unattributed());
         assert!(b.admit(&l, at(0), "a", &who, item("x", false)).0);
         assert!(b.admit(&l, at(0), "b", &who, item("x", false)).0);
         assert!(!b.admit(&l, at(0), "a", &who, item("x", false)).0);
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn windows_are_bounded_and_losses_are_said() {
-        let (mut b, l, who) = (Bounds::default(), limits(), Who::unknown());
+        let (mut b, l, who) = (Bounds::default(), limits(), Who::unattributed());
         for scope in ["a", "b", "c", "d"] {
             b.admit(&l, at(0), scope, &who, item("x", false));
         }

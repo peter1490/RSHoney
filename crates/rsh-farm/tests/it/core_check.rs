@@ -279,3 +279,40 @@ async fn check_refuses_twin_pools_and_gateway_wiring_the_node_cannot_honour() {
     assert!(found.contains("trusted_peers"), "{found}");
     assert!(found.contains("dns_upstream"), "{found}");
 }
+
+/// Twins without a quota: one address may take them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_warns_when_one_address_can_hold_every_twin() {
+    let (_dir, mut config) = node();
+    for (most, quotas, warned) in [
+        (4, serde_json::json!({}), true),
+        (1, serde_json::json!({}), false),
+        (4, serde_json::json!({ "max_twins_per_source": 2 }), false),
+        (4, serde_json::json!({ "max_twins_per_actor": 1 }), false),
+        // A rate of grants bounds no number held at once.
+        (4, serde_json::json!({ "max_grants_per_source": 9 }), true),
+    ] {
+        let section = serde_json::json!({
+            "driver": { "kind": "memory", "targets": {} },
+            "pool": {
+                "kinds": [], "max_total_twins": most, "probe_max_age_ms": 30_000,
+                "probe_timeout_ms": 1_000, "allow_without_probes": true,
+                "destroy_attempts": 1, "timeouts": { "ready_poll_ms": 10 },
+                "quotas": quotas,
+            },
+        });
+        config.twins = Some(serde_json::from_value(section).unwrap_or_else(|e| panic!("{e}")));
+        let report = rsh_farm::check::check(&config, env()).await;
+        let said = report.warnings.iter().find(|w| w.contains("every twin"));
+        assert_eq!(
+            said.is_some(),
+            warned,
+            "{most} {quotas}: {:?}",
+            report.warnings
+        );
+        if let Some(said) = said {
+            assert!(said.contains("twins.pool.quotas.max_twins_per_source"));
+            assert!(said.contains("twins.pool.quotas.max_twins_per_actor"));
+        }
+    }
+}

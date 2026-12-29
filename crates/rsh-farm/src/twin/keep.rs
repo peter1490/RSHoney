@@ -360,10 +360,12 @@ impl TwinManager {
         let manager = self.clone();
         let revoked = slot.lease.revoked();
         let pinned = slot.session.clone();
+        let twin = slot.lease.twin_id().to_string();
         tokio::spawn(async move {
             tokio::select! {
                 () = revoked.cancelled() => {}
                 () = tokio::time::sleep(max_session) => {
+                    manager.causes.note(&twin, "time limit");
                     manager.pool.end_session(&pinned, DestroyReason::SessionTimeLimit).await;
                 }
             }
@@ -473,8 +475,9 @@ impl TwinManager {
         decoys
     }
 
-    /// Ends the kept twins of the decoys and pools `gone` says: a switch, or the desired state.
-    pub(crate) fn end_kept(&self, gone: impl Fn(&str, &str) -> bool) {
+    /// Ends the kept twins of the decoys and pools `gone` says, for `cause`: a switch, or
+    /// the desired state.
+    pub(crate) fn end_kept(&self, cause: &'static str, gone: impl Fn(&str, &str) -> bool) {
         let entries: Vec<Entry> = {
             let mut held = self.keeper.held.lock();
             let keys: Vec<Key> = held
@@ -488,6 +491,9 @@ impl TwinManager {
                 .collect()
         };
         for entry in entries {
+            if let Some(slot) = entry.slot() {
+                self.causes.note(&slot.lease.twin_id().to_string(), cause);
+            }
             self.destroy(entry);
         }
     }
@@ -819,6 +825,25 @@ mod tests {
         eventually(|| traffic(&twins, &twin).is_none()).await;
     }
 
+    /// What the VM opens after its twin was taken back is nobody's: the entry goes with the
+    /// lease, not up to seconds later with the slot.
+    #[tokio::test]
+    async fn a_twin_taken_back_loses_its_name_before_its_slot_is_released() {
+        let (twins, decoy) = manager(3).await;
+        let held = share(&twins, &decoy, None, "s1", KEEP).await;
+        let held = held.unwrap_or_else(|e| panic!("{e}"));
+        let twin = id(&held);
+        assert_eq!(traffic(&twins, &twin).as_deref(), Some("s1"));
+        twins
+            .pool()
+            .end_session(&held.slot.session, rsh_twin::DestroyReason::Revoked)
+            .await;
+        assert!(held.lease().is_revoked());
+        eventually(|| traffic(&twins, &twin).is_none()).await;
+        drop(held);
+        twins.shutdown().await;
+    }
+
     #[tokio::test]
     async fn the_kill_of_one_session_leaves_the_others_the_actors_twin() {
         let (twins, decoy) = manager(3).await;
@@ -884,7 +909,7 @@ mod tests {
         drop(a);
         // The decoy is stopped.
         assert_eq!(twins.kept_decoys(), ["d1"]);
-        twins.end_kept(|decoy, _| decoy == "d1");
+        twins.end_kept("kill switch", |decoy, _| decoy == "d1");
         eventually(|| revoked.is_cancelled()).await;
         assert!(twins.kept_decoys().is_empty());
 
@@ -907,7 +932,7 @@ mod tests {
 
         // The decoy's longest session ends a kept twin too.
         drop(c);
-        twins.end_kept(|_, _| true);
+        twins.end_kept("kill switch", |_, _| true);
         let short = DecoyTwin {
             max_session: Duration::from_millis(100),
             ..decoy.clone()

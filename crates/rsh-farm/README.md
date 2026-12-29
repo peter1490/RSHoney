@@ -282,6 +282,10 @@ there while it holds any.
 
 Pool quotas (`twins.pool.quotas`) count the twins of HTTP, stream hand-over, SSH sessions and
 forwarding, and RDP sessions, each under the actor key and source address of the session.
+A session over a quota is served as when the pool is full, and its `rshoney.twin` `unavailable`
+event says `quota`. All are off unless set: `--check` warns when the node may hold more than
+one twin and neither `max_twins_per_source` nor `max_twins_per_actor` bounds how many of them
+one address takes.
 
 Environment: `RSH_NODE_NAME`, `RSH_STATE_DIR`, `RSH_DESIRED_STATE_FILE`, `RSH_DESIRED_STATE_URL`,
 `RSH_DESIRED_STATE_CA_FILE`, `RSH_DESIRED_STATE_TOKEN_FILE`, `RSH_METRICS_LISTEN`,
@@ -698,21 +702,31 @@ recording. Nothing has to be configured.
 | broken protocol, a limit, a failed store | `rshoney.anomaly` | code and detail |
 | fetched payload, mail message, request body, raw stream | `rshoney.file` | hash, object, `artifact.origin` (`fetch` or `upload`), `source_url`, mail addresses |
 
-**Whom it is named for.** `rshoney.outbound.attribution` says it, and
-`rshoney.outbound.twin_id` names the twin.
+**Whom it is named for.** The fake internet asks who a connection is when it accepts it, and
+gets a tag: the decoy, the session and the twin's id. That tag is the only thing that names
+the connection, for the record and for the fetch policy alike; the address it came from is kept
+as a fact and names nobody, since another VM may have it by the time the connection ends.
+`rshoney.outbound.attribution` says what came of it, and `rshoney.outbound.twin_id` names the
+twin.
 
 | `attribution` | Meaning | Annotations |
 |---|---|---|
-| `session` | one open session holds the twin | decoy, actor, `rshoney.session.id` |
+| `session` | one open session holds the tag's twin | decoy, actor, `rshoney.session.id` |
 | `actor` | several open sessions of one actor on one decoy hold it | decoy, actor, `outbound.sessions`; no session id |
 | `after_session` | no open session holds it | decoy, actor, `outbound.last_session_id`; no session id |
-| `ambiguous` | the address may be two owners' | none: nobody is guessed |
-| `unknown` | no session is known for it | none |
+| `unattributed` | accepted without a tag | none: no twin, session, peer or recording of a session |
 
-A connection opened by a twin that is gone keeps the session it was opened under, as
-`after_session`, even when another actor's twin has its address by then. A twin shared by an
-actor's connections (`share_for`) is held by those that use it: kept without one, its traffic
-is `after_session` of the one that held it last.
+- When the tag's twin is gone, or its session is older than the record remembers, the tag alone
+  names the connection, with the tag's twin id: `session` while that session is still open,
+  `after_session` otherwise. Who holds another twin plays no part, also when that twin is the
+  same actor's next one or has the same address.
+- The record remembers the last 1,024 closed sessions of the node, of all services. A
+  forgotten session is still named by its id and decoy, without actor or peer.
+- The directory's entry of a twin goes as soon as its lease is revoked or its slot is dropped,
+  whichever comes first, and only the entries of that twin go. What the VM opens after that is
+  `unattributed`: nothing is guessed.
+- A twin shared by an actor's connections (`share_for`) is held by those that use it: kept
+  without one, its traffic is `after_session` of the one that held it last.
 
 Events of outbound traffic have the twin as `source.address` and `source.port`, with
 `network.direction: outbound` and no `source.ip`. The client of the session is in
@@ -745,7 +759,8 @@ What is left out is counted, in the events and in the counters. A failed store i
 
 - What happens inside the twin (processes, files).
 - What the twin network drops before it reaches the fake internet.
-- The node's own probe connections to the fake internet.
+- The node's own probe connections to the fake internet (known by their TCP address and port;
+  a datagram from the same port is a twin's).
 - Events over the bounds: only their counts, bytes and destinations.
 - Objects over the limits of a recording: the first time is said (`artifact_limit`).
 
@@ -945,8 +960,11 @@ do with these events was read in their code, not run.
 - `attribution`, `sessions`, `last_session_id`, `farm_node` and `connection` are extra keys
   of `rshoney.outbound`, not typed fields of `rsh-core`.
 - On a twin shared by several sessions, the objects go to the recording of the latest one.
-- Traffic that reaches the fake internet after its twin is destroyed is `unknown`, except a
-  connection accepted while the session held the address.
+- A connection that waits in the fake internet's accept queue while its twin is taken back is
+  accepted without a tag (`unattributed`), or, if another twin has been given to a session at
+  the same address by then, with that twin's tag. The driver frees a VM's address only after
+  its process is gone, so this needs a connection that stays queued while another VM boots and
+  is given out.
 - Delivery: a world generated again is published at a node's next pull. A node without
   `node.state_dir` does not pull the node catalogue. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.

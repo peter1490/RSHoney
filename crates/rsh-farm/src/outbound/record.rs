@@ -288,7 +288,7 @@ impl Bound {
         let now = self.env.monotonic();
         // Named for the last session: whatever open one shared the twin is not its owner.
         let mut who = who.clone();
-        if who.naming != Naming::Unknown && who.naming != Naming::Ambiguous {
+        if who.naming != Naming::Unattributed {
             who.naming = Naming::AfterSession;
             who.sessions = Vec::new();
         }

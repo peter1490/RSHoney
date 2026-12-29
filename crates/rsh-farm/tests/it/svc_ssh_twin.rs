@@ -2,7 +2,7 @@
 //! SSH engine, serving on loopback under the test's control, behind the memory twin driver.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,13 +13,14 @@ use rsh_base::{
     SystemEnv,
 };
 use rsh_core::fleet::{Decoy, TwinPoolSpec};
-use rsh_farm::config::{FakeNetSection, NodeConfig, TwinsSection};
+use rsh_farm::config::{ActorKey, FakeNetSection, NodeConfig, TwinsSection};
 use rsh_proto_ssh::files::IdNames;
 use rsh_proto_ssh::{
     BackendRefusal, DirEntry, ExitStatus, FileAttributes, FileContext, FsError, HostKey,
     HostKeySet, OpenFlags, SessionBackend, SessionIo, SessionKind, SessionRequest, SessionSignal,
     SshEvent, SshFileSystem, SshHandler, SshPersona,
 };
+use rsh_recorder::{MemorySink, ObjectSink, ObjectUpload, StorageError};
 use russh::client::{self, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelMsg, Sig};
@@ -775,8 +776,16 @@ struct Setup {
     fakenet: bool,
     /// The pool's session idle limit, when not the usual.
     idle_ms: Option<u64>,
+    /// The pool's longest session, when not the usual.
+    session_ms: Option<u64>,
     /// Ask the twin agent at this socket, in place of the in-memory driver.
     agent: Option<std::path::PathBuf>,
+    /// The node remembers no actor: each connection gets a twin of its own.
+    no_actor_key: bool,
+    /// Lines of the descriptor's `capture` block, besides those it has.
+    capture: &'static str,
+    /// The object store, when not the usual.
+    sink: Option<Arc<dyn ObjectSink>>,
 }
 
 /// What the farm's twins are and which decoy hands sessions to them.
@@ -791,6 +800,9 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
     let mut section = twins(target);
     if let Some(idle) = setup.idle_ms {
         section.pool.kinds[0].session_idle_limit_ms = idle;
+    }
+    if let Some(longest) = setup.session_ms {
+        section.pool.kinds[0].session_time_limit_ms = longest;
     }
     let net = setup.fakenet.then(|| fakenet(None));
     if net.is_some() {
@@ -824,7 +836,9 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
 /// A farm with `parts`; of `setup`, only the descriptor and the host key.
 async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let text = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml")).unwrap();
+    let text = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml"))
+        .unwrap()
+        .replace("capture:\n", &format!("capture:\n{}", setup.capture));
     let descriptor = dir.path().join("ssh.yaml");
     let keys = if setup.host_key.is_some() {
         "  host_keys: [twin-key]\n"
@@ -852,6 +866,9 @@ async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
             shell_catalog(c);
             c.twins = Some(section);
             c.fakenet = net;
+            if setup.no_actor_key {
+                c.state.actor_key = ActorKey::None;
+            }
             let mut put = |kind: &str, name: &str, path: std::path::PathBuf| {
                 c.catalog
                     .descriptors
@@ -865,6 +882,7 @@ async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
                 put("ssh-hostkey", "twin-key", key);
             }
         })),
+        object_sink: setup.sink,
         twin_pools: vec![pool],
         decoys_from: Some(Box::new(move |f: &Fleet| vec![decoy(f)])),
         ..FarmOpts::default()
@@ -1377,6 +1395,50 @@ async fn without_a_twin_the_fallback_answers() {
     farm.stop().await;
 }
 
+/// A source whose quota is used up is served as when the pool is full, and the event says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_over_its_quota_gets_the_fallback_and_the_event_says_so() {
+    let twin = engine_twin().await;
+    let mut section = twins(twin.addr);
+    section.pool.quotas.max_twins_per_source = Some(1);
+    let parts = Parts {
+        section,
+        fakenet: None,
+        pool: pool_spec(),
+        decoy: Box::new(|f| {
+            let mut decoy = twin_decoy(f);
+            // The quota is what binds, not the decoy's own number.
+            decoy.twin_policy.max_concurrent = 4;
+            decoy
+        }),
+    };
+    let setup = Setup {
+        no_actor_key: true,
+        ..Setup::default()
+    };
+    let (mut farm, _dir) = farm_of(parts, setup).await;
+    let first = login(&farm).await;
+    let run = exec(&first, "id").await;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let second = login(&farm).await;
+    let run = exec(&second, "id").await;
+    assert_eq!(
+        run.out(),
+        "uid=0(root) gid=0(root)\n",
+        "the emulator: {run:?}"
+    );
+    drop((first, second));
+    let events = farm.wait_summaries(2).await;
+    assert_eq!(twin_events(&events, "attached").len(), 1, "{events:?}");
+    let unavailable = twin_events(&events, "unavailable");
+    assert_eq!(unavailable.len(), 1, "{events:?}");
+    assert!(
+        str_at(unavailable[0], "/rshoney/twin/reason").contains("quota"),
+        "{unavailable:?}"
+    );
+    farm.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_its_agent_the_fallback_answers() {
     let twin = engine_twin().await;
@@ -1512,6 +1574,75 @@ async fn an_actor_given_a_twin_does_not_meet_the_emulator_later() {
     farm.wait_summaries(2).await;
     farm.stop().await;
     // Across a restart it is the twin manager's memory, kept in the state store.
+}
+
+/// A store that takes what a client sends and never says whether it has it.
+struct NoAnswer(Arc<MemorySink>);
+
+impl ObjectSink for NoAnswer {
+    fn begin<'a>(
+        &'a self,
+        media_type: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        self.0.begin(media_type)
+    }
+
+    fn begin_body<'a>(
+        &'a self,
+        _media_type: &'a str,
+        _from: IpAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_never_answers_holds_up_no_command() {
+    let twin = engine_twin().await;
+    let sink = Arc::new(MemorySink::new());
+    let setup = Setup {
+        capture: "  queue: 16\n  max_queued_objects: 2\n  store_timeout_ms: 1000\n",
+        sink: Some(Arc::new(NoAnswer(sink.clone()))),
+        ..Setup::default()
+    };
+    let (mut farm, _dir) = twin_farm(twin.addr, setup).await;
+    farm.sink = sink;
+    let start = Instant::now();
+    let ssh = login(&farm).await;
+    for _ in 0..30 {
+        assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    }
+    drop(ssh);
+    let events = farm.wait_summaries(1).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    // Every command is reported, and none names an object that is not there.
+    let commands: Vec<_> = events
+        .iter()
+        .filter(|e| str_at(e, "/process/command_line") == "id")
+        .collect();
+    assert_eq!(commands.len(), 30, "{events:?}");
+    for command in &commands {
+        let detail = &command["rshoney"]["command"];
+        assert_eq!(detail["stored"], false, "{command}");
+        assert!(detail.get("output").is_none(), "{command}");
+        assert_eq!(str_at(command, "/rshoney/command/body_sha256").len(), 64);
+    }
+    let lost = events
+        .iter()
+        .find(|e| str_at(e, "/rshoney/anomaly/code") == "bodies_not_stored")
+        .unwrap_or_else(|| panic!("no report: {events:?}"));
+    let detail = str_at(lost, "/rshoney/anomaly/detail");
+    let count: usize = detail
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    assert!(count >= 30, "{detail}");
+    farm.stop().await;
 }
 
 /// The twins the farm's pool has handed out and not taken back.
@@ -1851,7 +1982,7 @@ async fn a_twin_taken_back_drops_the_connection_as_a_machine_that_went_away() {
     );
     assert_eq!(
         str_at(twin_events(&events, "detached")[0], "/rshoney/twin/reason"),
-        "the twin was taken back"
+        "the twin was taken back: kill switch"
     );
     // The actor's next connection gets a fresh one.
     let ssh = login(&farm).await;
@@ -1930,6 +2061,70 @@ async fn what_passes_on_a_twin_session_keeps_it_from_being_idle() {
     assert!(!ssh.is_closed());
     // Left idle, it is taken back.
     until("the idle twin is taken back", || ssh.is_closed()).await;
+    let events = farm
+        .wait_for("the twin left", |v| !twin_events(v, "detached").is_empty())
+        .await;
+    assert_eq!(
+        detached_reason(&events),
+        "the twin was taken back: idle limit"
+    );
+}
+
+fn detached_reason(events: &[serde_json::Value]) -> &str {
+    str_at(twin_events(events, "detached")[0], "/rshoney/twin/reason")
+}
+
+/// A shell on a twin, taken back by `take`: the reason the event gives.
+async fn reason_after(setup: Setup, take: impl FnOnce(&Farm)) -> String {
+    let twin = engine_twin().await;
+    let (farm, _dir) = twin_farm(twin.addr, setup).await;
+    let ssh = login(&farm).await;
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    take(&farm);
+    until("the client is put off", || ssh.is_closed()).await;
+    let events = farm
+        .wait_for("the twin left", |v| !twin_events(v, "detached").is_empty())
+        .await;
+    detached_reason(&events).to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_detached_event_says_why_the_twin_was_taken_back() {
+    let gate = |farm: &Farm| farm.node().twins().unwrap().gate().clone();
+    let frozen = reason_after(Setup::default(), |farm| gate(farm).trip("a probe failed")).await;
+    assert_eq!(frozen, "the twin was taken back: freeze");
+    let recorder = reason_after(Setup::default(), |farm| {
+        gate(farm).recorder_failed("disk full");
+    })
+    .await;
+    assert_eq!(recorder, "the twin was taken back: recorder failure");
+    let switched = reason_after(Setup::default(), |farm| {
+        gate(farm).set_disabled(Some("kill switch: test".into()));
+    })
+    .await;
+    assert_eq!(switched, "the twin was taken back: kill switch");
+    let short = Setup {
+        session_ms: Some(1_500),
+        ..Setup::default()
+    };
+    assert_eq!(
+        reason_after(short, |_| {}).await,
+        "the twin was taken back: time limit"
+    );
+    // The node's kill switch cancels the session: the bridge says so, whether the pool had
+    // already taken the twin or not.
+    let node = reason_after(Setup::default(), |farm| {
+        farm.node().safety().kill_node("test");
+    })
+    .await;
+    assert!(node.ends_with(": kill switch"), "{node}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1957,6 +2152,10 @@ async fn drain_ends_the_channels_on_a_twin() {
     let events = farm.event_values();
     command(&events, "hang");
     assert_eq!(twin_events(&events, "detached").len(), 1, "{events:?}");
+    assert_eq!(
+        detached_reason(&events),
+        "ssh connection ended: node shutdown"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

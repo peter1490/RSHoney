@@ -76,6 +76,8 @@ struct Commands {
     counted: u64,
     alternate: u64,
     left_out: u64,
+    /// Lines a terminal's reader only counted.
+    withheld: u64,
     limits: EvidenceLimits,
     notes: Vec<Note>,
     /// The account the twin was logged in to.
@@ -171,9 +173,10 @@ impl Commands {
         room
     }
 
-    /// A secret typed at `context`, a prompt or the command that reads it: a credential, as
-    /// the emulator's command line reports one. Whether the machine took it is not known.
-    fn secret(&mut self, context: &str, text: &[u8]) {
+    /// A secret typed at `context`, a prompt or the command that reads it, while `command`
+    /// ran: a credential, as the emulator's command line reports one. Whether the machine
+    /// took it is not known.
+    fn secret(&mut self, context: &str, command: Option<&str>, text: &[u8]) {
         if !Self::room(&mut self.counted, self.limits.commands, &mut self.left_out) {
             return;
         }
@@ -191,6 +194,7 @@ impl Commands {
         self.notes.push(Note::TwinSecret {
             channel: self.channel,
             context: context.to_owned(),
+            command: command.map(str::to_owned),
             credential: Box::new(CapturedCredential {
                 mechanism: "password".to_owned(),
                 username: named.then(|| self.account.clone()),
@@ -263,8 +267,12 @@ impl Commands {
 
     /// A line read off the terminal.
     fn terminal_line(&mut self, line: &Line) {
+        if line.withheld {
+            self.withheld = self.withheld.saturating_add(1);
+            return;
+        }
         if let Some(prompt) = &line.secret {
-            self.secret(prompt, &line.text);
+            self.secret(prompt, line.asked_by.as_deref(), &line.text);
             return;
         }
         let mut extra = Map::new();
@@ -405,6 +413,7 @@ impl Evidence {
                 seq: 0,
                 counted: 0,
                 alternate: 0,
+                withheld: 0,
                 left_out: 0,
                 limits,
                 notes: Vec::new(),
@@ -600,6 +609,18 @@ impl Evidence {
                 bytes,
             });
         }
+        let withheld = std::mem::take(&mut self.commands.withheld);
+        if withheld > 0 {
+            let channel = self.commands.channel;
+            self.commands.notes.push(Note::Anomaly {
+                protocol: "service",
+                code: "twin_input_withheld".into(),
+                detail: format!(
+                    "channel {channel}: {withheld} lines entered and not reported, as nothing \
+                     says the terminal showed them"
+                ),
+            });
+        }
         let left_out = std::mem::take(&mut self.commands.left_out);
         if left_out > 0 {
             let channel = self.commands.channel;
@@ -625,7 +646,7 @@ fn report_line(commands: &mut Commands, line: &[u8], cut: bool) {
             commands.asked = Some((what, more.saturating_sub(1)));
         }
         if !line.is_empty() {
-            commands.secret(what, line);
+            commands.secret(what, None, line);
         }
         return;
     }
@@ -694,6 +715,72 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Hidden input recorded from a real shell goes through the whole of a channel's evidence:
+    /// it is in the credentials, and in what was typed (stored apart), and nowhere else.
+    #[test]
+    fn hidden_input_is_in_no_note_but_its_credential() {
+        #[derive(serde::Deserialize)]
+        struct Session {
+            events: Vec<(String, String)>,
+        }
+        for (session, hidden) in [
+            (
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/twin/sessions/bash-hidden-input.json"
+                )),
+                17,
+            ),
+            (
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/twin/sessions/bash-alternate-input.json"
+                )),
+                1,
+            ),
+        ] {
+            let session: Session = serde_json::from_str(session).unwrap();
+            let limits = EvidenceLimits {
+                output_bytes: 4096,
+                line_bytes: 4096,
+                commands: 1000,
+                alternate_lines: 100,
+                typed_bytes: 1 << 16,
+                ..LIMITS
+            };
+            let mut e = Evidence::terminal(origin(), limits, 80, 24);
+            for (way, text) in &session.events {
+                let bytes: Vec<u8> = text.chars().filter_map(|c| u8::try_from(c).ok()).collect();
+                if way == "i" {
+                    e.input(&bytes);
+                } else {
+                    e.output(&bytes);
+                }
+            }
+            e.finish(None);
+            let mut credentials = 0;
+            for note in e.take() {
+                let said = match &note {
+                    Note::TwinSecret {
+                        context, command, ..
+                    } => {
+                        credentials += 1;
+                        format!("{context} {command:?}")
+                    }
+                    // The raw typing: stored as an object labelled as credential material.
+                    Note::TwinTyped { .. } => continue,
+                    Note::Shell { record, .. } => serde_json::to_string(record).unwrap(),
+                    Note::CommandExtra { extra, .. } => serde_json::to_string(extra).unwrap(),
+                    Note::Anomaly { detail, .. } => detail.clone(),
+                    Note::Flush { .. } => continue,
+                    _ => unreachable!("no other note comes from a terminal"),
+                };
+                assert!(!said.contains("Zq7"), "{said}");
+            }
+            assert_eq!(credentials, hidden);
+        }
     }
 
     #[test]
@@ -864,7 +951,7 @@ mod tests {
         let mut e = Evidence::terminal(origin(), limits, 80, 24);
         e.output(b"$ \x1b[?1049h");
         e.input(b"one\rtwo\rthree\r");
-        e.output(b"\x1b[?1049l$ ");
+        e.output(b"one\r\ntwo\r\nthree\r\n\x1b[?1049l$ ");
         e.input(b"ls\r");
         e.output(b"ls\r\n$ ");
         e.finish(None);

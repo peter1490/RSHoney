@@ -287,6 +287,18 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
         report
             .errors
             .extend(crate::twin::desired_conflicts(twins, &state.twin_pools));
+        let quotas = &twins.pool.quotas;
+        if twins.pool.max_total_twins > 1
+            && quotas.max_twins_per_source.is_none()
+            && quotas.max_twins_per_actor.is_none()
+        {
+            report.warnings.push(
+                "one address can hold every twin of the node: set \
+                 twins.pool.quotas.max_twins_per_source or \
+                 twins.pool.quotas.max_twins_per_actor"
+                    .into(),
+            );
+        }
         if config.state.actor_key == crate::config::ActorKey::None {
             report.warnings.push(
                 "state.actor_key is none: no actor is remembered, so no connection qualifies \

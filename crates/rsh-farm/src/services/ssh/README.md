@@ -18,7 +18,8 @@ The code that both services share lives here, in `services/ssh/`. `services/teln
 | `input.rs`, `refused.rs` | What the client sent to `exec` commands: what they read, and what nobody read |
 | `departed.rs` | The command lines that go on after their client left |
 | `actorfs.rs` | The per-actor world: rsh-vfs over `shared::overlay::StateOverlayStore` (the node's `StateStore`, shared with FTP and SMB), rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
-| `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events and stored bodies |
+| `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events |
+| `telemetry/bodies.rs` | The bounded queue of objects waiting for the store, and the events that name them |
 | `twin.rs`, `twin/` | SSH sessions on the decoy's twin (`twin_shell`): the choice of who answers (`twin.rs`), the SSH client and its captured profile (`client.rs`, `openssh-client.json`), the channels (`channel.rs`), the twin's files over a bounded SFTP client (`files.rs`, `sftp.rs`), and the evidence: the terminal model and line reader (`screen.rs`, `lines.rs`), the command events (`evidence.rs`) and the recorded clear text (`record.rs`) |
 
 ## Public API
@@ -116,7 +117,9 @@ capture:                        # not visible to the attacker; all optional
   store_command_output: true
   max_forward_bytes: 65536
   queue: 4096
-  max_queued_bytes: 33554432
+  max_queued_bytes: 33554432    # in the telemetry queue; apart from it, waiting to be stored
+  max_queued_objects: 256
+  store_timeout_ms: 5000
 cancel_grace_ms: 2000           # time a cancelled session gets to save the actor's world
 client_gone_ms: 30000           # time a command line has once its client has left
 ```
@@ -256,6 +259,17 @@ twin image have to agree.
   session summary carries a close reason: `client_disconnect`, `client_closed`, `server_*`,
   `io_error`, the Telnet limits, or `cancelled`. The telemetry queue is bounded by count and by
   queued file bytes; anything dropped is counted and reported as `telemetry_dropped`.
+- **Stored objects.** A task of the session's own stores them (`telemetry/bodies.rs`), so that
+  a slow object store holds up neither the shell nor the other events. An event that names an
+  object leaves once the object is stored; while the store keeps up, events leave in the order
+  of what they report. Objects wait within `capture.max_queued_objects` and
+  `capture.max_queued_bytes` (one object alone may be larger). A note waits 250 ms at most for
+  a store that answers nothing, then not again until it does. An object that finds no room, is
+  refused, or is not stored within `capture.store_timeout_ms` is not named: its event says
+  `stored: false` with `body_sha256` and `body_size` (a file event: `stored: false` beside its
+  own hash and size), and the session ends with the anomaly `bodies_not_stored` and their
+  number. When the session ends, what is queued has `store_timeout_ms` in all; then it is
+  given up, and its events leave as above.
 - **Cancellation.** When `ctx.cancel` fires, SSH and Telnet sessions stop. Running command lines get
   `cancel_grace_ms` to save the world, then the connection is dropped and the session ends with
   `cancelled`.
@@ -340,31 +354,40 @@ twin image have to agree.
     recalled from history that is longer than the screen has lost its start: what is still
     shown is reported, with `line_start_missing: true`.
     An `exec` with a pty (`ssh -t host bash`) is read the same way, and its command is
-    reported too. **On the alternate screen** (`tmux`, `screen`, an editor, a pager, or a
-    prompt that switches it on) there is no line to follow: what is entered there is reported
-    as typed, editor keys left out, with `alternate_screen: true`, up to
-    `max_alternate_lines` a channel. So **text typed into an editor appears as command
-    events** so marked. A password there is taken for one by the prompt on the screen, or
-    when it came in one packet with `su` or `sudo -S`. Where the screen
-    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. When no
-    editing or completion key was used and the terminal has another line there than the one
-    typed (the twin's owner draws it), the typed line is the command, with what was shown
-    in `shown` and `disagrees: true`. `output` is what the terminal showed up to the next
-    prompt;
-  - **a secret is no command.** What was typed and not shown, or answered a prompt that asks
-    for a password (also when it came in one packet with its command), is a
-    `rshoney.credential` event as the emulator's prompts give: `context` (the prompt),
-    `in_session`, `channel`, `twin: true`, no `result` (whether the machine took it is not
-    known), the account only when the prompt names it. Nothing of it is in a command event,
-    and what follows stays the output of the command that asked. Without a terminal there
-    is no prompt to see: the line after `su`, `sudo -S`, or the two after `passwd`, are
-    taken for one;
+    reported too. `output` is what the terminal showed up to the next prompt;
+  - **the echo decides what is a command.** A line is one only if the terminal showed what
+    was typed: where it was typed, or behind the shell's prompt that drew it again (typed
+    ahead of a slow command, or of the shell). A line typed with a key that edits, recalls or
+    completes is only ever what the screen shows. A program that writes something else there
+    after the echo leaves the command, with what stood there in `shown` and
+    `disagrees: true`.
+  - **hidden input is no command.** Anything else was never echoed, whatever the words around
+    it (`read -s`, `stty -echo`, `getpass`, `sudo`, a masked `****`, a twin that draws what
+    was not typed): a `rshoney.credential` event as the emulator's prompts give. `context` is
+    what stood before the cursor when it was typed, empty when nothing did; `command` is the
+    command line that was running, when known. `in_session`, `channel`, `twin: true`, no
+    `result` (whether the machine took it is not known), the account only when the context
+    names it. Nothing of it is in a command event, an argument or an anomaly, and what follows
+    stays the output of the command that asked. A prompt that asks for a password is a second
+    reason to take an echoed line for a secret. A secret typed where nothing stood before the
+    cursor is told when the next line is, or when the channel ends;
+  - **on the alternate screen** (`tmux`, `screen`, an editor, a pager) the same holds on its
+    grid: what it echoed is reported as typed, with `alternate_screen: true`, up to
+    `max_alternate_lines` a channel; hidden input behind some text is a credential, and hidden
+    input with nothing before the cursor (the keys of an editor) is counted and its text
+    withheld. So **text typed into an editor appears as command events** so marked, and keys
+    typed to a pager behind its prompt as credential events;
+  - lines given up unread (more than 512 waiting, an interrupt, a program that takes the
+    screen over, when no later prompt says they had their chance to show) are counted and
+    their text withheld: the anomaly `twin_input_withheld` gives the number. What was typed is
+    still in `typed_data` and in the recording. Without a terminal there is no echo to see:
+    the line after `su`, `sudo -S`, or the two after `passwd`, are taken for secrets;
   - a shell without a terminal: each line of its input, without output.
   Lines over `max_commands` are counted in the anomaly `twin_commands_not_reported`.
 - **A terminal that asks too much.** The client and the twin are both hostile: a few bytes can
-  redraw a whole screen, and thousands of lines can be typed ahead. At most 32 lines and 64 KiB
-  wait to be read (past that the oldest is reported as typed, without output), a line of the
-  terminal is compared with the 4 oldest, and a terminal's reader may do only the work its bytes
+  redraw a whole screen, and thousands of lines can be typed ahead. At most 512 lines and
+  64 KiB wait to be read (past that the oldest is counted, its text withheld), a line of the
+  terminal is compared with the 4 oldest (and, behind the shell's prompt, the newest), and a terminal's reader may do only the work its bytes
   earn (`reader_work`, `reader_work_per_byte`; counted in cells and bytes touched). Beyond it
   the reader stops, once, with the anomaly `twin_line_reader_stopped`: that channel's commands
   are no longer reported, what was typed is still kept and the recording is whole.
@@ -383,6 +406,14 @@ twin image have to agree.
 - **Events.** `rshoney.twin` `attached` (with `ssh_session`: `service`, `user`, `host_key`),
   `unavailable`, `detached`; the anomaly `twin_channel_refused` when a twin that took the
   login starts no program.
+- **Why a connection left its twin** (`detached`, `reason`). `ssh connection ended`, followed
+  by `: kill switch` or `: node shutdown` when that is what cut it. `the twin was taken back:`
+  and one of `time limit`, `idle limit`, `kill switch`, `freeze`, `recorder failure`,
+  `VM gone`, `node shutdown`, `withdrawn by the desired state`, or `no cause reported` when
+  none reached the node in 100 ms. The words are the farm's: nothing a twin says is in them.
+  A forwarded channel says `ssh direct-tcpip channel closed`, followed by the take-back when
+  there was one. A virtual machine that dies is `VM gone` once the pool's health check has
+  seen it; a connection that loses its link to the twin first has `ssh connection ended`.
 
 ## What one source can make a node hold
 
@@ -392,7 +423,8 @@ With the defaults, one connection holds at most:
   captures, the `exec` input kept, and the input that command lines hold (a file being
   written by `cat`, a script read from the input). A command line that would hold more than is
   left is killed. SFTP and SCP uploads over it are accepted and left out of the capture;
-- 32 MiB of file content in the telemetry queue (`capture.max_queued_bytes`);
+- 32 MiB of file content in the telemetry queue and as much waiting to be stored
+  (`capture.max_queued_bytes`);
 - its copy of the actor's world: names and metadata of the tree (at most `load.max_nodes`
   objects), and the bytes of what was changed (`filesystem.load.max_bytes`, plus what it
   writes, within the filesystem's quota). Generated file content that was read is kept for the
@@ -452,16 +484,18 @@ Verified in `tests/it/svc_ssh_twin.rs`:
   identification;
 - against an in-process twin (this project's engine) without Docker: the fallbacks, timeouts,
   a twin that stalls, sends garbage or closes early, a wrong host key, drain, the shared twin
-  with forwarding, the memory of the actor, two connections at once, a twin taken back, the
-  idle limit, and whom the fake internet's record names through a kept twin's life. A twin
+  with forwarding, the memory of the actor, two connections at once, a twin taken back and
+  the cause its event gives, the idle limit, and whom the fake internet's record names through a kept twin's life. A twin
   hostile after the login (channels opened towards the farm, extended attributes, a terminal
   that draws what was not typed or asks for too much work) is tested where each is handled.
 
 The line reader is tested on sessions recorded from OpenSSH with `bash` 5.2 and `dash` 0.5
 (`tests/fixtures/twin/sessions/`, `PROVENANCE.md`): completion, history, Ctrl-R, editing,
-wrapped lines, pastes, `less` and `vi`, password prompts. Other shells (`zsh`, `fish`, a
-Windows `cmd` over SSH), customised prompts and `set -o vi` are not: their lines are read the
-same way and fall back to the typed bytes where the screen does not tell.
+wrapped lines, pastes, `less` and `vi`, password prompts. Hidden input is tested on
+`bash` 5.2 in a container, with `python3`'s `getpass`, `screen` and `vim`
+(`capture-hidden-input.py`). Other shells (`zsh`, `fish`, a Windows `cmd` over SSH),
+customised prompts and `set -o vi` are not: a line their screen does not show as typed is
+taken for hidden input.
 
 Not verified: a Firecracker twin end to end, and an image other than the lab's.
 
@@ -489,6 +523,11 @@ Not verified: a Firecracker twin end to end, and an image other than the lab's.
 - On a terminal, what a command shows is told apart from the next prompt by what the shell
   announces (bracketed paste) or by the prompt's text; keys typed ahead of a slow command
   may have their output attributed to the line before or after.
+- What is taken for an echo is what the screen shows. Three cases are read wrong: a command
+  interrupted by the output of a background job may be taken for hidden input (a credential
+  event); a hidden answer pasted with its command, that a program then writes by itself on a
+  line before the next prompt, is taken for echoed; and an intruder who turns the echo off has
+  the lines that follow reported as hidden input, not as commands.
 - SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
   persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb

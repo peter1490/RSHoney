@@ -82,6 +82,7 @@ pub async fn start(
 
 pub fn tag(decoy: &str, session: &str) -> SessionTag {
     SessionTag {
+        twin_id: None,
         decoy_id: decoy.into(),
         session_id: session.into(),
     }

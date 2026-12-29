@@ -153,7 +153,8 @@ impl Screen {
         }
     }
 
-    fn height(&self) -> usize {
+    /// The rows of the screen.
+    pub fn height(&self) -> usize {
         self.rows.len()
     }
 

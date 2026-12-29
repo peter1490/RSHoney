@@ -532,8 +532,13 @@ pub struct CaptureSpec {
     /// Telemetry queue length (items beyond it are dropped and counted).
     pub queue: usize,
     /// File content waiting in the telemetry queue (beyond it, captures are dropped and
-    /// counted).
+    /// counted), and, apart from it, content waiting to be stored.
     pub max_queued_bytes: u64,
+    /// Objects waiting to be stored, or being stored. Past it, or past
+    /// [`Self::max_queued_bytes`], an object is not stored and its event says so.
+    pub max_queued_objects: usize,
+    /// Longest one object is waited for, and all of those queued when the session ends.
+    pub store_timeout_ms: u64,
     /// SFTP and SCP requests reported as command events per session (beyond it, they are
     /// counted and reported once).
     pub max_file_operations: u64,
@@ -549,6 +554,8 @@ impl Default for CaptureSpec {
             max_forward_bytes: 64 * 1024,
             queue: 4096,
             max_queued_bytes: 32 * 1024 * 1024,
+            max_queued_objects: 256,
+            store_timeout_ms: 5_000,
             max_file_operations: 4096,
         }
     }

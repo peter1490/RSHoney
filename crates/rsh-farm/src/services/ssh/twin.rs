@@ -651,24 +651,40 @@ impl TwinConn {
         .await
     }
 
+    /// Why the connection leaves `attached`, in the farm's own words.
+    async fn why_detached(&self, attached: &Attached) -> String {
+        let ended = "ssh connection ended";
+        let Some(manager) = self.shared.path.as_ref().map(|p| &p.manager) else {
+            return ended.into();
+        };
+        let session = &self.ctx.conn.session_id;
+        if attached.slot.lease().is_revoked() {
+            let cause = manager.why_taken(&attached.id, session).await;
+            return format!("the twin was taken back: {cause}");
+        }
+        if self.ctx.cancel.is_cancelled()
+            && let Some(cause) = manager.why_stopped(session).await
+        {
+            return format!("{ended}: {cause}");
+        }
+        ended.into()
+    }
+
     /// The connection is over: uploads are completed on the twin, and the twin is released.
     pub async fn finish(&self) {
         self.tapes.lock().clear();
         if let Some(Outcome::Twin(attached)) = self.outcome.get() {
+            // Before the uploads are completed, which may take a while.
+            let reason = self.why_detached(attached).await;
             attached
                 .files
                 .flush(Duration::from_millis(self.shared.limits.flush_timeout_ms))
                 .await;
-            let reason = if attached.slot.lease().is_revoked() {
-                "the twin was taken back"
-            } else {
-                "ssh connection ended"
-            };
             self.twin_event(TwinDetail {
                 id: Some(attached.id.clone()),
                 pool: Some(attached.pool.clone()),
                 state: Some(TwinState::Detached),
-                reason: Some(reason.into()),
+                reason: Some(reason),
                 ..TwinDetail::default()
             })
             .await;

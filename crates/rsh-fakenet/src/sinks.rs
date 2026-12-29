@@ -335,6 +335,7 @@ mod tests {
             SessionTag {
                 decoy_id: "d".into(),
                 session_id: "s".into(),
+                twin_id: None,
             },
         );
         assert_eq!(dir.lookup(ip).unwrap().session_id, "s");

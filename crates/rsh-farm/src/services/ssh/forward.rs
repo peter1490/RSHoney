@@ -282,6 +282,8 @@ impl ConnForward {
             emitter: self.ctx.emitter.clone(),
             pool: twin.decoy.pool.clone(),
             id,
+            manager: twin.manager.clone(),
+            session: self.ctx.conn.session_id.clone(),
         }))
     }
 }
@@ -331,21 +333,32 @@ struct TwinChannel {
     emitter: Arc<Emitter>,
     pool: String,
     id: String,
+    /// Who says why the twin was taken back, and from which session.
+    manager: Arc<TwinManager>,
+    session: String,
 }
 
 impl Drop for TwinChannel {
     fn drop(&mut self) {
         let slot = self.slot.take();
         let emitter = self.emitter.clone();
-        let event = emitter.event(Payload::Twin(TwinDetail {
-            id: Some(self.id.clone()),
-            pool: Some(self.pool.clone()),
-            state: Some(TwinState::Detached),
-            reason: Some("ssh direct-tcpip channel closed".into()),
-            ..TwinDetail::default()
-        }));
+        let revoked = self.revoked.is_cancelled();
+        let (manager, session) = (self.manager.clone(), self.session.clone());
+        let (id, pool) = (self.id.clone(), self.pool.clone());
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
+                let mut reason = String::from("ssh direct-tcpip channel closed");
+                if revoked {
+                    let cause = manager.why_taken(&id, &session).await;
+                    reason = format!("{reason}: the twin was taken back: {cause}");
+                }
+                let event = emitter.event(Payload::Twin(TwinDetail {
+                    id: Some(id),
+                    pool: Some(pool),
+                    state: Some(TwinState::Detached),
+                    reason: Some(reason),
+                    ..TwinDetail::default()
+                }));
                 emitter.emit(event).await;
                 drop(slot);
             });

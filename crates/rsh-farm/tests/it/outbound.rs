@@ -17,7 +17,7 @@ use rsh_core::event::Event;
 use rsh_core::fleet::{Approval, ApprovalScope, Decoy, EgressMode, FetchProxyPolicy};
 use rsh_core::ports::{EventSink, PortError};
 use rsh_core::{ExposureClass, Timestamp};
-use rsh_fakenet::{EventContext, FakeNetEvent, FakeNetObserver, Protocol};
+use rsh_fakenet::{EventContext, FakeNetEvent, FakeNetObserver, Protocol, SessionTag};
 use rsh_farm::config::{FakeNetSection, NodeConfig};
 use rsh_farm::events::DecoyStamp;
 use rsh_farm::outbound::{Binding, Outbound, OutboundLimits, SessionIdentity};
@@ -679,7 +679,10 @@ async fn two_twins_are_never_mixed_and_a_stranger_is_marked() {
         .wait_for("the early query", |v| !action(v, "twin-dns").is_empty())
         .await;
     let e = action(&early, "twin-dns")[0];
-    assert_eq!(str_at(e, "/rshoney/outbound/attribution"), Some("unknown"));
+    assert_eq!(
+        str_at(e, "/rshoney/outbound/attribution"),
+        Some("unattributed")
+    );
     assert!(e.pointer("/rshoney/session").is_none(), "{e}");
     assert!(e.pointer("/rshoney/decoy").is_none(), "{e}");
     assert!(e.pointer("/rshoney/actor").is_none(), "{e}");
@@ -697,7 +700,7 @@ async fn two_twins_are_never_mixed_and_a_stranger_is_marked() {
     let announced = action(&events, "twin-recording")[0];
     assert_eq!(
         str_at(announced, "/rshoney/outbound/attribution"),
-        Some("unknown")
+        Some("unattributed")
     );
     assert!(
         str_at(announced, "/rshoney/session/id").is_some(),
@@ -980,8 +983,85 @@ impl EventSink for Captured {
     }
 }
 
+/// A connection opened while no session held the address has no tag: it is nobody's, also
+/// when it ends while one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untagged_connection_is_nobodys_whoever_holds_the_address_later() {
+    let twin = twin_server().await;
+    let mut rig = rig(&twin, Setup::default()).await;
+    let mut early = TcpStream::connect(rig.tcp[0])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    early
+        .write_all(b"\x00\x05opened-before-")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Past the sniffing: it is accepted, and has no tag.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let attacker = session(&rig).await;
+    early
+        .write_all(b"ended-during-the-session")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(early);
+    let events = rig
+        .farm
+        .wait_for("the stream", |v| !action(v, "twin-file").is_empty())
+        .await;
+    for e in traffic(&events) {
+        assert_eq!(
+            str_at(e, "/rshoney/outbound/attribution"),
+            Some("unattributed"),
+            "{e}"
+        );
+        for absent in [
+            "/rshoney/decoy",
+            "/rshoney/actor",
+            "/rshoney/outbound/twin_id",
+            "/rshoney/outbound/last_session_id",
+        ] {
+            assert!(e.pointer(absent).is_none(), "{absent}: {e}");
+        }
+        // The address it came from stays, as a fact; no session's peer joins it.
+        let related = e.pointer("/related/ip").and_then(|v| v.as_array());
+        assert!(
+            related.into_iter().flatten().all(|ip| ip == "127.0.0.1"),
+            "{e}"
+        );
+    }
+    let digest = str_at(
+        action(&events, "twin-file")[0],
+        "/rshoney/artifact/object/sha256",
+    )
+    .unwrap_or_else(|| panic!("no object"))
+    .to_owned();
+    let session_id = opened(&events)[0].clone();
+    // Its bytes are kept, in a recording of nobody's.
+    for e in traffic(&events) {
+        assert_ne!(
+            str_at(e, "/rshoney/outbound/recording"),
+            Some(session_id.as_str()),
+            "{e}"
+        );
+    }
+    drop(attacker);
+    let events = rig
+        .farm
+        .wait_for("the close", |v| {
+            summaries(v).iter().any(|s| session_of(s) == session_id)
+        })
+        .await;
+    let close = summaries(&events)
+        .into_iter()
+        .find(|s| session_of(s) == session_id)
+        .unwrap_or_else(|| panic!("no close"));
+    let listed = manifest(&rig.farm, close).to_string();
+    assert!(!listed.contains(&digest), "{listed}");
+    rig.farm.stop().await;
+}
+
 /// One twin serving several sessions of one actor: the actor is named and the sessions are
-/// listed; once another actor's twin has the same address, nobody is.
+/// listed; a connection without a tag is named for nobody, at the same address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_twin_names_its_actor_and_lists_the_sessions() {
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
@@ -1025,10 +1105,15 @@ async fn a_shared_twin_names_its_actor_and_lists_the_sessions() {
     let second = "ses_01mb0wag9nfwzthyeg5g5bf7pv";
     let decoy = "dcy_01mb0wag7jfbrt5qwcypdjt22s";
     let _first = outbound.session(identity(first, "203.0.113.57"));
-    let _held = outbound.attach("twn-shared", decoy, first, &[twin], "");
+    let _held = outbound.attach("twn-shared", decoy, first);
     let _second = outbound.session(identity(second, "203.0.113.57"));
-    let _joined = outbound.attach("twn-shared", decoy, second, &[twin], "");
-    let banner = |id: u64| FakeNetEvent::ClientBanner {
+    let _joined = outbound.attach("twn-shared", decoy, second);
+    let tag = SessionTag {
+        decoy_id: decoy.into(),
+        session_id: first.into(),
+        twin_id: Some("twn-shared".into()),
+    };
+    let banner = |id: u64, session: Option<SessionTag>| FakeNetEvent::ClientBanner {
         ctx: EventContext {
             time_unix_ms: rsh_base::unix_seconds(env.as_ref()).saturating_mul(1000),
             conn_id: id,
@@ -1037,25 +1122,17 @@ async fn a_shared_twin_names_its_actor_and_lists_the_sessions() {
             destination: "10.66.0.1:4444".parse().unwrap_or_else(|e| panic!("{e}")),
             destination_name: None,
             destination_port: 4444,
-            session: None,
+            session,
             tls: false,
             gateway: None,
         },
         protocol: Protocol::Generic,
         bytes: b"hello".to_vec(),
     };
-    outbound.on_event(banner(1));
+    outbound.on_event(banner(1, Some(tag)));
     eventually("the shared twin's event", || sink.0.lock().len() == 1).await;
-    let _other = outbound.session(identity("ses_01mb0wag9nfwzthyeg5g5bf7pw", "198.51.100.9"));
-    let _theirs = outbound.attach(
-        "twn-theirs",
-        decoy,
-        "ses_01mb0wag9nfwzthyeg5g5bf7pw",
-        &[twin],
-        "",
-    );
-    outbound.on_event(banner(2));
-    eventually("the ambiguous event", || sink.0.lock().len() == 2).await;
+    outbound.on_event(banner(2, None));
+    eventually("the untagged event", || sink.0.lock().len() == 2).await;
 
     let events = sink.0.lock().clone();
     assert_events_valid(&events);
@@ -1076,12 +1153,12 @@ async fn a_shared_twin_names_its_actor_and_lists_the_sessions() {
         Some("twn-shared")
     );
 
-    let ambiguous = &events[1];
+    let untagged = &events[1];
     assert_eq!(
-        str_at(ambiguous, "/rshoney/outbound/attribution"),
-        Some("ambiguous")
+        str_at(untagged, "/rshoney/outbound/attribution"),
+        Some("unattributed")
     );
     for absent in ["/rshoney/session", "/rshoney/decoy", "/rshoney/actor"] {
-        assert!(ambiguous.pointer(absent).is_none(), "{ambiguous}");
+        assert!(untagged.pointer(absent).is_none(), "{untagged}");
     }
 }

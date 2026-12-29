@@ -27,6 +27,7 @@
 //! of their own: publishing an event never waits for it, and only the places that take a twin
 //! decision wait for a read ([`TwinManager::recall_actor`]), for a bounded time.
 
+mod causes;
 mod keep;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -55,10 +56,20 @@ use crate::config::{FakeNetSection, KindIdentity, TwinDriverConfig, TwinsSection
 use crate::error::FarmError;
 use crate::metrics::Metrics;
 use crate::outbound::{Attachment, Outbound};
+use causes::{Causes, Noting};
 use keep::{Keeper, Shortage};
 use rsh_fakenet::{FetchPolicy, FetchProxy, Selector, SessionDirectory, SessionTag};
 
 pub use keep::TwinShare;
+
+/// How the reason of a gate tripped by the node's kill switch starts.
+pub(crate) const NODE_KILL_SWITCH: &str = "node kill switch";
+/// How long the cause of a take-back is waited for: the pool says it just after it takes a
+/// twin, which a connection may see first.
+#[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+const CAUSE_WAIT: Duration = Duration::from_millis(10);
+#[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+const CAUSE_ROUNDS: u32 = 10;
 
 /// The node's twin gate: closed when it has [tripped](Self::trip) (an operator re-arms it) or
 /// while a kill switch [disables](Self::set_disabled) the twins.
@@ -122,6 +133,24 @@ impl TwinGate {
             *self.reason.lock() = Some(reason);
         }
         self.changed.notify_waiters();
+    }
+
+    /// Why the gate is closed, in the words of a session's events.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    fn cause(&self) -> Option<&'static str> {
+        if self.recorder_failed.load(Ordering::Acquire) {
+            return Some("recorder failure");
+        }
+        let switched = self.switched_off.load(Ordering::Acquire)
+            || self
+                .reason
+                .lock()
+                .as_deref()
+                .is_some_and(|r| r.starts_with(NODE_KILL_SWITCH));
+        if switched {
+            return Some("kill switch");
+        }
+        self.tripped().then_some("freeze")
     }
 
     /// Marks a recorder failure and closes the gate.
@@ -396,14 +425,19 @@ impl TwinSlot {
         let Some(latest) = latest.filter(|l| *l != h.tagged) else {
             return;
         };
+        let twin = self.lease.twin_id().to_string();
         let tag = SessionTag {
             decoy_id: self.decoy.clone(),
             session_id: latest.to_owned(),
+            twin_id: Some(twin.clone()),
         };
+        // Only entries still there: a twin that was taken back has none any more.
         for ip in &self.addresses {
-            self.manager.directory.replace(*ip, &h.tagged, tag.clone());
+            self.manager.directory.replace(*ip, &twin, tag.clone());
         }
-        self.manager.directory.add_twin(&self.gateway_tag, tag);
+        self.manager
+            .directory
+            .replace_twin(&self.gateway_tag, &twin, tag);
         // A download an earlier connection started goes on: its grant lasts with the twin.
         if !h.fetching.iter().any(|s| s == latest)
             && self.manager.fetch_session_started(&self.decoy, latest)
@@ -418,13 +452,9 @@ impl TwinSlot {
     }
 
     fn attach(&self, session: &str) -> Attachment {
-        self.manager.outbound.attach(
-            &self.lease.twin_id().to_string(),
-            &self.decoy,
-            session,
-            &self.addresses,
-            &self.gateway_tag,
-        )
+        self.manager
+            .outbound
+            .attach(&self.lease.twin_id().to_string(), &self.decoy, session)
     }
 }
 
@@ -446,11 +476,12 @@ impl Drop for TwinSlot {
             }
         }
         self.manager.release_pool(&self.pool);
+        self.manager.directory.forget(
+            &self.addresses,
+            &self.gateway_tag,
+            &self.lease.twin_id().to_string(),
+        );
         let holding = self.holding.get_mut();
-        for ip in &self.addresses {
-            self.manager.directory.remove(*ip, &holding.tagged);
-        }
-        self.manager.directory.remove_twin(&self.gateway_tag);
         for session in std::mem::take(&mut holding.fetching) {
             self.manager.fetch_session_ended(&session);
         }
@@ -500,6 +531,10 @@ pub struct TwinManager {
     killed: Mutex<KilledSessions>,
     /// The twins kept for actors ([`TwinManager::share_for`]).
     keeper: Keeper,
+    /// Why twins were taken back.
+    causes: Arc<Causes>,
+    /// The node is cancelling what is left of its sessions, on its way to stop.
+    draining: AtomicBool,
 }
 
 /// Most stopped sessions remembered. A session outlives its switch by its stop grace only, so
@@ -1225,37 +1260,53 @@ impl TwinDirectory {
         }
     }
 
-    /// Takes out one twin's entry: the one of `session`.
-    fn remove(&self, ip: IpAddr, session: &str) {
-        let mut m = self.map.write();
-        if let Some(v) = m.get_mut(&ip) {
-            if let Some(at) = v.iter().position(|t| t.session_id == session) {
-                v.remove(at);
+    /// Takes out the entries of twin `twin`, under its addresses and its gateway's name:
+    /// never another twin's.
+    fn forget(&self, addresses: &[IpAddr], gateway: &str, twin: &str) {
+        let is_its = |t: &SessionTag| t.twin_id.as_deref() == Some(twin);
+        {
+            let mut m = self.map.write();
+            for ip in addresses {
+                if let Some(v) = m.get_mut(ip) {
+                    v.retain(|t| !is_its(t));
+                    if v.is_empty() {
+                        m.remove(ip);
+                    }
+                }
             }
-            if v.is_empty() {
-                m.remove(&ip);
-            }
+        }
+        let mut gateways = self.twins.write();
+        if gateways.get(gateway).is_some_and(is_its) {
+            gateways.remove(gateway);
         }
     }
 
-    /// Gives one twin's entry, that of `session`, another tag; never without one meanwhile.
-    fn replace(&self, ip: IpAddr, session: &str, tag: SessionTag) {
+    /// Gives the entry of twin `twin` another tag; never without one meanwhile.
+    fn replace(&self, ip: IpAddr, twin: &str, tag: SessionTag) {
         if let Some(entry) = self
             .map
             .write()
             .get_mut(&ip)
-            .and_then(|v| v.iter_mut().find(|t| t.session_id == session))
+            .and_then(|v| v.iter_mut().find(|t| t.twin_id.as_deref() == Some(twin)))
         {
             *entry = tag;
         }
     }
 
-    fn add_twin(&self, twin: &str, tag: SessionTag) {
-        self.twins.write().insert(twin.to_owned(), tag);
+    fn add_twin(&self, gateway: &str, tag: SessionTag) {
+        self.twins.write().insert(gateway.to_owned(), tag);
     }
 
-    fn remove_twin(&self, twin: &str) {
-        self.twins.write().remove(twin);
+    /// As [`Self::replace`], for the entry under a gateway's name.
+    fn replace_twin(&self, gateway: &str, twin: &str, tag: SessionTag) {
+        if let Some(entry) = self
+            .twins
+            .write()
+            .get_mut(gateway)
+            .filter(|t| t.twin_id.as_deref() == Some(twin))
+        {
+            *entry = tag;
+        }
     }
 }
 
@@ -1815,14 +1866,13 @@ impl TwinManager {
             fetch = Some((proxy, base));
             fakenet_handle = Some(handle);
         }
-        let pool = TwinPool::new(
-            cfg.pool.clone(),
-            driver,
-            env.clone(),
-            outbound.clone(),
-            probes,
-        )
-        .map_err(|e| FarmError::Twin(e.to_string()))?;
+        let causes = Arc::new(Causes::default());
+        let observer = Arc::new(Noting {
+            causes: causes.clone(),
+            then: outbound.clone(),
+        });
+        let pool = TwinPool::new(cfg.pool.clone(), driver, env.clone(), observer, probes)
+            .map_err(|e| FarmError::Twin(e.to_string()))?;
         let pool = Arc::new(pool);
         let cancel = CancellationToken::new();
         let watchlist = cfg.watchlist.iter().cloned().collect();
@@ -1853,6 +1903,8 @@ impl TwinManager {
             fetch_state: Mutex::new(FetchState::default()),
             killed: Mutex::new(KilledSessions::default()),
             keeper: Keeper::default(),
+            causes,
+            draining: AtomicBool::new(false),
         });
         // The first maintenance round is waited for, so that a node usually starts with twins
         // ready, but not for long: a machine takes its time to boot, and no decoy is served
@@ -1962,8 +2014,67 @@ impl TwinManager {
         }
     }
 
+    /// Whether a kill switch stopped `session`.
     fn session_killed(&self, session: &str) -> bool {
         self.killed.lock().set.contains(session)
+    }
+
+    /// The node cancels the sessions that did not end by themselves before it stops.
+    pub(crate) fn node_stopping(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    fn stopping(&self) -> bool {
+        self.draining.load(Ordering::Acquire) || self.cancel.is_cancelled()
+    }
+
+    /// Why session `session` was cancelled, when a kill switch or the node's stop did it.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    pub(crate) async fn why_stopped(&self, session: &str) -> Option<&'static str> {
+        for _ in 0..CAUSE_ROUNDS {
+            if self.stopping() {
+                return Some("node shutdown");
+            }
+            // A switch cancels a session just before it says so here.
+            if self.session_killed(session) {
+                return Some("kill switch");
+            }
+            tokio::time::sleep(CAUSE_WAIT).await;
+        }
+        None
+    }
+
+    /// Why twin `twin`, whose lease is revoked, was taken back from `session`: the farm's
+    /// own words, nothing of the guest's.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    pub(crate) async fn why_taken(&self, twin: &str, session: &str) -> &'static str {
+        for _ in 0..CAUSE_ROUNDS {
+            if let Some(cause) = self.cause_of(twin, session) {
+                return cause;
+            }
+            tokio::time::sleep(CAUSE_WAIT).await;
+        }
+        "no cause reported"
+    }
+
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    fn cause_of(&self, twin: &str, session: &str) -> Option<&'static str> {
+        if self.stopping() {
+            return Some("node shutdown");
+        }
+        if self.session_killed(session) {
+            return Some("kill switch");
+        }
+        match self.causes.of(twin) {
+            // What froze the pool says more than that it froze.
+            said @ (None | Some("freeze")) => self
+                .gate
+                .cause()
+                .or(said)
+                .or_else(|| self.causes.frozen().then_some("freeze")),
+            said => said,
+        }
     }
 
     /// The hand-over settings of `decoy`, when its policy enables twins and the pool has a
@@ -2255,7 +2366,9 @@ impl TwinManager {
             q.map.retain(|(d, _), _| with_twin.contains(d));
             drop(q);
             let refused = self.refused.lock().clone();
-            self.end_kept(|decoy, pool| !with_twin.contains(decoy) || refused.contains_key(pool));
+            self.end_kept("withdrawn by the desired state", |decoy, pool| {
+                !with_twin.contains(decoy) || refused.contains_key(pool)
+            });
         }
         for n in &notes {
             tracing::warn!(note = %n, "twin pools");
@@ -2656,9 +2769,11 @@ impl TwinManager {
                     let pool = self.pool.clone();
                     let revoked = lease.revoked();
                     let session = pooled.session_id.clone();
+                    let (causes, twin) = (self.causes.clone(), lease.twin_id().to_string());
                     tokio::spawn(async move {
                         tokio::select! {
                             () = tokio::time::sleep(limit) => {
+                                causes.note(&twin, "time limit");
                                 pool.end_session(&session, DestroyReason::SessionTimeLimit).await;
                             }
                             () = revoked.cancelled() => {}
@@ -2692,14 +2807,27 @@ impl TwinManager {
                 {
                     addresses.insert(0, ip);
                 }
+                let twin = lease.twin_id().to_string();
                 let tag = SessionTag {
                     decoy_id: dt.decoy_id.clone(),
                     session_id: facts.session_id.clone(),
+                    twin_id: Some(twin.clone()),
                 };
                 for ip in &addresses {
                     self.directory.add(*ip, tag.clone());
                 }
                 self.directory.add_twin(&gateway_tag, tag);
+                // The entries go with the lease, not with the slot, which may be dropped
+                // later: another twin may have the address by then.
+                {
+                    let revoked = lease.revoked();
+                    let directory = self.directory.clone();
+                    let (addresses, gateway) = (addresses.clone(), gateway_tag.clone());
+                    tokio::spawn(async move {
+                        revoked.cancelled().await;
+                        directory.forget(&addresses, &gateway, &twin);
+                    });
+                }
                 let fetch = self.fetch_session_started(&dt.decoy_id, &facts.session_id);
                 let slot = TwinSlot {
                     manager: self.clone(),
@@ -2817,6 +2945,32 @@ mod tests {
     use super::*;
     use crate::config::SafetySection;
     use crate::safety::Safety;
+
+    /// An address that another twin has by now is not taken from it.
+    #[test]
+    fn a_twin_takes_out_its_own_entries_only() {
+        let directory = TwinDirectory::default();
+        let ip = IpAddr::from([10, 0, 0, 9]);
+        let tag = |twin: &str, session: &str| SessionTag {
+            decoy_id: "d1".into(),
+            session_id: session.into(),
+            twin_id: Some(twin.into()),
+        };
+        directory.add(ip, tag("twn-old", "s1"));
+        directory.add(ip, tag("twn-new", "s2"));
+        directory.add_twin("gw", tag("twn-new", "s2"));
+        directory.forget(&[ip], "gw", "twn-old");
+        let session = |ip, gateway| {
+            directory
+                .lookup_via(ip, gateway)
+                .map(|t: SessionTag| t.session_id)
+        };
+        assert_eq!(session(ip, None).as_deref(), Some("s2"));
+        assert_eq!(session(ip, Some("gw")).as_deref(), Some("s2"));
+        directory.forget(&[ip], "gw", "twn-new");
+        assert_eq!(session(ip, None), None);
+        assert_eq!(session(ip, Some("gw")), None);
+    }
 
     fn grant() -> FetchProxyPolicy {
         serde_json::from_value(serde_json::json!({
