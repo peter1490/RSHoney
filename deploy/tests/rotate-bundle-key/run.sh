@@ -150,7 +150,9 @@ new=$(volume_key)
 [ ${#new} = 64 ] && [ "$new" != "$old" ] && ok "a new private key" || bad "the private key was not replaced"
 [ "$restarted" = 1 ] && [ "$(loaded_key)" = "$new" ] && ok "the running farm trusts the new key" ||
   bad "the running farm does not trust the new key"
-[ "$(cat "$TMP"/out.* | bundle_key | sort -u | grep -c .)" = 2 ] && cat "$TMP"/out.* | grep -q "$old" && cat "$TMP"/out.* | grep -q "$new" &&
+# From a file: `cat | grep -q` fails under pipefail when grep leaves before cat has written all.
+cat "$TMP"/out.* >"$TMP/shown"
+[ "$(bundle_key <"$TMP/shown" | sort -u | grep -c .)" = 2 ] && grep -q "$old" "$TMP/shown" && grep -q "$new" "$TMP/shown" &&
   ok "the runbook's own checks show the old key, then the new one" || bad "the runbook's checks do not show both keys"
 grep -q 'releases verify' "$TMP"/out.* && ok "the releases the stack ships verify under the new key" || bad "the check did not verify the releases"
 
