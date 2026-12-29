@@ -75,7 +75,11 @@ One host at a time (`serial: 1`, stop at first failure):
   `tunnel.dead_after_secs`. With a single farm node, the decoys behind sensors
   do not answer while it is down.
 - **Twin host**: the twin agent is stopped if the host has one; after the reboot
-  the egress self-test must pass.
+  the egress self-test must pass (on a host with slots, `twin-net.sh check`).
+- **Farm with its own twins** (`farm_twin_slots_enabled`): its twins end with
+  the drain and the reboot, and the slots and the agent come back at boot. Put a
+  new image in `twin_slots_image_dir` before the run; the role checks its digests
+  and the farm restarts with them.
 - Then: upgrade packages, converge `base` and the role, reboot, start the
   service, wait until the farm node answers `/readyz`. A node with a kill switch
   engaged is not ready, and the play stops there.

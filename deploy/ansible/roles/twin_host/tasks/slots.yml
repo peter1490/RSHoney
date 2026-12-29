@@ -1,0 +1,26 @@
+---
+# Slot form of a twin host (deploy/twinhost): no bridges, no layer-2 guard, no
+# bridge self-test. The slot check (every 30 s) and the containment unit of role
+# twin_slots take their place (`twin-net.sh check` and `down`). The agent is not
+# installed here: it listens on a local socket, which a farm on another machine
+# cannot use.
+- name: Look for bridges of the bridge form
+  ansible.builtin.find:
+    paths: /etc/systemd/network
+    patterns: ["30-rshtw*.netdev", "30-rshtw*.network"]
+  register: twin_host_bridge_files
+
+- name: Refuse to turn a bridge host into a slot host
+  ansible.builtin.assert:
+    that:
+      - twin_host_bridge_files.matched | int == 0
+    fail_msg: >-
+      This host has the bridges of the bridge form, whose names the slots need.
+      Install it anew with twin_host_slots_enabled.
+    quiet: true
+
+- name: Twin slots
+  ansible.builtin.include_role:
+    name: twin_slots
+  vars:
+    twin_slots_agent: false

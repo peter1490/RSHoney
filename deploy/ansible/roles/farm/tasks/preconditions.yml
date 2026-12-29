@@ -21,6 +21,20 @@
       farm_fetch_proxy.
     quiet: true
 
+# The slots bring the driver and the listeners; the zone model has no flow from
+# a farm to the egress host, so a fetch through its proxy could only fail.
+- name: Refuse settings the twin slots would fight with
+  ansible.builtin.assert:
+    that:
+      - farm_twins.driver is not defined
+      - farm_fetch_proxy | length == 0
+    fail_msg: >-
+      With farm_twin_slots_enabled, the role sets the twin driver: remove
+      farm_twins.driver. farm_fetch_proxy must be empty: the zone model has no
+      flow from a farm to the egress host.
+    quiet: true
+  when: farm_twin_slots_enabled
+
 # rsh-farm --check accepts an unreadable or empty seed; the node then fails at start.
 - name: Refuse a recording signing seed that is not one
   no_log: true

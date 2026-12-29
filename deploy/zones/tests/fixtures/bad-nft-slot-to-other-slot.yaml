@@ -1,0 +1,9 @@
+# Deliberately bad: the farm forwards one twin's traffic to another slot.
+fixture: nft
+env: gcp
+zone: z1_farm
+inject:
+  chain: forward
+  rule: 'iifname "rshtw*" ip saddr @z2_slot_loc4 oifname "rshtw*" ip daddr @z2_slot_loc4 accept comment "flow:slot-to-fakenet"'
+expect:
+  - "permits z2_slot -> z2_slot any/any, which no flow of the model lists"

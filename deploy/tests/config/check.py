@@ -19,6 +19,7 @@ import base64
 import importlib.util
 import json
 import os
+import platform
 import pwd
 import re
 import shlex
@@ -29,6 +30,7 @@ from pathlib import Path
 
 import yaml
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO = Path("/repo")
@@ -170,7 +172,8 @@ def workers_check(config: Path, env: dict, user: int) -> list[str]:
 # --------------------------------------------------------------------------------- ansible
 
 
-def ansible_render(role: str, host: str, variables: dict, secrets: Path, extra_inventory=None) -> list[str]:
+def ansible_render(role: str, host: str, variables: dict, secrets: Path, extra_inventory=None,
+                   inventory: str = "prod") -> list[str]:
     out = Path("/tmp/render") / host
     out.mkdir(parents=True, exist_ok=True)
     variables = {
@@ -182,7 +185,8 @@ def ansible_render(role: str, host: str, variables: dict, secrets: Path, extra_i
         "ansible_become": False,
         "ansible_python_interpreter": sys.executable,
     }
-    argv = ["ansible-playbook", "-i", DEPLOY / "ansible/inventories/prod/hosts.yml"]
+    hosts = Path(inventory) if "/" in str(inventory) else DEPLOY / f"ansible/inventories/{inventory}/hosts.yml"
+    argv = ["ansible-playbook", "-i", hosts]
     if extra_inventory:
         argv += ["-i", extra_inventory]
     argv += [DEPLOY / "tests/config/render.yml", "-e", json.dumps(variables)]
@@ -274,6 +278,27 @@ def quota_problems(farm: dict) -> list[str]:
     return problems
 
 
+def check_copy_checksums() -> None:
+    """`copy` compares its `checksum` as SHA-1; the pins here are SHA-256, so an
+    install given one fails on every real host. The digest is checked by `stat`
+    and `assert` before the copy instead."""
+    def walk(node):
+        if isinstance(node, dict):
+            yield node
+            node = list(node.values())
+        if isinstance(node, list):
+            for child in node:
+                yield from walk(child)
+
+    problems = []
+    for path in sorted((DEPLOY / "ansible/roles").glob("*/*/*.yml")):
+        for task in walk(yaml.safe_load(path.read_text())):
+            args = task.get("ansible.builtin.copy")
+            if isinstance(args, dict) and "checksum" in args:
+                problems.append(f"{path.relative_to(DEPLOY)}: {task.get('name')!r} gives copy a checksum")
+    report("ansible: no copy is given a SHA-256 as its SHA-1 checksum", problems)
+
+
 def check_farm_refusals() -> None:
     """Settings the role must refuse, with a message that says why."""
     host = "farm-1.rsh.internal.example"
@@ -325,8 +350,8 @@ def check_upgrade_restarts_once() -> None:
     report("ansible: a rolling upgrade restarts a farm node once, then checks it", problems)
 
 
-def check_ansible_farm(name: str, extra: dict) -> None:
-    host = "farm-1.rsh.internal.example"
+def farm_secrets(name: str, host: str) -> tuple[Path, str, dict[str, str]] | None:
+    """The secrets of a farm node: (directory, control-plane seed, private values)."""
     secrets = Path("/tmp/secrets") / name
     seed = hex32()
     ca = test_ca(secrets / "work").read_text()
@@ -334,7 +359,7 @@ def check_ansible_farm(name: str, extra: dict) -> None:
     hub = next((secrets / "work").glob("hub-*")).read_text() if status == 0 else ""
     if not hub:
         report(name, [f"rsh-edge genkey: {err}"])
-        return
+        return None
     private = {
         f"farm/{host}/hub-key": hub.strip(),
         f"farm/{host}/nats-publish-creds": f"config-check-nats-{hex32()}",
@@ -349,14 +374,314 @@ def check_ansible_farm(name: str, extra: dict) -> None:
         "pki/control-ca-cert": ca,
     }.items():
         secret(secrets, ref, value)
-    variables = {
+    return secrets, seed, private
+
+
+def farm_base_variables(seed: str) -> dict:
+    return {
         "farm_trusted_keys": {"config-check": public_hex(seed)},
         "farm_storage_device": "",
         "farm_install_binary": False,
         "farm_container_test": True,
         "farm_log_relay_enabled": False,
-        **extra,
     }
+
+
+# ------------------------------------------------------------------------- twin slots
+
+TWIN_IMAGE = Path("/var/lib/rsh-twin/debian")
+TWIN_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+# The agent is not in the repository yet: the role is given a unit that starts it
+# as the contract of the round says.
+STUB_AGENT_UNIT = Path("/tmp/stub/rsh-twin-agent.service")
+
+
+def twin_image(change=None) -> dict:
+    """A stand-in for the output of twins/debian/build.sh: its kind.yaml is written
+    by the build's own code from its persona, the kernel and disk are random bytes
+    and the host keys real ones. Returns the manifest."""
+    spec = importlib.util.spec_from_file_location("assemble", REPO / "twins/debian/lib/assemble.py")
+    assemble = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(assemble)
+    shutil.rmtree(TWIN_IMAGE, ignore_errors=True)
+    (TWIN_IMAGE / "host-keys").mkdir(parents=True)
+    status, _, err = run([sys.executable, REPO / "twins/debian/lib/persona.py",
+                          REPO / "twins/debian/personas/illustrative-jump-01.yaml", TWIN_IMAGE / "persona.json"])
+    if status != 0:
+        raise SystemExit(f"twins/debian/lib/persona.py: {err}")
+    persona = json.loads((TWIN_IMAGE / "persona.json").read_text())
+    names = ("vmlinuz", "initrd.img", "disk.img")
+    for name in names:
+        (TWIN_IMAGE / name).write_bytes(os.urandom(4096))
+    (TWIN_IMAGE / "kind.yaml").write_text(assemble.kind_yaml(persona, TWIN_ARCH, str(TWIN_IMAGE)))
+    net = persona["network"]
+    (TWIN_IMAGE / "twin-net.conf").write_text(
+        "# The lines of deploy/twinhost/twin-net.conf that follow from the persona.\n"
+        f"GUEST_ADDRESS={net['address']}\nGUEST_PREFIX={net['prefix']}\nGATEWAY={net['gateway']}\nSERVICE_PORTS=22\n"
+    )
+    keys = {
+        "ed25519": Ed25519PrivateKey.generate(),
+        "ecdsa": ec.generate_private_key(ec.SECP256R1()),
+        "rsa": rsa.generate_private_key(public_exponent=65537, key_size=2048),
+    }
+    for kind, key in keys.items():
+        (TWIN_IMAGE / "host-keys" / f"ssh_host_{kind}_key").write_bytes(
+            key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                              serialization.NoEncryption()))
+    manifest = {
+        "builder": "twins/debian",
+        "kind": persona["kind"],
+        "arch": TWIN_ARCH,
+        "files": {name: assemble.digest(TWIN_IMAGE / name) for name in names},
+    }
+    if change:
+        change(manifest)
+    (TWIN_IMAGE / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return manifest
+
+
+def twin_variables(seed: str) -> dict:
+    write(STUB_AGENT_UNIT,
+          "[Service]\nExecStart=/usr/local/bin/rsh-twin-agent --config /etc/rsh/twin-agent.yaml\n", 0o644)
+    return {
+        **farm_base_variables(seed),
+        "farm_twin_slots_enabled": True,
+        "twin_slots_container_test": True,
+        "twin_slots_install_binaries": False,
+        "twin_slots_agent": True,
+        "twin_slots_agent_unit_src": str(STUB_AGENT_UNIT),
+    }
+
+
+def firewall_of_role_base() -> None:
+    """/etc/nftables.conf as role base writes it (the image's stock file flushes)."""
+    write(Path("/etc/nftables.conf"), '#!/usr/sbin/nft -f\ninclude "/etc/nftables.d/*.nft"\n', 0o750)
+
+
+def farm_listeners(farm: dict) -> set[str]:
+    listen = farm["fakenet"]["config"]["listen"]
+    found = set(listen["dns_udp"])
+    for tcp in listen["tcp"]:
+        found |= {f"{tcp['address']}:{port}" for port in tcp["ports"]}
+    return found
+
+
+def check_twin_farm_config(host: str, manifest: dict, private: dict, seed: str) -> list[str]:
+    config = Path("/etc/rsh/farm/farm.yaml")
+    rendered = yaml.safe_load(config.read_text())
+    problems = []
+    twins = rendered.get("twins", {})
+    if twins.get("driver") != {"kind": "agent", "config": {"socket": "/run/rsh-twin-agent/agent.sock"}}:
+        problems.append(f"twins.driver is {twins.get('driver')}")
+    if twins.get("pool", {}).get("timeouts", {}).get("ready_ms") != 120000:
+        problems.append("twins.pool.timeouts.ready_ms is not the integer 120000")
+    kinds = yaml.safe_load((TWIN_IMAGE / "kind.yaml").read_text())
+    if twins.get("pool", {}).get("kinds") != kinds:
+        problems.append("twins.pool.kinds is not the image's kind.yaml")
+    if twins.get("pool", {}).get("max_total_twins") != 4:
+        problems.append("twins.pool.max_total_twins is not the number of slots")
+    identity = twins.get("identities", {}).get(manifest["kind"], {})
+    if identity != {"image": manifest["kind"], "image_sha256": manifest["files"]["disk.img"]["sha256"]}:
+        problems.append(f"twins.identities is {identity}")
+    if farm_listeners(rendered) != {"0.0.0.0:19053", "0.0.0.0:19000"}:
+        problems.append(f"fakenet listens on {sorted(farm_listeners(rendered))}, not on the ports of twin-net.conf")
+
+    gid = account("rsh-farm")[1]
+    for name in ("ed25519", "ecdsa", "rsa"):
+        key = Path(f"/etc/rsh/farm/catalog/descriptors/ssh-hostkey/twin-{name}.txt")
+        if not key.is_file():
+            problems.append(f"{key} is not installed")
+            continue
+        st = key.stat()
+        if (st.st_uid, st.st_gid, st.st_mode & 0o777) != (0, gid, 0o640):
+            problems.append(f"{key}: {st.st_uid}:{st.st_gid} {st.st_mode & 0o777:04o}")
+        if key.read_bytes() != (TWIN_IMAGE / f"host-keys/ssh_host_{name}_key").read_bytes():
+            problems.append(f"{key} is not the image's key")
+    if (TWIN_IMAGE / "disk.img").stat().st_mode & 0o777 != 0o640:
+        problems.append("disk.img is not 0640")
+    if (TWIN_IMAGE / "disk.img").stat().st_gid != 65010:
+        problems.append("disk.img is not the jail's group")
+
+    # The farm's own parser. It does not know `driver: agent` until the agent lands
+    # (XFAIL); everything else is checked then with the in-memory driver.
+    found = farm_check(config, {}, "rsh-farm")
+    if found and "unknown variant `agent`" in "\n".join(found):
+        print("XFAIL rsh-farm --check does not know `driver: agent` yet (FC6 not landed); "
+              "the rest of the file is checked with driver: memory")
+        rendered["twins"]["driver"] = {"kind": "memory"}
+        write(config, yaml.safe_dump(rendered), 0o640, 0, gid)
+        found = farm_check(config, {}, "rsh-farm")
+    problems += found
+    unit = Path(f"/tmp/render/{host}/rsh-farm.service").read_text()
+    written, absent = farm_written_paths(rendered)
+    problems += [f"farm.yaml does not set {key} (or this check is out of date)" for key in absent]
+    problems += read_only_under(unit, written)
+    problems += exposed_secrets(list(private.values()))
+    return problems
+
+
+def check_twin_unit(host: str, plain_unit: str) -> list[str]:
+    """The farm unit keeps every restriction: the slots only add ordering."""
+    unit = Path(f"/tmp/render/{host}/rsh-farm.service").read_text()
+    directives = lambda text: {line for line in text.splitlines() if "=" in line and not line.startswith("#")}
+    problems = [f"the unit loses {line}" for line in sorted(directives(plain_unit) - directives(unit))]
+    added = directives(unit) - directives(plain_unit)
+    if added != {"After=rsh-twin-net.service rsh-twin-agent.service", "Wants=rsh-twin-agent.service"}:
+        problems.append(f"the unit gains {sorted(added)}")
+    return problems
+
+
+def check_twin_host_files(host: str) -> list[str]:
+    out = Path(f"/tmp/render/{host}")
+    problems = []
+    conf = out / "twin-net.conf"
+    status, slots, err = run(["bash", DEPLOY / "twinhost/twin-net.sh", "-c", conf, "slots"])
+    if status != 0:
+        return [f"twin-net.sh slots: status {status}", err[-1500:]]
+    agent = yaml.safe_load((out / "twin-agent.yaml").read_text())
+    driver = agent["driver"]["config"]
+    wanted = yaml.safe_load(slots)["slots"]
+    if driver["slots"] != wanted:
+        problems.append(f"the agent's slots {driver['slots']} are not those of twin-net.sh {wanted}")
+    if agent["socket"] != {"path": "/run/rsh-twin-agent/agent.sock", "group": account("rsh-farm")[1],
+                           "mode": "0660", "allow_uids": [65533]}:
+        problems.append(f"the agent's socket is {agent['socket']}")
+    if driver["jailer"] != {"jailer_binary": "/usr/local/bin/jailer", "chroot_base_dir": "/srv/rsh-jail",
+                            "uid": 65010, "gid": 65010}:
+        problems.append(f"the agent's jailer is {driver['jailer']}")
+    for path in agent["kinds_files"]:
+        if not Path(path).is_file():
+            problems.append(f"the agent reads {path}, which is not there")
+    contain = (out / "rsh-twin-contain.service").read_text()
+    for line in contain.splitlines():
+        if re.match(r"ExecStart=(?!-)", line) and "logger" not in line:
+            problems.append(f"containment: a failure of this step skips the rest: {line}")
+    if "ExecStart=-/usr/local/sbin/twin-net.sh down" not in contain:
+        problems.append("containment does not remove the slots")
+    return problems
+
+
+def check_ansible_twin_slots() -> None:
+    host = "farm-1.rsh.internal.example"
+    made = farm_secrets("twin-slots", host)
+    if made is None:
+        return
+    secrets, seed, private = made
+    manifest = twin_image()
+    firewall_of_role_base()
+
+    # The unit without slots first, to compare.
+    shutil.rmtree("/etc/rsh", ignore_errors=True)
+    problems = ansible_render("farm", host, {**farm_base_variables(seed), "farm_twin_slots_enabled": False},
+                              secrets, inventory="gcp")
+    if problems:
+        report("ansible farm with twin slots: the gcp inventory without slots", problems)
+        return
+    plain = Path(f"/tmp/render/{host}/rsh-farm.service").read_text()
+
+    shutil.rmtree("/etc/rsh", ignore_errors=True)
+    problems = ansible_render("farm", host, twin_variables(seed), secrets, inventory="gcp")
+    if not problems:
+        state = Path("/var/lib/rsh-farm/state")
+        state.mkdir(parents=True, exist_ok=True)
+        uid, gid = account("rsh-farm")
+        os.chown(state, uid, gid)
+        write(state / LAST_GOOD, signed_empty_state(seed, "config-check"), 0o600, uid, gid)
+        problems = check_twin_farm_config(host, manifest, private, seed) + check_twin_unit(host, plain)
+    report("ansible farm with twin slots: farm.yaml, keys and unit", problems)
+
+    problems = ansible_render("twin_slots", host, twin_variables(seed), secrets, inventory="gcp")
+    report("ansible twin_slots: slot configuration, agent configuration and containment",
+           problems or check_twin_host_files(host))
+
+
+def slot_host_inventory() -> Path:
+    """An inventory whose zone rules put the twin slots on the twin host, made by
+    zonectl.py from the gcp environment with that host."""
+    spec = importlib.util.spec_from_file_location("zonectl", DEPLOY / "zones/zonectl.py")
+    zonectl = importlib.util.module_from_spec(spec)
+    sys.modules["zonectl"] = zonectl
+    spec.loader.exec_module(zonectl)
+    text = (DEPLOY / "zones/environments/gcp.yaml").read_text()
+    text = text.replace("host: z1_farm", "host: z2_twin_host").replace("environment: gcp", "environment: slothost")
+    environments = Path("/tmp/slot-envs")
+    write(environments / "slothost.yaml", text, 0o644)
+    model = zonectl.load_model()
+    env = zonectl.load_env("slothost", model, environments)
+    inventory = Path("/tmp/slot-inventory")
+    write(inventory / "zone-rules/z2_twin_host.nft", zonectl.gen_nft(model, env, "z2_twin_host"), 0o644)
+    write(inventory / "hosts.yml",
+          "all: {children: {twin_host: {hosts: {twin-1.rsh.internal.example: {rsh_zone: z2_twin_host}}}}}\n", 0o644)
+    return inventory / "hosts.yml"
+
+
+def check_ansible_twin_slots_on_a_twin_host() -> None:
+    """A separate slot host: the role accepts its ruleset and installs no agent."""
+    host = "twin-1.rsh.internal.example"
+    twin_image()
+    firewall_of_role_base()
+    out = Path(f"/tmp/render/{host}")
+    shutil.rmtree(out, ignore_errors=True)
+    problems = ansible_render(
+        "twin_slots", host,
+        {"twin_slots_container_test": True, "twin_slots_install_binaries": False},
+        Path("/tmp/secrets/slot-host"), inventory=str(slot_host_inventory()))
+    if not problems:
+        status, slots, err = run(["bash", DEPLOY / "twinhost/twin-net.sh", "-c", out / "twin-net.conf", "slots"])
+        if status != 0 or len(yaml.safe_load(slots)["slots"]) != 4:
+            problems = [f"twin-net.sh slots: status {status}", err[-1500:]]
+        if (out / "twin-agent.yaml").exists():
+            problems.append("a twin host got an agent configuration")
+    report("ansible twin_slots: a separate slot host", problems)
+
+
+def check_twin_slot_refusals() -> None:
+    """What the slots must not be built on."""
+    host = "farm-1.rsh.internal.example"
+    made = farm_secrets("twin-refusals", host)
+    if made is None:
+        return
+    secrets, seed, _ = made
+
+    def other_arch(manifest):
+        manifest["arch"] = "amd64" if TWIN_ARCH == "arm64" else "arm64"
+
+    def tampered(manifest):
+        manifest["files"]["disk.img"]["sha256"] = "0" * 64
+
+    for label, image, variables, inventory, message in (
+        ("an image of another architecture", other_arch, {}, "gcp", "holds an image for"),
+        ("a disk that is not the manifest's", tampered, {}, "gcp", "does not match its manifest.json"),
+        ("a manifest that is not the pinned one", None, {"twin_slots_manifest_sha256": "1" * 64},
+         "gcp", "twin_slots_manifest_sha256"),
+        ("a ruleset without slot rules", None, {"rsh_zone": "z1_farm"}, "prod", "has no rules for twin slots"),
+        ("more slots than the zone model has", None, {"twin_slots_count": 5}, "gcp", "is not in the zone"),
+        ("a fetch proxy", None, {"farm_fetch_proxy": "10.66.1.30:3128", "farm_fakenet": {"config": {}}},
+         "gcp", "zone model has no flow"),
+        ("a firewall that flushes", None, {}, "gcp", "flush ruleset"),
+    ):
+        twin_image(image)
+        if label == "a firewall that flushes":
+            write(Path("/etc/nftables.conf"), "#!/usr/sbin/nft -f\n\nflush ruleset\n", 0o750)
+        else:
+            firewall_of_role_base()
+        shutil.rmtree("/etc/rsh", ignore_errors=True)
+        problems = ansible_render("farm", host, {**twin_variables(seed), **variables}, secrets, inventory=inventory)
+        output = "\n".join(problems)
+        name = f"ansible farm with twin slots refuses {label}"
+        if not problems:
+            report(name, ["the role accepted it"])
+        else:
+            report(name, [] if message in output else [output[-1500:]])
+
+
+def check_ansible_farm(name: str, extra: dict) -> None:
+    host = "farm-1.rsh.internal.example"
+    made = farm_secrets(name, host)
+    if made is None:
+        return
+    secrets, seed, private = made
+    variables = {**farm_base_variables(seed), **extra}
     shutil.rmtree("/etc/rsh", ignore_errors=True)
     shutil.rmtree("/var/lib/rsh-farm", ignore_errors=True)
     problems = ansible_render("farm", host, variables, secrets)
@@ -1325,7 +1650,11 @@ def main() -> int:
             "farm_state_bucket": "",
         },
     )
+    check_copy_checksums()
     check_farm_refusals()
+    check_ansible_twin_slots()
+    check_ansible_twin_slots_on_a_twin_host()
+    check_twin_slot_refusals()
     check_upgrade_restarts_once()
     check_ansible_sensor(
         "ansible sensor: external, with the control plane", "sensor_external",

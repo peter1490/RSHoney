@@ -94,6 +94,14 @@ farm_bundle_keys: {}
 #   crates/rsh-twin/gateway/build.sh rsh-twin-gateway:latest
 farm_twins: {}
 farm_fakenet: {}
+# Firecracker twins on this node itself, in the slots of deploy/twinhost (the
+# form of deploy/runbooks/gcp.md): role twin_slots installs them, the twin
+# agent runs them, and the `twins`, `fakenet` and SSH host key settings follow
+# from the image (farm_config_slots). docs/07 §2.3 wants twins on hosts that run
+# nothing else: this form shares the farm's host, see the runbook. The host's
+# ruleset needs `twin_slots` in the zone model's environment file.
+farm_twin_slots_enabled: false
+farm_config_slots: "{{ twin_slots_farm_config | default({}) }}"
 # The egress host's CONNECT proxy, "address:port" (a literal address). Set
 # together with farm_fakenet; without it every payload fetch is refused. The
 # zone model and the proxy's allow list must then let this node reach it.
@@ -186,7 +194,7 @@ farm_config_fakenet: >-
 
 farm_config: >-
   {{ farm_config_base
-     | combine(farm_config_state, farm_config_twins, farm_config_fakenet, recursive=True) }}
+     | combine(farm_config_state, farm_config_twins, farm_config_fakenet, farm_config_slots, recursive=True) }}
 
 farm_memory_max: 8G
 farm_tasks_max: 4096

@@ -1,0 +1,15 @@
+# {{ ansible_managed }} (role twin_slots)
+# Read by /usr/local/sbin/twin-net.sh. Meaning of every key: deploy/twinhost/twin-net.conf.
+SLOTS={{ twin_slots_count }}
+PREFIX=rshtw
+RANGE={{ twin_slots_range }}
+GUEST_ADDRESS={{ twin_slots_guest.GUEST_ADDRESS }}
+GUEST_PREFIX={{ twin_slots_guest.GUEST_PREFIX }}
+GATEWAY={{ twin_slots_guest.GATEWAY }}
+SERVICE_PORTS={{ twin_slots_guest.SERVICE_PORTS }}
+TAP_UID={{ twin_slots_uid }}
+TAP_GID={{ twin_slots_gid }}
+# The ports of fakenet-listen.yaml, which the zone model names too.
+FAKENET_TCP_PORT=19000
+FAKENET_DNS_PORT=19053
+RELAY_SOURCES={{ twin_slots_relay_sources | join(' ') }}

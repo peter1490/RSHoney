@@ -3,6 +3,11 @@
 Description=RSHoney farm node (rsh-farm)
 After=network-online.target nftables.service
 Wants=network-online.target
+{% if farm_twin_slots_enabled %}
+# A farm without its agent still starts: SSH then stays with the emulated shell.
+After=rsh-twin-net.service rsh-twin-agent.service
+Wants=rsh-twin-agent.service
+{% endif %}
 ConditionPathExists={{ farm_config_dir }}/farm.yaml
 
 [Service]

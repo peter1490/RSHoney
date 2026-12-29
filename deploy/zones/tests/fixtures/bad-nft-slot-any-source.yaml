@@ -1,0 +1,9 @@
+# Deliberately bad: a later rule takes anything from the slot links.
+fixture: nft
+env: gcp
+zone: z1_farm
+inject:
+  chain: input
+  rule: 'iifname "rshtw*" tcp dport { 22 } accept comment "flow:bastion-ssh-hosts"'
+expect:
+  - "permits *any* -> z1_farm tcp/22, which no flow of the model lists"
