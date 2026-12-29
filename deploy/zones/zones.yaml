@@ -138,9 +138,9 @@ zones:
     hosted_on: z2_twin_host
     interfaces: ["rshtw*"]
     description: >-
-      Twin VM networks: one isolated bridge per twin network. Assumed
-      compromised at all times. Every packet a twin sends is redirected to the
-      fake internet on its own bridge.
+      Twin networks: one isolated bridge per container twin network, one link per
+      Firecracker slot (deploy/twinhost). Assumed compromised at all times. A
+      twin's traffic is redirected to the fake internet on its own link.
   z2_fakenet:
     doc: Z2
     kind: hostnet
@@ -148,8 +148,8 @@ zones:
     interfaces: ["rshtw*"]
     redirect_all: true
     description: >-
-      Fake-internet listeners (rsh-fakenet) on each twin bridge's gateway
-      address. Every connection a twin opens, to any destination, lands here.
+      Fake-internet listeners (rsh-fakenet) on each twin link's host address.
+      Every connection a twin opens, to any destination, lands here.
   z2_fetch_egress:
     doc: Z2
     kind: host
