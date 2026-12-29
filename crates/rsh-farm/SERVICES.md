@@ -397,6 +397,7 @@ Every new descriptor field is optional and defaults to the earlier behaviour.
 | Service | Hook | Farm side |
 |---|---|---|
 | `ssh` | `file_system`, `file_sink`, `file_event` | `ssh::files::ActorFiles`: SFTP and SCP over the actor's shell world (`ssh::actorfs`), POSIX permissions from the world's `/etc/passwd` and `/etc/group`, uploads stored in the recording and kept in the world (bounded by the world's `max_bytes`); only when the persona has `sftp`/`scp`. Operations and downloads are `rshoney.command` (interface `sftp`/`scp`, at most `capture.max_file_operations`), uploads `rshoney.file`, honeytoken paths `rshoney.honeytoken` |
+| `ssh` | `admit`, `start`, `file_system`, `file_sink` | descriptor `twin_shell` (`ssh::descriptor::TwinShellSpec`): after an accepted honey login, the first session channel takes a twin and the connection's shell, exec, SFTP and SCP run on it over SSH (`ssh::twin`); else the descriptor's `fallback`. Events as without a twin, marked `command.twin` with source `real`, plus `rshoney.twin` with `ssh_session` (`ssh/README.md`) |
 | `ssh` | `forward_policy` | descriptor `forwarding` (`ssh::descriptor::ForwardingSpec`): `direct_tcpip` rules (hosts, ports) to `persona` (default), `refuse`, `discard`, `close` or `twin { service, fallback }`; `tcpip_forward` `persona` or `refuse`. A twin channel goes to `lease.endpoint(service)` only (`rshoney.twin` `attached` with `ssh_direct_tcpip`), never to the requested host. Certificates and `sk-*` keys reach the credential event (`certificate`, `security_key`) |
 | `telnet` | `tls_upgrader` | descriptor `tls` (a `shared::tls::TlsRef`), used when the persona has `negotiation.start_tls` |
 | every TLS service | session cache, renegotiation | one `rsh_tls::SessionCache` per listener (`TlsRef.session_cache`, default 1024; FTP control and data connections share it); `TlsObserver::renegotiation` events are `rshoney.tls` with `extra.renegotiation` (at most 16 per handshake) |
@@ -545,8 +546,10 @@ build gets the route `twin-relay`. Each session then:
 its fetch policy (`fakenet.config.fetch`, the upper bound) is narrowed at every apply to the
 decoys whose `egress.fetch_proxy` is set and to their sessions on a twin, with the smallest
 `max_bytes` and `max_fetches_per_session` and the common schemes; the fake internet tells a
-twin's session from the kind's fixed `network.twin_address`, or from the twin identifier a
-twin gateway names in its PROXY header (`TwinDirectory`); a fetch it cannot tie to a session
+twin's session from the sources the driver's network identity names for that twin (the kind's
+`network.twin_address` besides them with Docker, and alone when a driver names none: every
+twin of a Firecracker kind has that same address inside), or from the twin identifier a twin
+gateway names in its PROXY header (`TwinDirectory`); a fetch it cannot tie to a session
 is refused. `controlled_callback` is not provided: the farm opens no path out of a twin network
 (build warning `twin egress: …`, like every part of an egress policy a twin cannot have).
 
