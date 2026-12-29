@@ -70,6 +70,15 @@
     enabled: true
     daemon_reload: true
 
+# After the farm's unit exists: the role flushes handlers, the farm's restart
+# among them.
+- name: Firecracker, the slots and the twin agent
+  when: farm_twin_slots_enabled
+  ansible.builtin.include_role:
+    name: twin_slots
+  vars:
+    twin_slots_agent: true
+
 - name: Relay of the node routes for external sensors
   ansible.builtin.template:
     src: "{{ item }}.j2"

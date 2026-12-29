@@ -1,0 +1,36 @@
+---
+argument_specs:
+  main:
+    short_description: Network slots and tools of Firecracker twins (deploy/twinhost)
+    description:
+      - Installs Firecracker and jailer, the network slots of deploy/twinhost, the containment unit
+        and, on a farm node, the twin agent. Checks the twin image; it never builds one.
+      - The zone ruleset of the host (role base) must have been generated with twin_slots set in the
+        environment file.
+    options:
+      twin_slots_twinhost_dir: {type: path, description: deploy/twinhost of this checkout.}
+      twin_slots_count: {type: int, default: 4, description: "Slots (twins at once), 1 to 64; as twin_slots.count of the environment file."}
+      twin_slots_range: {type: str, default: 10.99.0.0/16, description: "A /16 for the slot links; as twin_slots.range."}
+      twin_slots_zone: {type: str, description: Zone of this host; its generated ruleset is checked.}
+      twin_slots_uid: {type: int, default: 65010, description: User of slot 0; slot i has this plus i.}
+      twin_slots_gid: {type: int, default: 65010, description: Group of every slot; may read the images.}
+      twin_slots_group: {type: str, default: rsh-jail, description: Name of that group.}
+      twin_slots_jail_dir: {type: path, default: /srv/rsh-jail, description: Jailer chroot base directory.}
+      twin_slots_runtime_dir: {type: path, default: /run/rsh-twin, description: Runtime directory of the driver.}
+      twin_slots_relay_sources: {type: list, elements: str, default: [], description: Machines that may reach the slots by routing through this host.}
+      twin_slots_firecracker_version: {type: str, default: "1.19.0", description: Firecracker release.}
+      twin_slots_firecracker_sha256: {type: dict, description: SHA-256 of the release archive per architecture.}
+      twin_slots_firecracker_artifact: {type: path, description: The release archive on the controller.}
+      twin_slots_image_dir: {type: path, default: /var/lib/rsh-twin/debian, description: Output directory of twins/debian/build.sh on this host.}
+      twin_slots_manifest_sha256: {type: str, default: "", description: Optional pin of the image's manifest.json.}
+      twin_slots_image_name: {type: str, default: "", description: "Image name of the desired state's twin pool; empty: the kind."}
+      twin_slots_agent: {type: bool, default: false, description: Install rsh-twin-agent (farm nodes).}
+      twin_slots_agent_unit_src: {type: path, description: The agent's systemd unit in this checkout.}
+      twin_slots_agent_artifact: {type: path, description: Release artefact of rsh-twin-agent on the controller.}
+      twin_slots_agent_sha256: {type: str, description: SHA-256 of that artefact.}
+      twin_slots_agent_socket: {type: path, default: /run/rsh-twin-agent/agent.sock, description: Unix socket of the agent.}
+      twin_slots_farm_user: {type: str, default: rsh-farm, description: User of rsh-farm; its group owns the socket.}
+      twin_slots_farm_uid: {type: int, default: 65533, description: "Its UID, the only one the agent answers."}
+      twin_slots_ready_ms: {type: int, default: 120000, description: Time the farm gives a twin to be ready.}
+      twin_slots_install_binaries: {type: bool, default: true, description: "Install Firecracker, jailer and the agent (tests set false)."}
+      twin_slots_container_test: {type: bool, default: false, description: Skip what a container cannot do. Never set on a real host.}

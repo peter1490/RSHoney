@@ -53,6 +53,8 @@ argument_specs:
       farm_bundle_keys: {type: dict, default: {}, description: "Profile bundle signing keys {key id: hex public key}."}
       farm_twins: {type: dict, default: {}, description: "rsh-farm `twins` section; empty: no twins."}
       farm_fakenet: {type: dict, default: {}, description: "rsh-farm `fakenet` section; empty: none."}
+      farm_twin_slots_enabled: {type: bool, default: false, description: "Firecracker twins on this node in the slots of deploy/twinhost (role twin_slots)."}
+      farm_config_slots: {type: raw, description: "Settings of the slots, as role twin_slots derives them."}
       farm_fetch_proxy: {type: str, default: "", description: "CONNECT proxy of payload fetches, address:port; empty refuses every fetch. Needs farm_fakenet."}
       farm_restart_on_change: {type: bool, default: true, description: "Restart rsh-farm when the role changes its files (farm-upgrade.yml starts it itself)."}
       farm_log_relay_enabled: {type: bool, default: true, description: Accept sensor logs on tcp/6514 (flow sensor-log-relay).}

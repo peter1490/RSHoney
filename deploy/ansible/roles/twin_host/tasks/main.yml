@@ -10,6 +10,7 @@
       twin_host_networks must list the rshtwN networks of the environment
       file, and the zone ruleset of this host must hold the twin guards.
     quiet: true
+  when: not twin_host_slots_enabled
 
 - name: Check every twin network is in the ruleset's twin set
   ansible.builtin.assert:
@@ -21,6 +22,7 @@
   loop: "{{ twin_host_networks }}"
   loop_control:
     label: "{{ item.name }}"
+  when: not twin_host_slots_enabled
 
 - name: Install virtualisation prerequisites
   ansible.builtin.apt:
@@ -39,7 +41,7 @@
   failed_when: not twin_host_kvm.stat.exists
 
 - name: Install Firecracker
-  when: "'firecracker' in twin_host_drivers"
+  when: "'firecracker' in twin_host_drivers and not twin_host_slots_enabled"
   ansible.builtin.copy:
     src: "{{ twin_host_firecracker_artifact }}"
     dest: /usr/local/bin/firecracker
@@ -83,6 +85,7 @@
 
 - name: Twin bridges
   ansible.builtin.import_tasks: bridges.yml
+  when: not twin_host_slots_enabled
 
 - name: Layer-2 guard (no frame forwarded between two twins of a bridge)
   ansible.builtin.copy:
@@ -93,6 +96,12 @@
     mode: "0640"
     validate: /usr/sbin/nft -c -f %s
   notify: Reload nftables
+  when: not twin_host_slots_enabled
 
 - name: Egress self-test
   ansible.builtin.import_tasks: selftest.yml
+  when: not twin_host_slots_enabled
+
+- name: Network slots, their check and their containment
+  ansible.builtin.include_tasks: slots.yml
+  when: twin_host_slots_enabled

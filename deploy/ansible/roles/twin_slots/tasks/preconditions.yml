@@ -1,0 +1,74 @@
+---
+# Refused before anything is changed on the host.
+- name: Learn the architecture
+  ansible.builtin.setup:
+    gather_subset: ["!all"]
+  when: ansible_facts['architecture'] is not defined
+
+- name: Check the slot settings
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+      - twin_slots_count | int >= 1
+      - twin_slots_count | int <= 64
+      - twin_slots_range is match('^[0-9]{1,3}\.[0-9]{1,3}\.0\.0/16$')
+      - twin_slots_uid | int > 0
+      - twin_slots_gid | int > 0
+      - twin_slots_uid | int + twin_slots_count | int <= 65534 or twin_slots_uid | int > 65535
+    fail_msg: >-
+      twin_slots_count is 1 to 64, twin_slots_range a /16 such as 10.99.0.0/16, the
+      host is x86_64 or aarch64.
+    quiet: true
+
+- name: Read the ruleset generated for this zone
+  ansible.builtin.set_fact:
+    twin_slots_rules: "{{ lookup('ansible.builtin.file', inventory_dir ~ '/zone-rules/' ~ twin_slots_zone ~ '.nft') }}"
+
+- name: Check that the zone ruleset knows the slots
+  ansible.builtin.assert:
+    that:
+      - "'flow:slot-to-fakenet' in twin_slots_rules"
+      - "'flow:slot-to-fakenet-dns' in twin_slots_rules"
+      - "'flow:slot-host-to-twin' in twin_slots_rules"
+      - "'guard:twin-input' in twin_slots_rules"
+      - "'guard:twin-egress' in twin_slots_rules"
+    fail_msg: >-
+      The ruleset of {{ twin_slots_zone }} has no rules for twin slots. Set
+      twin_slots (host, count, range) in deploy/zones/environments/<env>.yaml and
+      run zonectl.py generate.
+    quiet: true
+
+- name: Check that the zone ruleset knows every slot
+  ansible.builtin.assert:
+    that:
+      - twin_slots_rules | rsh_set_covers('z2_slot_loc4', twin_slots_net ~ '.' ~ item ~ '.2/32')
+      - twin_slots_rules | rsh_set_covers('z2_slot_fakenet_loc4', twin_slots_net ~ '.' ~ item ~ '.1/32')
+    fail_msg: >-
+      Slot {{ item }} ({{ twin_slots_net }}.{{ item }}.0/30) is not in the zone
+      model: twin_slots.count and twin_slots.range of the environment file must
+      match twin_slots_count and twin_slots_range.
+    quiet: true
+  vars:
+    twin_slots_net: "{{ twin_slots_range.split('.')[0:2] | join('.') }}"
+  loop: "{{ range(twin_slots_count | int) | list }}"
+
+# nftables.service is followed by the slots' unit, but a flush between them
+# would open the host for up to half a minute (deploy/twinhost, Known gaps).
+- name: Look for a host firewall that flushes
+  ansible.builtin.stat:
+    path: /etc/nftables.conf
+  register: twin_slots_nftables_conf
+
+- name: Read it
+  ansible.builtin.slurp:
+    src: /etc/nftables.conf
+  register: twin_slots_nftables_text
+  when: twin_slots_nftables_conf.stat.exists
+
+- name: Refuse a flush ruleset on a twin host
+  ansible.builtin.assert:
+    that:
+      - "twin_slots_nftables_text.content | b64decode | regex_findall('(?m)^\\s*flush\\s+ruleset') | length == 0"
+    fail_msg: "/etc/nftables.conf begins with `flush ruleset`: it would remove the slots' rules at every reload."
+    quiet: true
+  when: twin_slots_nftables_conf.stat.exists

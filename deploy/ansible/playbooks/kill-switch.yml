@@ -230,8 +230,19 @@
             kill_failures: >-
               {{ kill_failures + ['NOT all lifted: ' ~ (ansible_failed_result.msg | default('unknown error'))] }}
 
-    - name: Contain the twins as well (agent stopped, bridges down)
-      when: kill_scope in ['zone', 'all'] and 'twin_host' in group_names
+    # A farm node may run its own twins (farm_twin_slots_enabled): the unit is
+    # there, whatever this inventory says.
+    - name: Look for twins to contain on this host
+      ansible.builtin.stat:
+        path: /etc/systemd/system/rsh-twin-contain.service
+      register: kill_contain_unit
+      failed_when: false
+      when: kill_scope in ['zone', 'all']
+
+    - name: Contain the twins as well (agent stopped, slots or bridges down)
+      when: >-
+        kill_scope in ['zone', 'all']
+        and ('twin_host' in group_names or (kill_contain_unit.stat.exists | default(false)))
       block:
         - name: Start the containment unit
           ansible.builtin.systemd_service:
