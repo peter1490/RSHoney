@@ -895,6 +895,33 @@ pub struct TwinDirectory {
     twins: parking_lot::RwLock<HashMap<String, SessionTag>>,
 }
 
+/// The driver the configuration names. Nothing is started.
+fn configured_driver(driver: &TwinDriverConfig) -> Result<Arc<dyn TwinDriver>, String> {
+    Ok(match driver {
+        TwinDriverConfig::Memory { targets } => {
+            let d = MemoryDriver::new();
+            for (name, addr) in targets {
+                d.set_service_target(name, *addr);
+            }
+            Arc::new(d)
+        }
+        TwinDriverConfig::Docker { config } => Arc::new(
+            rsh_twin::driver::docker::DockerDriver::new(config.clone())
+                .map_err(|e| e.to_string())?,
+        ),
+        #[cfg(target_os = "linux")]
+        TwinDriverConfig::Firecracker { config } => Arc::new(
+            rsh_twin::driver::firecracker::FirecrackerDriver::new(config.clone())
+                .map_err(|e| e.to_string())?,
+        ),
+        #[cfg(not(target_os = "linux"))]
+        TwinDriverConfig::Firecracker { config } => {
+            config.validate().map_err(|e| e.to_string())?;
+            return Err("firecracker runs on Linux with KVM only".into());
+        }
+    })
+}
+
 /// What would stop [`TwinManager::start`] that the configuration alone shows: the driver's
 /// settings, the pool's kinds against that driver, and the fake internet's settings. Nothing
 /// is started and no driver is asked for anything.
@@ -903,13 +930,7 @@ pub(crate) fn check_start(
     fakenet: Option<&FakeNetSection>,
     env: Arc<dyn Env>,
 ) -> Result<(), String> {
-    let driver: Arc<dyn TwinDriver> = match &cfg.driver {
-        TwinDriverConfig::Memory { .. } => Arc::new(MemoryDriver::new()),
-        TwinDriverConfig::Docker { config } => Arc::new(
-            rsh_twin::driver::docker::DockerDriver::new(config.clone())
-                .map_err(|e| format!("twins.driver: {e}"))?,
-        ),
-    };
+    let driver = configured_driver(&cfg.driver).map_err(|e| format!("twins.driver: {e}"))?;
     // Start gives the pool these probes among others; here they only have to be there.
     let probes: Vec<Arc<dyn ContainmentProbe>> = vec![Arc::new(GateProbe(TwinGate::new()))];
     TwinPool::new(cfg.pool.clone(), driver, env, Arc::new(LogObserver), probes)
@@ -950,18 +971,58 @@ fn trusted_peers_mistake(peers: &[rsh_fakenet::Cidr]) -> Option<String> {
         .then(|| "names no IPv4 address a gateway can have: every header would be refused".into())
 }
 
-/// Checks that a Docker gateway (`twins.driver.config.gateway`) has its fake-internet side:
-/// a stream `fakenet.config.listen.gateway` listener on its `upstream`, a datagram one on its
+/// Checks that what a Firecracker slot's traffic is redirected to exists: a catch-all TCP
+/// listener that reads the original destination and a DNS listener. Without them twins would
+/// reach nothing, or every connection would look like one to the listener itself. No fake
+/// internet at all is a choice (twins reach nothing) and is noted.
+fn slot_wiring(fakenet: Option<&FakeNetSection>) -> Result<Vec<String>, String> {
+    use rsh_fakenet::OriginalDestination;
+    let Some(f) = fakenet else {
+        return Ok(vec![
+            "twins.driver firecracker without a fake internet (fakenet): what twins send ends \
+             nowhere"
+                .into(),
+        ]);
+    };
+    let listen = &f.config.listen;
+    if !listen
+        .tcp
+        .iter()
+        .any(|l| l.original_destination != OriginalDestination::Local)
+    {
+        return Err(
+            "twins.driver firecracker: fakenet.config.listen.tcp has no listener with \
+             original_destination netfilter, which the slots' TCP is redirected to \
+             (deploy/twinhost/fakenet-listen.yaml)"
+                .into(),
+        );
+    }
+    if listen.dns_udp.is_empty() {
+        return Err(
+            "twins.driver firecracker: fakenet.config.listen.dns_udp is empty: twins would not \
+             resolve names (deploy/twinhost/fakenet-listen.yaml)"
+                .into(),
+        );
+    }
+    Ok(Vec::new())
+}
+
+/// Checks that the driver's twins have their fake-internet side: for Firecracker slots see
+/// [`slot_wiring`].
+///
+/// A Docker gateway (`twins.driver.config.gateway`) needs a stream `fakenet.config.listen.gateway` listener on its `upstream`, a datagram one on its
 /// `udp_upstream`, each with `trusted_peers` a gateway can connect from and not nearly
 /// everyone, and `dns_udp` and `dns_tcp` listeners on its `dns_upstream`. Each mistake is an
 /// error (twins would have a default route to nowhere, resolve nothing, or be attributed to
-/// whoever says so). Returns warnings (none at present).
+/// whoever says so). Returns warnings.
 pub fn gateway_wiring(
     cfg: &TwinsSection,
     fakenet: Option<&FakeNetSection>,
 ) -> Result<Vec<String>, String> {
-    let TwinDriverConfig::Docker { config } = &cfg.driver else {
-        return Ok(Vec::new());
+    let config = match &cfg.driver {
+        TwinDriverConfig::Docker { config } => config,
+        TwinDriverConfig::Firecracker { .. } => return slot_wiring(fakenet),
+        TwinDriverConfig::Memory { .. } => return Ok(Vec::new()),
     };
     let Some(g) = &config.gateway else {
         return Ok(Vec::new());
@@ -1530,24 +1591,9 @@ impl TwinManager {
         for w in gateway_wiring(&cfg, fakenet.as_ref()).map_err(FarmError::Twin)? {
             tracing::warn!(target: "rsh_farm::twin", "{w}");
         }
-        let configured = || -> Result<Arc<dyn TwinDriver>, FarmError> {
-            Ok(match &cfg.driver {
-                TwinDriverConfig::Memory { targets } => {
-                    let d = MemoryDriver::new();
-                    for (name, addr) in targets {
-                        d.set_service_target(name, *addr);
-                    }
-                    Arc::new(d)
-                }
-                TwinDriverConfig::Docker { config } => Arc::new(
-                    rsh_twin::driver::docker::DockerDriver::new(config.clone())
-                        .map_err(|e| FarmError::Twin(e.to_string()))?,
-                ),
-            })
-        };
         let driver = match driver {
             Some(d) => d,
-            None => configured()?,
+            None => configured_driver(&cfg.driver).map_err(FarmError::Twin)?,
         };
         let mut probes: Vec<Arc<dyn ContainmentProbe>> = vec![
             Arc::new(GateProbe(gate.clone())),
@@ -2407,25 +2453,35 @@ impl TwinManager {
         }
     }
 
-    /// With a Docker gateway, a twin's traffic is attributed only by its gateway's name: a
-    /// twin whose network identity does not give one is refused (fail closed).
+    /// With a Docker gateway, a twin's traffic is attributed only by its gateway's name, and
+    /// with Firecracker only by its slot's address (inside, every twin of a kind has the same
+    /// one): a twin whose network identity does not give it is refused (fail closed).
     fn identity_check(
         &self,
         identity: Option<TwinNetworkIdentity>,
     ) -> Result<Option<TwinNetworkIdentity>, String> {
-        let gateway = matches!(
-            &self.cfg.driver,
-            TwinDriverConfig::Docker { config } if config.gateway.is_some()
-        );
-        if !gateway {
-            return Ok(identity);
-        }
-        match identity {
-            Some(id) if id.gateway_tag.as_deref().is_some_and(|t| !t.is_empty()) => Ok(Some(id)),
-            _ => Err(
-                "the twin's gateway is unknown to the driver; its traffic could not be attributed"
-                    .into(),
-            ),
+        match (&self.cfg.driver, identity) {
+            (TwinDriverConfig::Docker { config }, identity) if config.gateway.is_some() => {
+                match identity {
+                    Some(id) if id.gateway_tag.as_deref().is_some_and(|t| !t.is_empty()) => {
+                        Ok(Some(id))
+                    }
+                    _ => Err(
+                        "the twin's gateway is unknown to the driver; its traffic could not be \
+                         attributed"
+                            .into(),
+                    ),
+                }
+            }
+            (TwinDriverConfig::Firecracker { .. }, identity) => match identity {
+                Some(id) if !id.source_addresses.is_empty() => Ok(Some(id)),
+                _ => Err(
+                    "the twin's slot is unknown to the driver; its traffic could not be \
+                     attributed"
+                        .into(),
+                ),
+            },
+            (_, identity) => Ok(identity),
         }
     }
 
@@ -3048,6 +3104,70 @@ mod tests {
             drop(slot);
             twins.shutdown().await;
         }
+    }
+
+    fn firecracker_config() -> TwinDriverConfig {
+        serde_json::from_value(serde_json::json!({
+            "kind": "firecracker",
+            "config": {
+                "firecracker_binary": "/usr/local/bin/firecracker",
+                "runtime_dir": "/run/rsh-twin",
+                "enable_pci": true,
+                "slots": [{"netns": "/run/netns/rshtw0", "tap": "tap0", "address": "10.99.0.2"}],
+                "jailer": {"chroot_base_dir": "/srv/rsh-jail", "uid": 65010, "gid": 65010},
+            },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn firecracker_slots_need_the_listeners_their_traffic_is_sent_to() {
+        let mut cfg = section("unused", serde_json::json!({}));
+        cfg.driver = firecracker_config();
+        let fakenet = |listen: serde_json::Value| FakeNetSection {
+            config: serde_json::from_value(serde_json::json!({"listen": listen}))
+                .unwrap_or_else(|e| panic!("{e}")),
+            probe_timeout_ms: 1,
+        };
+        let tcp = |mode: &str| serde_json::json!([{"address": "0.0.0.0", "ports": [19000], "original_destination": mode}]);
+        let good = serde_json::json!({"dns_udp": ["0.0.0.0:19053"], "tcp": tcp("netfilter")});
+        assert_eq!(gateway_wiring(&cfg, Some(&fakenet(good))), Ok(Vec::new()));
+        // A listener that takes every connection for one to itself, and no resolver.
+        for (listen, why) in [
+            (
+                serde_json::json!({"dns_udp": ["0.0.0.0:19053"], "tcp": tcp("local")}),
+                "original_destination",
+            ),
+            (
+                serde_json::json!({"dns_udp": ["0.0.0.0:19053"]}),
+                "original_destination",
+            ),
+            (serde_json::json!({"tcp": tcp("netfilter")}), "dns_udp"),
+        ] {
+            let found = gateway_wiring(&cfg, Some(&fakenet(listen))).expect_err(why);
+            assert!(found.contains(why), "{found}");
+        }
+        // None at all is allowed, and said.
+        assert_eq!(gateway_wiring(&cfg, None).map(|w| w.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_firecracker_driver_with_a_bad_configuration_is_refused() {
+        let TwinDriverConfig::Firecracker { mut config } = firecracker_config() else {
+            panic!("driver");
+        };
+        #[cfg(target_os = "linux")]
+        assert!(
+            configured_driver(&TwinDriverConfig::Firecracker {
+                config: config.clone()
+            })
+            .is_ok()
+        );
+        config.slots.clear();
+        let e = configured_driver(&TwinDriverConfig::Firecracker { config })
+            .err()
+            .unwrap_or_default();
+        assert!(e.contains("slots"), "{e}");
     }
 
     fn docker_config() -> TwinDriverConfig {

@@ -175,7 +175,7 @@ max_pairs_per_peer 8, amplification_ratio 12, amplification_allowance_bytes 4096
 outside `[A-Za-z0-9_-]` replaced by `_`), subject_prefix, redact_secrets), `recorder` (sink
 `memory`/`dir`/`s3`, config, signing_key_file, key_id), `state` (kind `memory`/`bus_kv`,
 max_entries, bucket, actor_key `source_address`/`source_prefix`/`none`), `twins` (driver
-`memory`/`docker`, pool, kind_by_pool, `identities` (below), `actor_memory_secs` 7776000
+`memory`/`docker`/`firecracker` (Linux with KVM, in the slots of `deploy/twinhost`), pool, kind_by_pool, `identities` (below), `actor_memory_secs` 7776000
 (at least 1: how long what an actor showed counts for twin-first), node_rules, watchlist,
 exchange, replay limits, maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`, `safety` (kill_file, decoy_kill_dir,
 check_interval_ms, `kill_list` {url (https, default: `kill-switches` beside `desired_state.url`)

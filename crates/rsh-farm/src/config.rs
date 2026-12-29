@@ -898,6 +898,12 @@ pub enum TwinDriverConfig {
         /// Driver settings.
         config: rsh_twin::driver::docker::DockerDriverConfig,
     },
+    /// Firecracker virtual machines on this host, each in a network slot of its own (Linux
+    /// with KVM; `deploy/twinhost` makes the slots).
+    Firecracker {
+        /// Driver settings.
+        config: rsh_twin::driver::firecracker::FirecrackerDriverConfig,
+    },
 }
 
 /// Fake internet for twins.
