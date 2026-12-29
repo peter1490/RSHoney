@@ -277,6 +277,9 @@ impl Commands {
         if line.cut {
             extra.insert("line_truncated".into(), json!(true));
         }
+        if line.start_missing {
+            extra.insert("line_start_missing".into(), json!(true));
+        }
         let report = Report {
             line: &line.text,
             output: &line.output,

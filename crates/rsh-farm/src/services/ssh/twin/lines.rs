@@ -62,6 +62,9 @@ pub(super) struct Line {
     pub shown: Option<Vec<u8>>,
     /// Entered while the alternate screen was shown: `text` is what was typed.
     pub alternate: bool,
+    /// The line was longer than the screen: `text` is what the screen still showed of it,
+    /// its start gone.
+    pub start_missing: bool,
     /// `Some`: a secret, not a command: typed and not shown, or typed at a password prompt.
     /// The prompt, as far as the terminal showed one. It has no output: what follows belongs
     /// to the command that asked.
@@ -304,6 +307,7 @@ impl Terminal {
         let simple = !typing.edited;
         let loose = typing.anchor.as_ref().is_some_and(|a| a.loose);
         let mut other = None;
+        let mut start_missing = false;
         let (text, from_screen, echoed) = if simple && said.is_empty() {
             return;
         } else if simple && shows(&whole.text, said) {
@@ -329,10 +333,19 @@ impl Terminal {
                 Some(s) if !s.is_empty() => (s.into_bytes(), true, true),
                 Some(_) if said.is_empty() => return,
                 Some(_) => (typing.plain.clone(), false, false),
+                // A line recalled from history that is longer than the screen: where it
+                // began has scrolled away. What is still shown is what is known of it.
+                None if typing.plain.is_empty() && !whole.text.is_empty() => {
+                    start_missing = true;
+                    (whole.text.clone().into_bytes(), true, true)
+                }
                 None => (typing.plain.clone(), false, true),
             }
         };
         self.finish(typing, text, from_screen, echoed, other);
+        if start_missing && let Some(line) = &mut self.open {
+            line.start_missing = true;
+        }
     }
 
     /// A line the terminal never showed.
@@ -1494,6 +1507,24 @@ mod tests {
         let lines = r.settle();
         assert_eq!(text(&lines), ["cat /etc/hostname"; 3]);
         assert!(lines.iter().all(|l| l.from_screen), "{lines:?}");
+    }
+
+    #[test]
+    fn a_recalled_command_longer_than_the_screen_is_not_reported_empty() {
+        let mut r = reader();
+        r.output(b"$ ");
+        // Arrow up: thirty rows of a command on a screen of twenty-four.
+        let command = format!("echo {}; wget http://x/y", "A".repeat(2400));
+        r.input(b"\x1b[A");
+        r.output(command.as_bytes());
+        r.input(b"\r");
+        r.output(b"\r\nfetched\r\n$ ");
+        let lines = r.settle();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines.first().unwrap_or_else(|| panic!("no line"));
+        assert!(line.text.ends_with(b"; wget http://x/y"), "{line:?}");
+        assert!(line.start_missing && line.from_screen, "{line:?}");
+        assert!(line.output.starts_with(b"fetched"), "{line:?}");
     }
 
     #[test]
