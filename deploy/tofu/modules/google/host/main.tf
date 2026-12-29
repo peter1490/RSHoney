@@ -93,7 +93,7 @@ variable "data_volume_gb" {
 }
 
 variable "disk_type" {
-  description = "Persistent disk type. Some machine series (N4, C4) take Hyperdisk only: hyperdisk-balanced."
+  description = "Type of the boot and data disks. N4, N4D, C4, C4D, C4A, M4 and M4N take Hyperdisk only: hyperdisk-balanced."
   type        = string
   default     = "pd-balanced"
 }
@@ -122,7 +122,15 @@ locals {
   # processors, and the one AMD series N4D. Not E2 (shared core included), not
   # Arm, no other AMD, no memory-optimized series but M4 and M4N.
   #   https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/overview
-  nested_capable = can(regex("^(n1|n2|n4|n4d|c2|c3|c4|m4|m4n)-[a-z0-9-]+$", var.server_type)) && !can(regex("metal", var.server_type))
+  # Not N1 either, by choice: the oldest series, spread over several processor
+  # generations, and this module sets no minimum CPU platform.
+  nested_capable = can(regex("^(n2|n4|n4d|c2|c3|c4|m4|m4n)-[a-z0-9-]+$", var.server_type)) && !can(regex("metal", var.server_type))
+  # Series whose disks can only be Hyperdisk: "doesn't support Persistent Disk"
+  # for N4, N4D, C4, C4D and C4A in
+  #   https://docs.cloud.google.com/compute/docs/general-purpose-machines
+  # and for M4 in the page below, which lists only Hyperdisk for M4N.
+  #   https://docs.cloud.google.com/compute/docs/memory-optimized-machines
+  hyperdisk_only = can(regex("^(n4|n4d|c4|c4a|c4d|m4|m4n)-", var.server_type))
   data_device    = "rsh-data"
 }
 
@@ -212,7 +220,11 @@ resource "google_compute_instance" "this" {
   lifecycle {
     precondition {
       condition     = !var.nested_virtualization || local.nested_capable
-      error_message = "Machine type ${var.server_type} cannot run nested virtualization: use an Intel series (n2, n4, c3, c4, n1, c2, m4) or n4d. E2 (shared core included), Arm (t2a, c4a, n4a) and other AMD series (n2d, c2d, c3d, c4d, t2d) cannot (cloud.google.com/compute/docs/instances/nested-virtualization/overview)."
+      error_message = "Machine type ${var.server_type} cannot run nested virtualization: use an Intel series (n2, n4, c2, c3, c4, m4) or n4d. E2 (shared core included), Arm (t2a, c4a, n4a) and other AMD series (n2d, c2d, c3d, c4d, t2d) cannot (cloud.google.com/compute/docs/instances/nested-virtualization/overview)."
+    }
+    precondition {
+      condition     = !local.hyperdisk_only || startswith(var.disk_type, "hyperdisk-")
+      error_message = "Machine type ${var.server_type} takes Hyperdisk only: set disk_type = \"hyperdisk-balanced\", not ${var.disk_type}."
     }
   }
 }

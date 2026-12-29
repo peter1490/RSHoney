@@ -117,6 +117,11 @@ test_google_e2_with_twins_denied if {
 	contains(m, "e2-standard-8 cannot run nested virtualization")
 }
 
+test_google_n1_with_twins_denied if {
+	some m in tofu.deny with input as instance({"machine_type": "n1-standard-8", "advanced_machine_features": [{"enable_nested_virtualization": true}]})
+	contains(m, "n1-standard-8 cannot run nested virtualization")
+}
+
 test_google_twins_without_a_precondition_denied if {
 	some m in tofu.deny with input as instance({"dynamic": {"advanced_machine_features": [{"for_each": "${var.x}"}]}})
 	contains(m, "precondition")

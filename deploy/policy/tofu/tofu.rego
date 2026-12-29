@@ -159,7 +159,7 @@ shielded(b) if {
 nested(b) if has_block(b, "advanced_machine_features")
 
 nested_capable(t) if {
-	regex.match(`^(n1|n2|n4|n4d|c2|c3|c4|m4|m4n)-[a-z0-9-]+$`, t)
+	regex.match(`^(n2|n4|n4d|c2|c3|c4|m4|m4n)-[a-z0-9-]+$`, t)
 	not contains(t, "metal")
 }
 

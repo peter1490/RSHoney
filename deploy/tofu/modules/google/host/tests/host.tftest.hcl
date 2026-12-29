@@ -81,10 +81,19 @@ run "a_shared_core_machine_cannot_run_twins" {
   expect_failures = [google_compute_instance.this]
 }
 
+run "n1_is_not_used_for_twins" {
+  command = plan
+  variables {
+    server_type = "n1-standard-8"
+  }
+  expect_failures = [google_compute_instance.this]
+}
+
 run "arm_cannot_run_twins" {
   command = plan
   variables {
     server_type = "c4a-standard-8"
+    disk_type   = "hyperdisk-balanced"
   }
   expect_failures = [google_compute_instance.this]
 }
@@ -107,6 +116,24 @@ run "n4d_can" {
     condition     = google_compute_instance.this.machine_type == "n4d-standard-8"
     error_message = "N4D is the AMD series Google documents as able to."
   }
+}
+
+run "n4d_takes_no_persistent_disk" {
+  command = plan
+  variables {
+    server_type = "n4d-standard-8"
+  }
+  expect_failures = [google_compute_instance.this]
+}
+
+run "m4_takes_no_persistent_disk_either_without_twins" {
+  command = plan
+  variables {
+    server_type           = "m4-megamem-28"
+    nested_virtualization = false
+    disk_type             = "pd-ssd"
+  }
+  expect_failures = [google_compute_instance.this]
 }
 
 run "zones_outside_the_eu_are_refused" {
