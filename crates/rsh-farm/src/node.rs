@@ -36,7 +36,7 @@ use rsh_recorder::{
     DirSink, FailurePolicy, FileCheckpointStore, ManifestSigner, MemorySink, ObjectSink,
     ObjectSource, Recorder, TrustedKey, recover_chain,
 };
-use rsh_twin::{ContainmentProbe, TwinDriver};
+use rsh_twin::{ContainmentProbe, PoolMode, TwinDriver};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -1742,6 +1742,18 @@ impl Inner {
                 "Desired twin pools this node's kinds cannot honour",
                 f(u64::try_from(t.refused_pools().len()).unwrap_or(u64::MAX)),
             ));
+            g.push((
+                "twin_pool_frozen",
+                "The twin pool is frozen: it gives no twin",
+                f(u64::from(matches!(m.mode, PoolMode::Frozen { .. }))),
+            ));
+            if let Some(answers) = t.agent_answers() {
+                g.push((
+                    "twin_agent_answers",
+                    "The twin agent answered when last asked",
+                    f(u64::from(answers)),
+                ));
+            }
         }
         if let Some(k) = &self.kill_list {
             let counts = k.counts();

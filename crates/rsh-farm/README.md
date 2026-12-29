@@ -149,6 +149,8 @@ Names are `rsh_farm_` plus the name below; no labels.
 | `kill_list_stops_everything` | 1: the node stops everything (no recent list, unusable stored list, too many switches) |
 | `kill_list_ok`, `kill_list_generation`, `kill_list_errors` | applied and fresh; generation applied; polls that failed or were refused |
 | `twin_pools_refused` | desired twin pools this node's kinds cannot honour (they give no twin) |
+| `twin_pool_frozen` | 1: the twin pool is frozen and gives no twin (containment failure, a destroy that failed, a kill switch) |
+| `twin_agent_answers` | only with `twins.driver` `agent`. 1: the agent answered when last asked, every `maintain_interval_ms`; 0: it is away, or refuses this farm |
 
 | Counter | Counts |
 |---|---|
@@ -999,7 +1001,6 @@ do with these events was read in their code, not run.
   in memory (4096 actors) and in the state store (`twins.actor_memory_secs`), so it survives
   a restart only with `state.kind: bus_kv`. With `state.actor_key: none` nothing is remembered
   (warned at start and by `--check`).
-- Twin agent: no metric of its own says that it is away.
 - Twin-first memory and the state store: publishing an event never waits for the store, which
   is read and written by tasks of their own. A decision (stream hand-over, RDP, an HTTP miss)
   waits for the read for 2 s at most; after a read that fails or is not answered in time the

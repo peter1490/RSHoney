@@ -78,6 +78,15 @@ fn agent(
     (server, stop, task)
 }
 
+/// The value of a gauge in the node's metrics, `None` when it is not exported.
+fn gauge(farm: &Farm, name: &str) -> Option<String> {
+    let name = format!("rsh_farm_{name} ");
+    farm.node()
+        .metrics_text()
+        .lines()
+        .find_map(|l| l.strip_prefix(&name).map(str::to_owned))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_farm_without_its_agent_serves_and_uses_twins_once_it_answers() {
     let twin = twin_server().await;
@@ -111,6 +120,9 @@ async fn a_farm_without_its_agent_serves_and_uses_twins_once_it_answers() {
         pool.metrics().mode,
         rsh_twin::PoolMode::Frozen { .. }
     ));
+    // Both are said without reading a log: the agent is away, the pool is not frozen.
+    assert_eq!(gauge(&farm, "twin_agent_answers").as_deref(), Some("0"));
+    assert_eq!(gauge(&farm, "twin_pool_frozen").as_deref(), Some("0"));
     let events = farm.wait_summaries(2).await;
     assert!(
         of_dataset(&events, "rshoney.http")
@@ -132,11 +144,23 @@ async fn a_farm_without_its_agent_serves_and_uses_twins_once_it_answers() {
         "{}",
         String::from_utf8_lossy(&reply)
     );
+    eventually("the agent is said to answer", || {
+        gauge(&farm, "twin_agent_answers").as_deref() == Some("1")
+    })
+    .await;
 
-    farm.stop().await;
+    pool.freeze("test").await;
+    assert_eq!(gauge(&farm, "twin_pool_frozen").as_deref(), Some("1"));
+
+    // The agent goes while the farm runs.
     stop.cancel();
     task.await.expect("agent").expect("no twin is left");
     assert!(server.twins().is_empty());
+    eventually("the agent is said to be away", || {
+        gauge(&farm, "twin_agent_answers").as_deref() == Some("0")
+    })
+    .await;
+    farm.stop().await;
 }
 
 #[test]

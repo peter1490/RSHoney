@@ -602,6 +602,24 @@
           },
           "expr": "rsh_farm_twin_pools_refused",
           "legendFormat": "{{instance}} twin_pools_refused"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rsh_farm_twin_pool_frozen",
+          "legendFormat": "{{instance}} twin_pool_frozen"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rsh_farm_twin_agent_answers",
+          "legendFormat": "{{instance}} twin_agent_answers"
         }
       ]
     },

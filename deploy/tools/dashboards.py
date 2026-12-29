@@ -61,7 +61,7 @@ FARM = [
     ("Refused per decoy", "rate", farm("decoy_refused"), "ops"),
     ("Requests and misses", "rate", farm("requests", "misses", "misses_degraded", "misses_twin"), "ops"),
     ("TLS handshakes", "rate", farm("tls_handshakes", "tls_failures"), "ops"),
-    ("Twin gate and pools", "gauge", farm("twin_gate_open", "twins_total", "twin_pools_refused"), "short"),
+    ("Twin gate and pools", "gauge", farm("twin_gate_open", "twins_total", "twin_pools_refused", "twin_pool_frozen", "twin_agent_answers"), "short"),
     ("Twin hand-overs", "rate", farm("decoy_twin_sessions", "twin_refused", "twin_failures"), "ops"),
     ("Desired state", "gauge", farm("desired_generation", "decoys_running", "endpoints"), "short"),
     ("Time of the last desired state", "gauge",

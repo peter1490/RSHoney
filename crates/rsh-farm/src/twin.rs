@@ -407,6 +407,8 @@ pub struct TwinManager {
     sizing: Mutex<BTreeMap<String, PoolSizing>>,
     /// Desired pools this node's kinds cannot honour, and why: they give no twin.
     refused: Mutex<BTreeMap<String, String>>,
+    /// Whether the twin agent answered when last asked; `None` without one.
+    agent_answers: Option<Arc<AtomicBool>>,
     /// Decoys with twin settings ([`TwinManager::decoy_twin`]): the only ones whose actors'
     /// facts are remembered.
     twin_decoys: parking_lot::RwLock<HashSet<String>>,
@@ -917,6 +919,29 @@ pub fn fetch_policy(
 pub struct TwinDirectory {
     map: parking_lot::RwLock<HashMap<IpAddr, Vec<SessionTag>>>,
     twins: parking_lot::RwLock<HashMap<String, SessionTag>>,
+}
+
+/// Asks the twin agent whether it is there, now and then every `every_ms`: a pool that wants no
+/// twin calls it for nothing else, and would say nothing of its absence. Ends with `cancel`.
+async fn ask_agent(
+    config: &rsh_twin::driver::agent::AgentDriverConfig,
+    every_ms: u64,
+    cancel: CancellationToken,
+) -> Result<Arc<AtomicBool>, FarmError> {
+    let agent = rsh_twin::driver::agent::AgentDriver::new(config.clone())
+        .map_err(|e| FarmError::Twin(format!("twins.driver: {e}")))?;
+    let answers = Arc::new(AtomicBool::new(agent.describe().await.is_ok()));
+    let seen = answers.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(every_ms)) => {}
+            }
+            seen.store(agent.describe().await.is_ok(), Ordering::Relaxed);
+        }
+    });
+    Ok(answers)
 }
 
 /// The driver the configuration names. Nothing is started.
@@ -1693,6 +1718,12 @@ impl TwinManager {
         let pool = Arc::new(pool);
         let cancel = CancellationToken::new();
         let watchlist = cfg.watchlist.iter().cloned().collect();
+        let agent_answers = match &cfg.driver {
+            TwinDriverConfig::Agent { config } => {
+                Some(ask_agent(config, cfg.maintain_interval_ms, cancel.clone()).await?)
+            }
+            _ => None,
+        };
         let me = Arc::new(Self {
             pool: pool.clone(),
             gate: gate.clone(),
@@ -1705,6 +1736,7 @@ impl TwinManager {
             env,
             sizing: Mutex::new(BTreeMap::new()),
             refused: Mutex::new(BTreeMap::new()),
+            agent_answers,
             twin_decoys: parking_lot::RwLock::new(HashSet::new()),
             in_use: Mutex::new(HashMap::new()),
             directory,
@@ -1744,6 +1776,14 @@ impl TwinManager {
             }
         });
         Ok(me)
+    }
+
+    /// Whether the twin agent answered when last asked, at most
+    /// `maintain_interval_ms` and one timeout ago. `None` without `driver: agent`.
+    pub fn agent_answers(&self) -> Option<bool> {
+        self.agent_answers
+            .as_ref()
+            .map(|a| a.load(Ordering::Relaxed))
     }
 
     /// The gate.
