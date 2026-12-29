@@ -1739,7 +1739,7 @@ async fn a_stopped_decoy_takes_the_kept_twin_with_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_twin_taken_back_drops_the_connection_as_a_machine_that_went_away() {
     let twin = engine_twin().await;
-    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let (farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
     let ssh = login(&farm).await;
     let mut channel = ssh.channel_open_session().await.unwrap();
     channel
@@ -1793,7 +1793,7 @@ async fn a_twin_taken_back_drops_the_connection_as_a_machine_that_went_away() {
 async fn a_forwarded_channel_ends_with_the_twin_it_leads_to() {
     let twin = engine_twin().await;
     let forwarding = "forwarding:\n  direct_tcpip:\n    rules:\n      - { ports: [2222], action: !twin { service: ssh } }\n";
-    let (mut farm, _dir) = twin_farm(
+    let (farm, _dir) = twin_farm(
         twin.addr,
         Setup {
             more: forwarding.into(),
