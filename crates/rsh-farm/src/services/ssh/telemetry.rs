@@ -104,6 +104,22 @@ pub enum Note {
         /// Exit code (exec requests).
         exit_code: Option<i64>,
     },
+    /// More of the detail of the command pending on `channel`: one run on a twin.
+    CommandExtra {
+        /// The channel.
+        channel: u32,
+        /// Keys added to the command's detail.
+        extra: Box<Map<String, Value>>,
+    },
+    /// What was typed on a `shell` channel carried to a twin.
+    TwinTyped {
+        /// The channel.
+        channel: u32,
+        /// The last of it.
+        data: Vec<u8>,
+        /// Bytes typed in all.
+        bytes: u64,
+    },
     /// A ready event (the TLS event of a `START_TLS` handshake), emitted in order.
     Event(Box<rsh_core::event::Event>),
     /// A service-level anomaly.
@@ -535,6 +551,16 @@ impl Pump {
                 messages,
             } => self.refused_data(channel, &data, bytes, messages).await,
             Note::Flush { channel, exit_code } => self.flush(channel, exit_code).await,
+            Note::CommandExtra { channel, extra } => {
+                if let Some(p) = self.pending.get_mut(&channel) {
+                    p.extra.extend(*extra);
+                }
+            }
+            Note::TwinTyped {
+                channel,
+                data,
+                bytes,
+            } => self.twin_typed(channel, &data, bytes).await,
             Note::Event(event) => self.ctx.emitter.emit(*event).await,
             Note::Anomaly {
                 protocol,
@@ -584,6 +610,29 @@ impl Pump {
             if holds {
                 d.extra.insert("access".into(), json!("credential"));
             }
+        }
+        self.ssh_event(d).await;
+    }
+
+    /// What was typed on a shell carried to a twin, raw: what was kept of it as an object,
+    /// marked as holding what was typed at password prompts, and how much there was.
+    async fn twin_typed(&mut self, channel: u32, data: &[u8], bytes: u64) {
+        let object = self
+            .store(BodyRole::Upload, "ssh-twin-typed", data, true)
+            .await;
+        let mut d = ssh_detail();
+        d.channel = Some(SshChannel {
+            id: Some(channel),
+            ..SshChannel::default()
+        });
+        d.extra.insert("typed_bytes".into(), json!(bytes));
+        let lost = object.is_none() && !data.is_empty();
+        if lost || u64::try_from(data.len()).unwrap_or(u64::MAX) < bytes {
+            d.extra.insert("typed_truncated".into(), json!(true));
+        }
+        if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
+            d.extra.insert("typed_data".into(), o);
+            d.extra.insert("access".into(), json!("credential"));
         }
         self.ssh_event(d).await;
     }
@@ -1758,7 +1807,9 @@ impl Pump {
             command_line: Some(p.line),
             name: p.words.first().map(|w| cut(w)),
             args: Some(p.words.iter().take(256).map(|w| cut(w)).collect()),
-            working_directory: (p.interface == "shell").then_some(p.context.clone()),
+            // A command run on a twin does not say where it ran.
+            working_directory: (p.interface == "shell" && !p.context.is_empty())
+                .then_some(p.context.clone()),
             exit_code,
             ..Process::default()
         };

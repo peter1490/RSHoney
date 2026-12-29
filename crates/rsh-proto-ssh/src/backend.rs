@@ -130,6 +130,21 @@ pub struct BackendRefusal(pub String);
 
 /// The caller's post-authentication implementation.
 pub trait SessionBackend: Send + Sync + 'static {
+    /// Called when an authenticated client asks a session channel for a shell, a command or
+    /// a subsystem (the engine's own SFTP and SCP included), before
+    /// [`SessionBackend::start`] and before the request is answered. For a backend that has
+    /// something to set up first, such as a machine to hand the session to.
+    ///
+    /// `None` (the default): go on. Otherwise the engine sends what it has queued and waits
+    /// for the future, handling nothing else of the connection meanwhile, so the future must
+    /// bound its own time; when it resolves to `false` the request is refused. `request.pty`
+    /// and `request.env` are those of the channel so far; a forced command has not been
+    /// applied to `request.kind`.
+    fn admit(&self, request: &SessionRequest) -> Option<BoxFuture<'static, bool>> {
+        let _ = request;
+        None
+    }
+
     /// Starts a session, or refuses it. The returned future runs the session; it must not
     /// block the thread. It is dropped if the client goes away.
     fn start(
@@ -384,6 +399,15 @@ impl ChannelWriter {
             far_end: Some(far_end),
         };
         let _ = self.tx.send_item(item);
+    }
+
+    /// Says that the program has no more output: the client is sent CHANNEL_EOF, once, after
+    /// what has been written so far, while the program may go on (a program that closes its
+    /// standard output and error). One call, on either writer, speaks for both; what is
+    /// written afterwards is dropped. A program that never calls it has its EOF sent with
+    /// its exit status, as before.
+    pub async fn eof(&mut self) {
+        self.mark(FarEnd::Ended).await;
     }
 
     /// Records, once the client is done with the channel, that there was something to

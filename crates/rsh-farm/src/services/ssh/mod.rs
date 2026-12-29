@@ -19,6 +19,7 @@ pub(crate) mod input;
 pub(crate) mod refused;
 pub(crate) mod shell;
 pub(crate) mod telemetry;
+pub(crate) mod twin;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -44,6 +45,7 @@ use self::input::{ExecInputs, Holding, Recorded, TypedInputs};
 use self::refused::RefusedData;
 use self::shell::{CommandLine, ConnRuntime, RunEnd};
 use self::telemetry::{Note, Pump, PumpConfig, Telemetry};
+use self::twin::{Outcome, TwinConn, TwinShell};
 use crate::services::{BoxedIo, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
 
@@ -118,6 +120,8 @@ pub struct SshInstance {
     /// How long a command line may go on once its client has left.
     gone_within: Duration,
     forwarding: Option<Arc<Forwarding>>,
+    /// Sessions on the decoy's twin (`twin_shell`).
+    twin_shell: Option<Arc<TwinShell>>,
     warnings: Vec<String>,
 }
 
@@ -175,6 +179,11 @@ impl SshInstance {
             warnings.push("tls is ignored by the ssh service".into());
         }
         let forwarding = Forwarding::build(&desc.forwarding, ctx, &mut warnings);
+        let twin_shell = desc
+            .twin_shell
+            .as_ref()
+            .map(|spec| TwinShell::build(spec, &persona, ctx, &mut warnings))
+            .transpose()?;
         Ok(Self {
             profile: ctx.binding.profile.to_string(),
             persona: Arc::new(persona),
@@ -185,6 +194,7 @@ impl SshInstance {
             grace: Duration::from_millis(desc.cancel_grace_ms),
             gone_within: Duration::from_millis(desc.client_gone_ms),
             forwarding,
+            twin_shell,
             warnings,
         })
     }
@@ -219,6 +229,13 @@ impl SshInstance {
         let inputs = Arc::new(ExecInputs::new(self.capture.max_file_bytes));
         let typed = Arc::new(TypedInputs::default());
         let left = Arc::new(Departed::default());
+        let twin = self.twin_shell.as_ref().map(|t| {
+            t.for_connection(
+                ctx.clone(),
+                telemetry.clone(),
+                self.capture.max_output_bytes,
+            )
+        });
         let handler = Arc::new(Handler {
             refused: refused.clone(),
             inputs: inputs.clone(),
@@ -231,13 +248,14 @@ impl SshInstance {
                 typed: typed.clone(),
                 left: left.clone(),
                 gone_within: self.gone_within,
+                twin: twin.clone(),
             },
             telemetry: telemetry.clone(),
             files,
-            forward: self
-                .forwarding
-                .as_ref()
-                .map(|f| f.for_connection(ctx.clone()) as Arc<dyn ForwardPolicy>),
+            forward: self.forwarding.as_ref().map(|f| {
+                let slot = twin.as_ref().map(|t| t.slot());
+                f.for_connection(ctx.clone(), slot) as Arc<dyn ForwardPolicy>
+            }),
         });
         let driver = async {
             let mut engine = Box::pin(rsh_proto_ssh::serve_connection(
@@ -280,6 +298,9 @@ impl SshInstance {
             typed.report(rt.telemetry()).await;
             refused.report(rt.telemetry()).await;
             rt.finish().await;
+            if let Some(twin) = &twin {
+                twin.finish().await;
+            }
             rt.telemetry().close().await;
             end
         };
@@ -346,6 +367,22 @@ impl SshHandler for Handler {
     }
 
     fn event(&self, _conn: &ConnInfo, event: SshEvent) {
+        if let Some(twin) = &self.backend.twin {
+            match &event {
+                SshEvent::Auth(attempt) if attempt.accepted => twin.accepted(attempt),
+                SshEvent::ChannelOpen {
+                    server_channel: Some(channel),
+                    ..
+                } => twin.retire_channel(*channel),
+                SshEvent::ChannelData {
+                    channel,
+                    stream,
+                    data,
+                    ..
+                } => twin.data(*channel, *stream, data),
+                _ => {}
+            }
+        }
         // Nothing else records what no program was given, or what a command read of its
         // standard input; the rest of the channel data is in the command events. Window
         // changes and key-exchange completion carry nothing the events need.
@@ -385,11 +422,17 @@ impl SshHandler for Handler {
     }
 
     fn file_system(&self) -> Option<Arc<dyn SshFileSystem>> {
-        self.files.clone().map(|f| f as Arc<dyn SshFileSystem>)
+        match self.backend.twin_files() {
+            Some(files) => Some(files),
+            None => self.files.clone().map(|f| f as Arc<dyn SshFileSystem>),
+        }
     }
 
     fn file_sink(&self) -> Option<Arc<dyn FileSink>> {
-        self.files.clone().map(|f| f as Arc<dyn FileSink>)
+        match self.backend.twin_files() {
+            Some(files) => Some(files),
+            None => self.files.clone().map(|f| f as Arc<dyn FileSink>),
+        }
     }
 
     fn file_event(&self, _conn: &ConnInfo, event: FileEvent) {
@@ -409,6 +452,18 @@ struct Backend {
     /// The command lines that go on after their channel.
     left: Arc<Departed>,
     gone_within: Duration,
+    /// Set when the descriptor hands sessions to the decoy's twin.
+    twin: Option<Arc<TwinConn>>,
+}
+
+impl Backend {
+    /// The twin's files, once the connection's sessions are on one.
+    fn twin_files(&self) -> Option<Arc<twin::files::TwinFs>> {
+        match self.twin.as_ref()?.outcome()? {
+            Outcome::Twin(attached) => Some(attached.files.clone()),
+            Outcome::Emulator | Outcome::Refused => None,
+        }
+    }
 }
 
 fn clamp16(v: u32) -> u16 {
@@ -443,6 +498,30 @@ fn exit_status(end: Result<RunEnd, String>, rt: &ConnRuntime) -> ExitStatus {
 }
 
 impl SessionBackend for Backend {
+    fn admit(&self, request: &SessionRequest) -> Option<BoxFuture<'static, bool>> {
+        let twin = self.twin.clone()?;
+        let channel = request.channel;
+        match twin.outcome() {
+            Some(Outcome::Twin(_)) => {
+                twin.record_channel(channel);
+                None
+            }
+            Some(Outcome::Emulator) => None,
+            Some(Outcome::Refused) => Some(Box::pin(async { false })),
+            // The first session of the connection: who answers is decided before it is.
+            None => Some(Box::pin(async move {
+                match twin.decide().await {
+                    Outcome::Twin(_) => {
+                        twin.record_channel(channel);
+                        true
+                    }
+                    Outcome::Emulator => true,
+                    Outcome::Refused => false,
+                }
+            })),
+        }
+    }
+
     fn start(
         &self,
         request: SessionRequest,
@@ -451,6 +530,20 @@ impl SessionBackend for Backend {
         let rt = self.rt.clone();
         let user = account(&request.principal, &request.username);
         let channel = request.channel;
+        if let Some(twin) = &self.twin
+            && let Some(Outcome::Twin(attached)) = twin.outcome()
+        {
+            // What a command reads of its input is kept as the emulator keeps it; what is
+            // typed into a shell is part of the shell's own record.
+            let input = match &request.kind {
+                SessionKind::Exec { .. } => Some(self.inputs.open(channel, &io.uploads)),
+                SessionKind::Shell => None,
+                SessionKind::Subsystem { name } => {
+                    return Err(BackendRefusal(format!("subsystem {name:?} is not served")));
+                }
+            };
+            return Ok(twin.run(attached.clone(), request, io, input, rt.active().enter()));
+        }
         match request.kind {
             SessionKind::Subsystem { name } => {
                 Err(BackendRefusal(format!("subsystem {name:?} is not served")))

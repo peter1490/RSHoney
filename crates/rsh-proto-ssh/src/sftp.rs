@@ -1435,7 +1435,7 @@ impl Sftp {
         let bad = self.code(FsError::BadHandle);
         let fits = self.check_offset(offset, data.len());
         let room = self.capture_room(&key);
-        match self.handles.get_mut(&key) {
+        let (path, at) = match self.handles.get_mut(&key) {
             Some(Handle::File {
                 capture: Some(c),
                 append,
@@ -1447,10 +1447,18 @@ impl Sftp {
                 c.fill_to(at, data.len(), room, allowance, &mut self.work)
                     .await;
                 c.write_within(at, data, room);
-                Ok(self.status(id, STATUS_OK))
+                (c.path.clone(), at)
             }
-            Some(Handle::File { .. }) => Err(Fail::Status(self.bad_descriptor())),
-            _ => Err(Fail::Status(bad)),
+            Some(Handle::File { .. }) => return Err(Fail::Status(self.bad_descriptor())),
+            _ => return Err(Fail::Status(bad)),
+        };
+        let written = self
+            .svc
+            .call(self.svc.fs.write(&self.svc.ctx, &path, at, data))
+            .await;
+        match written {
+            Ok(()) => Ok(self.status(id, STATUS_OK)),
+            Err(e) => self.fail("write", &path, None, e),
         }
     }
 

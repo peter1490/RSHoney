@@ -232,8 +232,8 @@ start, when the fake internet's `listen.gateway[]` for its upstreams has an empt
 `trusted_peers` or one that trusts almost anyone, or when no `listen.dns_udp` and
 `listen.dns_tcp` listener is its `dns_upstream`.
 
-Pool quotas (`twins.pool.quotas`) count the twins of HTTP, stream hand-over, SSH forwarding
-and RDP sessions, each under the actor key and source address of the session.
+Pool quotas (`twins.pool.quotas`) count the twins of HTTP, stream hand-over, SSH sessions and
+forwarding, and RDP sessions, each under the actor key and source address of the session.
 
 Environment: `RSH_NODE_NAME`, `RSH_STATE_DIR`, `RSH_DESIRED_STATE_FILE`, `RSH_DESIRED_STATE_URL`,
 `RSH_DESIRED_STATE_CA_FILE`, `RSH_DESIRED_STATE_TOKEN_FILE`, `RSH_METRICS_LISTEN`,
@@ -379,6 +379,13 @@ engine in this build can be served by the relay alone (route `twin-relay`). Refu
 (no qualification, pool exhausted, decoy cap, gate closed, a twin kind with a default route
 for a decoy whose egress is `deny_all`, unknown service) go to the engine or are closed.
 See `SERVICES.md`.
+
+**SSH sessions on a twin (`twin_shell`).** An `ssh` descriptor with this block logs in to the
+decoy's twin with the login the intruder used and carries the shell, exec, pty, SFTP and SCP
+channels to it; the command line of the descriptor is the fallback, and an actor given a twin
+is not shown another machine unnoticed. The terminal engine stays the farm's, so client
+fingerprints, credentials and commands are recorded as for any session
+(`src/services/ssh/README.md`).
 
 ## Delivered personas and releases
 
@@ -787,7 +794,9 @@ never pulls it; `rsh-farm-s3-<pid>` is removed afterwards.
 
 ## Verified against a real system vs assumed
 
-Wire fidelity is the engines' and the profiles' business. The captured service personas are
+Wire fidelity is the engines' and the profiles' business. The SSH twin hand-over is run
+against OpenSSH 10.0p1 in a container as the twin, with real `ssh`, `sftp` and `scp` clients
+(where the lab image is built); no virtual-machine twin was run. The captured service personas are
 replayed through the farm against what their reference servers answered
 (`tests/it/svc_*_captured.rs`): Redis 8.12.2, MySQL 8.4.13, PostgreSQL 18.7, vsftpd 3.0.5,
 OpenSSH 10.0p1 and Postfix 3.10.13; what a replay leaves out is listed in its test and the
@@ -870,7 +879,7 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   takeover exists only in HTTP (request replay) and RDP: no other engine hands back the bytes
   it consumed. Twin-first qualification uses what *earlier* sessions of the actor key showed
   on the decoy (accepted credentials, commands, HTTP exploit stages, MySQL misses after a
-  honey login); the current session's own credentials come after its first byte. It is held
+  honey login, an SSH twin given to it); the current session's own credentials come after its first byte. It is held
   in memory (4096 actors) and in the state store (`twins.actor_memory_secs`), so it survives
   a restart only with `state.kind: bus_kv`. With `state.actor_key: none` nothing is remembered
   (warned at start and by `--check`).
@@ -884,8 +893,8 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   hangs in process and with the manager's unit tests, not against a NATS server that is away.
 - Egress: `controlled_callback` is not provided: a decoy that asks for it is refused, at
   build and by `--check`. `fetch_proxy` needs the twin's
-  traffic tied to its session (a fixed `network.twin_address`, or a twin gateway naming the
-  twin in a PROXY header). Each granted decoy has its own fetch policy (its grant's size,
+  traffic tied to its session (the sources the driver names for the twin, a fixed
+  `network.twin_address`, or a twin gateway naming the twin in a PROXY header). Each granted decoy has its own fetch policy (its grant's size,
   count and scheme limits); a fetch that cannot be attributed falls under the strictest of
   them all, and the node policy's rate stays the ceiling for every decoy together.
 - Twin pools: a kind no desired pool names returns to its configured warm count; the desired

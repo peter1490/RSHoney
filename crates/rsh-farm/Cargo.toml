@@ -108,6 +108,15 @@ webpki-roots = "1.0"
 # The MySQL service generates each decoy's RSA key pair (password exchange without TLS);
 # same version and features as rsh-proto-mysql. The tests encrypt passwords under it.
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+# The SSH client that logs in to a twin (`services/ssh/twin`): ring, no OpenSSL, and every
+# algorithm the client it presents itself as offers, the `umac` MACs apart. The tests also
+# serve their stand-in twins with it.
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-sntrup", "key-ecdsa", "key-rsa", "hash-sha1"] }
+# The terminal model that reads command lines off a twin's shell: the escape-sequence parser
+# of Alacritty, and Unicode column widths.
+# Without `std` its buffers are fixed: with it an OSC string grows without bound.
+vte = { version = "0.15", default-features = false }
+unicode-width = "0.2"
 
 [dev-dependencies]
 proptest = { workspace = true }

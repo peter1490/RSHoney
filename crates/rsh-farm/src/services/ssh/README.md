@@ -19,6 +19,7 @@ The code that both services share lives here, in `services/ssh/`. `services/teln
 | `departed.rs` | The command lines that go on after their client left |
 | `actorfs.rs` | The per-actor world: rsh-vfs over `shared::overlay::StateOverlayStore` (the node's `StateStore`, shared with FTP and SMB), rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
 | `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events and stored bodies |
+| `twin.rs`, `twin/` | SSH sessions on the decoy's twin (`twin_shell`): the choice of who answers (`twin.rs`), the SSH client and its captured profile (`client.rs`, `openssh-client.json`), the channels (`channel.rs`), the twin's files over a bounded SFTP client (`files.rs`, `sftp.rs`), and the evidence: the terminal model and line reader (`screen.rs`, `lines.rs`), the command events (`evidence.rs`) and the recorded clear text (`record.rs`) |
 
 ## Public API
 
@@ -48,6 +49,8 @@ or wrong. `warnings()` (shown by `--check`) lists problems that do not stop the 
 - settings that the chosen engine ignores (shell settings with `cli`, `config` with `shell`,
   `filesystem` with `cli`, `cli` without a configuration model, `uid`/`gid` with `shell`,
   `umask`/`fallback_login`/`config` with `cmd`);
+- `twin_shell` on a decoy without a twin policy (every session takes `fallback`), and algorithms
+  of a `twin_shell.client` that this build cannot offer;
 - a `filesystem.config.actor_quota` with `world_mode: private` (it applies to shared worlds);
 - `download_outcome: fetched`, which answers every download with the same body.
 
@@ -130,6 +133,41 @@ persona's runtime fact tree without `accounts`, plus `hostname` from `host.hostn
 (`catalog.descriptors.cmd-dialect.<name>: <path>` or `descriptors_dir/cmd-dialect/<name>.yaml`).
 
 Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
+
+### `twin_shell` (SSH only)
+
+With this block, the sessions of an accepted honey login run on the decoy's twin, over SSH; the
+rest of the descriptor is the fallback. Without it nothing changes.
+
+```yaml
+# UNVERIFIED example
+twin_shell:
+  service: ssh                     # the twin kind's service that speaks SSH
+  fallback: emulator               # emulator | refuse: when no twin can be had
+  fallback_after_twin: refuse      # the same, for an actor this decoy gave a twin before
+  host_keys: [twin-ed25519]        # ssh-hostkey/<name> public key lines the twin may present;
+                                   # absent: the key is recorded, not checked
+  connect_timeout_ms: 5000
+  login_timeout_ms: 10000
+  client: { ... }                  # identification and algorithm lists (all six); absent:
+                                   # those of a captured OpenSSH client
+  limits:                          # all optional; the defaults
+    acquire_timeout_ms: 30000      # for the pool to give a twin
+    request_timeout_ms: 10000      # one request on the twin
+    line_quiet_ms: 3000            # silence after which a command's output is taken as complete
+    max_line_bytes: 8192
+    max_commands: 4096             # reported per channel
+    max_typed_bytes: 1048576       # of one shell channel, the last ones
+    sftp_max_packet_bytes: 262144
+    sftp_max_names: 20000          # in one directory
+    sftp_max_listing_bytes: 4194304
+    flush_timeout_ms: 5000         # for uploads to finish when the connection ends
+```
+
+The decoy's persona should be the twin's own (identification, algorithms, SFTP behaviour): the
+client talks to the farm's SSH engine, and only what runs behind it is the twin. The account
+the intruder logs in as must exist in the twin with the same password: the honey table and the
+twin image have to agree.
 
 ## Behaviour
 
@@ -219,6 +257,60 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Hostile input.** No input-derived panics. All buffers, queues, captures and copies are bounded.
   Each command line runs on its own task, so a panic there ends only that session (with an anomaly).
 
+## Sessions on the twin
+
+- **When.** At the first session channel after a login the honey table accepted. One twin a
+  connection, shared by its channels and by forwarded channels (`forwarding`), acquired once
+  (the pool's usual qualification; the session's honey login is among its facts). It is given
+  back, with a `detached` event, when the connection ends.
+- **Fallback.** No twin policy, a refusal of the pool, a twin that does not answer, presents
+  another host key or refuses the login: `fallback` (`emulator`, or `refuse`: the channel is
+  refused), with a `rshoney.twin` `unavailable` event and its reason. A login that is not a
+  honey one gets the emulator. A login without a password the farm can use (a public key)
+  gets the fallback. An actor this decoy gave a twin before is answered by
+  `fallback_after_twin` whenever it gets no twin, across connections, and across restarts when
+  the node's state store survives them (`state.kind: bus_kv`).
+- **Login to the twin.** As the account the intruder used (a `DOMAIN\` part dropped), with the
+  password they used. The password is in the credential event and nowhere else. The farm
+  greets the twin with a captured OpenSSH client's identification and algorithms, asks for no
+  agent, and sends only the environment variables the persona accepted from the client.
+- **Channels.** Shell and exec, the pty with its size and modes, window changes, signals, end
+  of input, stdout and stderr apart, exit status and exit signal as the twin gives them,
+  back-pressure both ways. A client that closes its channel or goes away closes the twin's
+  channel, and what runs there fares as the twin's own server has it. Login texts and prompts
+  are the twin's; the farm adds nothing. Break requests are not passed on. Subsystems other
+  than the engine's own SFTP are refused.
+- **Ends.** A kill switch, a revoked lease (time limit, pool freeze) or a drain ends the
+  channels without an exit status, as a machine that goes away.
+- **Files.** SFTP and SCP are the engine's own services over the twin's SFTP subsystem, so
+  attributes, owners, permissions and errors are the twin's, and uploads are written to it as
+  they arrive, then given their mode and times. They are captured as without a twin
+  (`rshoney.command` operations, `rshoney.file`). The engine announces what the persona lists
+  (`users-groups-by-id` among it): a twin that lacks an extension fails the request.
+- **Commands.** The same `rshoney.command` events as the emulator's, with
+  `command.twin: true` and source `real`, basis `twin`:
+  - `exec`: the command as sent, exit code or `exit_signal`, the output up to
+    `capture.max_output_bytes` (`output_truncated`);
+  - a shell on a terminal: one event a line, **as the shell had it at Enter** (`read:
+    "screen"`): completion, history and editing are resolved. The farm follows the terminal:
+    where the cursor stood when a line's first key came, and the line's text when the cursor
+    leaves it; wrapped rows are joined, a pasted multi-line command is one command, and
+    nothing typed on the alternate screen (editors, pagers) is a command. Where the screen
+    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. Typing that
+    was not echoed (a password prompt) is reported with `echoed: false` and `access:
+    "credential"`. `output` is what the terminal showed up to the next prompt;
+  - a shell without a terminal: each line of its input, without output.
+  Lines over `max_commands` are counted in the anomaly `twin_commands_not_reported`.
+- **What was typed** on a shell channel is also one `rshoney.ssh` event: `typed_bytes`,
+  `typed_truncated` and the raw bytes as the object `typed_data` (`access: credential`: a
+  password typed at a prompt is in it).
+- **Recording.** The clear text of every channel is a stream of its own
+  (`ssh-twin-channel:<number>`), a child of the recorded wire stream, within the recorder's
+  limits.
+- **Events.** `rshoney.twin` `attached` (with `ssh_session`: `service`, `user`, `host_key`),
+  `unavailable`, `detached`; the anomaly `twin_channel_refused` when a twin that took the
+  login starts no program.
+
 ## What one source can make a node hold
 
 With the defaults, one connection holds at most:
@@ -236,6 +328,10 @@ With the defaults, one connection holds at most:
   all sessions, not copied): one file, no larger than the copy holds it;
 - the memory budget of each command line that is running (`command_line.limits.max_line_memory`,
   64 MiB), one a session channel, at most `max_channels` (10) of them.
+
+With `twin_shell`, a connection also holds one SSH connection to its twin, per shell channel the
+typed bytes (`max_typed_bytes`) and a bounded screen model, and uploads in the engine's upload
+budget until they are stored. The twins themselves are bounded by the pool and its quotas.
 
 A source may have `limits.max_sessions_per_source` (64) connections, each with budgets of its
 own: 4 GiB of upload budget alone, if it fills them all. There is no budget over the node.
@@ -269,9 +365,50 @@ The two probes that wait out the 120 s login grace time run only in the engine's
 host keys, command line and filesystem are the test's, not the reference's: what the reference's
 shell prints for real commands is not verified here.
 
+## Sessions on the twin: verified and not
+
+Verified in `tests/it/svc_ssh_twin.rs`:
+
+- against **OpenSSH 10.0p1 (Debian 13) as the twin**, in a container of the lab's image
+  `rshlab/openssh:10.0p1-7-deb13u4` (skipped where it is not built), with the system `ssh`,
+  `sftp` and `scp` (OpenSSH_10.6p1): `exec` with input, both outputs, exit status and a
+  signal; a shell on a terminal (the twin's login texts, a completed command read off the
+  screen, a silent password marked); a window change; SFTP and both `scp` protocols, with
+  digest, owner, mode and times checked inside the twin; the server saw the captured client's
+  identification;
+- against an in-process twin (this project's engine) without Docker: the fallbacks, timeouts,
+  a twin that stalls, sends garbage or closes early, a wrong host key, drain, the shared twin
+  with forwarding, the memory of the actor.
+
+The line reader is tested on sessions recorded from OpenSSH with `bash` 5.2 and `dash` 0.5
+(`tests/fixtures/twin/sessions/`, `PROVENANCE.md`): completion, history, Ctrl-R, editing,
+wrapped lines, pastes, `less` and `vi`, password prompts. Other shells (`zsh`, `fish`, a
+Windows `cmd` over SSH), customised prompts and `set -o vi` are not: their lines are read the
+same way and fall back to the typed bytes where the screen does not tell.
+
+Not verified: a Firecracker twin end to end, and an image other than the lab's.
+
 ## Known gaps
 
-- No twin hand-over. `ctx.twin` relays HTTP requests and has no way to hand over a stream session.
+- The twin sees the farm's address, not the intruder's (`who`, `last`, `SSH_CONNECTION`,
+  its logs).
+- Password logins only: a public key login gets the fallback. A password that is not UTF-8
+  cannot be used.
+- A twin lives as long as the connection: its disk, and processes left in the background, are
+  gone when the intruder returns.
+- Port forwarding is not done by the twin's `sshd`; `forwarding` rules decide, and a
+  forwarded channel alone does not count as the actor having seen the twin.
+- The decoy's host keys are not the twin's (`cat /etc/ssh/*.pub` in the twin shows others):
+  the image has to be given the decoy's keys.
+- An actor answered by the emulator earlier may later get a twin. Without an actor key
+  (`state.actor_key: none`) nothing is remembered across connections.
+- russh does not offer the `umac` MACs of the captured client, and sends no break.
+- A channel the client reads slowly can hold up the others of its connection (one SSH
+  connection to the twin, flow control per channel as russh has it).
+- A honeytoken read inside the twin is not seen as such; only the output shows it.
+- On a terminal, what a command shows is told apart from the next prompt by what the shell
+  announces (bracketed paste) or by the prompt's text; keys typed ahead of a slow command
+  may have their output attributed to the line before or after.
 - SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
   persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb

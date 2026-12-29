@@ -32,12 +32,20 @@ pub trait SshHandler: Send + Sync {
 pub trait SessionBackend: Send + Sync {
     fn start(&self, request: SessionRequest, io: SessionIo)
         -> Result<BoxFuture<'static, ExitStatus>, BackendRefusal>;
+    // Default None. Some(future): waited for before a shell, exec or subsystem request is
+    // answered (the engine sends what it has queued and handles nothing else meanwhile, so
+    // the future bounds its own time); false refuses the request. For a backend that has a
+    // machine to get first.
+    fn admit(&self, request: &SessionRequest) -> Option<BoxFuture<'static, bool>>;
 }
 // SessionRequest { conn, principal, username, channel, kind: Shell | Exec{command} |
 //                  Subsystem{name}, pty: Option<PtyRequest>, env }
 // SessionIo { stdin: ChannelReader (AsyncRead), stdout/stderr: ChannelWriter (AsyncWrite),
 //             signals: mpsc::Receiver<SessionSignal> (WindowChange | Signal | Break) }
 // ExitStatus::Code{code} | Signal{name, core_dumped, message} | None.  RefuseAll refuses.
+// ChannelWriter::eof().await: the program has no more output but goes on; CHANNEL_EOF
+// follows what was written. Without it EOF goes with the exit status (the persona's close
+// sequence).
 
 // Host keys: material comes from the caller.
 HostKey::from_openssh(pem) | ed25519_from_seed | ecdsa_p256/384/521_from_scalar
@@ -56,6 +64,7 @@ pub trait SshFileSystem {          // files::*, paths absolute and normalised by
     fn canonicalize | read_link | create(ctx, path, OpenFlags, attrs) | make_dir | remove_dir
        | remove_file | rename(from, to, overwrite) | symlink | hard_link | set_attributes
        | statvfs;                                            // defaults: refuse / POSIX checks
+    fn write(ctx, path, offset, data);                       // default: nothing
 }
 pub trait FileSink { fn store(&self, ctx: &FileContext, file: &UploadedFile); }  // non-blocking
 // FileEvent: sftp_started, scp_started, operation, download, upload, protocol_error,
@@ -201,6 +210,11 @@ What the file system must do (the engine relies on it):
   parent is missing or not a directory.
 - `create` decides whether a path may be opened for writing. To show the file while it is
   being written (`stat`, `fstat`), create it there, empty.
+- `write` is called for every write to a file opened with `create`, as it arrives, and its
+  error answers that write (SFTP status; SCP's line after the file). It is for a file system
+  that keeps content itself, such as one that is another machine: it sees every byte, past the
+  capture limit too, at the client's offsets (with `append`, the offset is to be ignored).
+  `FileSink` is still handed the upload when it closes.
 - `FileSink` is handed only what the client wrote; the gaps in `UploadedFile::data` are zeros.
   Compose it with the previous content by the flags `create` saw: with `append`, add `data` to
   the end; otherwise use `UploadedFile::over(old, max_len)`, with `old` empty after `truncate`.

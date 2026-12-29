@@ -96,11 +96,124 @@ pub struct ServiceDescriptor {
     /// the persona decides everything (no policy is handed to the engine).
     #[serde(default)]
     pub forwarding: ForwardingSpec,
+    /// SSH: hands the sessions of an accepted honey login to the decoy's twin. Absent: the
+    /// command line of this descriptor serves every session.
+    #[serde(default)]
+    pub twin_shell: Option<TwinShellSpec>,
     /// Telnet: the TLS persona and certificate `START_TLS` upgrades to (the surface's `tls`
     /// block wins). Absent: `START_TLS` subnegotiations are recorded only, as the persona's
     /// `negotiation.start_tls` allows.
     #[serde(default)]
     pub tls: Option<crate::shared::tls::TlsRef>,
+}
+
+/// What answers a session that gets no twin.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TwinFallback {
+    /// The command line of this descriptor.
+    #[default]
+    Emulator,
+    /// Nothing: session channels are refused.
+    Refuse,
+}
+
+/// Sessions on the decoy's twin (`twin_shell`).
+///
+/// ```yaml
+/// # UNVERIFIED example
+/// twin_shell:
+///   service: ssh                      # the twin kind's service that speaks SSH
+///   fallback: emulator                # emulator | refuse: when no twin can be had
+///   fallback_after_twin: refuse       # the same, for an actor already given a twin here
+///   host_keys: [twin-ed25519]         # ssh-hostkey/<name>: the keys the twin may present
+///   connect_timeout_ms: 5000
+///   login_timeout_ms: 10000
+/// ```
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TwinShellSpec {
+    /// The service of the twin's kind that speaks SSH.
+    pub service: String,
+    /// What answers when no twin can be had.
+    #[serde(default)]
+    pub fallback: TwinFallback,
+    /// The same for an actor this decoy gave a twin before, who would meet another machine.
+    #[serde(default = "refuse")]
+    pub fallback_after_twin: TwinFallback,
+    /// Names of `ssh-hostkey` documents (public key lines): the keys the twin may present.
+    /// Empty: whatever it presents is recorded and not checked.
+    #[serde(default)]
+    pub host_keys: Vec<String>,
+    /// Time to connect to the twin's SSH service.
+    #[serde(default = "default_twin_connect")]
+    pub connect_timeout_ms: u64,
+    /// Time to log in to it.
+    #[serde(default = "default_twin_login")]
+    pub login_timeout_ms: u64,
+    /// The identification line and algorithms the twin is greeted with. Absent: those of a
+    /// captured OpenSSH client.
+    #[serde(default)]
+    pub client: Option<crate::services::ssh::twin::ClientProfile>,
+    /// Bounds.
+    #[serde(default)]
+    pub limits: TwinShellLimits,
+}
+
+/// Bounds of the sessions on a twin.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TwinShellLimits {
+    /// Time the pool may take to give a twin.
+    pub acquire_timeout_ms: u64,
+    /// Time one request on the twin may take: opening a channel, one file operation.
+    pub request_timeout_ms: u64,
+    /// How long a terminal is quiet before the command it answered is reported, when the
+    /// shell does not say that it reads the next.
+    pub line_quiet_ms: u64,
+    /// Longest command line reported; also what is kept of what was typed for it.
+    pub max_line_bytes: usize,
+    /// Most command lines reported for one channel.
+    pub max_commands: usize,
+    /// Most bytes of what was typed on one shell channel that are kept: the last ones.
+    pub max_typed_bytes: usize,
+    /// Largest SFTP packet taken from the twin.
+    pub sftp_max_packet_bytes: usize,
+    /// Most names of one directory of the twin.
+    pub sftp_max_names: usize,
+    /// Most bytes of one directory's names.
+    pub sftp_max_listing_bytes: usize,
+    /// Time uploads have to be completed on the twin when the connection ends.
+    pub flush_timeout_ms: u64,
+}
+
+impl Default for TwinShellLimits {
+    fn default() -> Self {
+        Self {
+            acquire_timeout_ms: 30_000,
+            request_timeout_ms: 10_000,
+            line_quiet_ms: 3_000,
+            max_line_bytes: 8 * 1024,
+            max_commands: 4_096,
+            max_typed_bytes: 1024 * 1024,
+            sftp_max_packet_bytes: 256 * 1024,
+            sftp_max_names: 20_000,
+            sftp_max_listing_bytes: 4 * 1024 * 1024,
+            flush_timeout_ms: 5_000,
+        }
+    }
+}
+
+fn refuse() -> TwinFallback {
+    TwinFallback::Refuse
+}
+
+fn default_twin_connect() -> u64 {
+    5_000
+}
+
+fn default_twin_login() -> u64 {
+    10_000
 }
 
 /// SSH forwarding decisions (`forwarding`).

@@ -70,6 +70,8 @@ mod svc_shell_support;
 mod svc_smb_captured;
 mod svc_smtp_captured;
 mod svc_ssh_captured;
+#[cfg(feature = "svc-shell")]
+mod svc_ssh_twin;
 mod svc_tds;
 #[cfg(feature = "svc-tds")]
 mod svc_tds_support;
