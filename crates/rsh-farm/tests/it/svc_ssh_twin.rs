@@ -769,6 +769,8 @@ struct Setup {
     host_key: Option<String>,
     /// The node has a fake internet, which sees the twins at 127.0.0.1.
     fakenet: bool,
+    /// The pool's session idle limit, when not the usual.
+    idle_ms: Option<u64>,
 }
 
 async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir) {
@@ -791,6 +793,9 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
         path
     });
     let mut section = twins(target);
+    if let Some(idle) = setup.idle_ms {
+        section.pool.kinds[0].session_idle_limit_ms = idle;
+    }
     let net = setup.fakenet.then(|| fakenet(None));
     if net.is_some() {
         section.pool.kinds[0].spec.network = serde_json::from_value(serde_json::json!({
@@ -1729,6 +1734,91 @@ async fn a_stopped_decoy_takes_the_kept_twin_with_it() {
     let events = farm.wait_summaries(2).await;
     assert_eq!(twin_ids(&events).len(), 2, "{events:?}");
     farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_twin_taken_back_drops_the_connection_as_a_machine_that_went_away() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    let events = farm
+        .wait_for("the session", |v| !twin_events(v, "attached").is_empty())
+        .await;
+    let (session, taken) = (opened(&events)[0].clone(), twin_ids(&events));
+
+    farm.node().twins().unwrap().kill_session(&session);
+    // The channel is not ended and no status is given: the connection is just gone.
+    while let Some(message) = tokio::time::timeout(WAIT, channel.wait())
+        .await
+        .expect("the connection stays open")
+    {
+        assert!(
+            !matches!(
+                message,
+                ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. }
+            ),
+            "{message:?}"
+        );
+    }
+    until("the client sees it", || ssh.is_closed()).await;
+    let events = farm.wait_summaries(1).await;
+    assert_eq!(
+        str_at(summaries(&events)[0], "/rshoney/connection/close_reason"),
+        "twin_gone",
+        "{}",
+        summaries(&events)[0]
+    );
+    assert_eq!(
+        str_at(twin_events(&events, "detached")[0], "/rshoney/twin/reason"),
+        "the twin was taken back"
+    );
+    // The actor's next connection gets a fresh one.
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    let events = farm
+        .wait_for("the next twin", |v| twin_events(v, "attached").len() == 2)
+        .await;
+    assert_eq!(twin_ids(&events).len(), 2, "{taken:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_passes_on_a_twin_session_keeps_it_from_being_idle() {
+    let twin = engine_twin().await;
+    let (farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            idle_ms: Some(1_000),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2_500) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        run.stdout.clear();
+        channel.data_bytes(&b"whoami\r"[..]).await.unwrap();
+        read_until(&mut channel, &mut run, "$ ").await;
+    }
+    assert!(!ssh.is_closed());
+    // Left idle, it is taken back.
+    until("the idle twin is taken back", || ssh.is_closed()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

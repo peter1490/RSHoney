@@ -270,16 +270,9 @@ impl SshInstance {
                 ctx.env.clone(),
             ));
             let end = tokio::select! {
-                r = &mut engine => match r {
-                    // Cancelled, and the client answered the closing channels before the
-                    // cancellation was seen here.
-                    _ if ctx.cancel.is_cancelled() => "cancelled".to_owned(),
-                    Ok(summary) => close_reason(summary.end.as_ref()),
-                    Err(e) => {
-                        tracing::debug!(error = %e, "ssh session failed");
-                        "error".to_owned()
-                    }
-                },
+                // What stops the session is looked at before the engine: nothing more is
+                // said once it has come.
+                biased;
                 () = ctx.cancel.cancelled() => {
                     // Let running command lines stop and their channels close, then drop
                     // the connection.
@@ -293,6 +286,25 @@ impl SshInstance {
                     .await;
                     "cancelled".to_owned()
                 }
+                // The twin the client is on is gone: the connection goes as that of a
+                // machine that went away does, with nothing said.
+                () = taken_back(twin.as_deref()) => {
+                    if ctx.cancel.is_cancelled() {
+                        "cancelled".to_owned()
+                    } else {
+                        "twin_gone".to_owned()
+                    }
+                }
+                r = &mut engine => match r {
+                    // Cancelled, and the client answered the closing channels before the
+                    // cancellation was seen here.
+                    _ if ctx.cancel.is_cancelled() => "cancelled".to_owned(),
+                    Ok(summary) => close_reason(summary.end.as_ref()),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "ssh session failed");
+                        "error".to_owned()
+                    }
+                },
             };
             drop(engine);
             // Those whose client left still work: what they do belongs to the connection.
@@ -310,6 +322,14 @@ impl SshInstance {
         };
         let (end, ()) = tokio::join!(Box::pin(driver), Box::pin(pump.run(rx, telemetry)));
         SessionEnd::reason(end)
+    }
+}
+
+/// Resolves when the twin that answers the connection is taken back.
+async fn taken_back(twin: Option<&TwinConn>) {
+    match twin {
+        Some(twin) => twin.taken_back().await,
+        None => std::future::pending().await,
     }
 }
 

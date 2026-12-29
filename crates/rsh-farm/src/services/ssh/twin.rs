@@ -34,7 +34,8 @@ use rsh_proto_ssh::{AuthAttempt, DataStream, SshPersona};
 use russh::keys::PublicKey;
 use serde_json::json;
 use tokio::io::AsyncRead;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
+use tokio_util::sync::CancellationToken;
 
 use self::channel::{Stops, Streams};
 pub(crate) use self::client::ClientProfile;
@@ -200,6 +201,7 @@ impl TwinShell {
             slot: Arc::new(SharedSlot::default()),
             login: Mutex::new(None),
             outcome: OnceCell::new(),
+            answered_by: watch::Sender::new(None),
             tapes: Mutex::new(HashMap::new()),
         })
     }
@@ -245,6 +247,8 @@ pub(crate) struct TwinConn {
     slot: Arc<SharedSlot>,
     login: Mutex<Option<Login>>,
     outcome: OnceCell<Outcome>,
+    /// The revocation of the twin that answers the sessions, once one does.
+    answered_by: watch::Sender<Option<CancellationToken>>,
     /// The clear text of each channel on the twin, by channel number.
     tapes: Mutex<HashMap<u32, Tape>>,
 }
@@ -253,6 +257,20 @@ impl TwinConn {
     /// The twin slot forwarded channels share with the sessions.
     pub fn slot(&self) -> Arc<SharedSlot> {
         self.slot.clone()
+    }
+
+    /// Resolves when the twin that answers the sessions is taken back: a kill switch, the
+    /// pool's limits. Never, while none does.
+    pub async fn taken_back(&self) {
+        let mut answered_by = self.answered_by.subscribe();
+        let revoked = match answered_by.wait_for(Option::is_some).await {
+            Ok(revoked) => revoked.clone(),
+            Err(_) => None,
+        };
+        match revoked {
+            Some(revoked) => revoked.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// An authentication attempt that succeeded.
@@ -459,6 +477,8 @@ impl TwinConn {
         };
         let link = Arc::new(link);
         slot.shown();
+        // From now on the twin is the machine the client is on.
+        self.answered_by.send_replace(Some(slot.lease().revoked()));
         let mut detail = TwinDetail {
             id: Some(id.clone()),
             pool: Some(path.decoy.pool.clone()),
@@ -482,6 +502,7 @@ impl TwinConn {
             },
             shared.symlink_target_first,
             slot.lease().revoked(),
+            slot.lease().activity(),
         );
         Ok(Attached {
             link,
@@ -572,6 +593,7 @@ impl TwinConn {
         let stops = Stops {
             revoked: attached.slot.lease().revoked(),
             cancel: self.ctx.cancel.clone(),
+            activity: attached.slot.lease().activity(),
         };
         let opened = tokio::select! {
             opened = channel::open(&attached.link, request, within) => opened,

@@ -17,6 +17,7 @@ use rsh_proto_ssh::{
     DirEntry, FileAttributes, FileContext, FileSink, FsError, FsStats, OpenFlags, SshFileSystem,
     UploadedFile,
 };
+use rsh_twin::ActivityHandle;
 use russh::ChannelStream;
 use russh::client::Msg;
 use tokio_util::sync::CancellationToken;
@@ -65,6 +66,8 @@ struct Inner {
     /// `SSH_FXP_SYMLINK` gives the target first, as OpenSSH reads it.
     symlink_target_first: bool,
     revoked: CancellationToken,
+    /// What the client does with files keeps the twin's session from being idle.
+    activity: ActivityHandle,
     state: tokio::sync::Mutex<State>,
     closed: Mutex<VecDeque<Closed>>,
 }
@@ -104,6 +107,7 @@ impl Inner {
         if self.revoked.is_cancelled() {
             return Err(FsError::Failure);
         }
+        self.activity.touch();
         if state.sftp.as_ref().is_some_and(Sftp::broken) {
             // What was open went with it.
             state.sftp = None;
@@ -239,6 +243,7 @@ impl TwinFs {
         limits: SftpLimits,
         symlink_target_first: bool,
         revoked: CancellationToken,
+        activity: ActivityHandle,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -247,6 +252,7 @@ impl TwinFs {
                 limits,
                 symlink_target_first,
                 revoked,
+                activity,
                 state: tokio::sync::Mutex::new(State::default()),
                 closed: Mutex::new(VecDeque::new()),
             }),

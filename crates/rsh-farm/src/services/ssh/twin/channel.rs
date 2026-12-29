@@ -8,6 +8,7 @@ use rsh_proto_ssh::PtyRequest;
 use rsh_proto_ssh::backend::{
     ChannelWriter, ExitStatus, SessionKind, SessionRequest, SessionSignal,
 };
+use rsh_twin::ActivityHandle;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Pty, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -164,12 +165,15 @@ pub(super) struct Stops {
     pub revoked: CancellationToken,
     /// The session: drain, the decoy going away.
     pub cancel: CancellationToken,
+    /// What passes either way keeps the twin's session from being idle.
+    pub activity: ActivityHandle,
 }
 
 /// The channel's record, shared by the two directions.
 struct Record {
     evidence: Mutex<Evidence>,
     telemetry: Telemetry,
+    activity: ActivityHandle,
 }
 
 impl Record {
@@ -214,6 +218,7 @@ async fn to_twin(
         let Some(data) = buf.get(..n).filter(|d| !d.is_empty()) else {
             break;
         };
+        record.activity.touch();
         record.with(|e| e.input(data)).await;
         if writer.data_bytes(data.to_vec()).await.is_err() {
             // The program takes no more; what it says still comes.
@@ -275,6 +280,7 @@ async fn from_twin(
         };
         match message {
             Some(ChannelMsg::Data { data }) => {
+                record.activity.touch();
                 record.with(|e| e.output(&data)).await;
                 // A client that left takes nothing; the program is told by its channel's
                 // close, which follows.
@@ -283,6 +289,7 @@ async fn from_twin(
                 }
             }
             Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                record.activity.touch();
                 record.with(|e| e.output(&data)).await;
                 if stderr.write_all(&data).await.is_err() {
                     break;
@@ -340,6 +347,7 @@ pub(super) async fn carry(
     let record = Arc::new(Record {
         evidence: Mutex::new(evidence),
         telemetry,
+        activity: stops.activity.clone(),
     });
     let last = Last(record.clone());
     let Opened { channel, early } = opened;

@@ -31,6 +31,7 @@ use crate::events::Emitter;
 use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::auth::HoneyAuth;
 use crate::twin::{DecoyTwin, TwinManager, TwinShare};
+use rsh_twin::ActivityHandle;
 
 /// Longest host name matched against the rules' patterns (longer ones match only `*`).
 const MAX_MATCHED_HOST: usize = 1024;
@@ -272,6 +273,7 @@ impl ConnForward {
         self.ctx.emitter.emit(event).await;
         Some(Box::new(TwinChannel {
             stream,
+            activity: slot.lease().activity(),
             slot: Some(slot),
             emitter: self.ctx.emitter.clone(),
             pool: twin.decoy.pool.clone(),
@@ -316,6 +318,8 @@ impl ForwardPolicy for ConnForward {
 /// engine drops the stream.
 struct TwinChannel {
     stream: TcpStream,
+    /// What passes either way keeps the twin's session from being idle.
+    activity: ActivityHandle,
     slot: Option<Arc<TwinShare>>,
     emitter: Arc<Emitter>,
     pool: String,
@@ -348,7 +352,12 @@ impl AsyncRead for TwinChannel {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.activity.touch();
+        }
+        read
     }
 }
 
@@ -358,7 +367,11 @@ impl AsyncWrite for TwinChannel {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+            self.activity.touch();
+        }
+        written
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
