@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::{SeekFrom, ioctl_ficlone, seek, statvfs};
+use rustix::fs::{Advice, SeekFrom, fadvise, ioctl_ficlone, seek, statvfs};
 
 use crate::id::TwinId;
 
@@ -81,6 +81,18 @@ fn copy_sparse(src: &File, dst: &File, cancel: &AtomicBool) -> io::Result<()> {
     dst.set_len(len)
 }
 
+/// Writes the copy out and drops it and its source from the page cache. A copy of an image
+/// would otherwise fill the host's memory with them, and a guest that starts on a host with
+/// no free memory gets small pages and boots several times slower.
+fn drop_from_cache(src: &File, dst: &File) -> io::Result<()> {
+    // Only pages that are written out can be dropped.
+    dst.sync_data()?;
+    // Advice: a file system may not take it.
+    let _ = fadvise(src, 0, None, Advice::DontNeed);
+    let _ = fadvise(dst, 0, None, Advice::DontNeed);
+    Ok(())
+}
+
 /// Makes `dst`, a new file readable and writable by its owner only, as a copy of the open
 /// image `src`, and gives it to `owner` (uid, gid) when one is named.
 pub(crate) fn private_copy(
@@ -95,6 +107,10 @@ pub(crate) fn private_copy(
         .mode(0o600)
         .open(dst)?;
     let how = copy_content(src, &out, cancel)?;
+    if how == Copied::Sparse {
+        cancelled(cancel)?;
+        drop_from_cache(src, &out)?;
+    }
     if let Some((uid, gid)) = owner {
         fchown(&out, Some(uid), Some(gid))?;
     }
@@ -274,6 +290,69 @@ mod tests {
         eprintln!("copied: {how:?}");
         // The copy is made once: an existing file is not written over.
         assert!(private_copy(&src, &dst, None, &AtomicBool::new(false)).is_err());
+    }
+
+    /// Bytes of `path` in the page cache, as `mincore` tells it; `None` without python3.
+    fn resident(path: &Path) -> Option<u64> {
+        const SCRIPT: &str = "
+import ctypes, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+fd = os.open(sys.argv[1], os.O_RDONLY)
+size = os.fstat(fd).st_size
+at = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+assert at != ctypes.c_void_p(-1).value, ctypes.get_errno()
+vector = ctypes.create_string_buffer((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE)
+assert libc.mincore(at, size, vector) == 0, ctypes.get_errno()
+print(sum(b & 1 for b in vector.raw) * mmap.PAGESIZE)
+";
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-c", SCRIPT])
+            .arg(path)
+            .output()
+            .ok()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+
+    #[test]
+    fn a_copy_and_its_source_leave_the_page_cache() {
+        let Ok(dir) = tempfile::tempdir_in("/var/tmp") else {
+            eprintln!("skipped: no /var/tmp");
+            return;
+        };
+        // A memory file system (tmpfs) is the page cache itself: the test needs a disk.
+        if rustix::fs::statfs(dir.path()).is_ok_and(|s| s.f_type == 0x0102_1994) {
+            eprintln!("skipped: /var/tmp is in memory");
+            return;
+        }
+        let source = dir.path().join("image");
+        let f = File::create(&source).expect("image");
+        f.write_all_at(&vec![0x5a; 16 * MIB as usize], 0)
+            .expect("data");
+        f.sync_all().expect("sync");
+        let Some(before) = resident(&source) else {
+            eprintln!("skipped: no python3");
+            return;
+        };
+        assert!(before >= 16 * MIB, "written data is cached: {before}");
+        let (src, _) = open_image(&source).expect("open");
+        let dst = dir.path().join("copy");
+        let how = private_copy(&src, &dst, None, &AtomicBool::new(false)).expect("copy");
+        if how == Copied::Shared {
+            eprintln!("skipped: a shared copy reads nothing");
+            return;
+        }
+        for path in [&source, &dst] {
+            let left = resident(path).expect("python3");
+            assert!(left < MIB, "{}: {left} bytes cached", path.display());
+        }
     }
 
     #[test]
