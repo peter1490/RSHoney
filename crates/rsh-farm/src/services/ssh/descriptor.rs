@@ -186,7 +186,8 @@ pub struct TwinShellLimits {
     pub sftp_max_packet_bytes: usize,
     /// Most names of one directory of the twin.
     pub sftp_max_names: usize,
-    /// Most bytes of one directory's names.
+    /// Most bytes held for one directory's listing: the names, their `ls -l` lines and the
+    /// entries.
     pub sftp_max_listing_bytes: usize,
     /// Time uploads have to be completed on the twin when the connection ends.
     pub flush_timeout_ms: u64,
@@ -205,7 +206,7 @@ impl Default for TwinShellLimits {
             reader_work_per_byte: 512,
             sftp_max_packet_bytes: 256 * 1024,
             sftp_max_names: 20_000,
-            sftp_max_listing_bytes: 4 * 1024 * 1024,
+            sftp_max_listing_bytes: 8 * 1024 * 1024,
             flush_timeout_ms: 5_000,
         }
     }

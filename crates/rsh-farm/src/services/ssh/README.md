@@ -162,7 +162,7 @@ twin_shell:
     reader_work_per_byte: 512      # what each byte typed or drawn earns it
     sftp_max_packet_bytes: 262144
     sftp_max_names: 20000          # in one directory
-    sftp_max_listing_bytes: 4194304
+    sftp_max_listing_bytes: 8388608  # held for one listing; extended attributes are dropped
     flush_timeout_ms: 5000         # for uploads to finish when the connection ends
 ```
 
