@@ -173,7 +173,7 @@ def workers_check(config: Path, env: dict, user: int) -> list[str]:
 
 
 def ansible_render(role: str, host: str, variables: dict, secrets: Path, extra_inventory=None,
-                   inventory: str = "prod") -> list[str]:
+                   inventory: str = "prod", recap: list | None = None) -> list[str]:
     out = Path("/tmp/render") / host
     out.mkdir(parents=True, exist_ok=True)
     variables = {
@@ -201,6 +201,8 @@ def ansible_render(role: str, host: str, variables: dict, secrets: Path, extra_i
     status, stdout, stderr = run(argv, env=env, cwd=str(DEPLOY / "ansible"), timeout=300)
     if status != 0:
         return [f"ansible-playbook status {status}", stdout[-2000:], stderr[-1500:]]
+    if recap is not None:
+        recap.append(stdout[-500:])
     return []
 
 
@@ -276,6 +278,42 @@ def quota_problems(farm: dict) -> list[str]:
         if not any(Path(spool).is_relative_to(q) for q in quotas):
             problems.append(f"the spool {spool} is under no quota ({', '.join(quotas)})")
     return problems
+
+
+def check_base_apt_sources() -> None:
+    """Role base leaves one APT source, the one it writes, whatever the image
+    brought, and before the first apt action."""
+    apt = Path("/etc/apt")
+    for name, text in (
+        ("sources.list", "deb http://deb.example.net/debian trixie main\n"),
+        ("sources.list.d/google-cloud.list", "deb http://packages.cloud.example.net/apt cloud-sdk main\n"),
+        ("sources.list.d/vendor.sources",
+         "Types: deb\nURIs: http://vendor.example.net/debian\nSuites: trixie\nComponents: main\n"),
+        ("keyrings/vendor.asc", "not a key\n"),
+    ):
+        write(apt / name, text, 0o644)
+    link = apt / "sources.list.d/linked.list"
+    link.unlink(missing_ok=True)
+    link.symlink_to("/nowhere/linked.list")
+
+    host, variables = "farm-1.rsh.internal.example", {"rsh_tasks_from": "apt_sources", "rsh_gather_facts": True}
+    problems = ansible_render("base", host, variables, Path("/tmp/secrets/apt"))
+    if not problems:
+        left = sorted(p.name for p in (apt / "sources.list.d").iterdir() if p.suffix in (".list", ".sources"))
+        if left != ["debian.sources"]:
+            problems.append(f"sources.list.d holds {left}")
+        if (apt / "sources.list").exists():
+            problems.append("sources.list is left")
+        if not (apt / "keyrings/vendor.asc").exists():
+            problems.append("a keyring was removed")
+        recap: list[str] = []
+        problems += ansible_render("base", host, variables, Path("/tmp/secrets/apt"), recap=recap)
+        if recap and not re.search(r"\bchanged=0\b", recap[0]):
+            problems.append(f"a second run changes something: {recap[0]}")
+    first = yaml.safe_load((DEPLOY / "ansible/roles/base/tasks/packages.yml").read_text())[0]
+    if first.get("ansible.builtin.import_tasks") != "apt_sources.yml":
+        problems.append("roles/base/tasks/packages.yml does not start with the APT sources")
+    report("ansible base: one APT source, the role's, before the first apt action", problems)
 
 
 def check_copy_checksums() -> None:
@@ -1637,6 +1675,7 @@ def main() -> int:
             "farm_state_bucket": "",
         },
     )
+    check_base_apt_sources()
     check_copy_checksums()
     check_farm_refusals()
     check_ansible_twin_slots()

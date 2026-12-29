@@ -4,6 +4,13 @@
   become: true
   gather_facts: false
   tasks:
+    - name: The one APT source is the role's
+      ansible.builtin.shell: |
+        ls /etc/apt/sources.list.d | grep -E '\.(list|sources)$'
+        if [ -e /etc/apt/sources.list ]; then echo sources.list; fi
+      register: base_verify
+      changed_when: false
+      failed_when: base_verify.stdout_lines != ['debian.sources']
     - name: The zone table is loaded with policy drop
       ansible.builtin.command: nft list chain inet rsh_zone input
       register: base_verify
