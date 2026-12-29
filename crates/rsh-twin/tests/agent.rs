@@ -1045,3 +1045,60 @@ fn a_socket_path_that_cannot_be_one_is_refused() {
         assert!(AgentDriver::new(AgentDriverConfig::new(path)).is_err());
     }
 }
+
+/// Drives a real agent, one step a run, for a twin host (see `deploy/twinhost/README.md`):
+///
+/// ```text
+/// RSH_TWIN_AGENT_SOCKET=/run/rsh-twin-agent/agent.sock RSH_TWIN_AGENT_KINDS=kind.yaml \
+/// RSH_TWIN_AGENT_STEP=up|health|pause|resume|destroy|watch|owned|sweep \
+/// RSH_TWIN_AGENT_ID=twn0000000000000001 <test binary> a_real_agent --exact --nocapture
+/// ```
+///
+/// `up` makes and starts a twin of the first kind, waits until it is healthy and prints where
+/// its services are. Without the variables there is nothing to drive.
+#[tokio::test]
+async fn a_real_agent() {
+    let var = |name: &str| std::env::var(name).ok();
+    let (Some(socket), Some(step)) = (var("RSH_TWIN_AGENT_SOCKET"), var("RSH_TWIN_AGENT_STEP"))
+    else {
+        return;
+    };
+    let client = AgentDriver::new(AgentDriverConfig::new(socket)).expect("client");
+    let twin = var("RSH_TWIN_AGENT_ID").map(|i| TwinId::parse(&i).expect("twin id"));
+    let twin = || twin.clone().expect("RSH_TWIN_AGENT_ID");
+    match step.as_str() {
+        "up" => {
+            let kinds = var("RSH_TWIN_AGENT_KINDS").expect("RSH_TWIN_AGENT_KINDS");
+            let text = std::fs::read_to_string(kinds).expect("kinds file");
+            let kinds: Vec<rsh_twin::KindConfig> =
+                serde_yaml_ng::from_str(&text).expect("kinds file");
+            let spec = &kinds[0].spec;
+            let id = twin();
+            client.prepare(&id, spec).await.expect("prepare");
+            client.start(&id).await.expect("start");
+            let ready = timeout(Duration::from_secs(120), async {
+                loop {
+                    match client.health(&id).await.expect("health") {
+                        TwinHealth::Healthy => break,
+                        TwinHealth::Unhealthy { reason } => println!("not yet: {reason}"),
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+            ready.await.expect("healthy in time");
+            println!("capabilities: {:?}", client.capabilities(spec));
+            for e in client.endpoints(&id).await.expect("endpoints") {
+                println!("endpoint {} {}", e.name, e.addr);
+            }
+            println!("identity: {:?}", client.network_identity(&id).await);
+        }
+        "health" => println!("health: {:?}", client.health(&twin()).await),
+        "pause" => println!("pause: {:?}", client.pause(&twin()).await),
+        "resume" => println!("resume: {:?}", client.resume(&twin()).await),
+        "destroy" => println!("destroy: {:?}", client.destroy(&twin()).await),
+        "watch" => println!("ended: {}", client.watch(&twin()).await),
+        "owned" => println!("owned: {:?}", client.owned_twins().await),
+        "sweep" => println!("sweep: {:?}", client.sweep().await),
+        other => panic!("unknown step {other}"),
+    }
+}

@@ -1,0 +1,74 @@
+# The agent that starts and destroys the Firecracker twins: the one root process of the twin
+# path, so that the farm needs no privilege. Each privilege below, and what it is for:
+# README.md in deploy/twinhost.
+[Unit]
+Description=Agent of the Firecracker twins
+Requires=rsh-twin-net.service
+After=rsh-twin-net.service nftables.service
+# Slots taken down, or made again: the twins in them go.
+PartOf=rsh-twin-net.service
+Before=rsh-farm.service
+# Restarted for ever, however fast it fails: the farm does without it meanwhile.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStartPre=+/usr/bin/install -d -m 0755 /srv/rsh-jail
+ExecStartPre=/usr/local/bin/rsh-twin-agent --config /etc/rsh/twin-agent.yaml --check
+ExecStart=/usr/local/bin/rsh-twin-agent --config /etc/rsh/twin-agent.yaml
+Restart=always
+RestartSec=2s
+# SIGTERM to the agent, which destroys every twin; what is left of the unit after it, or
+# after this long, is killed.
+KillMode=mixed
+TimeoutStopSec=90s
+
+# The twins' cgroups are made inside the unit's, beside the agent's own: they end with it.
+Slice=-.slice
+Delegate=yes
+DelegateSubgroup=supervisor
+# A twin that reaches its memory limit is the driver's to handle, not a reason to stop.
+OOMPolicy=continue
+TasksMax=8192
+LimitNOFILE=65536
+
+# The socket, and the drivers' runtime files; kept when the unit stops or restarts, so that
+# the next agent finds what this one left.
+RuntimeDirectory=rsh-twin-agent rsh-twin
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+
+# No `User=`, not even root: with one, systemd takes CAP_SETUID away from a service that has
+# a system call filter, and the jailer can then not become the slot's user.
+# Without any one of these a twin does not boot, end, or get swept up.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_MKNOD CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/srv/rsh-jail
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=mnt net
+RestrictAddressFamilies=AF_UNIX AF_INET
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+SystemCallErrorNumber=EPERM
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rwm
+DeviceAllow=/dev/net/tun rwm
+DeviceAllow=/dev/userfaultfd rwm
+# Of the network, the agent reaches the slots only (health checks).
+IPAddressDeny=any
+IPAddressAllow=10.99.0.0/16
+
+[Install]
+WantedBy=multi-user.target

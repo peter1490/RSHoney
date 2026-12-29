@@ -67,7 +67,9 @@ Then, on the same machine:
 - **The fake internet.** rsh-fakenet must listen where the slots redirect to: merge
   [`fakenet-listen.yaml`](fakenet-listen.yaml) into the farm's `fakenet.config`. Without it
   twins reach nothing; `twin-net.sh check` says so in a note.
-- **The driver.** Put the output of `twin-net.sh slots` under `twins.driver.config`, with
+- **The driver.** For a farm that must have no privilege, install [the twin agent](#the-twin-agent)
+  and give it the slots. Otherwise (the farm runs as root: development and tests), put the
+  output of `twin-net.sh slots` under `twins.driver.config`, with
   `jailer: { uid: 65010, gid: 65010 }` (each slot's `uid` replaces the first), and the image's
   `kind.yaml` under `twins.pool.kinds`. Set the pool's `timeouts.ready_ms` to 120000: the
   shipped image answers 8 to 9 s after its start on an idle host, and up to 67 s was seen
@@ -168,6 +170,97 @@ removes the slots. The service follows a reload or restart of `nftables.service`
 `down` does not stop the Firecracker processes. They go on, cut off, until the driver destroys
 them.
 
+## The twin agent
+
+`rsh-twin-agent` ([rsh-twin](../../crates/rsh-twin/README.md#the-twin-agent)) is the one root
+process of the twin path: it boots and destroys the twins for a farm that has no privilege.
+After the steps above, as root:
+
+```sh
+# Built from crates/rsh-twin, for this machine.
+cargo build --release -p rsh-twin --bin rsh-twin-agent
+install -m 755 target/release/rsh-twin-agent /usr/local/bin/
+#    write /etc/rsh/twin-agent.yaml (below)
+install -m 644 deploy/twinhost/rsh-twin-agent.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now rsh-twin-agent.service
+```
+
+```yaml
+# /etc/rsh/twin-agent.yaml
+socket: { path: /run/rsh-twin-agent/agent.sock, group: 65533, mode: "0660", allow_uids: [65533] }
+driver:
+  kind: firecracker
+  config:
+    firecracker_binary: /usr/local/bin/firecracker   # the default is under /usr/bin
+    runtime_dir: /run/rsh-twin                       # the unit's RuntimeDirectory
+    enable_pci: true
+    slots:                                           # what `twin-net.sh slots` lists
+      - { netns: /run/netns/rshtw0, tap: tap0, address: 10.99.0.2, uid: 65010 }
+    jailer:
+      jailer_binary: /usr/local/bin/jailer           # the default is under /usr/bin
+      chroot_base_dir: /srv/rsh-jail                 # the unit's ReadWritePaths
+      uid: 65010
+      gid: 65010
+kinds_files: [/var/lib/rsh-twin/debian/kind.yaml]
+abandon_after_secs: 120
+```
+
+The farm runs as uid 65533 and has
+`twins.driver: { kind: agent, config: { socket: /run/rsh-twin-agent/agent.sock } }`. The spec
+of each of its kinds must equal the agent's; another is refused. The fake internet stays in the
+farm. Boot order: nftables, `rsh-twin-net`, `rsh-twin-agent`, `rsh-farm`.
+
+### What the unit may do, and what for
+
+The limits hold the jailer and the VMMs too: they are the unit's children.
+
+| Capability | For |
+|---|---|
+| `CAP_SYS_ADMIN` | the jailer's mount namespace and new root, and joining the slot's network namespace |
+| `CAP_MKNOD` | the device nodes the jailer makes in each jail |
+| `CAP_SETUID`, `CAP_SETGID` | the jailer becoming the slot's user and the jail's group |
+| `CAP_CHOWN` | the socket's group (the farm's), and the jail's files given to the slot's user |
+| `CAP_DAC_OVERRIDE` | reading and writing in a jail whose files belong to the slot's user |
+| `CAP_FOWNER` | the jailer setting the mode of a folder of the jail that is not root's |
+| `CAP_KILL` | ending a VMM, which runs as another user |
+| `CAP_SYS_PTRACE` | at start, finding a VMM an earlier run left (`/proc/<pid>/root` of another user) |
+
+| Setting | Effect, and what follows from it |
+|---|---|
+| no `User=` | with one, even `root`, systemd takes `CAP_SETUID` from a service that has a system call filter, and the jailer fails |
+| `ProtectSystem=strict`, `ReadWritePaths=-/srv/rsh-jail` | read-only but the jail, the two runtime directories, `/proc`, `/sys` (the cgroups) and `/dev`. The jail is then a mount of its own, so the kernel and initrd are **copied** into each jail, not linked: the images stay read-only to all of the unit |
+| `ProtectHome`, `PrivateTmp` | the images, kinds files and configuration cannot be under `/home`, `/root`, `/tmp` or `/var/tmp` |
+| `DevicePolicy=closed`, `DeviceAllow` | `/dev/kvm`, `/dev/net/tun`, `/dev/userfaultfd` only, with `m` because the jailer makes the nodes |
+| `SystemCallFilter=@system-service @mount` | the jailer mounts; other calls get `EPERM` |
+| `RestrictNamespaces=mnt net` | the two the jailer uses |
+| `RestrictAddressFamilies=AF_UNIX AF_INET` | the socket and Firecracker's API socket; the health checks |
+| `IPAddressDeny=any`, `IPAddressAllow=10.99.0.0/16` | health checks of the slots only. **Change it with `RANGE`** |
+| `NoNewPrivileges`, `ProtectKernel*`, `ProtectClock`, `ProtectHostname`, `LockPersonality`, `MemoryDenyWriteExecute`, `RestrictRealtime`, `RestrictSUIDSGID`, `SystemCallArchitectures=native` | restrictions nothing needs an exception from |
+| `Delegate=yes`, `DelegateSubgroup=supervisor`, `Slice=-.slice` | the twins' cgroups are under the unit's, beside the agent's. The jailer names them from the root of the hierarchy, hence the slice |
+| `KillMode=mixed`, `TimeoutStopSec=90s` | SIGTERM reaches the agent alone, which destroys every twin; what is left is killed. VMMs of an agent that dies are killed with the unit |
+| `RuntimeDirectoryPreserve=yes` | the next agent finds, and removes, what this one left |
+| `Restart=always`, `StartLimitIntervalSec=0` | it comes back however often it fails; the farm serves decoys meanwhile |
+| `PartOf=rsh-twin-net.service` | slots taken down, or made again, take their twins with them |
+| `OOMPolicy=continue`, `TasksMax`, `LimitNOFILE` | a twin at its memory limit does not stop the unit; room for the VMMs |
+
+### Verified and not verified
+
+Run in the Mac's KVM VM (Debian 13 arm64, systemd 257, Firecracker 1.19.0) under this unit,
+with its name and paths changed, in a network namespace, and the client as uid 65533: the
+[`twins/debian`](../../twins/debian/README.md) twin booted, an SSH login with a persona account,
+pause (logins time out) and resume, destroy, `kill -9` of the agent (systemd ends the VMM, the
+next start removes its jail and runtime directory), the same with `KillMode=process` (the next
+start kills the surviving VMM), stop with a running twin, abandonment. Nothing was left after
+any of them. A user that is not allowed was refused. From inside the unit's cgroup an address
+outside the allowed range was not reached. Each capability was taken away in turn, and so were
+`/dev/userfaultfd`, the devices' `m`, `@mount` and the network namespace: without any of those
+kept, a twin did not boot, end or get swept up.
+
+Not verified: a real twin host, its boot order, and this unit with `rsh-farm` beside it; amd64;
+several twins at once; restoring from a snapshot. With the ruleset of `deploy/zones` loaded on
+the twin host, the health checks have no flow to the slots (below).
+
 ## Beside `deploy/zones`
 
 The slots have their own table and do not use the generated ruleset for their host rules,
@@ -217,8 +310,7 @@ of the failures. That is not a test in the repository.
 
 Not verified: a real twin host and its boot order; nested virtualisation on a cloud VM (on
 Google Compute Engine it is an option of the instance); amd64; Docker on the same host; a VPN
-on the same host (a rule of the kind `wg-quick` adds was used); the jailer in a slot, and the
-driver with per-slot users; a farm on a second machine (a namespace stood in for it);
+on the same host (a rule of the kind `wg-quick` adds was used); a farm on a second machine (a namespace stood in for it);
 rsh-fakenet behind the redirect (a stand-in listened; `fakenet-listen.yaml` was parsed and
 validated with rsh-fakenet's types, except the Linux-only `netfilter` mode).
 
