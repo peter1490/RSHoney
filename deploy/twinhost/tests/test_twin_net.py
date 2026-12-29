@@ -729,8 +729,7 @@ class TwinNet(unittest.TestCase):
             for i, slot in enumerate(SLOTS)
         ]
         (self.dir / "twintest.yaml").write_text(yaml.safe_dump(data))
-        zonectl.ENV_DIR = self.dir
-        rules = zonectl.gen_nft(model, zonectl.load_env("twintest", model), "z2_twin_host")
+        rules = zonectl.gen_nft(model, zonectl.load_env("twintest", model, self.dir), "z2_twin_host")
         # The service user of the fake internet does not exist on a test machine.
         rules = rules.replace('meta skuid "rsh-fakenet"', "meta skuid 65011")
         run("nft", "-f", "-", ns=HOST, data=rules)
