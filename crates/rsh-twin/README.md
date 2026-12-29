@@ -180,7 +180,9 @@ nothing half-way; a twin made for a caller that left is destroyed, as is one des
 it was being made. It sweeps at start what an earlier run left, and does not start if that
 fails. With no request for `abandon_after_secs` it destroys every twin. On SIGTERM or SIGINT
 it destroys every twin, goes on answering until the callers have heard of it (10 s at most),
-removes the socket and exits non-zero if a twin is left.
+removes the socket and exits non-zero if a twin is left. A `sweep` that leaves anything (a
+destroy that fails, or something the driver still lists) is answered with an error, never a
+count.
 
 **The client** holds the last `describe`; `name` and `capabilities` are synchronous, so
 before the first one it claims only what the kind says of its image. It connects anew for each

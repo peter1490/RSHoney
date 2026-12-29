@@ -266,10 +266,15 @@ impl Server {
         let me = self.clone();
         let mut drain = tokio::spawn(async move { me.destroy_all().await });
         let mut drained: Option<Instant> = None;
+        // Whether the drain left nothing, as far as the driver can tell.
+        let mut clean = false;
         loop {
             tokio::select! {
                 accepted = listener.accept() => self.accepted(accepted).await,
-                _ = &mut drain, if drained.is_none() => drained = Some(Instant::now()),
+                all = &mut drain, if drained.is_none() => {
+                    drained = Some(Instant::now());
+                    clean = matches!(all, Ok(Ok(_)));
+                }
                 () = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
             if let Some(at) = drained
@@ -279,8 +284,9 @@ impl Server {
             }
         }
         // A `prepare` that was running may have ended after the sweep.
-        if !self.inner.twins.lock().is_empty() {
-            self.destroy_all().await;
+        let mut swept = Ok(0);
+        if !clean || !self.inner.twins.lock().is_empty() {
+            swept = self.destroy_all().await;
         }
         let _ = std::fs::remove_file(&self.inner.options.socket.path);
         let left = self.inner.twins.lock().len();
@@ -291,6 +297,7 @@ impl Server {
                 format!("{left} twin(s) could not be destroyed"),
             ));
         }
+        swept?;
         info!("stopped: no twin is left");
         Ok(())
     }
@@ -570,7 +577,7 @@ impl Server {
                 self.destroy(&id).await?;
                 Reply::Done
             }
-            Request::Sweep => Reply::Count(self.destroy_all().await),
+            Request::Sweep => Reply::Count(self.destroy_all().await?),
             Request::OwnedTwins => {
                 Reply::Twins(bounded("owned_twins", t.destroy_ms, driver.owned_twins()).await?)
             }
@@ -737,7 +744,7 @@ impl Server {
     }
 
     /// Destroys every twin of the driver. Returns how many objects the driver says it removed.
-    async fn destroy_all(&self) -> u64 {
+    async fn destroy_all(&self) -> Result<u64, TwinError> {
         let ids: Vec<TwinId> = {
             let mut twins = self.inner.twins.lock();
             twins.values_mut().for_each(|t| t.doomed = true);
@@ -746,18 +753,32 @@ impl Server {
         match self.sweep_leftovers().await {
             Ok(n) => {
                 ids.iter().for_each(|id| self.forget(id));
-                u64::try_from(n).unwrap_or(u64::MAX)
+                Ok(u64::try_from(n).unwrap_or(u64::MAX))
             }
             Err(e) => {
                 warn!(error = %e, "the sweep failed: destroying the twins one by one");
-                let mut n = 0u64;
+                let (mut n, mut failed) = (0u64, false);
                 for id in &ids {
                     match self.destroy(id).await {
                         Ok(()) => n = n.saturating_add(1),
-                        Err(e) => warn!(twin = %id, error = %e, "destroy failed"),
+                        Err(e) => {
+                            failed = true;
+                            warn!(twin = %id, error = %e, "destroy failed");
+                        }
                     }
                 }
-                n
+                // The sweep may have failed on something the agent does not hold.
+                let ms = self.inner.options.timeouts.destroy_ms;
+                let listed = bounded("owned_twins", ms, self.inner.driver.owned_twins()).await;
+                let nothing = listed.is_ok_and(|l| l.is_none_or(|ids| ids.is_empty()));
+                if failed || !nothing {
+                    return Err(TwinError::driver(
+                        self.inner.driver.name(),
+                        "sweep",
+                        format!("something is left: {e}"),
+                    ));
+                }
+                Ok(n)
             }
         }
     }
@@ -784,7 +805,9 @@ impl Server {
                     Err(e) => warn!(error = %e, "the instance could not be renewed"),
                 }
                 let busy = self.begin();
-                self.destroy_all().await;
+                if let Err(e) = self.destroy_all().await {
+                    warn!(error = %e, "not every twin could be destroyed");
+                }
                 drop(busy);
             }
         }

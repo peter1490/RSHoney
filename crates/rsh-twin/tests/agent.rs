@@ -52,6 +52,8 @@ struct TestDriver {
     given: Mutex<Option<TwinSpec>>,
     health_panics: AtomicBool,
     sweep_fails: AtomicBool,
+    /// What the driver lists as its own, when a test says so.
+    owned: Mutex<Option<Vec<TwinId>>>,
 }
 
 impl TestDriver {
@@ -147,6 +149,11 @@ impl TwinDriver for TestDriver {
             });
         }
         self.memory.sweep()
+    }
+
+    fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
+        let owned = self.owned.lock().clone();
+        Box::pin(async move { Ok(owned) })
     }
 
     fn sweep_unattributed(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
@@ -1209,6 +1216,31 @@ async fn one_destroy_of_an_id_runs_at_a_time_and_the_id_is_not_given_out_meanwhi
         ask(&socket, &prepare_of(&socket, 1).await).await,
         Reply::Done
     );
+}
+
+#[tokio::test]
+async fn a_sweep_that_leaves_something_is_not_a_success() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let agent = Agent::start(options(&socket), driver.clone());
+    let client = client(&socket);
+    client
+        .prepare(&id(1), &docker_spec("web"))
+        .await
+        .expect("prepare");
+    driver.sweep_fails.store(true, Ordering::SeqCst);
+    driver.memory.set_destroy_failure(true);
+    let e = client.sweep().await.expect_err("nothing was destroyed");
+    assert!(e.to_string().contains("something is left"), "{e}");
+    assert_eq!(agent.server.twins(), [id(1)]);
+    // The agent's own twins go, and the driver still has one the agent does not know.
+    driver.memory.set_destroy_failure(false);
+    *driver.owned.lock() = Some(vec![id(9)]);
+    let e = client.sweep().await.expect_err("one is left");
+    assert!(e.to_string().contains("something is left"), "{e}");
+    *driver.owned.lock() = Some(Vec::new());
+    assert_eq!(client.sweep().await.expect("nothing is left"), 0);
 }
 
 /// An agent whose answers the test chooses. It never answers a watch.
