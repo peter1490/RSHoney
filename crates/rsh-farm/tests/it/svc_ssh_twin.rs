@@ -788,6 +788,8 @@ struct Setup {
     sink: Option<Arc<dyn ObjectSink>>,
     /// How long a stopping node lets its sessions go on, when not the usual.
     drain_ms: Option<u64>,
+    /// The twins' driver, to have a twin die.
+    driver: Option<Arc<rsh_twin::MemoryDriver>>,
 }
 
 /// What the farm's twins are and which decoy hands sessions to them.
@@ -799,6 +801,9 @@ struct Parts {
 }
 
 async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir) {
+    if let Some(driver) = &setup.driver {
+        driver.set_service_target("ssh", target);
+    }
     let mut section = twins(target);
     if let Some(idle) = setup.idle_ms {
         section.pool.kinds[0].session_idle_limit_ms = idle;
@@ -863,7 +868,9 @@ async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
         pool,
         decoy,
     } = parts;
+    let twin_driver = setup.driver.map(|d| d as Arc<dyn rsh_twin::TwinDriver>);
     let farm = Farm::start(FarmOpts {
+        twin_driver,
         configure: Some(Box::new(move |c: &mut NodeConfig, _| {
             shell_catalog(c);
             c.twins = Some(section);
@@ -2171,6 +2178,19 @@ async fn the_detached_event_says_why_the_twin_was_taken_back() {
     })
     .await;
     assert!(node.ends_with(": kill switch"), "{node}");
+    // The machine dies under the session.
+    let driver = Arc::new(rsh_twin::MemoryDriver::new());
+    let setup = Setup {
+        driver: Some(driver.clone()),
+        ..Setup::default()
+    };
+    let gone = reason_after(setup, |_| {
+        for twin in driver.live_twins() {
+            driver.end_twin(&twin, "the process ended");
+        }
+    })
+    .await;
+    assert_eq!(gone, "the twin was taken back: VM gone");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -783,6 +783,31 @@ mod tests {
         }
     }
 
+    /// Lines the shell was given of which nothing was shown are counted in an anomaly of
+    /// their channel.
+    #[test]
+    fn lines_that_are_only_counted_are_an_anomaly() {
+        let mut e = Evidence::terminal(origin(), LIMITS, 80, 24);
+        e.output(b"$ ");
+        // Recalled from a history that holds nothing, twice.
+        for _ in 0..2 {
+            e.input(b"\x1b[A\r");
+            e.output(b"\r\n$ ");
+        }
+        e.finish(None);
+        let notes = e.take();
+        assert!(commands(&notes).is_empty());
+        let said: Vec<(String, String)> = (notes.iter())
+            .filter_map(|n| match n {
+                Note::Anomaly { code, detail, .. } => Some((code.to_string(), detail.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].0, "twin_input_withheld");
+        assert!(said[0].1.starts_with("channel 4: 2 lines"), "{said:?}");
+    }
+
     #[test]
     fn an_exec_is_one_command_with_its_code_and_a_bounded_answer() {
         let mut e = Evidence::exec(origin(), LIMITS, b"cat /etc/passwd | head".to_vec());
