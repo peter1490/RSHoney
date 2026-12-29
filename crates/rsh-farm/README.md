@@ -24,6 +24,7 @@ never accepts pushed configuration: it pulls a signed document and verifies it.
 | `frontend` | `Frontend` trait (streams; datagrams on a channel of their own; decoy resolved from the local address); `socket` (kernel sockets, `bind_map`, ephemeral ports for tests), `channel` (in-memory), `data` (data listeners), `tunnel` (below) |
 | `frontend::tunnel` | `TunnelFrontend`: rsh-edge hub (WireGuard) + one rsh-netstack stack per decoy address; `config`, `sensors` (authorisation plan, address ownership, stack personas), `flows` (reflection and amplification guard), `events` (`TunnelEvent`, `TunnelMetrics`), `check` (`--check` part), `host` (stacks, streams, datagrams, data listeners) |
 | `handover` | Stream hand-over to a twin for any TCP protocol listed in `twins.stream` (twin first, relay from the first byte) |
+| `outbound` | What twins do on the network, as evidence: the fake internet's observer and object store (below) |
 | `logging` | JSON log subscriber with per-target caps (`async_nats` at most `info`, whatever `RUST_LOG` says) |
 | `budget` | Global slots (accept back-pressure), per-source budget, per-decoy cap, per-surface cap |
 | `datagram` | Datagram budgets (`InFlight`: per surface, per source), `PeerGuard` (no reflection, bounded amplification, for replies and timer sends), `DatagramTelemetry` (aggregation of the node's per-datagram events) |
@@ -55,6 +56,12 @@ handle.reload().await -> Option<ReconcileReport>;                       // same 
 handle.report() / generation() / bound(&Endpoint) / readiness() / metrics_text();
 handle.datagram_state() -> (GuardStats, TelemetryStats);  handle.object_spool();
 handle.safety() -> &Arc<Safety>;  handle.sync_safety();  handle.twins();
+// outbound (what twins do on the network); the node wires all of it itself
+twins.outbound() -> &Arc<Outbound>;  twins.fakenet_addrs().await -> Option<BoundAddrs>;
+outbound.session(SessionIdentity) -> SessionGuard;           // the pipeline, per session
+outbound.attach(twin, decoy, session, &addrs, gateway) -> Attachment;  // per session holding a twin
+outbound.bind(OutboundLimits, Binding { sink, recorder, node, metrics });
+pipeline.set_outbound(Arc<Outbound>);
 handle.shutdown().await -> ShutdownReport { drained, cancelled };
 rsh_farm::check::check(&NodeConfig, Arc<dyn Env>).await -> CheckReport;   // .tunnel: Option<TunnelCheck>
 handle.tunnel() -> Option<&Arc<TunnelFrontend>>;
@@ -147,6 +154,8 @@ Names are `rsh_farm_` plus the name below; no labels.
 |---|---|
 | `desired_state_unreachable`, `kill_list_unreachable` | pulls that delivered nothing: no answer, timeout, any HTTP error but 401 and 403, broken or cut body |
 | `desired_state_refused`, `kill_list_refused` | what arrived and was rejected (signature, format, rollback, a list dated ahead), and a node token refused or unusable |
+| `twin_events`, `twin_events_summarised`, `twin_events_lost` | events of twins' traffic written; counted in a summary instead; lost because their queue was full |
+| `twin_objects_stored`, `twin_objects_lost` | objects of twins' traffic kept; not kept (full queue, full recording, failed store) |
 
 ## Configuration reference
 
@@ -177,7 +186,8 @@ outside `[A-Za-z0-9_-]` replaced by `_`), subject_prefix, redact_secrets), `reco
 max_entries, bucket, actor_key `source_address`/`source_prefix`/`none`), `twins` (driver
 `memory`/`docker`/`firecracker` (Linux with KVM, in the slots of `deploy/twinhost`), pool, kind_by_pool, `identities` (below), `actor_memory_secs` 7776000
 (at least 1: how long what an actor showed counts for twin-first), node_rules, watchlist,
-exchange, replay limits, maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`, `safety` (kill_file, decoy_kill_dir,
+exchange, replay limits, maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`,
+`outbound` (bounds of the record of twins' traffic, below), `safety` (kill_file, decoy_kill_dir,
 check_interval_ms, `kill_list` {url (https, default: `kill-switches` beside `desired_state.url`)
 | file, poll_interval_ms 5000 (100..=30000), timeout_ms 10000 (100..=20000), max_age_ms (300000
 for a URL, none for a file), dark_after_ms 86400000 (1000..=86400000, in force with
@@ -444,7 +454,7 @@ fixtures in place.
 
 ## Events
 
-Every event carries `rshoney.decoy` (id, persona, profile, exposure), `rshoney.session`,
+Every event of a session carries `rshoney.decoy` (id, persona, profile, exposure), `rshoney.session`,
 `source`/`destination`, the actor state key (`rshoney.actor.key`; rsh-core actor ids are
 assigned later by attribution); connection events add `rshoney.connection.farm_node`. Answers carry `rshoney.response.source`
 (`replica`/`twin`/`synthetic`) with `basis` `exact`/`class`/`degraded`/`twin`/`synthetic`
@@ -633,6 +643,69 @@ writes the exact next number at a clean shutdown, so a clean restart continues w
 gap and a crash skips at most the rest of a block. Without a state directory the sequence
 starts from the current time in microseconds. Two nodes must not share a producer id.
 
+## What a twin does on the network
+
+A twin reaches only the node's fake internet. Everything the fake internet reports about a
+twin is written as an event of the node. Every object it hands over goes into a signed
+recording. Nothing has to be configured.
+
+| Recorded | Event | Held in it |
+|---|---|---|
+| each attempt and its answer (DNS, TCP, UDP, mail) | `rshoney.outbound` | verdict, `destination`, protocol, bytes both ways, payload hash and preview, `dns` question and answer, mail envelope, the fake internet's notes |
+| HTTP request | `rshoney.outbound` (`twin-http-request`) | method, `url`, `user_agent`, up to 64 headers and 32 KiB of them; the raw head is stored |
+| payload fetch, done or refused | `rshoney.outbound` (`twin-fetch`) | `url`, hops with the addresses, status, content type, SHA-256, policy |
+| TLS client hello | `rshoney.tls` | JA3, JA4, server name, the stored hello |
+| first bytes a client sends | `rshoney.outbound` (`twin-banner`) | text, and 256 bytes in hex |
+| password or key given to a sink | `rshoney.credential` | as for any service |
+| broken protocol, a limit, a failed store | `rshoney.anomaly` | code and detail |
+| fetched payload, mail message, request body, raw stream | `rshoney.file` | hash, object, `artifact.origin` (`fetch` or `upload`), `source_url`, mail addresses |
+
+**Whom it is named for.** `rshoney.outbound.attribution` says it, and
+`rshoney.outbound.twin_id` names the twin.
+
+| `attribution` | Meaning | Annotations |
+|---|---|---|
+| `session` | one open session holds the twin | decoy, actor, `rshoney.session.id` |
+| `actor` | several open sessions of one actor on one decoy hold it | decoy, actor, `outbound.sessions`; no session id |
+| `after_session` | no open session holds it | decoy, actor, `outbound.last_session_id`; no session id |
+| `ambiguous` | the address may be two owners' | none: nobody is guessed |
+| `unknown` | no session is known for it | none |
+
+Events of outbound traffic have the twin as `source.address` and `source.port`, with
+`network.direction: outbound` and no `source.ip`. The client of the session is in
+`related.ip`. `destination.ip` is set only for a public address that is not one of the
+sinkhole's. File events keep the ends of the session's connection, like other files.
+
+A persona account's password is redacted in these events as in any other. What the intruder
+sends of their own (a token in a URL, a password for their server) is kept. Stored objects
+hold the bytes as they were, labelled `access=credential` when they hold a persona password.
+
+**Where objects go.** While the session is open, into its recording. Otherwise into a
+recording of their own, under the last session's id (or a new one when nobody is named). It
+is sealed after `late_quiet_ms` without an object, or `late_max_age_ms`, and announced by a
+`rshoney.connection` event (`twin-recording`) with its manifest, so that it expires like any
+other.
+
+**Bounds** (`outbound` in the node configuration, defaults in brackets). Nothing blocks the
+fake internet. Per twin and window of `window_ms` (60,000): `events_per_window` (100) events
+in full, plus `credentials_per_window` (50) credentials. The rest is counted per destination
+(`destinations_per_window`, 32) and written as one `rshoney.anomaly`
+(`twin_traffic_summarised`, action `twin-aggregate`). The node also has a rate of its own
+(`node_events_per_second` 200, `node_event_burst` 2,000). `max_windows` (1,024). The queue
+holds `queue_entries` (4,096) and `queue_bytes` (64 MiB). One session, or one late
+recording, keeps `session_objects` (256) and `session_object_bytes` (64 MiB).
+`max_late_recordings` (32), `store_timeout_ms` (30,000), `drain_ms` (10,000, at shutdown).
+What is left out is counted, in the events and in the counters. A failed store is an anomaly
+(`artifact_store_failed`), and the recorder's failure closes the twin gate as usual.
+
+**Not recorded.**
+
+- What happens inside the twin (processes, files).
+- What the twin network drops before it reaches the fake internet.
+- The node's own probe connections to the fake internet.
+- Events over the bounds: only their counts, bytes and destinations.
+- Objects over the limits of a recording: the first time is said (`artifact_limit`).
+
 ## Safety
 
 - Kill switches (docs/07 §2.4, FR-51). All sources add up: the signed kill list (scopes
@@ -812,10 +885,24 @@ an answer; the twin connection is reused while answers are length-delimited. Tun
 sensor side is rsh-edge's `SensorCore` driven in process, not a deployed sensor on a real
 segment; the stack's wire behaviour comes from rsh-netstack and the `netstack` persona the
 test uses (`illustrative-alpha`, unverified); the uptime of each address is drawn from
-`frontend.tunnel.uptime`, not from a captured system.
+`frontend.tunnel.uptime`, not from a captured system. The record of twins' traffic
+(`tests/it/outbound.rs`) is run with the in-memory twin driver: the test connects to the
+fake internet on loopback from the address the driver gives the twin. No Docker or virtual
+machine twin was run, and no gateway listener. What the workers, the store and the console
+do with these events was read in their code, not run.
 
 ## Known gaps
 
+- Twins' outbound events have no `source.ip`, because the publishing stage takes the
+  `source.ip` of an outbound event for one of the node's own addresses. So an erasure by
+  attacker address does not reach them (they expire by retention), and a rule that needs
+  `source.ip` does not see them. The SSH emulated shell's outbound events do set it.
+- No default alert rule reads `rshoney.outbound`.
+- `attribution`, `sessions`, `last_session_id`, `farm_node` and `connection` are extra keys
+  of `rshoney.outbound`, not typed fields of `rsh-core`.
+- On a twin shared by several sessions, the objects go to the recording of the latest one.
+- Traffic that reaches the fake internet after its twin is destroyed is `unknown`, except a
+  connection accepted while the session held the address.
 - Delivery: a world generated again is published at a node's next pull. A node without
   `node.state_dir` does not pull the node catalogue. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.

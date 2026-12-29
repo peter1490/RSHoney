@@ -139,6 +139,13 @@ impl Recordings {
             .as_ref()
             .map_or(UNATTRIBUTED, |s| s.id.as_str())
             .to_owned();
+        // Bytes the session's recording lists already need no recording of their own.
+        let digest = Sha256Digest::of(object.bytes).to_hex();
+        if let Some(object) = self.seen.get(&(key.clone(), digest)) {
+            return Stored::Again {
+                object: object.clone(),
+            };
+        }
         if !self.late.contains_key(&key) {
             if self.late.len() >= limits.max_late_recordings {
                 return Stored::Full { recording: key };

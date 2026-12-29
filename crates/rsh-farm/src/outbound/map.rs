@@ -220,21 +220,17 @@ fn outbound(
     sinks: &Sinks,
     verdict: OutboundVerdict,
     url: Option<&str>,
-) -> (Payload, Endpoint) {
-    let target = destination(ctx, sinks);
+) -> Payload {
     let detail = OutboundDetail {
         verdict: Some(verdict),
         url: url.map(capped),
         ..OutboundDetail::default()
     };
-    (
-        Payload::Outbound(rsh_core::event::OutboundAttempt {
-            target: target.clone(),
-            url: None,
-            detail,
-        }),
-        target,
-    )
+    Payload::Outbound(rsh_core::event::OutboundAttempt {
+        target: destination(ctx, sinks),
+        url: None,
+        detail,
+    })
 }
 
 fn detail_of(payload: &mut Payload) -> Option<&mut OutboundDetail> {
@@ -390,7 +386,7 @@ pub(crate) fn draft(event: FakeNetEvent, sinks: &Sinks, auth: Option<&HoneyAuth>
                 Answer::Fetched { url, .. } => Some(url.clone()),
                 _ => None,
             };
-            let (mut payload, _) = outbound(
+            let mut payload = outbound(
                 &v.ctx,
                 sinks,
                 verdict_of(v.protocol, &v.answer),
@@ -472,7 +468,7 @@ pub(crate) fn draft(event: FakeNetEvent, sinks: &Sinks, auth: Option<&HoneyAuth>
         }
         FakeNetEvent::HttpRequest { ctx, request } => {
             let full = request_url(&ctx, &request);
-            let (mut payload, _) = outbound(&ctx, sinks, OutboundVerdict::Sinkholed, Some(&full));
+            let mut payload = outbound(&ctx, sinks, OutboundVerdict::Sinkholed, Some(&full));
             let body = request.body.as_ref().map_or(0, |b| b.size);
             if let Some(d) = detail_of(&mut payload) {
                 d.bytes_out = Some(length(request.head_raw.len()).saturating_add(body));
@@ -600,7 +596,7 @@ pub(crate) fn draft(event: FakeNetEvent, sinks: &Sinks, auth: Option<&HoneyAuth>
             protocol,
             bytes,
         } => {
-            let (mut payload, _) = outbound(&ctx, sinks, OutboundVerdict::Sinkholed, None);
+            let mut payload = outbound(&ctx, sinks, OutboundVerdict::Sinkholed, None);
             if let Some(d) = detail_of(&mut payload) {
                 d.bytes_out = Some(length(bytes.len()));
             }
@@ -649,8 +645,7 @@ pub(crate) fn draft(event: FakeNetEvent, sinks: &Sinks, auth: Option<&HoneyAuth>
             } else {
                 OutboundVerdict::Denied
             };
-            let (mut payload, mut target) =
-                outbound(&f.ctx, sinks, verdict, Some(&f.requested_url));
+            let mut payload = outbound(&f.ctx, sinks, verdict, Some(&f.requested_url));
             let policy = f.policy.as_ref().map(word);
             if let Some(d) = detail_of(&mut payload) {
                 d.policy_rule = policy.as_ref().map(|p| {
@@ -672,16 +667,14 @@ pub(crate) fn draft(event: FakeNetEvent, sinks: &Sinks, auth: Option<&HoneyAuth>
                 && sinks.outside(a.ip())
             {
                 let ip = a.ip().to_canonical();
-                target = Endpoint {
+                out.target = Some(Endpoint {
                     ip: Some(ip),
                     address: Some(ip.to_string()),
                     port: Some(a.port()),
                     domain: out.url.as_ref().and_then(|u| u.domain.clone()),
                     ..Endpoint::default()
-                };
-                out.target = Some(target.clone());
+                });
             }
-            let _ = target;
             let hops: Vec<Value> = f
                 .hops
                 .iter()
