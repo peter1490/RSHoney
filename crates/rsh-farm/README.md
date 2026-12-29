@@ -275,6 +275,10 @@ there while it holds any.
 
 Pool quotas (`twins.pool.quotas`) count the twins of HTTP, stream hand-over, SSH sessions and
 forwarding, and RDP sessions, each under the actor key and source address of the session.
+A session over a quota is served as when the pool is full, and its `rshoney.twin` `unavailable`
+event says `quota`. All are off unless set: `--check` warns when the node may hold more than
+one twin and neither `max_twins_per_source` nor `max_twins_per_actor` bounds how many of them
+one address takes.
 
 Environment: `RSH_NODE_NAME`, `RSH_STATE_DIR`, `RSH_DESIRED_STATE_FILE`, `RSH_DESIRED_STATE_URL`,
 `RSH_DESIRED_STATE_CA_FILE`, `RSH_DESIRED_STATE_TOKEN_FILE`, `RSH_METRICS_LISTEN`,

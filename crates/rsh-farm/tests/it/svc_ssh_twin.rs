@@ -13,7 +13,7 @@ use rsh_base::{
     SystemEnv,
 };
 use rsh_core::fleet::{Decoy, TwinPoolSpec};
-use rsh_farm::config::{FakeNetSection, NodeConfig, TwinsSection};
+use rsh_farm::config::{ActorKey, FakeNetSection, NodeConfig, TwinsSection};
 use rsh_proto_ssh::files::IdNames;
 use rsh_proto_ssh::{
     BackendRefusal, DirEntry, ExitStatus, FileAttributes, FileContext, FsError, HostKey,
@@ -777,6 +777,8 @@ struct Setup {
     idle_ms: Option<u64>,
     /// Ask the twin agent at this socket, in place of the in-memory driver.
     agent: Option<std::path::PathBuf>,
+    /// The node remembers no actor: each connection gets a twin of its own.
+    no_actor_key: bool,
 }
 
 /// What the farm's twins are and which decoy hands sessions to them.
@@ -852,6 +854,9 @@ async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
             shell_catalog(c);
             c.twins = Some(section);
             c.fakenet = net;
+            if setup.no_actor_key {
+                c.state.actor_key = ActorKey::None;
+            }
             let mut put = |kind: &str, name: &str, path: std::path::PathBuf| {
                 c.catalog
                     .descriptors
@@ -1374,6 +1379,50 @@ async fn without_a_twin_the_fallback_answers() {
     let ssh = login(&farm).await;
     let run = exec(&ssh, "id").await;
     assert!(run.refused && run.stdout.is_empty(), "{run:?}");
+    farm.stop().await;
+}
+
+/// A source whose quota is used up is served as when the pool is full, and the event says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_over_its_quota_gets_the_fallback_and_the_event_says_so() {
+    let twin = engine_twin().await;
+    let mut section = twins(twin.addr);
+    section.pool.quotas.max_twins_per_source = Some(1);
+    let parts = Parts {
+        section,
+        fakenet: None,
+        pool: pool_spec(),
+        decoy: Box::new(|f| {
+            let mut decoy = twin_decoy(f);
+            // The quota is what binds, not the decoy's own number.
+            decoy.twin_policy.max_concurrent = 4;
+            decoy
+        }),
+    };
+    let setup = Setup {
+        no_actor_key: true,
+        ..Setup::default()
+    };
+    let (mut farm, _dir) = farm_of(parts, setup).await;
+    let first = login(&farm).await;
+    let run = exec(&first, "id").await;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let second = login(&farm).await;
+    let run = exec(&second, "id").await;
+    assert_eq!(
+        run.out(),
+        "uid=0(root) gid=0(root)\n",
+        "the emulator: {run:?}"
+    );
+    drop((first, second));
+    let events = farm.wait_summaries(2).await;
+    assert_eq!(twin_events(&events, "attached").len(), 1, "{events:?}");
+    let unavailable = twin_events(&events, "unavailable");
+    assert_eq!(unavailable.len(), 1, "{events:?}");
+    assert!(
+        str_at(unavailable[0], "/rshoney/twin/reason").contains("quota"),
+        "{unavailable:?}"
+    );
     farm.stop().await;
 }
 
