@@ -909,6 +909,10 @@ fn configured_driver(driver: &TwinDriverConfig) -> Result<Arc<dyn TwinDriver>, S
             rsh_twin::driver::docker::DockerDriver::new(config.clone())
                 .map_err(|e| e.to_string())?,
         ),
+        // Nothing is connected yet: the agent need not be there.
+        TwinDriverConfig::Agent { config } => Arc::new(
+            rsh_twin::driver::agent::AgentDriver::new(config.clone()).map_err(|e| e.to_string())?,
+        ),
         #[cfg(target_os = "linux")]
         TwinDriverConfig::Firecracker { config } => Arc::new(
             rsh_twin::driver::firecracker::FirecrackerDriver::new(config.clone())
@@ -971,6 +975,17 @@ fn trusted_peers_mistake(peers: &[rsh_fakenet::Cidr]) -> Option<String> {
         .then(|| "names no IPv4 address a gateway can have: every header would be refused".into())
 }
 
+/// Whether the twins are Firecracker machines in network slots, run here or by the agent.
+fn in_slots(driver: &TwinDriverConfig) -> bool {
+    match driver {
+        TwinDriverConfig::Firecracker { .. } => true,
+        TwinDriverConfig::Agent { config } => {
+            config.driver == rsh_twin::driver::agent::AgentBackend::Firecracker
+        }
+        _ => false,
+    }
+}
+
 /// Checks that what a Firecracker slot's traffic is redirected to exists: a catch-all TCP
 /// listener that reads the original destination and a DNS listener. Without them twins would
 /// reach nothing, or every connection would look like one to the listener itself. No fake
@@ -1021,8 +1036,8 @@ pub fn gateway_wiring(
 ) -> Result<Vec<String>, String> {
     let config = match &cfg.driver {
         TwinDriverConfig::Docker { config } => config,
-        TwinDriverConfig::Firecracker { .. } => return slot_wiring(fakenet),
-        TwinDriverConfig::Memory { .. } => return Ok(Vec::new()),
+        d if in_slots(d) => return slot_wiring(fakenet),
+        _ => return Ok(Vec::new()),
     };
     let Some(g) = &config.gateway else {
         return Ok(Vec::new());
@@ -2473,7 +2488,7 @@ impl TwinManager {
                     ),
                 }
             }
-            (TwinDriverConfig::Firecracker { .. }, identity) => match identity {
+            (driver, identity) if in_slots(driver) => match identity {
                 Some(id) if !id.source_addresses.is_empty() => Ok(Some(id)),
                 _ => Err(
                     "the twin's slot is unknown to the driver; its traffic could not be \
@@ -3104,6 +3119,38 @@ mod tests {
             drop(slot);
             twins.shutdown().await;
         }
+    }
+
+    /// The agent's twins are in network slots like the driver's own: one whose slot is not
+    /// known is refused.
+    #[tokio::test]
+    async fn an_agent_of_slots_needs_each_twins_slot() {
+        let mut cfg = section("gw", serde_json::json!({}));
+        cfg.driver = serde_json::from_value(serde_json::json!({
+            "kind": "agent", "config": { "socket": "/run/rsh-twin-agent/agent.sock" },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let twins = TwinManager::start(
+            cfg,
+            None,
+            Arc::new(TestEnv::default()),
+            TwinGate::new(),
+            Arc::new(MemorySink::new()),
+            Vec::new(),
+            // The pool takes a container kind from a stand-in; the check reads `cfg`.
+            Some(Arc::new(Slotted::default())),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(twins.identity_check(None).is_err());
+        let nameless = rsh_twin::TwinNetworkIdentity::default();
+        assert!(twins.identity_check(Some(nameless.clone())).is_err());
+        let slot = rsh_twin::TwinNetworkIdentity {
+            source_addresses: vec![IpAddr::from([10, 99, 3, 2])],
+            ..nameless
+        };
+        assert_eq!(twins.identity_check(Some(slot.clone())), Ok(Some(slot)));
+        twins.shutdown().await;
     }
 
     fn firecracker_config() -> TwinDriverConfig {

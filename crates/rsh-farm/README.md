@@ -175,7 +175,8 @@ max_pairs_per_peer 8, amplification_ratio 12, amplification_allowance_bytes 4096
 outside `[A-Za-z0-9_-]` replaced by `_`), subject_prefix, redact_secrets), `recorder` (sink
 `memory`/`dir`/`s3`, config, signing_key_file, key_id), `state` (kind `memory`/`bus_kv`,
 max_entries, bucket, actor_key `source_address`/`source_prefix`/`none`), `twins` (driver
-`memory`/`docker`/`firecracker` (Linux with KVM, in the slots of `deploy/twinhost`), pool, kind_by_pool, `identities` (below), `actor_memory_secs` 7776000
+`memory`/`docker`/`firecracker` (Linux with KVM, in the slots of `deploy/twinhost`; the farm
+runs as root)/`agent` (the same through `rsh-twin-agent`; below), pool, kind_by_pool, `identities` (below), `actor_memory_secs` 7776000
 (at least 1: how long what an actor showed counts for twin-first), node_rules, watchlist,
 exchange, replay limits, maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`, `safety` (kill_file, decoy_kill_dir,
 check_interval_ms, `kill_list` {url (https, default: `kill-switches` beside `desired_state.url`)
@@ -231,6 +232,27 @@ A Docker pool with a `gateway` (a default route for twins) is refused, by `--che
 start, when the fake internet's `listen.gateway[]` for its upstreams has an empty
 `trusted_peers` or one that trusts almost anyone, or when no `listen.dns_udp` and
 `listen.dns_tcp` listener is its `dns_upstream`.
+
+**Twin agent (`twins.driver: { kind: agent, config: … }`).** The farm keeps no privilege and
+asks `rsh-twin-agent` (`rsh-twin`, unit `deploy/twinhost/rsh-twin-agent.service`) to make and
+destroy the Firecracker machines, over the agent's Unix socket. `config`: `socket`, `driver`
+(`firecracker`, default; `memory` in tests), `timeouts` (as `twins.pool.timeouts`: how long a
+call waits for its answer, plus 5 s), `retry_ms` (10000: how long a destroy waits for an
+agent that restarts), `max_frame_bytes`. `twins.pool.kinds` holds the same `kind.yaml`
+entries as the agent's `kinds_files`: the agent refuses a spec that differs from its own.
+The fake-internet listeners are checked as for `kind: firecracker`, and a twin whose
+identity names no slot the agent describes is refused.
+
+The farm starts without its agent, and `--check` does not need it. Until the agent answers
+the pool cannot list leftovers, so it makes no twin: misses degrade and SSH sessions stay
+with the emulated shell, as with any empty pool, each refusal in the events and
+`twin_refused`, and the failed sweep in the log at every maintenance round. An agent that
+crashes and restarts within `retry_ms` is ridden through: the new one has swept what the old
+one left and knows none of its twins, which the pool then replaces. One that is away longer
+while the farm holds twins makes their destroy fail, and the pool freezes as with any driver
+that cannot destroy a twin: an operator re-arms it (or `twins.auto_rearm`). The agent
+destroys every twin when no request comes for its `abandon_after_secs`; the farm says it is
+there while it holds any.
 
 Pool quotas (`twins.pool.quotas`) count the twins of HTTP, stream hand-over, SSH sessions and
 forwarding, and RDP sessions, each under the actor key and source address of the session.
@@ -737,7 +759,8 @@ starts from the current time in microseconds. Two nodes must not share a produce
 installed): `e2e_http` (clear HTTP/1, TLS+HTTP/1, TLS+HTTP/2, curl, golden bytes, schema-valid
 events, manifests verify, state across requests and sessions, honey login, degraded miss,
 vuln annotations, honeytokens), `twin` (miss to a twin with both sides recorded, containment
-and recorder failures), `state_store` (a state store that does not answer delays and loses
+and recorder failures), `twin_agent` (the farm starts without its agent, degrades misses and
+uses twins once it answers; the listeners an agent's slots need), `state_store` (a state store that does not answer delays and loses
 no event on a decoy with twins; what an actor showed is known after a restart of the node; the
 variables of a handler that returns no response are saved), `mysql_marks` (the MySQL handshake
 packet and the answer for another plugin are marked in the manifest and the events), `bus`
@@ -883,6 +906,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   in memory (4096 actors) and in the state store (`twins.actor_memory_secs`), so it survives
   a restart only with `state.kind: bus_kv`. With `state.actor_key: none` nothing is remembered
   (warned at start and by `--check`).
+- Twin agent: desired pool limits tighter than a kind's (`vcpus`, `memory_mib`, `disk_mib`,
+  `bandwidth_kbps`) lower the farm's spec, which then differs from the agent's, and every
+  twin of that kind is refused (the error says `limits`). Keep the desired limits at or above
+  those of `kind.yaml`. No metric of its own says that the agent is away.
 - Twin-first memory and the state store: publishing an event never waits for the store, which
   is read and written by tasks of their own. A decision (stream hand-over, RDP, an HTTP miss)
   waits for the read for 2 s at most; after a read that fails or is not answered in time the

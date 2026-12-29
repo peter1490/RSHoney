@@ -34,6 +34,8 @@ mod safety;
 mod secrets_table;
 mod state_store;
 mod twin;
+#[cfg(unix)]
+mod twin_agent;
 
 // Service groups: each module starts with `#![cfg(feature = "svc-<group>")]`; its helpers are
 // declared here behind the same feature so the module can `use crate::svc_<group>_support;`.
