@@ -894,6 +894,10 @@ def check_twin_slot_refusals() -> None:
         ("a fetch proxy", None, {"farm_fetch_proxy": "10.66.1.30:3128", "farm_fakenet": {"config": {}}},
          "gcp", "zone model has no flow"),
         ("a firewall that flushes", None, {}, "gcp", "flush ruleset"),
+        ("an agent socket in a directory the unit does not make", None,
+         {"twin_slots_agent_socket": "/run/rsh/agent.sock"}, "gcp", "twin_slots_agent_socket must be"),
+        ("an agent socket that climbs out of its directory", None,
+         {"twin_slots_agent_socket": "/run/rsh-twin-agent/../agent.sock"}, "gcp", "twin_slots_agent_socket must be"),
     ):
         twin_image(image)
         if label == "a firewall that flushes":

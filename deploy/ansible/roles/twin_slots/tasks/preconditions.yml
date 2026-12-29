@@ -52,6 +52,18 @@
     twin_slots_net: "{{ twin_slots_range.split('.')[0:2] | join('.') }}"
   loop: "{{ range(twin_slots_count | int) | list }}"
 
+# The unit makes this one directory (RuntimeDirectory=) and no other: with a
+# socket anywhere else the agent would fail and be restarted for ever.
+- name: Check where the agent's socket goes
+  ansible.builtin.assert:
+    that:
+      - twin_slots_agent_socket is match('^/run/rsh-twin-agent/[A-Za-z0-9_-][A-Za-z0-9_.-]*$')
+    fail_msg: >-
+      twin_slots_agent_socket must be a file in /run/rsh-twin-agent/, the directory the
+      agent's unit makes, not {{ twin_slots_agent_socket }}.
+    quiet: true
+  when: twin_slots_agent
+
 # nftables.service is followed by the slots' unit, but a flush between them
 # would open the host for up to half a minute (deploy/twinhost, Known gaps).
 - name: Look for a host firewall that flushes
