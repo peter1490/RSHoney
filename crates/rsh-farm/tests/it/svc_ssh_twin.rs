@@ -2386,6 +2386,17 @@ async fn a_real_openssh_server_serves_as_the_twin() {
         Some("kept".into())
     );
 
+    // What one connection leaves, the next one finds: an actor has one machine.
+    std::fs::write(local.join("stage.sh"), "#!/bin/sh\necho ran-$((6*7))\n").unwrap();
+    let target = "admin@127.0.0.1:stage.sh";
+    let out = tool(&ssh, "scp", port, &["stage.sh", target])
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let started = "chmod 700 stage.sh && ./stage.sh";
+    let ran = ssh.exec(port, USER, PASSWORD, false, started).await;
+    assert_eq!(ran.stdout, "ran-42\n", "{ran:?}");
+
     // To the server, the client of a Debian machine and nothing else of the farm.
     let log = docker(&["logs", &twin.name]).await.expect("docker logs");
     assert!(
@@ -2394,11 +2405,12 @@ async fn a_real_openssh_server_serves_as_the_twin() {
     );
     assert!(log.contains("Accepted password for admin"), "{log}");
 
-    let events = farm.wait_summaries(11).await;
+    let events = farm.wait_summaries(13).await;
     assert_events_valid(&events);
+    assert_eq!(twin_ids(&events).len(), 1, "one actor, one twin");
     assert_password_only_in_credentials(&events);
     assert!(twin_events(&events, "unavailable").is_empty(), "{events:?}");
-    assert_eq!(twin_events(&events, "attached").len(), 11);
+    assert_eq!(twin_events(&events, "attached").len(), 13);
     assert_eq!(
         command(&events, remote).pointer("/process/exit_code"),
         Some(&7.into())
