@@ -712,6 +712,52 @@ def slot_host_inventory() -> Path:
     return inventory / "hosts.yml"
 
 
+def check_twin_agent_follows_the_image() -> None:
+    """The agent reads the kinds at its start and its configuration holds only
+    their path: a new image and a changed kind must both change that file, or
+    nothing restarts the agent. The same image twice must not."""
+    host = "farm-1.rsh.internal.example"
+    made = farm_secrets("twin-restart", host)
+    if made is None:
+        return
+    secrets, seed, _ = made
+    firewall_of_role_base()
+    name = "ansible twin_slots: a new image or a changed kind restarts the agent"
+
+    def render() -> str:
+        failed = ansible_render("twin_slots", host, twin_variables(seed), secrets, inventory="gcp")
+        if failed:
+            raise RuntimeError("\n".join(failed)[-1500:])
+        return Path(f"/tmp/render/{host}/twin-agent.yaml").read_text()
+
+    try:
+        twin_image()
+        failed = ansible_render("farm", host, twin_variables(seed), secrets, inventory="gcp")  # the farm's account
+        if failed:
+            raise RuntimeError("\n".join(failed)[-1500:])
+        first, again = render(), render()
+        kind = TWIN_IMAGE / "kind.yaml"
+        changed = kind.read_text().replace("max_pids: 128", "max_pids: 64")
+        if changed == kind.read_text():
+            report(name, ["the stand-in kind.yaml has no max_pids: 128 to change"])
+            return
+        write(kind, changed, 0o644)
+        limit = render()
+        twin_image()  # the same persona, another disk: only the manifest differs
+        image = render()
+    except RuntimeError as error:
+        report(name, [str(error)])
+        return
+    problems = []
+    if first != again:
+        problems.append("the same image renders two configurations: every converge would restart the agent")
+    if limit == first:
+        problems.append("a limit changed in kind.yaml leaves twin-agent.yaml as it was")
+    if image == first:
+        problems.append("another image leaves twin-agent.yaml as it was")
+    report(name, problems)
+
+
 def check_ansible_twin_slots_on_a_twin_host() -> None:
     """A separate slot host: the role accepts its ruleset and installs no agent."""
     host = "twin-1.rsh.internal.example"
@@ -1759,6 +1805,7 @@ def main() -> int:
     check_copy_checksums()
     check_farm_refusals()
     check_ansible_twin_slots()
+    check_twin_agent_follows_the_image()
     check_ansible_twin_slots_on_a_twin_host()
     check_twin_slot_refusals()
     check_contained_twins_are_not_started()
