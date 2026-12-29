@@ -771,6 +771,8 @@ struct Setup {
     fakenet: bool,
     /// The pool's session idle limit, when not the usual.
     idle_ms: Option<u64>,
+    /// Ask the twin agent at this socket, in place of the in-memory driver.
+    agent: Option<std::path::PathBuf>,
 }
 
 async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir) {
@@ -803,6 +805,18 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
             "twin_address": "127.0.0.1",
         }))
         .unwrap();
+    }
+    if let Some(socket) = setup.agent {
+        section.driver = serde_json::from_value(serde_json::json!({
+            "kind": "agent", "config": { "socket": socket, "driver": "memory" },
+        }))
+        .unwrap();
+        // Behind an agent the desired pool is checked against the kind, here a container
+        // standing in for the pool's virtual machine.
+        section.identities.insert(
+            POOL.into(),
+            serde_json::from_value(serde_json::json!({ "stands_in_for": "firecracker" })).unwrap(),
+        );
     }
     let farm = Farm::start(FarmOpts {
         configure: Some(Box::new(move |c: &mut NodeConfig, _| {
@@ -1331,6 +1345,32 @@ async fn without_a_twin_the_fallback_answers() {
     let ssh = login(&farm).await;
     let run = exec(&ssh, "id").await;
     assert!(run.refused && run.stdout.is_empty(), "{run:?}");
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_its_agent_the_fallback_answers() {
+    let twin = engine_twin().await;
+    let nowhere = tempfile::tempdir().unwrap();
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            agent: Some(nowhere.path().join("agent.sock")),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    let run = exec(&ssh, "id").await;
+    assert_eq!(
+        run.out(),
+        "uid=0(root) gid=0(root)\n",
+        "the emulator: {run:?}"
+    );
+    drop(ssh);
+    let events = farm.wait_summaries(1).await;
+    assert_eq!(twin_events(&events, "unavailable").len(), 1, "{events:?}");
+    assert!(twin_events(&events, "attached").is_empty());
     farm.stop().await;
 }
 

@@ -1,0 +1,22 @@
+---
+# Host side of the slots. A farm node runs farm.yml of this role first (from
+# role farm), which needs the farm's user and directories.
+- name: Preconditions
+  ansible.builtin.import_tasks: preconditions.yml
+
+- name: Firecracker and jailer
+  ansible.builtin.import_tasks: firecracker.yml
+
+- name: Check the image
+  ansible.builtin.include_tasks: image.yml
+  when: twin_slots_image_checked is not defined
+
+- name: The network slots
+  ansible.builtin.import_tasks: network.yml
+
+- name: The twin agent
+  ansible.builtin.import_tasks: agent.yml
+  when: twin_slots_agent
+
+- name: Containment and start
+  ansible.builtin.import_tasks: containment.yml

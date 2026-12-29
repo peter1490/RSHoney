@@ -53,7 +53,9 @@ is recorded.
    Anything else gives `kind_not_publishable`; an unparsable value gives `invalid`.
 2. **Own estate** (`own_estate`):
    - the configured `own.networks` and `own.domains` (subdomains included);
-   - decoy-side addresses learned from events (`own.learn_decoy_addresses`);
+   - decoy-side addresses learned from the destination of inbound events
+     (`own.learn_decoy_addresses`). The source of an outbound event is the client that asked
+     for the connection, and is not learned;
    - URL hosts inside either set.
 3. **Deny list** (`deny_listed`): networks, domains, exact values and substrings
    (case-insensitive).

@@ -1,0 +1,20 @@
+---
+rsh_zone: z1_farm
+base_ssh_listen_addresses: ["{{ ansible_host }}"]
+base_auto_reboot: false
+# The data disk of the OpenTofu module google/host. Role farm makes an XFS file
+# system on it when it is empty. It does not set up LUKS: Compute Engine's own
+# encryption at rest is what protects it (deploy/runbooks/gcp.md).
+farm_storage_device: /dev/disk/by-id/google-rsh-data
+farm_version: "0.0.0-placeholder"
+# Twins on this node, in slots (role twin_slots); as twin_slots of the
+# environment file.
+farm_twin_slots_enabled: true
+twin_slots_count: 4
+twin_slots_range: 10.99.0.0/16
+# The control plane on the Kubernetes machine. Required before the first run
+# (public values, not secrets): `rsh-api --print-signing-key` there.
+# farm_trusted_keys: {"<key id>": "<64 hex digits>"}
+farm_control_url: "https://rsh-api-nodes.rsh.internal.example:8443"
+farm_bus_url: "tls://203.0.113.100:4222"
+# farm_s3_endpoint / farm_s3_region: the object store of the captures bucket.

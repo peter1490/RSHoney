@@ -1,0 +1,6 @@
+# Copy to backend.hcl (not committed) and fill from the boundary's own project.
+# A Cloud Storage bucket in an EU location, with uniform bucket-level access,
+# versioning and public access prevention (deploy/runbooks/gcp.md). Credentials:
+# Application Default Credentials of the operator. Placeholders below.
+bucket = "state-t1-sensors-gcp-placeholder"
+prefix = "t1-sensors-gcp"

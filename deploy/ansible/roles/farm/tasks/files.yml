@@ -30,6 +30,14 @@
     - "{{ farm_config_dir }}/catalog/tls"
     - "{{ farm_config_dir }}/catalog/certificates"
 
+- name: Twin slots, their image and what the farm is told about them
+  when: farm_twin_slots_enabled
+  ansible.builtin.include_role:
+    name: twin_slots
+    tasks_from: farm
+  vars:
+    twin_slots_agent: true
+
 - name: Install the catalogue from the controller
   when: farm_catalog_src | length > 0
   ansible.builtin.copy:

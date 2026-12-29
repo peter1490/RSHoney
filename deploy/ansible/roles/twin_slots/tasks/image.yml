@@ -1,0 +1,149 @@
+---
+# The image was built elsewhere (twins/debian/build.sh needs the network of
+# snapshot.debian.org, which a farm node has not) and copied here whole. The
+# digests of its manifest are checked after ownership is root's, so that what is
+# checked is what stays.
+- name: Look at the image directory
+  ansible.builtin.stat:
+    path: "{{ twin_slots_image_dir }}"
+    follow: false
+  register: twin_slots_dir_stat
+
+- name: Look at the files of the image
+  ansible.builtin.stat:
+    path: "{{ twin_slots_image_dir }}/{{ item }}"
+    follow: false
+    get_checksum: false
+  loop:
+    - vmlinuz
+    - initrd.img
+    - disk.img
+    - kind.yaml
+    - manifest.json
+    - twin-net.conf
+    - persona.json
+    - host-keys
+    - host-keys/ssh_host_ed25519_key
+    - host-keys/ssh_host_ecdsa_key
+    - host-keys/ssh_host_rsa_key
+  register: twin_slots_files
+
+- name: Refuse an image directory that is not one
+  ansible.builtin.assert:
+    that:
+      - twin_slots_dir_stat.stat.isdir | default(false)
+      - twin_slots_files.results | rejectattr('stat.exists') | list | length == 0
+      - twin_slots_files.results | selectattr('stat.islnk', 'defined') | selectattr('stat.islnk') | list | length == 0
+    fail_msg: >-
+      {{ twin_slots_image_dir }} is not a complete twin image. Build it with
+      `twins/debian/build.sh <persona> <dir>` on a build machine and copy the
+      whole directory here (rsync --sparse, or tar --sparse).
+    quiet: true
+
+- name: The group of the jailed machines
+  ansible.builtin.group:
+    name: "{{ twin_slots_group }}"
+    gid: "{{ twin_slots_gid }}"
+    system: true
+
+# A copy made as another user can leave a file that user may rewrite. Modes as
+# twins/debian/build.sh leaves them; only the disk is for the jail's group.
+- name: Give the image to root
+  ansible.builtin.file:
+    path: "{{ twin_slots_image_dir }}{{ item.path }}"
+    state: "{{ item.state | default('file') }}"
+    owner: root
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "", state: directory, mode: "0755" }
+    - { path: /vmlinuz, mode: "0644" }
+    - { path: /initrd.img, mode: "0644" }
+    - { path: /disk.img, mode: "0640", group: "{{ twin_slots_group }}" }
+    - { path: /kind.yaml, mode: "0644" }
+    - { path: /manifest.json, mode: "0644" }
+    - { path: /twin-net.conf, mode: "0644" }
+    - { path: /persona.json, mode: "0600" }
+    - { path: /host-keys, state: directory, mode: "0700" }
+    - { path: /host-keys/ssh_host_ed25519_key, mode: "0600" }
+    - { path: /host-keys/ssh_host_ecdsa_key, mode: "0600" }
+    - { path: /host-keys/ssh_host_rsa_key, mode: "0600" }
+  loop_control:
+    label: "{{ item.path | default('.', true) }}"
+
+- name: Digest the manifest
+  ansible.builtin.stat:
+    path: "{{ twin_slots_image_dir }}/manifest.json"
+    checksum_algorithm: sha256
+  register: twin_slots_manifest_stat
+
+- name: Refuse a manifest that is not the pinned one
+  ansible.builtin.assert:
+    that:
+      - twin_slots_manifest_sha256 | length == 0 or twin_slots_manifest_stat.stat.checksum == twin_slots_manifest_sha256
+    fail_msg: "manifest.json of {{ twin_slots_image_dir }} does not match twin_slots_manifest_sha256"
+    quiet: true
+
+- name: Read the manifest, the kind and the image's network lines
+  ansible.builtin.slurp:
+    src: "{{ twin_slots_image_dir }}/{{ item }}"
+  register: twin_slots_texts
+  loop: [manifest.json, kind.yaml, twin-net.conf]
+
+- name: Parse them
+  ansible.builtin.set_fact:
+    twin_slots_manifest: "{{ twin_slots_texts.results[0].content | b64decode | from_json }}"
+    twin_slots_kinds: "{{ twin_slots_texts.results[1].content | b64decode | from_yaml }}"
+    twin_slots_guest: >-
+      {{ dict(twin_slots_texts.results[2].content | b64decode
+              | regex_findall('(?m)^(GUEST_ADDRESS|GUEST_PREFIX|GATEWAY|SERVICE_PORTS)=([0-9.,/ ]+?)\s*$')) }}
+
+- name: Refuse an image of another build or architecture
+  ansible.builtin.assert:
+    that:
+      - twin_slots_manifest.builder == 'twins/debian'
+      - "twin_slots_manifest.arch == {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']]"
+      - twin_slots_manifest.kind is match('^[a-z0-9][a-z0-9-]{0,62}$')
+      - twin_slots_kinds | length == 1
+      - twin_slots_kinds[0].spec.kind == twin_slots_manifest.kind
+      - twin_slots_kinds[0].spec.backend.driver == 'firecracker'
+      - twin_slots_kinds[0].spec.backend.source.kernel_path == twin_slots_image_dir ~ '/vmlinuz'
+      - twin_slots_kinds[0].spec.backend.source.initrd_path == twin_slots_image_dir ~ '/initrd.img'
+      - twin_slots_kinds[0].spec.backend.source.rootfs_path == twin_slots_image_dir ~ '/disk.img'
+    fail_msg: >-
+      {{ twin_slots_image_dir }} holds an image for {{ twin_slots_manifest.arch }} of
+      the kind {{ twin_slots_manifest.kind }}, or one built for another directory
+      (build.sh takes INSTALL_DIR). This host is {{ ansible_facts['architecture'] }}.
+    quiet: true
+
+- name: Check that the image's network lines are those of its kind
+  ansible.builtin.assert:
+    that:
+      - twin_slots_guest.GUEST_ADDRESS == twin_slots_kinds[0].spec.network.twin_address
+      - twin_slots_guest.GATEWAY == twin_slots_kinds[0].spec.network.gateway
+      - twin_slots_guest.GUEST_PREFIX == twin_slots_kinds[0].spec.network.subnet.split('/')[1]
+      - twin_slots_guest.SERVICE_PORTS is defined
+    fail_msg: "twin-net.conf of {{ twin_slots_image_dir }} does not agree with its kind.yaml"
+    quiet: true
+
+- name: Digest the image
+  ansible.builtin.stat:
+    path: "{{ twin_slots_image_dir }}/{{ item }}"
+    checksum_algorithm: sha256
+  register: twin_slots_digests
+  loop: [vmlinuz, initrd.img, disk.img]
+
+- name: Refuse a file that is not the one the build wrote
+  ansible.builtin.assert:
+    that:
+      - item.stat.checksum == twin_slots_manifest.files[item.item].sha256
+      - item.stat.size == twin_slots_manifest.files[item.item].bytes
+    fail_msg: "{{ item.item }} of {{ twin_slots_image_dir }} does not match its manifest.json; copy the image again"
+    quiet: true
+  loop: "{{ twin_slots_digests.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Remember that the image is checked
+  ansible.builtin.set_fact:
+    twin_slots_image_checked: true

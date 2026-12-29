@@ -1,0 +1,58 @@
+---
+- name: Look for KVM
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: twin_slots_kvm
+  failed_when: not twin_slots_kvm.stat.exists
+  when: not twin_slots_container_test
+
+- name: Install Firecracker and jailer
+  when: twin_slots_install_binaries
+  vars:
+    twin_slots_release: >-
+      firecracker-v{{ twin_slots_firecracker_version }}-{{ ansible_facts['architecture'] }}
+    twin_slots_release_dir: /usr/local/lib/rsh-firecracker/{{ twin_slots_release }}
+  block:
+    - name: Verify the release archive on the controller
+      ansible.builtin.stat:
+        path: "{{ twin_slots_firecracker_artifact }}"
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      register: twin_slots_archive
+
+    - name: Refuse an archive whose digest is not the pinned one
+      ansible.builtin.assert:
+        that:
+          - twin_slots_archive.stat.exists
+          - twin_slots_archive.stat.checksum == twin_slots_firecracker_sha256[ansible_facts['architecture']]
+        fail_msg: "{{ twin_slots_firecracker_artifact }} is missing or does not match twin_slots_firecracker_sha256"
+        quiet: true
+
+    - name: Directory of the release
+      ansible.builtin.file:
+        path: "{{ twin_slots_release_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Unpack the release
+      ansible.builtin.unarchive:
+        src: "{{ twin_slots_firecracker_artifact }}"
+        dest: "{{ twin_slots_release_dir }}"
+        extra_opts: [--strip-components=1]
+        creates: "{{ twin_slots_release_dir }}/jailer-v{{ twin_slots_firecracker_version }}-{{ ansible_facts['architecture'] }}"
+        owner: root
+        group: root
+
+    - name: Put the two programs where the driver looks for them
+      ansible.builtin.copy:
+        src: "{{ twin_slots_release_dir }}/{{ item }}-v{{ twin_slots_firecracker_version }}-{{ ansible_facts['architecture'] }}"
+        remote_src: true
+        dest: "/usr/local/bin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [firecracker, jailer]
+      notify: Restart the twin agent

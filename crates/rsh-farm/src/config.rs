@@ -907,6 +907,13 @@ pub enum TwinDriverConfig {
         /// Driver settings.
         config: rsh_twin::driver::firecracker::FirecrackerDriverConfig,
     },
+    /// The twin agent of this host (`rsh-twin-agent`), which runs the Firecracker driver as
+    /// root for a farm with no privilege. The farm starts without it and uses twins once it
+    /// answers.
+    Agent {
+        /// Where it is.
+        config: rsh_twin::driver::agent::AgentDriverConfig,
+    },
 }
 
 /// Fake internet for twins.

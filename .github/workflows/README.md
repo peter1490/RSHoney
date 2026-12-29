@@ -70,7 +70,8 @@ is.
 1. **gate**: tag must equal the workspace version; fmt, clippy and tests (with
    `rsh-farm/all-services`, without the performance tests), cargo-deny, pins.
    The released rsh-farm binary and image are built with `all-services`.
-2. **binaries**: `x86_64-` and `aarch64-unknown-linux-gnu` on native runners;
+2. **binaries**: `x86_64-` and `aarch64-unknown-linux-gnu` on native runners, of each
+   service and of `rsh-twin-agent` (the root service of a twin host, no image);
    reproducible tarballs (`SOURCE_DATE_EPOCH` = commit time), `SHA256SUMS`,
    a Sigstore bundle per file (`cosign sign-blob`, keyless), and a GitHub
    build-provenance attestation.

@@ -74,6 +74,10 @@ KINDS = {"external", "host", "hostnet", "k8s"}
 PLANES = {"infra", "decoy"}
 VIAS = {"public", "private", "local", "tunnel"}
 PROTOS = {"tcp", "udp", "icmp", "any"}
+# The two sides of a twin slot's link (deploy/twinhost): 10.99.<i>.2 and .1.
+SLOT_ROLES = {"guest": 2, "host": 1}
+MAX_SLOTS = 64  # twin-net.sh
+PROVIDER_FIREWALLS = {"public_interfaces", "all_interfaces"}
 NETS = {"public": "pub", "private": "prv", "local": "loc"}
 NET_FROM_ABBR = {v: k for k, v in NETS.items()}
 TABLE = "rsh_zone"
@@ -181,7 +185,14 @@ class Model:
         return self.zones[zid]["kind"]
 
     def hosted(self, host: str) -> list[str]:
-        return [z for z, d in self.zones.items() if d.get("kind") == "hostnet" and d.get("hosted_on") == host]
+        """The host-local zones of `host` in every environment. Twin slots are placed
+        by the environment: see `Env.hosted`."""
+        return [z for z, d in self.zones.items()
+                if d.get("kind") == "hostnet" and not d.get("slot") and d.get("hosted_on") == host]
+
+    def slot(self, zid: str) -> str | None:
+        """`guest` or `host` for the two zones of the twin slots, else None."""
+        return self.zones.get(zid, {}).get("slot")
 
 
 def _as_list(v) -> list:
@@ -231,14 +242,22 @@ def load_model(path: Path = DEFAULT_MODEL) -> Model:
         if z.get("kind") not in KINDS:
             errors.append(f"zone {zid}: kind must be one of {sorted(KINDS)}")
         if z.get("kind") == "hostnet":
-            if zones.get(z.get("hosted_on"), {}).get("kind") != "host":
+            hosted_on = z.get("hosted_on")
+            # A slot zone lists the hosts an environment may put it on.
+            hosts = _as_list(hosted_on) if z.get("slot") else [hosted_on]
+            if not hosts or any(not isinstance(h, str) or zones.get(h, {}).get("kind") != "host" for h in hosts):
                 errors.append(f"zone {zid}: hosted_on must name a host zone")
             if not z.get("interfaces"):
                 errors.append(f"zone {zid}: hostnet zones need interfaces")
+        if "slot" in z and (z.get("kind") != "hostnet" or z.get("slot") not in SLOT_ROLES):
+            errors.append(f"zone {zid}: slot is one of {sorted(SLOT_ROLES)}, on a hostnet zone")
         if z.get("kind") == "k8s" and (not z.get("namespace") or not isinstance(z.get("selector"), dict)):
             errors.append(f"zone {zid}: k8s zones need namespace and selector")
         if z.get("kind") == "host" and not z.get("ansible_group"):
             errors.append(f"zone {zid}: host zones need ansible_group")
+    for role in SLOT_ROLES:
+        if sum(1 for z in zones.values() if z.get("slot") == role) > 1:
+            errors.append(f"zones: at most one zone may be the slots' {role} side")
     for sid, s in services.items():
         if s.get("proto") not in PROTOS:
             errors.append(f"service {sid}: proto must be one of {sorted(PROTOS)}")
@@ -372,6 +391,8 @@ def check_invariants(model: Model) -> list[str]:
                     svc = model.services[guard["service"]]
                     if "to" in guard and not _match(guard["to"], f.dst):
                         continue
+                    if _match_any(guard.get("except_to"), f.dst):
+                        continue
                     if f.proto == "any":
                         # Every protocol includes the management port, unless the
                         # destination runs no management service (decoy plane,
@@ -404,13 +425,61 @@ class Env:
     zones: dict[str, dict[str, list[str]]]
     twin_networks: list[dict]
     outputs: list[str]
+    slot_host: str | None = None  # `twin_slots.host`; None: no twin slots here
+    provider_filters_private: bool = False  # `provider_firewall: all_interfaces`
 
     def addrs(self, zid: str, net: str) -> list[str]:
         return list(self.zones.get(zid, {}).get(net) or [])
 
+    def hosted(self, model: Model, host: str) -> list[str]:
+        """The host-local zones of `host` here, the twin slots included."""
+        slots = [z for z in model.zones if model.slot(z)] if host == self.slot_host else []
+        return model.hosted(host) + slots
 
-def load_env(name: str, model: Model) -> Env:
-    path = ENV_DIR / f"{name}.yaml"
+
+def _twin_slots(model: Model, spec, zones: dict, twin_networks: list, where: str,
+                errors: list[str]) -> str | None:
+    """Checks `twin_slots` and writes the slot zones' addresses into `zones`."""
+    if not isinstance(spec, dict) or set(spec) != {"host", "count", "range"}:
+        errors.append(f"{where}: twin_slots takes exactly host, count and range")
+        return None
+    slot_zones = {d["slot"]: z for z, d in model.zones.items() if d.get("slot")}
+    host = spec["host"]
+    if set(slot_zones) != set(SLOT_ROLES) or any(
+            host not in _as_list(model.zones[z]["hosted_on"]) for z in slot_zones.values()):
+        errors.append(f"{where}: twin_slots.host: the model has no twin slots on {host!r}")
+        return None
+    count = spec["count"]
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_SLOTS:
+        errors.append(f"{where}: twin_slots.count is 1 to {MAX_SLOTS}")
+        return None
+    m = re.fullmatch(r"([0-9]{1,3})\.([0-9]{1,3})\.0\.0/16", str(spec["range"]))
+    try:
+        net = ipaddress.ip_network(spec["range"]) if m else None
+    except ValueError:
+        net = None
+    if net is None or not net.is_private:
+        errors.append(f"{where}: twin_slots.range is a private /16 such as 10.99.0.0/16")
+        return None
+    for zid, nets in zones.items():
+        for cidrs in (nets or {}).values():
+            for c in cidrs or []:
+                try:
+                    other = ipaddress.ip_network(c, strict=True)
+                except ValueError:
+                    continue  # reported with the zone
+                if other.version == 4 and other.prefixlen and other.overlaps(net):
+                    errors.append(f"{where}: twin_slots.range overlaps {c} of zone {zid}")
+    if host == "z2_twin_host" and any(str(n.get("name", "")).startswith("rshtw") for n in twin_networks):
+        errors.append(f"{where}: a twin network named rshtw<i> and a twin slot are two interfaces "
+                      "of one name: remove twin_networks from a slot host")
+    for role, zid in slot_zones.items():
+        zones[zid] = {"local": [f"{m.group(1)}.{m.group(2)}.{i}.{SLOT_ROLES[role]}/32" for i in range(count)]}
+    return host
+
+
+def load_env(name: str, model: Model, directory: Path = ENV_DIR) -> Env:
+    path = directory / f"{name}.yaml"
     try:
         data = yaml_load(path.read_text(encoding="utf-8"))
     except OSError as e:
@@ -420,9 +489,11 @@ def load_env(name: str, model: Model) -> Env:
     zones = data.get("zones") or {}
     errors = []
     for zid in model.zones:
-        if zid not in zones:
+        if zid not in zones and not model.slot(zid):
             errors.append(f"{path}: zone {zid} has no entry (use {{}} for none)")
     for zid, nets in zones.items():
+        if model.slot(zid) and nets:
+            errors.append(f"{path}: zone {zid}: its addresses come from twin_slots; give none")
         if zid not in model.zones:
             errors.append(f"{path}: unknown zone {zid}")
             continue
@@ -447,10 +518,17 @@ def load_env(name: str, model: Model) -> Env:
             errors.append(f"{path}: twin network {s} is outside z2_twin")
     if sorted((zones.get("z2_fakenet") or {}).get("local") or []) != gws:
         errors.append(f"{path}: z2_fakenet.local must list exactly the twin network gateways {gws}")
+    provider = data.get("provider_firewall", "public_interfaces")
+    if provider not in PROVIDER_FIREWALLS:
+        errors.append(f"{path}: provider_firewall is one of {sorted(PROVIDER_FIREWALLS)}")
+    slot_host = None
+    if data.get("twin_slots") is not None and not errors:
+        slot_host = _twin_slots(model, data["twin_slots"], zones, tn, str(path), errors)
     if errors:
         raise ModelError("\n".join(errors))
     return Env(name=name, zones={k: (v or {}) for k, v in zones.items()}, twin_networks=tn,
-               outputs=list(data.get("outputs") or []))
+               outputs=list(data.get("outputs") or []), slot_host=slot_host,
+               provider_filters_private=provider == "all_interfaces")
 
 
 def split_family(cidrs: list[str]) -> tuple[list[str], list[str]]:
@@ -521,9 +599,28 @@ class NftBuilder:
         if text not in self.chains[chain]:
             self.chains[chain].append(text)
 
+    def slot_input(self, guest: str) -> None:
+        """What the twin slots may send to the host that holds them, then the drop
+        that keeps every later rule of this chain and of `forward` from them.
+
+        deploy/twinhost/twin-net.sh redirects a twin's TCP and DNS to these two
+        listeners in its own table; this ruleset only accepts what arrives there.
+        """
+        m, iface = self.model, self.model.zone(guest)["interfaces"][0]
+        for f in m.flows:
+            if f.src != guest or m.slot(f.dst) != "host":
+                continue
+            s, d = self.ref(f.src, "local", 4), self.ref(f.dst, "local", 4)
+            if s and d:
+                self.add("input", f'iifname "{iface}" ip saddr {s} ip daddr {d} {_ports_expr(f.proto, f.ports)} '
+                                  f'accept comment "flow:{f.id}"')
+        self.counters.append("twin_input_blocked")
+        self.add("input", f'iifname "{iface}" counter name "twin_input_blocked" drop comment "guard:twin-input"')
+
     def build(self) -> str:
         m, host = self.model, self.host
-        hosted = set(m.hosted(host))
+        hosted = set(self.env.hosted(m, host))
+        slot_guest = next((z for z in sorted(hosted) if m.slot(z) == "guest"), None)
         hosted_ifaces = {z: m.zone(z)["interfaces"] for z in hosted}
         # Guards (drops) first, so that no later accept can bypass them.
         if "z1_decoys" in hosted:
@@ -539,9 +636,21 @@ class NftBuilder:
             for rule in INFRA[chain]:
                 if _infra_name(rule) not in excluded:
                     self.add(chain, rule)
+                # Right after the replies to what this host opened, so that no
+                # other rule of the chain is reachable from a twin.
+                if slot_guest and _infra_name(rule) == "stateful" and chain == "input":
+                    self.slot_input(slot_guest)
+                if slot_guest and _infra_name(rule) == "stateful" and chain == "forward":
+                    self.counters.append("twin_egress_blocked")
+                    iface = m.zone(slot_guest)["interfaces"][0]
+                    self.add("forward", f'iifname "{iface}" counter name "twin_egress_blocked" drop comment "guard:twin-egress"')
         for f in m.flows:
             if f.plane == "decoy" and m.kind(f.dst) == "host":
                 continue  # captured before the IP stack (rsh-edge netdev drop): cloud layer only
+            if m.slot(f.src) == "guest":
+                continue  # slot_input above
+            if m.slot(f.dst) == "guest" and (f.via == "local") != (f.src == self.env.slot_host):
+                continue  # `local` is the slot host itself, `private` another machine
             src_here = f.src == host
             dst_here = f.dst == host
             src_hosted = f.src in hosted
@@ -553,6 +662,12 @@ class NftBuilder:
             if f.only_uid:
                 uid = f"meta skuid {'0' if f.only_uid == 'root' else chr(34) + f.only_uid + chr(34)}"
             comment = f'comment "flow:{f.id}"'
+            if src_here and dst_hosted and m.slot(f.dst):
+                # The slot host's own relay and health probes.
+                d = self.ref(f.dst, "local", 4)
+                if d:
+                    self.add("output", f'oifname "{hosted_ifaces[f.dst][0]}" ip daddr {d} {l4} {uid} accept {comment}'.replace("  ", " "))
+                continue
             if src_hosted and dst_hosted:
                 # Local redirect: twin -> fake internet on the same bridge.
                 iface = hosted_ifaces[f.src][0]
@@ -687,7 +802,10 @@ def gen_cloud(model: Model, env: Env) -> str:
         inbound, outbound = [], []
         for f in model.flows:
             if f.via != "public":
-                continue
+                if not (env.provider_filters_private and f.via == "private"):
+                    continue
+                if "hostnet" in (model.kind(f.src), model.kind(f.dst)):
+                    continue  # would need a provider route as well: not generated
             if f.dst == host:
                 cidrs = sorted(env.addrs(f.src, peer_net(model, env, f.src, f.via) or "public"), key=_net_key)
                 if cidrs:
@@ -706,9 +824,11 @@ def gen_cloud(model: Model, env: Env) -> str:
             "inbound": inbound,
             "outbound": outbound,
         }
+    filtered = ("The provider firewall filters every interface: private-network flows between hosts are listed too."
+                if env.provider_filters_private else
+                "Provider firewalls filter public interfaces only; private-network flows are enforced on hosts.")
     doc = {
-        "_comment": [line.format(env=env.name) for line in HEADER_LINES]
-        + ["Provider firewalls filter public interfaces only; private-network flows are enforced on hosts."],
+        "_comment": [line.format(env=env.name) for line in HEADER_LINES] + [filtered],
         "environment": env.name,
         "default": {"inbound": "drop", "outbound": "drop"},
         "zones": zones_out,
@@ -886,9 +1006,22 @@ class AddressIndex:
         return self.by_set.get(tuple(sorted(cidrs, key=_net_key)), [])
 
 
-def _covering(model: Model, p: Permit) -> list[Flow]:
+def _placed(model: Model, env: Env, f: Flow) -> bool:
+    """A flow to a twin slot exists only as the environment places the slots."""
+    if not (model.slot(f.src) or model.slot(f.dst)):
+        return True
+    if env.slot_host is None:
+        return False
+    if model.slot(f.dst) == "guest" and model.kind(f.src) == "host":
+        return f.via == ("local" if f.src == env.slot_host else "private")
+    return True
+
+
+def _covering(model: Model, p: Permit, env: Env | None = None) -> list[Flow]:
     out = []
     for f in model.flows:
+        if env is not None and not _placed(model, env, f):
+            continue
         if p.layer == "host" and f.plane == "decoy" and model.kind(f.dst) == "host":
             # Decoy traffic to a sensor is captured before the IP stack and
             # dropped there (rsh-edge netdev table). A host firewall that
@@ -911,10 +1044,10 @@ def _covering(model: Model, p: Permit) -> list[Flow]:
     return out
 
 
-def judge(model: Model, permits: list[Permit]) -> list[str]:
+def judge(model: Model, permits: list[Permit], env: Env | None = None) -> list[str]:
     out = []
     for p in permits:
-        flows = _covering(model, p)
+        flows = _covering(model, p, env)
         if not flows:
             out.append(f"{p.where}: permits {p.src} -> {p.dst} {p.proto}/{_fmt_ports(p.ports)}"
                        f"{' uid=' + p.uid if p.uid else ''}, which no flow of the model lists")
@@ -1069,7 +1202,7 @@ def check_nft(model: Model, env: Env, host: str, text: str, label: str) -> list[
             out.append(f"{label}: unexpected chain {name}")
         if name == "prerouting" and (c["type"] != "nat" or c["hook"] != "prerouting"):
             out.append(f"{label}: chain prerouting must be a nat prerouting chain")
-    hosted = set(model.hosted(host))
+    hosted = set(env.hosted(model, host))
     excluded_infra = set(model.zone(host).get("infra_exclude") or [])
     iface_zone = {}
     for z in hosted:
@@ -1199,7 +1332,23 @@ def check_nft(model: Model, env: Env, host: str, text: str, label: str) -> list[
                 out.append(f"{where}: only the reserved table may be excluded")
                 continue
             permits.append(Permit(where, src, dst, proto, ports, uid, excl, claimed, uid_enforceable=cname == "output"))
-    out += judge(model, permits)
+    out += judge(model, permits, env)
+    # Twin slots: nothing but the slots' own rules may be reachable from them.
+    for z in sorted(hosted):
+        if model.slot(z) != "guest":
+            continue
+        iface = model.zone(z)["interfaces"][0]
+        for cname, guard, counter in (("input", "guard:twin-input", "twin_input_blocked"),
+                                      ("forward", "guard:twin-egress", "twin_egress_blocked")):
+            rules = chains.get(cname, {}).get("rules", [])
+            drop = f'iifname "{iface}" counter name "{counter}" drop comment "{guard}"'
+            if drop not in rules:
+                out.append(f"{label}: chain {cname}: missing {guard} ({drop})")
+                continue
+            early = {r for r in INFRA[cname] if _infra_name(r) in ("loopback", "invalid", "stateful")}
+            for n, rule in enumerate(rules[:rules.index(drop)]):
+                if rule not in early and not rule.startswith(f'iifname "{iface}" '):
+                    out.append(f"{label}: chain {cname} rule {n + 1}: comes before {guard}, so a twin may reach it")
     # Required guards.
     if "z1_decoys" in hosted and "guard:decoy-leak" not in text:
         out.append(f"{label}: missing guard:decoy-leak (decoy-sourced packets must leave by the tunnel only)")
@@ -1238,8 +1387,9 @@ def check_cloud(model: Model, env: Env, text: str, label: str) -> list[str]:
                 for pz, _net in peers:
                     src, dst = (pz, host) if direction == "inbound" else (host, pz)
                     p = Permit(where, src, dst, proto, ports, None, False, (r.get("flow"),))
+                    seen = {"public", "private"} if env.provider_filters_private else {"public"}
                     flows = [f for f in model.flows if f.src == src and f.dst == dst and f.covers(proto, ports)
-                             and f.via == "public"]
+                             and f.via in seen and "hostnet" not in (model.kind(f.src), model.kind(f.dst))]
                     # The cloud layer cannot express uid or reserved-address
                     # exclusions; those flows are narrowed by the host ruleset.
                     if flows and r.get("flow") in {f.id for f in flows}:
@@ -1251,7 +1401,8 @@ def check_cloud(model: Model, env: Env, text: str, label: str) -> list[str]:
                         break
                     del p
                 if not ok:
-                    out.append(f"{where}: permits {direction} {proto}/{_fmt_ports(ports)} with {r.get('cidrs')}, which no public flow lists")
+                    layer = "public or private" if env.provider_filters_private else "public"
+                    out.append(f"{where}: permits {direction} {proto}/{_fmt_ports(ports)} with {r.get('cidrs')}, which no {layer} flow lists")
     return out
 
 

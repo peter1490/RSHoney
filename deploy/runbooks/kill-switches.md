@@ -114,7 +114,7 @@ Run from the bastion, in `deploy/ansible/` (`ansible.cfg` forks 10; `strategy: f
 |---|---|---|
 | Decoy | `ansible-playbook playbooks/kill-switch.yml -e '{"kill_scope":"decoy","kill_decoys":["dcy_…"]}'` | a kill file per decoy on every farm node; rsh-farm reads the directory every second |
 | Sensor / group | `ansible-playbook playbooks/kill-switch.yml -e '{"kill_scope":"sensor","kill_addresses":["<public addresses of the sensors>"]}'` | farm nodes drop the sensors' tunnels: their decoys go dark |
-| Decoy plane | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=zone` | farm: hub port dropped and node kill file; twin hosts: agent stopped, bridges down (`rsh-twin-contain`) |
+| Decoy plane | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=zone` | farm: hub port dropped and node kill file; twin hosts and farms with their own twins: agent stopped, bridges down or slots removed (`rsh-twin-contain`) |
 | Global | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=all`, then power off the sensors (provider API per account) | everything above; sensors dark even if a hub were bypassed |
 | Lift | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=clear` (two people, after review) | removes every rule and every kill file, including ones made by hand; restarts rsh-farm after a node kill, which re-arms the twins |
 
@@ -141,9 +141,13 @@ The playbook ends by checking this and fails a decoy kill on a node that would i
 name them.
 
 A switch lifted here does not release an application switch, and the other way round.
+Lifting does not bring twins back: on a host with slots, `systemctl start
+rsh-twin-net.service rsh-twin-agent.service` (the second only on a farm); on a bridge host,
+reboot it or bring its bridges up and start the agent.
 
-Automatic: a failed twin egress self-test triggers `rsh-twin-contain`; a recorder or
-containment failure on a farm node closes its twin gate (Replica continues).
+Automatic: a failed twin egress self-test, or a failed slot check, triggers
+`rsh-twin-contain`; a recorder or containment failure on a farm node closes its twin gate
+(Replica continues).
 
 ## Without Ansible (bastion down)
 

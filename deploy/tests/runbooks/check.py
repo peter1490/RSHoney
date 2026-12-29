@@ -33,7 +33,11 @@ EXTERNAL = {
     "ansible", "ansible-playbook", "cargo", "curl", "docker", "grep", "install", "ip",
     "journalctl", "kubectl", "kustomize", "nats", "nc", "nft", "openssl", "python3",
     "sh", "ss", "systemctl", "tar", "tofu", "touch", "wg",
+    # The operator's own machine and a cloud's (runbooks/gcp.md).
+    "apt-get", "cd", "export", "for", "gcloud", "ls", "sha256sum", "ssh", "ssh-keygen", "ssh-keyscan",
 }
+# Ignored by git: what a runbook has its reader put there.
+UNTRACKED = ("deploy/ansible/artifacts/",)
 # What a program's name looks like: not a setting (`serial: 1`), a status or a
 # piece of a document.
 PROGRAM = re.compile(r"[a-z][a-z0-9_./-]*")
@@ -57,7 +61,10 @@ SHELL_OPERATORS = {"|", "||", ";", ">", ">>", "<", "2>&1", "&"}
 
 def snippets(text: str):
     """Code blocks (one command per line) and inline code spans."""
-    for block in re.findall(r"^```[a-z]*\n(.*?)^```", text, re.M | re.S):
+    for language, block in re.findall(r"^```([a-z]*)\n(.*?)^```", text, re.M | re.S):
+        # Not commands: a diagram, or the content of a file.
+        if language in ("hcl", "text"):
+            continue
         joined = re.sub(r"\\\n\s*", " ", block)
         for line in joined.splitlines():
             line = line.split(" #")[0].strip()
@@ -157,7 +164,12 @@ class Checker:
             self.fail(book, snippet, f"{wanted} has no {verb}")
 
     def playbook(self, book: str, snippet: str, words: list[str]) -> None:
-        files = [w for w in words if w.endswith(".yml")]
+        inventories = [words[i + 1] for i, w in enumerate(words[:-1]) if w in ("-i", "--inventory")]
+        for inventory in inventories:
+            if not inventory.startswith("<") and not (ANSIBLE / inventory).exists():
+                self.fail(book, snippet, f"{inventory} does not exist")
+        files = [w for i, w in enumerate(words)
+                 if w.endswith(".yml") and (i == 0 or words[i - 1] not in ("-i", "--inventory"))]
         if not files:
             return self.fail(book, snippet, "no playbook named")
         path = ANSIBLE / files[0]
@@ -312,6 +324,8 @@ class Checker:
             if m[1] not in self.sources:
                 self.fail(book, snippet, f"no crate reads {m[1]}")
             words = words[1:]
+        if words[:1] == ["sudo"]:
+            words = words[1:]
         if not words:
             return
         head, rest = words[0], words[1:]
@@ -320,7 +334,7 @@ class Checker:
         # made at set-up.
         for word in words if head != "kubectl" else []:
             if (re.fullmatch(r"(deploy|crates|schemas)/[\w./-]+", word) and not word.endswith("/.env")
-                    and not (ROOT / word).exists()):
+                    and not word.startswith(UNTRACKED) and not (ROOT / word).exists()):
                 self.fail(book, snippet, f"{word} does not exist")
         if head in INTERPRETERS and rest and rest[0].endswith((".py", ".sh")):
             # `python3 deploy/zones/zonectl.py check`: the script must exist;

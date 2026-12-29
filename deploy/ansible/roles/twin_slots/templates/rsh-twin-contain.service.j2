@@ -1,0 +1,16 @@
+# {{ ansible_managed }} (role twin_slots)
+# Fail closed, by hand (playbooks/kill-switch.yml) or when the slot check fails:
+# the agent stops (it destroys every twin) and the slots are removed, which
+# leaves no path to or from a twin. To bring them back after review:
+#   systemctl start rsh-twin-net.service{% if twin_slots_agent %} rsh-twin-agent.service{% endif %}
+
+[Unit]
+Description=RSHoney twin containment (agent stopped, slots removed)
+
+[Service]
+Type=oneshot
+# Every step is tried whatever the others did ("-").
+ExecStart=-/bin/systemctl stop rsh-twin-agent.service
+ExecStart=-/bin/systemctl stop rsh-twin-net.service
+ExecStart=-/usr/local/sbin/twin-net.sh down
+ExecStart=/usr/bin/logger -p auth.crit -t rsh-twin-contain "twins contained: agent stopped, slots removed"

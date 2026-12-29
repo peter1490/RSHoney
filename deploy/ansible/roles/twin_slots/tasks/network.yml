@@ -1,0 +1,50 @@
+---
+- name: Packages of the slots
+  ansible.builtin.apt:
+    name: [nftables, iproute2, util-linux, conntrack]
+    state: present
+    install_recommends: false
+  when: not twin_slots_container_test
+
+- name: Install the slot script
+  ansible.builtin.copy:
+    src: "{{ twin_slots_twinhost_dir }}/twin-net.sh"
+    dest: /usr/local/sbin/twin-net.sh
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart the twin slots
+
+- name: Directory of the configuration
+  ansible.builtin.file:
+    path: /etc/rsh
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# `slots` reads the configuration and prints the slots, without touching anything.
+- name: Write the slot configuration
+  ansible.builtin.template:
+    src: twin-net.conf.j2
+    dest: /etc/rsh/twin-net.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/local/sbin/twin-net.sh -c %s slots
+  notify: Restart the twin slots
+
+- name: Install the slot units
+  ansible.builtin.copy:
+    src: "{{ twin_slots_twinhost_dir }}/{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - rsh-twin-net.service
+    - rsh-twin-net-check.service
+    - rsh-twin-net-check.timer
+  notify:
+    - Reload systemd for the slots
+    - Restart the twin slots

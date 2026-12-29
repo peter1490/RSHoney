@@ -54,6 +54,15 @@ impl ResourceLimits {
         (u64::from(self.bandwidth_kbit) * 1000 / 8).max(1)
     }
 
+    /// Whether no limit is above `max`'s.
+    pub fn within(&self, max: &Self) -> bool {
+        self.cpu_millis <= max.cpu_millis
+            && self.memory_mib <= max.memory_mib
+            && self.disk_mib <= max.disk_mib
+            && self.bandwidth_kbit <= max.bandwidth_kbit
+            && self.max_pids <= max.max_pids
+    }
+
     /// Checks every limit is non-zero and within sane bounds.
     pub fn validate(&self) -> Result<(), TwinError> {
         let checks: [(&str, u32, u32); 5] = [

@@ -10,6 +10,7 @@
 //! | [`DockerDriver`](docker::DockerDriver) | [`docker`] | any with Docker | development, Linux-container twins |
 //! | `FirecrackerDriver` | [`firecracker`] | Linux | Linux micro-VM twins, booted or restored from a snapshot |
 //! | [`QemuDriver`](qemu::QemuDriver) | [`qemu`] | any with QEMU | Windows and vendor images |
+//! | `AgentDriver` | `agent` | Unix | the farm's side of the [twin agent](crate::agent) |
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -20,6 +21,8 @@ use crate::error::TwinError;
 use crate::id::TwinId;
 use crate::spec::TwinSpec;
 
+#[cfg(unix)]
+pub mod agent;
 #[cfg(target_os = "linux")]
 pub(crate) mod disk;
 pub mod docker;

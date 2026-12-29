@@ -957,6 +957,60 @@ async fn a_down_destination_neither_blocks_nor_grows_and_catches_up() {
     h.finish().await.unwrap();
 }
 
+/// `wget http://…` typed at a decoy is an outbound event whose source is the client. That
+/// client is not one of ours, and its address is published like any other attacker's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_has_the_decoy_connect_out_is_not_taken_for_our_own() {
+    let env = support::test_env(530);
+    let rx = sp::Receiver::start().await;
+    let script = sp::script();
+    let decoy = support::decoy_id(&env);
+    let sid = support::session_id(&env);
+    script.lock().insert(
+        sp::event_id(3),
+        vec![
+            sp::indicator("ipv4", "198.18.9.1", 0.9, &[&sid]),
+            sp::indicator("ipv4", "198.18.60.1", 0.9, &[&sid]),
+        ],
+    );
+    let cfg = sp::config(
+        vec![sp::webhook("feed", &rx.url(), &["indicators"], "red")],
+        json!({}),
+    );
+    let mut h = builder(&env, &script, cfg, Services::new())
+        .start()
+        .await
+        .unwrap();
+    let inbound = |n: u64| {
+        let mut ev = http(&sid, "198.18.9.1", &decoy, n as i64, n);
+        ev.destination.get_or_insert_with(Default::default).ip =
+            Some("198.18.60.1".parse().unwrap());
+        ev
+    };
+    let mut out = support::readdress(
+        support::sample(Dataset::Outbound),
+        &sid,
+        "198.18.9.1",
+        &decoy,
+        2,
+        2,
+    );
+    out.network.get_or_insert_with(Default::default).direction = Some("outbound".into());
+    for ev in [inbound(1), out, inbound(3)] {
+        h.send_event(&ev, FARM).await.unwrap();
+    }
+    h.settle().await.unwrap();
+    idle(&h, None, 4).await;
+
+    assert_eq!(
+        accepted_values(&h),
+        BTreeSet::from([("feed".to_owned(), "198.18.9.1".to_owned())])
+    );
+    // The decoy's own address is still learned, from the inbound events.
+    assert_eq!(refused(&h, "ipv4", "198.18.60.1"), ["own_estate"]);
+    h.finish().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Restarts: the cursor, the outbox and the delivery ledger
 // ---------------------------------------------------------------------------------------------

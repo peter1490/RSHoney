@@ -6,9 +6,12 @@
   become: true
   gather_facts: false
   tasks:
-    - name: Run the self-test
+    - name: Run the self-test (a slot host checks its slots instead)
       ansible.builtin.command:
-        cmd: /usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf
+        cmd: >-
+          {{ (twin_host_slots_enabled | default(false))
+             | ternary('/usr/local/sbin/twin-net.sh check',
+                       '/usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf') }}
       register: selftest
       changed_when: false
       failed_when: selftest.rc != 0

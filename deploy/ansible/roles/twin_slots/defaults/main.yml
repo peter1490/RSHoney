@@ -1,0 +1,61 @@
+---
+# Role `twin_slots`: what a host needs to run Firecracker twins in the network
+# slots of deploy/twinhost. Used by role farm (farm_twin_slots_enabled) and by
+# role twin_host (twin_host_slots_enabled). Every variable is documented in
+# meta/argument_specs.yml.
+
+# The scripts, units and listener configuration of deploy/twinhost.
+twin_slots_twinhost_dir: "{{ role_path }}/../../../twinhost"
+
+# Must equal twin_slots of deploy/zones/environments/<env>.yaml: the ruleset of
+# the host is checked for every slot.
+twin_slots_count: 4
+twin_slots_range: 10.99.0.0/16
+twin_slots_zone: "{{ rsh_zone | default('z1_farm') }}"
+
+# Slot i's machine runs as the user twin_slots_uid + i (no passwd entries), all
+# of them in the group twin_slots_group, which may read the images.
+twin_slots_uid: 65010
+twin_slots_gid: 65010
+twin_slots_group: rsh-jail
+twin_slots_jail_dir: /srv/rsh-jail
+twin_slots_runtime_dir: /run/rsh-twin
+# Other machines that may reach the twins by routing through this host (a farm
+# that does not run here): addresses or CIDRs.
+twin_slots_relay_sources: []
+
+# Firecracker and jailer, from the release archive on the controller.
+twin_slots_firecracker_version: "1.19.0"
+twin_slots_firecracker_sha256:
+  x86_64: "400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a"
+  aarch64: "73ff6d342a3a318c8c233325dbcbc422ee40713ea174d53c190bf76cd2f6d19d"
+twin_slots_firecracker_artifact: >-
+  {{ playbook_dir }}/../artifacts/firecracker-v{{ twin_slots_firecracker_version }}-{{ ansible_facts['architecture'] }}.tgz
+
+# The image: the whole output directory of twins/debian/build.sh, put on the
+# host beforehand. The role checks it; it builds nothing.
+twin_slots_image_dir: /var/lib/rsh-twin/debian
+# SHA-256 of manifest.json as printed on the build machine; "" trusts the
+# directory, which only root can write.
+twin_slots_manifest_sha256: ""
+# The image name the desired state's twin pool gives this kind ("" is the kind).
+twin_slots_image_name: ""
+
+# The twin agent (farm nodes only: it listens on a local socket).
+twin_slots_agent: false
+twin_slots_agent_unit_src: "{{ twin_slots_twinhost_dir }}/rsh-twin-agent.service"
+twin_slots_agent_artifact: >-
+  {{ playbook_dir }}/../artifacts/rsh-twin-agent-{{ farm_version | default('0.0.0-placeholder') }}-linux-{{ ansible_facts['architecture'] }}
+twin_slots_agent_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+twin_slots_agent_socket: /run/rsh-twin-agent/agent.sock
+# Who may talk to the agent: the farm's user.
+twin_slots_farm_user: "{{ farm_user | default('rsh-farm') }}"
+twin_slots_farm_uid: "{{ farm_uid | default(65533) }}"
+
+# A twin is ready in 8 to 9 s on an idle host and up to 67 s on one short of
+# free memory (twins/debian/README.md).
+twin_slots_ready_ms: 120000
+
+twin_slots_install_binaries: true
+# Tests set this: skips what a container cannot do (KVM, apt, services).
+twin_slots_container_test: false

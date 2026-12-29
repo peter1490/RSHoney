@@ -3,6 +3,7 @@
 | Runbook | When |
 |---|---|
 | [bootstrap.md](bootstrap.md) | First build of an environment, in order |
+| [gcp.md](gcp.md) | A farm with Firecracker twins on Google Cloud: build, check, stop, remove, upgrade |
 | [add-sensor.md](add-sensor.md) | New T1 (cloud) or T3 (internal) sensor |
 | [replace-compromised-sensor.md](replace-compromised-sensor.md) | A sensor is suspected compromised or burned |
 | [alerts.md](alerts.md) | One section per alert rule: what it means, what to look at, what to do |
