@@ -6,13 +6,16 @@ Everything happens in network namespaces made here: a "host" where twin-net.sh r
 guest per slot wired to the slot's real tap (a pump copies the frames, as a virtual machine
 would). The rules of the machine's own namespace are never touched.
 
-The test skips when it is not root on Linux with `ip`, `nft`, `nsenter` and `ping`.
+The test skips when it is not root on Linux with `ip`, `nft`, `nsenter`, `conntrack` and `ping`.
+The units are not loaded by systemd here: their commands are run in the order it would run them.
 """
 
+import errno
 import fcntl
 import json
 import os
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -37,6 +40,10 @@ SLOTS = [f"{P}0", f"{P}1"]
 GUEST_ADDRESS, GATEWAY, RESOLVER = "10.20.4.12", "10.20.4.1", "10.20.0.10"
 FARM_ADDRESS, FARM_OTHER = "10.66.1.10", "10.66.1.13"
 FAKE_TCP, FAKE_UDP = 19000, 19053
+# A port the stand-in fake internet keeps open, and two echo ports of the host: the second
+# listens on `::` and so holds IPv4-mapped sockets.
+HELD_PORT, ECHO_PORT, ECHO_V6_PORT = 7000, 8024, 8025
+UNIT, CHECK_UNIT = "rsh-twin-net.service", "rsh-twin-net-check.service"
 # What a Docker host has: everything leaving by the uplink is masqueraded.
 MASQUERADE = """table ip docker_like {
   chain post {
@@ -73,18 +80,46 @@ def serve(role, log):
         s = socket.socket()
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("0.0.0.0", port))
-        s.listen(64)
+        s.listen(256)
+
+        def answer_one(c, peer):
+            with c:
+                answer = reply(c, peer)
+                record("tcp", port, json.dumps(answer))
+                try:
+                    c.sendall(json.dumps(answer).encode() + b"\n")
+                    if role == "fake" and answer["orig"].endswith(f":{HELD_PORT}"):
+                        while c.recv(4096):
+                            pass
+                except OSError:
+                    pass
 
         def run():
             while True:
-                c, peer = s.accept()
-                with c:
-                    answer = reply(c, peer)
-                    record("tcp", port, json.dumps(answer))
-                    try:
-                        c.sendall(json.dumps(answer).encode() + b"\n")
-                    except OSError:
-                        pass
+                threading.Thread(target=answer_one, args=s.accept(), daemon=True).start()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def echo(port, family):
+        s = socket.socket(family)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        s.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", port))
+        s.listen(16)
+
+        def serve_one(c):
+            with c, c.makefile("rb") as lines:
+                try:
+                    for line in lines:
+                        record("echo", port, line.decode().strip())
+                        c.sendall(line)
+                except OSError:
+                    pass
+
+        def run():
+            while True:
+                threading.Thread(target=serve_one, args=(s.accept()[0],), daemon=True).start()
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -116,6 +151,8 @@ def serve(role, log):
         for port in (22, 8022):
             tcp(port, tag("host"))
         udp(8023, "host")
+        echo(ECHO_PORT, socket.AF_INET)
+        echo(ECHO_V6_PORT, socket.AF_INET6)
     elif role == "internet":
         for port in (80, 4444):
             tcp(port, tag("internet"))
@@ -168,13 +205,106 @@ def probe(kind, host, port, source=None):
         print("error", e.errno)
 
 
+def hold(host, port):
+    """One connection kept open: each line of stdin is sent, and what comes back printed."""
+    s = socket.create_connection((host, int(port)), timeout=3)
+    s.settimeout(2)
+    print("ready", flush=True)
+    for line in sys.stdin:
+        try:
+            s.sendall(line.encode())
+            print(s.recv(4096).decode().strip() or "closed", flush=True)
+        except TimeoutError:
+            print("timeout", flush=True)
+        except OSError as e:
+            print("error", e.errno, flush=True)
+
+
+def burst(host, port, count):
+    """`count` connections attempted at once; prints how many opened within 1.5 s."""
+    sockets = []
+    for _ in range(int(count)):
+        s = socket.socket()
+        s.setblocking(False)
+        s.connect_ex((host, int(port)))
+        sockets.append(s)
+    waiting, opened, end = set(sockets), 0, time.monotonic() + 1.5
+    poller = select.poll()
+    by_fd = {s.fileno(): s for s in sockets}
+    for fd in by_fd:
+        poller.register(fd, select.POLLOUT)
+    while waiting and time.monotonic() < end:
+        for fd, _ in poller.poll(100):
+            poller.unregister(fd)
+            waiting.discard(by_fd[fd])
+            opened += by_fd[fd].getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+    print(opened)
+    for s in sockets:
+        s.close()
+
+
+def arp_frame(mac, sender, target):
+    """An ARP request, broadcast, saying that `sender` is at `mac`."""
+    head = b"\xff" * 6 + mac + struct.pack("!HHHBBH", 0x0806, 1, 0x0800, 6, 4, 1)
+    return head + mac + socket.inet_aton(sender) + bytes(6) + socket.inet_aton(target)
+
+
+def arp_socket(interface):
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+    s.bind((interface, 0x0806))
+    return s
+
+
+def arp_ask(interface, sender, target):
+    """Prints `reply` when `target` answers an ARP request made in `sender`'s name."""
+    s = arp_socket(interface)
+    s.send(arp_frame(s.getsockname()[4], sender, target))
+    end = time.monotonic() + 1
+    while (left := end - time.monotonic()) > 0:
+        if select.select([s], [], [], left)[0]:
+            frame = s.recv(2048)
+            if frame[20:22] == b"\x00\x02" and frame[28:32] == socket.inet_aton(target):
+                print("reply")
+                return
+    print("none")
+
+
+def arp_flood(interface, target, count):
+    """Requests in the name of `count` hosts that do not exist."""
+    s = arp_socket(interface)
+    for i in range(int(count)):
+        sender = f"10.20.4.{i + 2}" if i < 250 else f"10.20.6.{i - 249}"
+        if sender in (GUEST_ADDRESS, target):
+            sender = f"10.20.7.{i}"
+        s.send(arp_frame(bytes([2, 0, 0, 0, i >> 8, i & 0xFF]), sender, target))
+        time.sleep(0.001)
+
+
+def tap_open(interface, uid, gid):
+    """Attaches to an existing tap as `uid`: prints `refused`, or `allowed` (it may be busy)."""
+    os.setgroups([])
+    os.setgid(int(gid))
+    os.setuid(int(uid))
+    fd = os.open("/dev/net/tun", os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", interface.encode(), IFF_TAP | IFF_NO_PI))
+    except PermissionError:
+        print("refused")
+        return
+    except OSError as e:
+        if e.errno != errno.EBUSY:
+            raise
+    print("allowed")
+
+
 # ------------------------------------------------------------------------------ the test
 
 
-def run(*cmd, ns=None, check=True, data=None):
+def run(*cmd, ns=None, check=True, data=None, env=None):
     prefix = ["nsenter", f"--net=/run/netns/{ns}", "--"] if ns else []
     done = subprocess.run(
-        prefix + [str(c) for c in cmd], input=data, capture_output=True, text=True, timeout=60
+        prefix + [str(c) for c in cmd], input=data, capture_output=True, text=True, timeout=60,
+        env=env,
     )
     if check and done.returncode != 0:
         raise AssertionError(f"{ns or 'machine'}: {cmd}: {done.returncode}: {done.stdout}{done.stderr}")
@@ -184,10 +314,71 @@ def run(*cmd, ns=None, check=True, data=None):
 def missing():
     if sys.platform != "linux" or os.geteuid() != 0:
         return "needs root on Linux"
-    absent = [t for t in ("ip", "nft", "nsenter", "ping", "ss", "flock") if not shutil.which(t)]
+    tools = ("ip", "nft", "nsenter", "ping", "ss", "flock", "conntrack")
+    absent = [t for t in tools if not shutil.which(t)]
     if not os.path.exists("/dev/net/tun"):
         absent.append("/dev/net/tun")
     return f"missing: {', '.join(absent)}" if absent else None
+
+
+class Units:
+    """The unit files' commands, run as systemd would order them. `systemctl` is a stand-in
+    that records what it is asked."""
+
+    def __init__(self, config, directory):
+        self.config, self.state = config, "inactive"
+        self.failures = ""  # what the commands that failed said, for the assertion messages
+        self.asked = directory / "systemctl.log"
+        stub = directory / "bin" / "systemctl"
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_text(f'#!/bin/sh\necho "$@" >>{self.asked}\n')
+        stub.chmod(0o755)
+        self.env = {**os.environ, "PATH": f"{stub.parent}:{os.environ['PATH']}"}
+
+    def commands(self, unit, key):
+        here = f"bash {TWIN_NET} -c {self.config}"
+        return [
+            shlex.split(line.split("=", 1)[1].replace("$$", "$").replace("/usr/local/sbin/twin-net.sh", here))
+            for line in (TWIN_NET.parent / unit).read_text().splitlines()
+            if line.startswith(f"{key}=")
+        ]
+
+    def succeeds(self, command, **env):
+        done = run(*command, ns=HOST, check=False, env={**self.env, **env})
+        if done.returncode != 0:
+            self.failures += f"{command[-1]}: {done.returncode}: {done.stdout}{done.stderr}"
+        return done.returncode == 0
+
+    def stop(self, state="inactive"):
+        for command in self.commands(UNIT, "ExecStopPost"):
+            if not self.succeeds(command):
+                state = "failed"
+        self.state = state
+
+    def follow_systemctl(self):
+        if self.asked.exists() and f"stop --no-block {UNIT}" in self.asked.read_text():
+            self.stop()
+        self.asked.unlink(missing_ok=True)
+
+    def start(self):
+        for command in self.commands(UNIT, "ExecStart") + self.commands(UNIT, "ExecStartPost"):
+            if not self.succeeds(command):
+                self.stop("failed")
+                return
+        self.state = "active"
+
+    def reload(self):
+        for command in self.commands(UNIT, "ExecReload"):
+            if not self.succeeds(command):
+                break
+        self.follow_systemctl()
+
+    def timer(self):
+        """What the timer starts, while the unit is active."""
+        passed = all(self.succeeds(c) for c in self.commands(CHECK_UNIT, "ExecStart"))
+        for command in self.commands(CHECK_UNIT, "ExecStopPost"):
+            self.succeeds(command, SERVICE_RESULT="success" if passed else "exit-code")
+        self.follow_systemctl()
 
 
 @unittest.skipIf(missing(), str(missing()))
@@ -207,6 +398,8 @@ class TwinNet(unittest.TestCase):
         for ns in (HOST, INTERNET, FARM, *GUESTS):
             run("ip", "netns", "add", ns)
             run("ip", "link", "set", "lo", "up", ns=ns)
+        # Where twin-net.sh records what it made in the "host".
+        cls.record = Path("/run/rsh-twin-net") / str(os.stat(f"/run/netns/{HOST}").st_ino)
         # A twin host that already forwards and masquerades (a Docker host does): the worst case.
         run("sysctl", "-qw", "net.ipv4.ip_forward=1", ns=HOST)
         cls.link(INTERNET, "wan0", "192.0.2.1/24", "192.0.2.2/24")
@@ -241,7 +434,7 @@ class TwinNet(unittest.TestCase):
         prefix = ["nsenter", f"--net=/run/netns/{ns}", "--"] if ns else []
         process = subprocess.Popen(
             prefix + [sys.executable, "-I", __file__] + [str(a) for a in args],
-            stdout=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         cls.helpers[name] = process
         ready = select.select([process.stdout], [], [], 10)[0]
@@ -254,6 +447,7 @@ class TwinNet(unittest.TestCase):
         if process:
             process.send_signal(signal.SIGKILL)
             process.wait()
+            process.stdin.close()
             process.stdout.close()
 
     @classmethod
@@ -286,7 +480,8 @@ class TwinNet(unittest.TestCase):
                 run("ip", "netns", "del", ns, check=False)
                 if os.path.islink(f"/run/netns/{ns}"):
                     os.unlink(f"/run/netns/{ns}")
-        Path(f"/run/twin-net-{P}.lock").unlink(missing_ok=True)
+        if hasattr(cls, "record"):
+            shutil.rmtree(cls.record, ignore_errors=True)
         shutil.rmtree(cls.dir, ignore_errors=True)
 
     # ------------------------------------------------------------------------- helpers
@@ -320,12 +515,43 @@ class TwinNet(unittest.TestCase):
         path = self.dir / f"{name}.log"
         return path.read_text() if path.exists() else ""
 
+    def assert_no_link(self):
+        for slot in SLOTS:
+            self.assertNotEqual(run("ip", "link", "show", slot, ns=HOST, check=False).returncode, 0,
+                                f"the link {slot} is left")
+
     def assert_nothing_left(self):
+        self.assert_no_link()
         for slot in SLOTS:
             self.assertFalse(os.path.exists(f"/run/netns/{slot}"), f"namespace {slot} is left")
-            self.assertNotEqual(run("ip", "link", "show", slot, ns=HOST, check=False).returncode, 0)
         self.assertNotIn("rsh_slots_", run("nft", "list", "tables", ns=HOST).stdout)
-        self.assertNotRegex(run("ip", "rule", "show", ns=HOST).stdout, "1098[0-9]|10990")
+        self.assertNotIn(f"iif {P}", run("ip", "rule", "show", ns=HOST).stdout)
+        self.assertNotIn("blackhole", run("ip", "route", "show", ns=HOST).stdout)
+        self.assertEqual(list(self.record.glob("*.slots")), [])
+
+    def say(self, name, line):
+        """Sends a line down a `hold` helper's connection; what it got back."""
+        process = self.helpers[name]
+        process.stdin.write(line + "\n")
+        process.stdin.flush()
+        if not select.select([process.stdout], [], [], 10)[0]:
+            return "nothing"
+        return process.stdout.readline().strip()
+
+    def flush_host_firewall(self):
+        """What a distribution's nftables.conf does when it is loaded."""
+        run("nft", "flush", "ruleset", ns=HOST)
+        run("nft", "-f", "-", ns=HOST, data=MASQUERADE)
+
+    def broken_configurations(self):
+        """The configuration changed in ways no slot can be checked against."""
+        good = self.config.read_text()
+        self.addCleanup(self.config.write_text, good)
+        return good, {
+            "a line that is no setting": good + "NOT A SETTING\n",
+            "a value that is refused": good.replace("10.99.0.0/16", "10.99.0.0/8"),
+            "another range": good.replace("10.99.0.0/16", "10.98.0.0/16"),
+        }
 
     def rebuild(self):
         self.twin_net("down")
@@ -338,9 +564,11 @@ class TwinNet(unittest.TestCase):
     def test_01_up_check_and_slots(self):
         self.assertIn("ok: 2 slot(s)", self.twin_net("check").stdout)
         self.assertNotIn("note:", self.twin_net("check").stdout)
+        self.assertNotIn("warning:", self.twin_net("check").stdout)
+        self.assertEqual(self.twin_net("reload").stderr, "")
         self.assertIn("already up", self.twin_net("up").stdout)
         slots = self.twin_net("slots").stdout
-        self.assertIn(f"{{ netns: /run/netns/{P}1, tap: tap0, address: 10.99.1.2 }}", slots)
+        self.assertIn(f"{{ netns: /run/netns/{P}1, tap: tap0, address: 10.99.1.2, uid: 65011 }}", slots)
 
     def test_02_positive_controls(self):
         """The internet and the host's services are reachable from where they should be."""
@@ -450,12 +678,9 @@ class TwinNet(unittest.TestCase):
         self.rebuild()
         self.twin_net("check")
 
-        # The host's firewall flushed by someone else (a distribution's nftables.conf does).
-        run("nft", "flush", "ruleset", ns=HOST)
-        run("nft", "-f", "-", ns=HOST, data=MASQUERADE)
-        failed = self.twin_net("check", check=False)
-        self.assertEqual(failed.returncode, 1)
-        self.assertIn("is missing", failed.stdout)
+        # The host's firewall flushed by someone else. The slots' own rules and the routing
+        # rules still hold, before anything has noticed.
+        self.flush_host_firewall()
         before = self.internet_packets()
         for address, port in (("203.0.113.9", 4444), ("169.254.169.254", 80), (FARM_ADDRESS, 22)):
             with self.subTest(address=address, port=port):
@@ -465,8 +690,14 @@ class TwinNet(unittest.TestCase):
         # The documented residual: without the table, what the host itself listens on answers.
         residual = self.probe(GUESTS[0], "tcp", "192.0.2.1", 8022)
         print(f"\n  after `nft flush ruleset`, a guest asking the host's 8022 gets: {residual}")
-        self.twin_net("reload")
-        self.twin_net("check")
+        checked = self.twin_net("check")
+        self.assertIn("was missing or changed", checked.stderr)
+        self.assert_fake("203.0.113.9", 4444)
+
+        # A table that was changed is loaded again the same way.
+        run("nft", "insert", "rule", "inet", f"rsh_slots_{P}", "forward", "accept", ns=HOST)
+        self.assertIn("was missing or changed", self.twin_net("check").stderr)
+        self.assertEqual(self.twin_net("check").stderr, "")
         self.assert_fake("203.0.113.9", 4444)
 
         # A link removed: `up` rebuilds what `check` refuses.
@@ -529,7 +760,7 @@ class TwinNet(unittest.TestCase):
             self.assertIn("taking everything down", failed.stderr)
             self.assertFalse(os.path.exists(f"/run/netns/{SLOTS[0]}"), "slot 0 is left")
             self.assertNotIn("rsh_slots_", run("nft", "list", "tables", ns=HOST).stdout)
-            self.assertNotIn("10990", run("ip", "rule", "show", ns=HOST).stdout)
+            self.assertNotIn(f"iif {P}", run("ip", "rule", "show", ns=HOST).stdout)
         finally:
             if os.path.islink(trap):
                 os.unlink(trap)
@@ -541,10 +772,18 @@ class TwinNet(unittest.TestCase):
         self.config.write_text(text.replace("SLOTS=2", "SLOTS=1"))
         try:
             failed = self.twin_net("check", check=False)
-            self.assertIn("FAIL slot 1 exists, but SLOTS is 1", failed.stdout)
-            self.assertIn("removing what an earlier run left", self.twin_net("up").stdout)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("not the one the slots were made with", failed.stdout)
+            self.assert_nothing_left()
+            self.twin_net("up")
             self.assertFalse(os.path.exists(f"/run/netns/{SLOTS[1]}"))
             self.twin_net("check")
+            # A link of a slot nobody asked for is not vouched for either.
+            run("ip", "link", "add", f"{P}5", "type", "dummy", ns=HOST)
+            failed = self.twin_net("check", check=False)
+            self.assertIn("FAIL slot 5 exists, but SLOTS is 1", failed.stdout)
+            self.twin_net("down")
+            self.assertNotEqual(run("ip", "link", "show", f"{P}5", ns=HOST, check=False).returncode, 0)
         finally:
             self.config.write_text(text)
 
@@ -554,6 +793,228 @@ class TwinNet(unittest.TestCase):
         self.assert_nothing_left()
         self.assertEqual(self.twin_net("check", check=False).returncode, 1)
 
+    def test_15_down_needs_no_usable_configuration(self):
+        good, broken = self.broken_configurations()
+        broken["another prefix"] = good.replace(f"PREFIX={P}", "PREFIX=otherpfx")
+        broken["no file at all"] = None
+        for label, text in broken.items():
+            with self.subTest(label):
+                self.config.write_text(good)
+                self.twin_net("up")
+                self.assertEqual(self.record.stat().st_mode & 0o777, 0o700)
+                self.assertTrue((self.record / f"{P}.slots").is_file())
+                if text is None:
+                    self.config.unlink()
+                else:
+                    self.config.write_text(text)
+                self.twin_net("down")
+                self.assert_nothing_left()
+        # Without the record either: the loaded table says which slots are there.
+        self.config.write_text(good)
+        self.twin_net("up")
+        (self.record / f"{P}.slots").unlink()
+        self.config.write_text(good + "NOT A SETTING\n")
+        self.twin_net("down")
+        self.assert_nothing_left()
+
+    def test_16_check_and_reload_with_a_broken_configuration_take_everything_down(self):
+        good, broken = self.broken_configurations()
+        for command in ("check", "reload"):
+            for label, text in broken.items():
+                with self.subTest(command=command, broken=label):
+                    self.config.write_text(good)
+                    self.twin_net("up")
+                    self.config.write_text(text)
+                    self.assertNotEqual(self.twin_net(command, check=False).returncode, 0)
+                    self.assert_nothing_left()
+
+    def test_17_the_units_leave_no_link_behind_a_failure(self):
+        self.twin_net("down")
+        good, broken = self.broken_configurations()
+        units = Units(self.config, self.dir)
+        for label, text in broken.items():
+            for what in (Units.reload, Units.timer, Units.stop, Units.start):
+                with self.subTest(broken=label, run=what.__name__):
+                    self.config.write_text(good)
+                    units.failures = ""
+                    units.start()
+                    self.assertEqual(units.state, "active", units.failures)
+                    units.timer()
+                    self.assertEqual(units.state, "active", units.failures)
+                    self.config.write_text(text)
+                    what(units)  # `start`: a restart over the links of an earlier run
+                    if what is Units.start and label == "another range":
+                        # A usable file: it replaces the slots.
+                        self.assertEqual(units.state, "active")
+                        units.stop()
+                    self.assertIn(units.state, ("inactive", "failed"))
+                    self.assert_no_link()
+        self.config.write_text(good)
+
+    def test_18_a_connection_opened_without_the_firewall_does_not_outlive_it(self):
+        self.rebuild()
+        for command, port in (("reload", ECHO_PORT), ("check", ECHO_V6_PORT)):
+            with self.subTest(command=command, port=port):
+                self.flush_host_firewall()
+                self.start("held", GUESTS[0], "hold", "10.99.0.1", port)
+                self.assertEqual(self.say("held", "before"), "before")  # positive control
+                self.twin_net(command)
+                self.assertNotEqual(self.say("held", f"after-{port}"), f"after-{port}")
+                self.assertNotIn(f"after-{port}", self.log("host"))
+                self.stop("held")
+                left = run("ss", "-Htn", "state", "established", "dst", "10.99.0.0/16", ns=HOST)
+                self.assertEqual(left.stdout, "")
+                self.assertNotIn("blackhole", run("ip", "route", "show", ns=HOST).stdout)
+                self.assert_fake("203.0.113.9", 4444)
+
+    def test_19_a_connection_a_twin_opened_is_not_let_through_as_established(self):
+        """The rules alone, without the cut: they ask which side opened a connection."""
+        self.rebuild()
+        table = ("inet", f"rsh_slots_{P}")
+        saved = run("nft", "list", "table", *table, ns=HOST).stdout
+        run("nft", "delete", "table", *table, ns=HOST)
+        self.start("held", GUESTS[0], "hold", "10.99.0.1", ECHO_PORT)
+        self.addCleanup(self.stop, "held")
+        self.assertEqual(self.say("held", "before"), "before")
+        run("nft", "-f", "-", ns=HOST, data=saved)
+        self.assertEqual(self.say("held", "kept"), "timeout")
+        self.assertNotIn("kept", self.log("host"))
+
+    def test_20_arp_reaches_the_gateway_only_and_adds_no_neighbour(self):
+        self.rebuild()
+
+        def ask(sender, target):
+            return run(sys.executable, "-I", __file__, "arp-ask", "eth0", sender, target, ns=GUESTS[0]).stdout.strip()
+
+        self.assertEqual(ask(GUEST_ADDRESS, GATEWAY), "reply")
+        for sender, target in ((GUEST_ADDRESS, "10.99.0.2"), (GUEST_ADDRESS, "10.99.0.1"),
+                               ("10.20.4.77", GATEWAY), ("0.0.0.0", GATEWAY)):
+            with self.subTest(sender=sender, target=target):
+                self.assertEqual(ask(sender, target), "none")
+        run(sys.executable, "-I", __file__, "arp-flood", "eth0", GATEWAY, "300", ns=GUESTS[0])
+        time.sleep(0.5)
+        neighbours = run("ip", "neigh", "show", "dev", "tap0", ns=SLOTS[0]).stdout.splitlines()
+        self.assertLessEqual(len(neighbours), 1, neighbours[:5])
+        self.assert_fake("203.0.113.9", 4444)
+
+    def tracked(self, namespace, port):
+        """(state, seconds left) of what `namespace` tracks of a guest's connections to `port`."""
+        listed = run("conntrack", "-L", "-p", "tcp", ns=namespace).stdout.splitlines()
+        return [(line.split()[3], int(line.split()[2])) for line in listed if f"dport={port} " in line]
+
+    def test_21_what_a_twin_can_keep_tracked_is_bounded(self):
+        good = self.config.read_text()
+        self.addCleanup(self.config.write_text, good)
+        self.config.write_text(good + "NEW_CONNECTIONS_PER_SECOND=5\nNEW_CONNECTIONS_BURST=20\n")
+        self.rebuild()
+        # An open connection is not kept for days.
+        self.start("held", GUESTS[0], "hold", "203.0.113.9", HELD_PORT)
+        for namespace in (HOST, SLOTS[0]):
+            entries = self.tracked(namespace, HELD_PORT)
+            self.assertEqual([state for state, _ in entries], ["ESTABLISHED"], namespace)
+            self.assertLessEqual(entries[0][1], 3600, namespace)
+        self.stop("held")
+        opened = int(run(sys.executable, "-I", __file__, "burst", "203.0.113.9", "4321", "200", ns=GUESTS[0]).stdout)
+        self.assertGreaterEqual(opened, 10)
+        self.assertLessEqual(opened, 40)
+        for namespace in (HOST, SLOTS[0]):
+            entries = self.tracked(namespace, 4321)
+            self.assertTrue(entries, namespace)
+            self.assertLessEqual(len(entries), 40, namespace)
+            # What is over is forgotten soon.
+            self.assertEqual([e for e in entries if e[0] != "ESTABLISHED" and e[1] > 10], [], namespace)
+        run("sysctl", "-qw", "net.netfilter.nf_conntrack_tcp_timeout_time_wait=120", ns=SLOTS[0])
+        failed = self.twin_net("check", check=False)
+        self.assertIn("FAIL slot 0: nf_conntrack_tcp_timeout_time_wait", failed.stdout)
+
+    def test_22_check_warns_when_the_host_cannot_track_the_slots(self):
+        good = self.config.read_text()
+        self.addCleanup(self.config.write_text, good)
+        for setting, warning in (("MAX_CONNECTIONS=1000000", "warning: net.netfilter.nf_conntrack_max is"),
+                                 ("MAX_CONNECTIONS=0", "warning: MAX_CONNECTIONS=0")):
+            with self.subTest(setting):
+                self.config.write_text(good + setting + "\n")
+                self.rebuild()
+                self.assertIn(warning, self.twin_net("check").stdout)
+
+    def test_23_every_address_and_port_of_the_slot_answers_alike(self):
+        self.rebuild()
+        # The listener's own port, where the redirect has nothing to change.
+        self.assert_fake("10.99.0.1", FAKE_TCP)
+        for port in (22, 80, FAKE_TCP):
+            with self.subTest(port=port):
+                self.assert_fake("10.99.0.2", port, original=f"10.99.0.1:{port}")
+
+    def test_24_a_routing_rule_added_later_gets_no_twin_forwarded(self):
+        self.rebuild()
+        # As wg-quick adds its rule: without a preference.
+        added = ("not", "fwmark", "51820", "lookup", "main")
+        run("ip", "rule", "add", *added, ns=HOST)
+        self.addCleanup(run, "ip", "rule", "del", *added, ns=HOST, check=False)
+        self.twin_net("check")
+        self.flush_host_firewall()
+        before = self.internet_packets()
+        self.assertNotIsInstance(self.probe(GUESTS[0], "tcp", "203.0.113.9", 4444), dict)
+        self.assert_no_internet(before)
+        self.twin_net("check")
+
+    def test_25_a_routing_rule_before_the_refusal_is_refused(self):
+        self.twin_net("down")
+        first = ("pref", "0", "to", "203.0.113.0/24", "lookup", "main")
+        remove = lambda rule: run("ip", "rule", "del", *rule, ns=HOST, check=False)
+        self.addCleanup(remove, first)
+        run("ip", "rule", "add", *first, ns=HOST)
+        failed = self.twin_net("up", check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("routing rules come before", failed.stderr)
+        self.assert_nothing_left()
+        remove(first)
+        # Rules that cannot touch what a slot sends are no obstacle.
+        harmless = (("pref", "0", "iif", "wan0", "lookup", "main"),
+                    ("pref", "0", "from", "192.0.2.0/24", "lookup", "main"),
+                    ("pref", "0", "to", "203.0.113.0/24", "blackhole"))
+        for rule in harmless:
+            self.addCleanup(remove, rule)
+            run("ip", "rule", "add", *rule, ns=HOST)
+        self.twin_net("up")
+        self.twin_net("check")
+        for rule in harmless:
+            remove(rule)
+        # One that gets before a slot's refusal after `up` is seen by `check`.
+        while run("ip", "rule", "del", "pref", "0", "iif", SLOTS[0], ns=HOST, check=False).returncode == 0:
+            pass
+        run("ip", "rule", "add", *first, ns=HOST)
+        failed = self.twin_net("check", check=False)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("routing rules come before", failed.stdout)
+        remove(first)
+        self.twin_net("check")
+
+    def test_27_each_slot_belongs_to_a_user_of_its_own(self):
+        self.rebuild()
+
+        def attach(slot, uid):
+            return run(sys.executable, "-I", __file__, "tap-open", "tap0", uid, "65010", ns=SLOTS[slot]).stdout.strip()
+
+        self.assertEqual([attach(0, 65010), attach(1, 65011)], ["allowed", "allowed"])
+        # The machine of one slot, taken over, cannot open another's tap.
+        self.assertEqual([attach(1, 65010), attach(0, 65011)], ["refused", "refused"])
+        good = self.config.read_text()
+        self.addCleanup(self.config.write_text, good)
+        for first in (4294967294, 65533):
+            with self.subTest(first=first):
+                self.config.write_text(good + f"TAP_UID={first}\n")
+                refused = self.twin_net("slots", check=False)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn("leaves the usable ones", refused.stderr)
+
+    def test_26_a_reload_that_cannot_finish_takes_everything_down(self):
+        self.rebuild()
+        self.flush_host_firewall()
+        run("ip", "link", "del", SLOTS[1], ns=HOST)
+        self.assertNotEqual(self.twin_net("reload", check=False).returncode, 0)
+        self.assert_nothing_left()
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
@@ -562,5 +1023,8 @@ if __name__ == "__main__":
         pump(sys.argv[2], sys.argv[3])
     elif len(sys.argv) > 1 and sys.argv[1] == "probe":
         probe(*sys.argv[2:])
+    elif len(sys.argv) > 1 and sys.argv[1] in ("hold", "burst", "arp-ask", "arp-flood", "tap-open"):
+        commands = {"hold": hold, "burst": burst, "arp-ask": arp_ask, "arp-flood": arp_flood, "tap-open": tap_open}
+        commands[sys.argv[1]](*sys.argv[2:])
     else:
         unittest.main()

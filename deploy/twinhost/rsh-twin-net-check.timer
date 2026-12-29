@@ -6,7 +6,8 @@ BindsTo=rsh-twin-net.service
 [Timer]
 OnActiveSec=30s
 OnUnitActiveSec=30s
-AccuracySec=5s
+# systemd may delay a timer by up to this: keep it small, it adds to the time to notice.
+AccuracySec=1s
 
 [Install]
 WantedBy=rsh-twin-net.service
