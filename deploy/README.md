@@ -291,8 +291,9 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
   check the token's `amr`/`acr` for MFA besides the identity provider's policy.
 - **rsh-edge / rsh-api**: export the sensor's dark state and kill list age.
 - **rsh-fakenet**: the binary that listens for twin traffic on twin hosts.
-- **rsh-twin**: `rsh-twin-agent` (tcp/7443, the pre-created bridges `rshtwN`,
-  `/run/rsh-twin/containment.json` read before a twin starts); a Docker driver
+- **rsh-twin**: `rsh-twin-agent` for twins on another machine than the farm (tcp/7443; the
+  one there is listens on a Unix socket, for Firecracker twins beside the farm), and
+  `/run/rsh-twin/containment.json` read before a twin starts; a Docker driver
   that works behind the twin hosts' layer-2 guard, or a decision to relax it.
 - **deploy/dev/init**: its ClickHouse README says the SQL runs against
   `CLICKHOUSE_DB`; the image runs it without a database, so it lands in `default`.

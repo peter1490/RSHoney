@@ -259,31 +259,17 @@ outside the allowed range was not reached. Each capability was taken away in tur
 kept, a twin did not boot, end or get swept up.
 
 Not verified: a real twin host, its boot order, and this unit with `rsh-farm` beside it; amd64;
-several twins at once; restoring from a snapshot. With the ruleset of `deploy/zones` loaded on
-the twin host, the health checks have no flow to the slots (below).
+several twins at once; restoring from a snapshot.
 
 ## Beside `deploy/zones`
 
-The slots have their own table and do not use the generated ruleset for their host rules,
-because the zone model cannot say what a slot needs: its redirect of twin traffic keeps the
-port and takes all UDP (the listeners would have to be on every port, and UDP other than DNS
-would arrive instead of being dropped), and what it generates is the whole host firewall, with
-a drop policy. The two tables work together (`test_twin_net.py` loads both). A twin host that
-runs the zone ruleset needs, in `deploy/zones/environments/<env>.yaml`:
-
-- `z2_twin.local`: add `10.99.0.0/16`;
-- `z2_fakenet.local`: add `10.99.<i>.1/32` for each slot;
-- `twin_networks`: add `{ name: rshtw<i>, subnet: 10.99.<i>.0/30, gateway: 10.99.<i>.1 }`.
-
-Two things there do not fit yet:
-
-- The `twin_host` Ansible role makes a bridge for every entry of `twin_networks`. A slot's
-  link has the same name: the role must not do that for slot hosts, and should install these
-  files.
-- The model has no flow from the twin host to a twin, so with the zone ruleset loaded a
-  process on the twin host (the twin agent's relay, a health probe) cannot connect to
-  `10.99.<i>.2`. A farm on another machine that is in `RELAY_SOURCES` can (flow
-  `farm-twin-relay`).
+The slots have their own table, whatever the host's firewall is. The zone ruleset of the same
+host (`deploy/zones`) has a drop policy and must let the slots' traffic through: with
+`twin_slots` in the environment file it holds the flows from each slot to the fake internet's
+two listeners and from the host to the service ports, and nothing else to or from a slot. The
+two tables work together (`test_twin_net.py` loads both). The Ansible role `twin_slots`
+([`deploy/ansible`](../ansible/README.md)) installs what this page does by hand, and refuses a
+host whose ruleset has no slots.
 
 ## Tests
 
