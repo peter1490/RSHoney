@@ -54,7 +54,7 @@ declare -a SUMMARY=()
 
 CHECKS=(
   zone-model zone-unit-tests zone-conformance zone-negative-fixtures
-  nft-syntax nft-drift farm-guard twin-egress
+  nft-syntax nft-drift farm-guard twin-egress twin-slots
   tofu-fmt tofu-validate-test
   k8s-render k8s-schemas k8s-zone-conformance
   policy-unit-tests policy-k8s policy-zonerules policy-tofu policy-ansible
@@ -64,8 +64,9 @@ CHECKS=(
 )
 [ ! -f "$DEPLOY/ansible/tests/kill-switch-test.sh" ] || CHECKS+=(kill-switch)
 # Checks left out of a --strict run: CI does not build or pull the images they
-# need (README.md, "Tests and evidence"). Naming one runs it.
-UNPROVEN=(role-convergence backup-restore)
+# need, or cannot run them as root on Linux (README.md, "Tests and evidence").
+# Naming one runs it.
+UNPROVEN=(role-convergence backup-restore twin-slots)
 
 have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 have_image() { docker image inspect "$1" >/dev/null 2>&1; }
@@ -281,6 +282,12 @@ c_kill_switch() {
   bash "$DEPLOY/ansible/tests/kill-switch-test.sh" "$image"
 }
 c_runbooks() { "$DEPLOY/tests/runbooks/run.sh"; }
+c_twin_slots() {
+  if [ "$(uname -s)" != Linux ] || [ "$(id -u)" != 0 ]; then
+    skip "needs root on Linux (the KVM VM of lab/kvm)"
+  fi
+  python3 "$DEPLOY/tests/twin-slots/test_zone_slots.py" -v
+}
 # The runbook's commands against compose.yaml, with stand-in images.
 c_rotate_bundle_key() { "$DEPLOY/tests/rotate-bundle-key/run.sh"; }
 c_seed_job() { "$DEPLOY/tests/seed/run.sh"; }
@@ -364,6 +371,7 @@ for name in "${selected[@]}"; do
     nft-drift) d="tools/nft-drift.sh tells a changed host firewall" ;;
     farm-guard) d="compose farm cannot reach out, client addresses kept" ;;
     twin-egress) d="twin network containment in containers" ;;
+    twin-slots) d="the zone ruleset and twin-net.sh, in network namespaces" ;;
     tofu-fmt) d="tofu fmt -check" ;;
     tofu-validate-test) d="tofu validate + tofu test (mocked providers)" ;;
     k8s-render) d="kustomize build dev and prod" ;;

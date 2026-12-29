@@ -67,6 +67,10 @@ them). `twin-egress` and `role-convergence` start
 privileged containers, `nft-drift` and `farm-guard` add `SYS_ADMIN` to one, and
 `role-convergence` mounts the Docker socket: `RSH_DEPLOY_NO_PRIVILEGED=1` skips
 all four on a machine where that is not acceptable. CI runs `twin-egress`.
+`twin-slots` (`tests/twin-slots/`) loads the zone ruleset of a farm with twin
+slots, and of a separate slot host, beside `deploy/twinhost/twin-net.sh` in
+network namespaces; it needs root on Linux (the KVM VM of `lab/kvm`), and a
+`--strict` run leaves it out.
 `role-convergence` needs two local images (`tools/ansible-tools.Dockerfile`,
 `ansible/tests/target.Dockerfile`) and `backup-restore` the store images of
 `dev/compose.yaml` and several gigabytes of memory; a `--strict` run leaves both
