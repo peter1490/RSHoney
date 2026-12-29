@@ -259,6 +259,10 @@ impl Commands {
         let mut extra = Map::new();
         let read = if line.from_screen { "screen" } else { "typed" };
         extra.insert("read".into(), json!(read));
+        if let Some(shown) = &line.shown {
+            extra.insert("shown".into(), json!(String::from_utf8_lossy(shown)));
+            extra.insert("disagrees".into(), json!(true));
+        }
         if line.cut {
             extra.insert("line_truncated".into(), json!(true));
         }

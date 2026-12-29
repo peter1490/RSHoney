@@ -302,8 +302,11 @@ twin image have to agree.
     where the cursor stood when a line's first key came, and the line's text when the cursor
     leaves it; wrapped rows are joined, a pasted multi-line command is one command, and
     nothing typed on the alternate screen (editors, pagers) is a command. Where the screen
-    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. `output` is
-    what the terminal showed up to the next prompt;
+    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. When no
+    editing or completion key was used and the terminal has another line there than the one
+    typed (the twin's owner draws it), the typed line is the command, with what was shown
+    in `shown` and `disagrees: true`. `output` is what the terminal showed up to the next
+    prompt;
   - **a secret is no command.** What was typed and not shown, or answered a prompt that asks
     for a password (also when it came in one packet with its command), is a
     `rshoney.credential` event as the emulator's prompts give: `context` (the prompt),

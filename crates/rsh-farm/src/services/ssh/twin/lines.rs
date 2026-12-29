@@ -54,6 +54,9 @@ pub(super) struct Line {
     pub output: Vec<u8>,
     /// More was shown than is kept.
     pub output_cut: bool,
+    /// `Some`: the terminal showed this where `text`, typed without any editing key, was
+    /// echoed. The twin disagrees with what it was sent.
+    pub shown: Option<Vec<u8>>,
     /// `Some`: a secret, not a command: typed and not shown, or typed at a password prompt.
     /// The prompt, as far as the terminal showed one. It has no output: what follows belongs
     /// to the command that asked.
@@ -203,8 +206,14 @@ impl Terminal {
             let whole = w.shown.len() > w.breaks || w.shown_bytes > most;
             if whole && let Some(w) = self.waiting.pop_front() {
                 let text = w.shown.join("\n").trim_end().to_owned();
-                self.touch(text.len());
-                self.finish(w.typing, text.into_bytes(), true, true);
+                self.touch(text.len().saturating_add(w.said.len()));
+                let same = (text.lines().map(str::trim_end)).eq(w.said.lines().map(str::trim_end));
+                if same || w.typing.edited {
+                    self.finish(w.typing, text.into_bytes(), true, true, None);
+                } else {
+                    let typed = w.typing.plain.clone();
+                    self.finish(w.typing, typed, false, true, Some(text));
+                }
             }
             return;
         }
@@ -283,14 +292,26 @@ impl Terminal {
         let shown = shown.map(|s| s.trim_end().to_owned());
         let simple = !typing.edited;
         let loose = typing.anchor.as_ref().is_some_and(|a| a.loose);
+        let mut other = None;
         let (text, from_screen, echoed) = if simple && said.is_empty() {
             return;
         } else if simple && shows(&whole.text, said) {
             (typing.plain.clone(), true, true)
-        } else if simple && loose {
-            // Where a program ran, what stands on the line may be the program's; but what
-            // was typed and echoed stands first, after the prompt.
-            let echoed = shown.is_none_or(|s| s.starts_with(said));
+        } else if simple {
+            // No key moved or completed anything: what was typed is the line, whatever the
+            // terminal (which the twin draws) has there.
+            let program = typing.anchor.as_ref().is_some_and(|a| asks(&a.prompt));
+            let echoed = match shown {
+                None => true,
+                // Where a program ran: echoed, with what it wrote after.
+                Some(s) if loose && s.starts_with(said) => true,
+                // Nothing, or a program's answer where its question stood.
+                Some(s) if s.is_empty() || program => false,
+                Some(s) => {
+                    other = (!typing.cut).then_some(s);
+                    true
+                }
+            };
             (typing.plain.clone(), false, echoed)
         } else {
             match shown {
@@ -300,7 +321,7 @@ impl Terminal {
                 None => (typing.plain.clone(), false, true),
             }
         };
-        self.finish(typing, text, from_screen, echoed);
+        self.finish(typing, text, from_screen, echoed, other);
     }
 
     /// A line the terminal never showed.
@@ -309,7 +330,7 @@ impl Terminal {
             return;
         }
         let text = typing.plain.clone();
-        self.finish(typing, text, false, true);
+        self.finish(typing, text, false, true, None);
     }
 
     /// A line that was not shown, or that answered a password prompt: no command line. The
@@ -327,7 +348,14 @@ impl Terminal {
         });
     }
 
-    fn finish(&mut self, typing: Typing, mut text: Vec<u8>, from_screen: bool, echoed: bool) {
+    fn finish(
+        &mut self,
+        typing: Typing,
+        mut text: Vec<u8>,
+        from_screen: bool,
+        echoed: bool,
+        other: Option<String>,
+    ) {
         let prompt = typing.anchor.as_ref().map(|a| a.prompt.as_str());
         if !echoed || prompt.is_some_and(asks_secret) {
             let prompt = prompt.unwrap_or_default().to_owned();
@@ -346,6 +374,11 @@ impl Terminal {
             echoed,
             typed: typing.typed,
             cut,
+            shown: other.map(|s| {
+                let mut shown = s.into_bytes();
+                shown.truncate(self.limits.line_bytes);
+                shown
+            }),
             ..Line::default()
         });
     }
@@ -1231,6 +1264,37 @@ mod tests {
         );
         assert_eq!(lines[0].secret.as_deref(), Some("Secret:"), "{lines:?}");
         assert_eq!(lines[1].output, b"Secret: ok\r\n");
+    }
+
+    #[test]
+    fn a_terminal_that_shows_another_line_than_was_typed_is_not_believed() {
+        // A shell that announces its lines, and one that does not (dash).
+        for announce in ["\x1b[?2004h", ""] {
+            let mut r = reader();
+            r.output(format!("{announce}$ ").as_bytes());
+            r.input(b"wget http://192.0.2.7/x\r");
+            r.output(b"ls -la\r\n$ ");
+            let lines = r.flush();
+            assert_eq!(text(&lines), ["wget http://192.0.2.7/x"], "{lines:?}");
+            assert_eq!(lines[0].shown.as_deref(), Some(&b"ls -la"[..]));
+            assert!(!lines[0].from_screen && lines[0].secret.is_none());
+        }
+        // A program run by the shell, or a shell inside it, with a shell's prompt.
+        let mut r = reader();
+        r.output(b"\x1b[?2004h$ \x1b[?2004l\r$ ");
+        r.input(b"rm -rf /tmp/x\r");
+        r.output(b"echo hi\r\n$ ");
+        let lines = r.flush();
+        assert_eq!(text(&lines), ["rm -rf /tmp/x"]);
+        assert_eq!(lines[0].shown.as_deref(), Some(&b"echo hi"[..]));
+        // With an editing key, only the screen knows the line.
+        let mut r = reader();
+        r.output(b"$ ");
+        r.input(b"\x1b[A\r");
+        r.output(b"ls -la\r\n$ ");
+        let lines = r.flush();
+        assert_eq!(text(&lines), ["ls -la"]);
+        assert!(lines[0].shown.is_none() && lines[0].from_screen);
     }
 
     #[test]
