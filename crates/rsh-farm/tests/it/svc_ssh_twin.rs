@@ -1863,6 +1863,26 @@ async fn a_real_openssh_server_serves_as_the_twin() {
             .unwrap_or_else(|| panic!("{inside}"));
         assert!(line.ends_with(&format!(" {mtime}")), "{line} / {mtime}");
     }
+    // A name that is no text stays the same bytes, both ways.
+    let made = "printf kept > \"$(printf 'odd\\377name')\"";
+    let made = ssh.exec(port, USER, PASSWORD, false, made).await;
+    assert_eq!(made.status, Some(0), "{made:?}");
+    std::fs::write(
+        local.join("raw"),
+        b"get odd\xffname odd.txt\nput odd.txt back\xfe\n",
+    )
+    .unwrap();
+    let out = tool(&ssh, "sftp", port, &["-b", "raw", "admin@127.0.0.1"])
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(local.join("odd.txt")).unwrap(), b"kept");
+    let there = "cd /home/admin && cat \"$(printf 'back\\376')\"";
+    assert_eq!(
+        docker(&["exec", &twin.name, "sh", "-c", there]).await,
+        Some("kept".into())
+    );
+
     // To the server, the client of a Debian machine and nothing else of the farm.
     let log = docker(&["logs", &twin.name]).await.expect("docker logs");
     assert!(
@@ -1871,11 +1891,11 @@ async fn a_real_openssh_server_serves_as_the_twin() {
     );
     assert!(log.contains("Accepted password for admin"), "{log}");
 
-    let events = farm.wait_summaries(9).await;
+    let events = farm.wait_summaries(11).await;
     assert_events_valid(&events);
     assert_password_only_in_credentials(&events);
     assert!(twin_events(&events, "unavailable").is_empty(), "{events:?}");
-    assert_eq!(twin_events(&events, "attached").len(), 9);
+    assert_eq!(twin_events(&events, "attached").len(), 11);
     assert_eq!(
         command(&events, remote).pointer("/process/exit_code"),
         Some(&7.into())
