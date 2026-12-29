@@ -1,11 +1,11 @@
 //! The agent's server: a [`TwinDriver`] behind a Unix socket.
 //!
 //! Its callers are not trusted beyond what they were given: who may connect is checked on
-//! every connection, a `prepare` must name a kind of the agent's own with an equal spec, and
-//! connections, frames, operations and twins are all bounded. A caller that stalls or goes
-//! away holds nothing up, and leaves nothing behind: operations run in tasks of their own, a
-//! twin made for a caller that left is destroyed, and so are all twins when no request comes
-//! for [`ServerOptions::abandon_after`].
+//! every connection, a `prepare` must name a kind of the agent's own with an equal spec (only
+//! its limits may be lower), and connections, frames, operations and twins are all bounded. A
+//! caller that stalls or goes away holds nothing up, and leaves nothing behind: operations run
+//! in tasks of their own, a twin made for a caller that left is destroyed, and so are all twins
+//! when no request comes for [`ServerOptions::abandon_after`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -560,11 +560,19 @@ impl Server {
         let Some(own) = self.inner.kinds.get(&spec.kind) else {
             return Err(TwinError::UnknownKind(spec.kind.to_string()).into());
         };
-        if own != spec {
+        let max = own.limits;
+        // The agent's own, but for the limits: a farm lowers them to those of the pool it was
+        // given.
+        let own = TwinSpec {
+            limits: spec.limits,
+            ..own.clone()
+        };
+        let over = !spec.limits.within(&max);
+        if own != *spec || over {
             // Which part, so that the operator knows where to look.
             let parts = [
                 ("services", own.services != spec.services),
-                ("limits", own.limits != spec.limits),
+                ("limits", over),
                 ("network", own.network != spec.network),
                 ("backend", own.backend != spec.backend),
             ];
@@ -576,6 +584,7 @@ impl Server {
             ))
             .into());
         }
+        own.limits.validate()?;
         let _turn = self.turn().await?;
         {
             let mut twins = self.inner.twins.lock();
@@ -608,8 +617,7 @@ impl Server {
             );
         }
         let ms = self.inner.options.timeouts.prepare_ms;
-        // The agent's own spec, equal as it is to the caller's.
-        let made = bounded("prepare", ms, self.inner.driver.prepare(&id, own)).await;
+        let made = bounded("prepare", ms, self.inner.driver.prepare(&id, &own)).await;
         let doomed = {
             let mut twins = self.inner.twins.lock();
             twins.get_mut(&id).is_none_or(|t| {

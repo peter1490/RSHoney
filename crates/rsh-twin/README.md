@@ -160,7 +160,7 @@ with host paths removed (the agent's log has the whole text).
 **What the agent refuses.** A connection from a user id not in `allow_uids` (`SO_PEERCRED`);
 a frame that is too large, truncated, of another version or not a request; a `prepare` of a
 kind it does not have, or whose spec is not equal to its own (the error names the parts that
-differ); a second twin of a live id; more twins than `max_twins`. Ids are `TwinId`s, so
+differ; limits may be lower, never higher); a second twin of a live id; more twins than `max_twins`. Ids are `TwinId`s, so
 nothing a caller sends becomes a path or an argument. Connections, operations at once, watches,
 the time to send a request and each operation's time are bounded. A destroy waits for no turn.
 
@@ -624,9 +624,7 @@ Not verified against a real system:
 
 ## Known gaps
 
-- **Agent:** it runs the Firecracker driver only. The farm sizes a kind's limits down to the
-  desired pool's (`apply_pool_sizing` in `rsh-farm`), and the agent then refuses that spec: it
-  takes only its own. An agent away for longer than `retry_ms` while the farm holds twins
+- **Agent:** it runs the Firecracker driver only. An agent away for longer than `retry_ms` while the farm holds twins
   leaves them as zombies and freezes the pool until an operator re-arms it. A `resume` or
   `pause` asked of a restarted agent fails as for an unknown twin. Nothing authenticates the
   agent to the farm beyond the socket's path and permissions.

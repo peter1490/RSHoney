@@ -7,7 +7,7 @@
 //!
 //! A caller that owns the farm's process can start and destroy twins of the kinds the agent's
 //! own configuration lists, and nothing more: a `prepare` whose spec is not equal to the
-//! agent's is refused, no request names a file or an address, and everything is bounded.
+//! agent's, or has a limit above it, is refused, no request names a file or an address, and everything is bounded.
 //!
 //! * [`protocol`] — the frames: a version, one request, one reply.
 //! * [`config`] — `/etc/rsh/twin-agent.yaml`.

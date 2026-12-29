@@ -391,9 +391,6 @@ def farm_base_variables(seed: str) -> dict:
 
 TWIN_IMAGE = Path("/var/lib/rsh-twin/debian")
 TWIN_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
-# The agent is not in the repository yet: the role is given a unit that starts it
-# as the contract of the round says.
-STUB_AGENT_UNIT = Path("/tmp/stub/rsh-twin-agent.service")
 
 
 def twin_image(change=None) -> dict:
@@ -441,15 +438,12 @@ def twin_image(change=None) -> dict:
 
 
 def twin_variables(seed: str) -> dict:
-    write(STUB_AGENT_UNIT,
-          "[Service]\nExecStart=/usr/local/bin/rsh-twin-agent --config /etc/rsh/twin-agent.yaml\n", 0o644)
     return {
         **farm_base_variables(seed),
         "farm_twin_slots_enabled": True,
         "twin_slots_container_test": True,
         "twin_slots_install_binaries": False,
         "twin_slots_agent": True,
-        "twin_slots_agent_unit_src": str(STUB_AGENT_UNIT),
     }
 
 
@@ -502,16 +496,8 @@ def check_twin_farm_config(host: str, manifest: dict, private: dict, seed: str) 
     if (TWIN_IMAGE / "disk.img").stat().st_gid != 65010:
         problems.append("disk.img is not the jail's group")
 
-    # The farm's own parser. It does not know `driver: agent` until the agent lands
-    # (XFAIL); everything else is checked then with the in-memory driver.
-    found = farm_check(config, {}, "rsh-farm")
-    if found and "unknown variant `agent`" in "\n".join(found):
-        print("XFAIL rsh-farm --check does not know `driver: agent` yet (FC6 not landed); "
-              "the rest of the file is checked with driver: memory")
-        rendered["twins"]["driver"] = {"kind": "memory"}
-        write(config, yaml.safe_dump(rendered), 0o640, 0, gid)
-        found = farm_check(config, {}, "rsh-farm")
-    problems += found
+    # The farm's own parser.
+    problems += farm_check(config, {}, "rsh-farm")
     unit = Path(f"/tmp/render/{host}/rsh-farm.service").read_text()
     written, absent = farm_written_paths(rendered)
     problems += [f"farm.yaml does not set {key} (or this check is out of date)" for key in absent]
@@ -549,9 +535,10 @@ def check_twin_host_files(host: str) -> list[str]:
     if driver["jailer"] != {"jailer_binary": "/usr/local/bin/jailer", "chroot_base_dir": "/srv/rsh-jail",
                             "uid": 65010, "gid": 65010}:
         problems.append(f"the agent's jailer is {driver['jailer']}")
-    for path in agent["kinds_files"]:
-        if not Path(path).is_file():
-            problems.append(f"the agent reads {path}, which is not there")
+    # The agent's own parser reads the kinds files too.
+    status, _, err = run(["rsh-twin-agent", "--config", out / "twin-agent.yaml", "--check"])
+    if status != 0:
+        problems += [f"rsh-twin-agent --check: status {status}", err[-1500:]]
     contain = (out / "rsh-twin-contain.service").read_text()
     for line in contain.splitlines():
         if re.match(r"ExecStart=(?!-)", line) and "logger" not in line:

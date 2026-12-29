@@ -34,7 +34,7 @@ pub const FRAME_LIMITS: std::ops::RangeInclusive<usize> = 4096..=16 * 1024 * 102
 pub enum Request {
     /// The driver, what it does for each kind, and the slots' addresses.
     Describe,
-    /// Create a twin. The spec must equal the one the agent has for its kind.
+    /// Create a twin. The spec must equal the one the agent has for its kind; its limits may be lower.
     Prepare {
         id: TwinId,
         spec: Box<TwinSpec>,

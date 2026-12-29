@@ -37,11 +37,6 @@ The host's zone ruleset must have been generated with `twin_slots` in the enviro
 `flush ruleset` in `/etc/nftables.conf`, an image of another architecture or with another
 digest, and `farm_fetch_proxy` (the zone model has no flow from a farm to the egress host).
 
-The agent is part of another package of work: until
-`deploy/twinhost/rsh-twin-agent.service` is in the checkout, the role stops at the agent
-with a message that says so, and `rsh-farm --check` does not know `driver: agent`
-(`../tests/config` expects that one failure, marked XFAIL).
-
 On a separate twin host, `twin_host_slots_enabled: true` installs the slots, their check
 and containment, and Firecracker, with no bridge, and no agent: the agent listens on a
 local socket, which a farm on another machine cannot reach.

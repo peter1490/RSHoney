@@ -249,7 +249,8 @@ destroy the Firecracker machines, over the agent's Unix socket. `config`: `socke
 (`firecracker`, default; `memory` in tests), `timeouts` (as `twins.pool.timeouts`: how long a
 call waits for its answer, plus 5 s), `retry_ms` (10000: how long a destroy waits for an
 agent that restarts), `max_frame_bytes`. `twins.pool.kinds` holds the same `kind.yaml`
-entries as the agent's `kinds_files`: the agent refuses a spec that differs from its own.
+entries as the agent's `kinds_files`: the agent refuses a spec that differs from its own,
+except for lower limits (a desired pool lowers the kind's).
 The fake-internet listeners are checked as for `kind: firecracker`, and a twin whose
 identity names no slot the agent describes is refused.
 
@@ -993,10 +994,7 @@ do with these events was read in their code, not run.
   in memory (4096 actors) and in the state store (`twins.actor_memory_secs`), so it survives
   a restart only with `state.kind: bus_kv`. With `state.actor_key: none` nothing is remembered
   (warned at start and by `--check`).
-- Twin agent: desired pool limits tighter than a kind's (`vcpus`, `memory_mib`, `disk_mib`,
-  `bandwidth_kbps`) lower the farm's spec, which then differs from the agent's, and every
-  twin of that kind is refused (the error says `limits`). Keep the desired limits at or above
-  those of `kind.yaml`. No metric of its own says that the agent is away.
+- Twin agent: no metric of its own says that it is away.
 - Twin-first memory and the state store: publishing an event never waits for the store, which
   is read and written by tasks of their own. A decision (stream hand-over, RDP, an HTTP miss)
   waits for the read for 2 s at most; after a read that fails or is not answered in time the

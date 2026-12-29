@@ -44,6 +44,8 @@ struct TestDriver {
     gate: Mutex<Option<Arc<Semaphore>>>,
     preparing: AtomicUsize,
     identity: Mutex<Option<TwinNetworkIdentity>>,
+    /// The spec of the last `prepare`.
+    given: Mutex<Option<TwinSpec>>,
     health_panics: AtomicBool,
     sweep_fails: AtomicBool,
 }
@@ -76,6 +78,7 @@ impl TwinDriver for TestDriver {
     ) -> BoxFuture<'a, Result<(), TwinError>> {
         Box::pin(async move {
             self.called();
+            *self.given.lock() = Some(spec.clone());
             let gate = self.gate.lock().clone();
             if let Some(gate) = gate {
                 self.preparing.fetch_add(1, Ordering::SeqCst);
@@ -458,6 +461,42 @@ async fn only_the_agents_own_twins_are_made() {
     let reply = read_frame(&mut io, MAX).await.expect("reply");
     let (why, _) = refused(decode_reply(&reply).expect("decodes"));
     assert_eq!(why, ErrorKind::Protocol);
+}
+
+/// The farm lowers a kind's limits to those of the pool the control plane gave it.
+#[tokio::test]
+async fn limits_may_be_lower_than_the_agents_and_never_higher() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let _agent = Agent::start(options(&socket), driver.clone());
+    let client = client(&socket);
+
+    type Limit = fn(&mut TwinSpec) -> &mut u32;
+    let limits: [Limit; 5] = [
+        |s| &mut s.limits.cpu_millis,
+        |s| &mut s.limits.memory_mib,
+        |s| &mut s.limits.disk_mib,
+        |s| &mut s.limits.bandwidth_kbit,
+        |s| &mut s.limits.max_pids,
+    ];
+    let mut lower = docker_spec("web");
+    for limit in limits {
+        // Below the agent's in every other limit: one above it is enough.
+        let mut one_over = docker_spec("web");
+        limits.iter().for_each(|l| *l(&mut one_over) -= 1);
+        *limit(&mut one_over) += 2;
+        let e = client.prepare(&id(1), &one_over).await.expect_err("over");
+        assert!(e.to_string().contains("(limits)"), "{e}");
+        let mut none = docker_spec("web");
+        *limit(&mut none) = 0;
+        let e = client.prepare(&id(1), &none).await.expect_err("none");
+        assert!(matches!(e, TwinError::Config(_)), "{e}");
+        *limit(&mut lower) -= 1;
+    }
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 0);
+    client.prepare(&id(1), &lower).await.expect("lower limits");
+    assert_eq!(driver.given.lock().as_ref(), Some(&lower));
 }
 
 #[tokio::test]

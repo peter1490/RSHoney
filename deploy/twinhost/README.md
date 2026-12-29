@@ -208,7 +208,8 @@ abandon_after_secs: 120
 
 The farm runs as uid 65533 and has
 `twins.driver: { kind: agent, config: { socket: /run/rsh-twin-agent/agent.sock } }`. The spec
-of each of its kinds must equal the agent's; another is refused. The fake internet stays in the
+of each of its kinds must equal the agent's, with the same limits or lower ones; another is
+refused. The fake internet stays in the
 farm. Boot order: nftables, `rsh-twin-net`, `rsh-twin-agent`, `rsh-farm`.
 
 ### What the unit may do, and what for
