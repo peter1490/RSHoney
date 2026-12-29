@@ -157,6 +157,7 @@ twin_shell:
     line_quiet_ms: 3000            # silence after which a command's output is taken as complete
     max_line_bytes: 8192
     max_commands: 4096             # reported per channel
+    max_alternate_lines: 512       # and those entered on the alternate screen
     max_typed_bytes: 1048576       # of one shell channel, the last ones
     reader_work: 8388608           # screen cells and bytes reading one terminal may take at once
     reader_work_per_byte: 512      # what each byte typed or drawn earns it
@@ -300,8 +301,14 @@ twin image have to agree.
   - a shell on a terminal: one event a line, **as the shell had it at Enter** (`read:
     "screen"`): completion, history and editing are resolved. The farm follows the terminal:
     where the cursor stood when a line's first key came, and the line's text when the cursor
-    leaves it; wrapped rows are joined, a pasted multi-line command is one command, and
-    nothing typed on the alternate screen (editors, pagers) is a command. Where the screen
+    leaves it; wrapped rows are joined, and a pasted multi-line command is one command.
+    An `exec` with a pty (`ssh -t host bash`) is read the same way, and its command is
+    reported too. **On the alternate screen** (`tmux`, `screen`, an editor, a pager, or a
+    prompt that switches it on) there is no line to follow: what is entered there is reported
+    as typed, editor keys left out, with `alternate_screen: true`, up to
+    `max_alternate_lines` a channel. So **text typed into an editor appears as command
+    events** so marked. A password there is taken for one by the prompt on the screen, or
+    when it came in one packet with `su` or `sudo -S`. Where the screen
     cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. When no
     editing or completion key was used and the terminal has another line there than the one
     typed (the twin's owner draws it), the typed line is the command, with what was shown

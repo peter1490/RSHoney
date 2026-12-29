@@ -12,7 +12,7 @@ use rsh_clishell::{EventRecord, ResponseSource, ShellEvent};
 use rsh_proto_ssh::backend::ExitStatus;
 use serde_json::{Map, Value, json};
 
-use super::lines::{Line, LineLimits, LineReader};
+use super::lines::{Line, LineLimits, LineReader, reads_secret};
 use crate::services::ssh::telemetry::Note;
 
 /// Words and commands of one line that are parsed for its event.
@@ -28,8 +28,10 @@ pub(super) struct EvidenceLimits {
     pub output_bytes: usize,
     /// Most bytes of one command line.
     pub line_bytes: usize,
-    /// Most command lines reported.
+    /// Most command lines reported, secrets included.
     pub commands: usize,
+    /// Most lines reported that were entered on the alternate screen.
+    pub alternate_lines: usize,
     /// Most typed bytes kept: the last ones.
     pub typed_bytes: usize,
     /// Work a terminal's reader starts with and can save up, and what each byte adds.
@@ -70,8 +72,9 @@ struct Commands {
     decoy_id: String,
     session_id: String,
     seq: u64,
-    /// Secrets reported; they count against the same bound as commands.
-    secrets: u64,
+    /// Commands and secrets reported, and lines of the alternate screen: each has a bound.
+    counted: u64,
+    alternate: u64,
     left_out: u64,
     limits: EvidenceLimits,
     notes: Vec<Note>,
@@ -146,36 +149,34 @@ struct Report<'a> {
 }
 
 impl Commands {
-    fn record(&self, event: ShellEvent) -> Note {
+    fn record(&self, seq: u64, event: ShellEvent) -> Note {
         Note::Shell {
             channel: self.channel,
             record: Box::new(EventRecord {
                 decoy_id: self.decoy_id.clone(),
                 session_id: self.session_id.clone(),
-                seq: self.seq,
+                seq,
                 at_ms: 0,
                 event,
             }),
         }
     }
 
-    /// Whether another command or secret may be reported; else it is counted as left out.
-    fn room(&mut self) -> bool {
-        let reported = self.seq.saturating_add(self.secrets);
-        let room = reported < u64::try_from(self.limits.commands).unwrap_or(u64::MAX);
-        if !room {
-            self.left_out = self.left_out.saturating_add(1);
-        }
+    /// Whether `count` of them may have one more under `most`, which it then counts; else it
+    /// is counted as left out.
+    fn room(count: &mut u64, most: usize, left_out: &mut u64) -> bool {
+        let room = *count < u64::try_from(most).unwrap_or(u64::MAX);
+        let counted = if room { count } else { left_out };
+        *counted = counted.saturating_add(1);
         room
     }
 
     /// A secret typed at `context`, a prompt or the command that reads it: a credential, as
     /// the emulator's command line reports one. Whether the machine took it is not known.
     fn secret(&mut self, context: &str, text: &[u8]) {
-        if !self.room() {
+        if !Self::room(&mut self.counted, self.limits.commands, &mut self.left_out) {
             return;
         }
-        self.secrets = self.secrets.saturating_add(1);
         let text = text.get(..self.limits.line_bytes).unwrap_or(text);
         let secret = match std::str::from_utf8(text) {
             Ok(password) => CapturedSecret::Plaintext {
@@ -200,10 +201,16 @@ impl Commands {
         });
     }
 
+    /// Reports the next command, if there is room for it.
     fn report(&mut self, report: Report<'_>) {
-        if !self.room() {
-            return;
+        if Self::room(&mut self.counted, self.limits.commands, &mut self.left_out) {
+            let seq = self.seq;
+            self.seq = seq.saturating_add(1);
+            self.emit(seq, report);
         }
+    }
+
+    fn emit(&mut self, seq: u64, report: Report<'_>) {
         let Report {
             line,
             output,
@@ -215,24 +222,29 @@ impl Commands {
         if kept.len() < line.len() {
             extra.insert("line_truncated".into(), json!(true));
         }
-        let seq = self.seq;
         let parsed = parsed(kept);
-        let command = self.record(ShellEvent::CommandLine {
+        let command = self.record(
             seq,
-            raw: RawText::from_bytes(kept),
-            parsed,
-            context: String::new(),
-        });
+            ShellEvent::CommandLine {
+                seq,
+                raw: RawText::from_bytes(kept),
+                parsed,
+                context: String::new(),
+            },
+        );
         self.notes.push(command);
         if !output.is_empty() {
-            let answer = self.record(ShellEvent::Output {
+            let answer = self.record(
                 seq,
-                chunk: 0,
-                delay_ms: 0,
-                source: ResponseSource::Real,
-                stream: "stdout".into(),
-                text: RawText::from_bytes(output),
-            });
+                ShellEvent::Output {
+                    seq,
+                    chunk: 0,
+                    delay_ms: 0,
+                    source: ResponseSource::Real,
+                    stream: "stdout".into(),
+                    text: RawText::from_bytes(output),
+                },
+            );
             self.notes.push(answer);
         }
         extra.insert("twin".into(), json!(true));
@@ -247,7 +259,6 @@ impl Commands {
             channel: self.channel,
             exit_code,
         });
-        self.seq = self.seq.saturating_add(1);
     }
 
     /// A line read off the terminal.
@@ -266,26 +277,88 @@ impl Commands {
         if line.cut {
             extra.insert("line_truncated".into(), json!(true));
         }
-        self.report(Report {
+        let report = Report {
             line: &line.text,
             output: &line.output,
             output_truncated: line.output_cut,
             exit_code: None,
             extra,
-        });
+        };
+        if !line.alternate {
+            self.report(report);
+        } else if Self::room(
+            &mut self.alternate,
+            self.limits.alternate_lines,
+            &mut self.left_out,
+        ) {
+            let mut report = report;
+            report.extra.insert("alternate_screen".into(), json!(true));
+            let seq = self.seq;
+            self.seq = seq.saturating_add(1);
+            self.emit(seq, report);
+        }
+    }
+}
+
+/// An `exec` request's command and what it answered.
+struct Exec {
+    command: Vec<u8>,
+    output: Vec<u8>,
+    output_truncated: bool,
+    reported: bool,
+}
+
+impl Exec {
+    fn new(command: Vec<u8>) -> Self {
+        Self {
+            command,
+            output: Vec::new(),
+            output_truncated: false,
+            reported: false,
+        }
+    }
+
+    fn output(&mut self, data: &[u8], most: usize) {
+        let room = most.saturating_sub(self.output.len());
+        self.output_truncated |= data.len() > room;
+        self.output
+            .extend_from_slice(data.get(..room).unwrap_or(data));
+    }
+
+    /// Reports the command, once, as number `seq`.
+    fn report(&mut self, commands: &mut Commands, seq: u64, status: Option<&ExitStatus>) {
+        if std::mem::replace(&mut self.reported, true) {
+            return;
+        }
+        let mut extra = Map::new();
+        let exit_code = match status {
+            Some(ExitStatus::Code { code }) => Some(i64::from(*code)),
+            Some(ExitStatus::Signal { name, .. }) => {
+                extra.insert("exit_signal".into(), json!(name));
+                None
+            }
+            _ => None,
+        };
+        commands.emit(
+            seq,
+            Report {
+                line: &self.command,
+                output: &self.output,
+                output_truncated: self.output_truncated,
+                exit_code,
+                extra,
+            },
+        );
     }
 }
 
 enum Kind {
-    Exec {
-        command: Vec<u8>,
-        output: Vec<u8>,
-        output_truncated: bool,
-        reported: bool,
-    },
+    Exec(Exec),
     Terminal {
         reader: Box<LineReader>,
         typed: Typed,
+        /// An `exec` with a terminal: the command, besides what is typed to it.
+        exec: Option<Exec>,
     },
     /// A shell without a terminal: each line of its input is a command.
     Lines {
@@ -327,7 +400,8 @@ impl Evidence {
                 decoy_id: origin.decoy_id,
                 session_id: origin.session_id,
                 seq: 0,
-                secrets: 0,
+                counted: 0,
+                alternate: 0,
                 left_out: 0,
                 limits,
                 notes: Vec::new(),
@@ -340,13 +414,7 @@ impl Evidence {
 
     /// An `exec` request.
     pub fn exec(origin: Origin, limits: EvidenceLimits, command: Vec<u8>) -> Self {
-        let kind = Kind::Exec {
-            command,
-            output: Vec::new(),
-            output_truncated: false,
-            reported: false,
-        };
-        Self::new(origin, limits, kind)
+        Self::new(origin, limits, Kind::Exec(Exec::new(command)))
     }
 
     /// A shell on a terminal of this size.
@@ -364,8 +432,27 @@ impl Evidence {
         let kind = Kind::Terminal {
             reader: Box::new(reader),
             typed: Typed::default(),
+            exec: None,
         };
         Self::new(origin, limits, kind)
+    }
+
+    /// An `exec` request with a terminal (`ssh -t host command`): what is typed to the
+    /// program is read as a shell's is, and the command is the first of the channel.
+    pub fn exec_on_terminal(
+        origin: Origin,
+        limits: EvidenceLimits,
+        command: Vec<u8>,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        let mut evidence = Self::terminal(origin, limits, cols, rows);
+        if let Kind::Terminal { exec, .. } = &mut evidence.kind {
+            *exec = Some(Exec::new(command));
+            // Its number is kept: it is reported last, with its end.
+            evidence.commands.seq = 1;
+        }
+        evidence
     }
 
     /// A shell without a terminal.
@@ -382,8 +469,8 @@ impl Evidence {
     pub fn input(&mut self, data: &[u8]) {
         let limits = self.commands.limits;
         match &mut self.kind {
-            Kind::Exec { .. } => {}
-            Kind::Terminal { reader, typed } => {
+            Kind::Exec(_) => {}
+            Kind::Terminal { reader, typed, .. } => {
                 typed.add(data, limits.typed_bytes);
                 reader.input(data);
                 for line in reader.take() {
@@ -435,16 +522,11 @@ impl Evidence {
     pub fn output(&mut self, data: &[u8]) {
         let limits = self.commands.limits;
         match &mut self.kind {
-            Kind::Exec {
-                output,
-                output_truncated,
-                ..
-            } => {
-                let room = limits.output_bytes.saturating_sub(output.len());
-                *output_truncated |= data.len() > room;
-                output.extend_from_slice(data.get(..room).unwrap_or(data));
-            }
-            Kind::Terminal { reader, .. } => {
+            Kind::Exec(exec) => exec.output(data, limits.output_bytes),
+            Kind::Terminal { reader, exec, .. } => {
+                if let Some(exec) = exec {
+                    exec.output(data, limits.output_bytes);
+                }
                 reader.output(data);
                 for line in reader.take() {
                     self.commands.terminal_line(&line);
@@ -482,35 +564,20 @@ impl Evidence {
     pub fn finish(&mut self, status: Option<&ExitStatus>) {
         let limits = self.commands.limits;
         let typed = match &mut self.kind {
-            Kind::Exec {
-                command,
-                output,
-                output_truncated,
-                reported,
-            } => {
-                if !std::mem::replace(reported, true) {
-                    let mut extra = Map::new();
-                    let exit_code = match status {
-                        Some(ExitStatus::Code { code }) => Some(i64::from(*code)),
-                        Some(ExitStatus::Signal { name, .. }) => {
-                            extra.insert("exit_signal".into(), json!(name));
-                            None
-                        }
-                        _ => None,
-                    };
-                    self.commands.report(Report {
-                        line: command,
-                        output,
-                        output_truncated: *output_truncated,
-                        exit_code,
-                        extra,
-                    });
-                }
+            Kind::Exec(exec) => {
+                exec.report(&mut self.commands, 0, status);
                 None
             }
-            Kind::Terminal { reader, typed } => {
+            Kind::Terminal {
+                reader,
+                typed,
+                exec,
+            } => {
                 for line in reader.flush() {
                     self.commands.terminal_line(&line);
+                }
+                if let Some(exec) = exec {
+                    exec.report(&mut self.commands, 0, status);
                 }
                 Some(typed.take(limits.typed_bytes))
             }
@@ -544,41 +611,6 @@ impl Evidence {
     /// The notes to deliver, in order.
     pub fn take(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.commands.notes)
-    }
-}
-
-/// The command of `line` that reads secrets from the lines that follow, without a terminal
-/// to prompt on, and how many.
-fn reads_secret(line: &[u8]) -> Option<(&'static str, u8)> {
-    let text = String::from_utf8_lossy(line);
-    let mut words = text.split_ascii_whitespace();
-    match words.next()?.rsplit('/').next()? {
-        "su" => Some(("su", 1)),
-        "passwd" => Some(("passwd", 2)),
-        "sudo" => {
-            let mut takes_value = false;
-            for word in words {
-                match word.strip_prefix('-') {
-                    Some(long) if long.starts_with('-') => {
-                        if long == "-stdin" {
-                            return Some(("sudo -S", 1));
-                        }
-                    }
-                    Some(short) => {
-                        if short.contains('S') {
-                            return Some(("sudo -S", 1));
-                        }
-                        takes_value =
-                            matches!(short, "p" | "u" | "g" | "C" | "h" | "r" | "t" | "U");
-                    }
-                    None if takes_value => takes_value = false,
-                    // The command sudo runs: its options are its own.
-                    None => break,
-                }
-            }
-            None
-        }
-        _ => None,
     }
 }
 
@@ -622,6 +654,7 @@ mod tests {
         output_bytes: 16,
         line_bytes: 32,
         commands: 3,
+        alternate_lines: 2,
         typed_bytes: 24,
         reader_work: 8 << 20,
         reader_work_per_byte: 512,
@@ -794,6 +827,53 @@ mod tests {
         );
         let read: Vec<String> = secrets(&notes).into_iter().map(|s| s.2).collect();
         assert_eq!(read, ["hunter2", "toor", "new1", "new1"]);
+    }
+
+    #[test]
+    fn an_exec_with_a_terminal_reports_what_is_typed_to_it_and_then_itself() {
+        let limits = EvidenceLimits {
+            line_bytes: 256,
+            output_bytes: 256,
+            commands: 16,
+            ..LIMITS
+        };
+        let mut e = Evidence::exec_on_terminal(origin(), limits, b"sudo su -".to_vec(), 80, 24);
+        e.output(b"[sudo] password for admin: ");
+        e.input(b"hunter2\r");
+        e.output(b"\r\n# ");
+        e.input(b"id\r");
+        e.output(b"id\r\nuid=0\r\n# ");
+        e.finish(Some(&ExitStatus::Code { code: 0 }));
+        let notes = e.take();
+        let got: Vec<(String, Option<i64>)> =
+            commands(&notes).into_iter().map(|c| (c.0, c.3)).collect();
+        assert_eq!(got, [("id".into(), None), ("sudo su -".into(), Some(0))]);
+        let read: Vec<String> = secrets(&notes).into_iter().map(|s| s.2).collect();
+        assert_eq!(read, ["hunter2"]);
+    }
+
+    #[test]
+    fn lines_of_the_alternate_screen_are_marked_and_bounded_on_their_own() {
+        let limits = EvidenceLimits {
+            line_bytes: 256,
+            ..LIMITS
+        };
+        let mut e = Evidence::terminal(origin(), limits, 80, 24);
+        e.output(b"$ \x1b[?1049h");
+        e.input(b"one\rtwo\rthree\r");
+        e.output(b"\x1b[?1049l$ ");
+        e.input(b"ls\r");
+        e.output(b"ls\r\n$ ");
+        e.finish(None);
+        let notes = e.take();
+        let got = commands(&notes);
+        let lines: Vec<&str> = got.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(lines, ["one", "two", "ls"]);
+        assert_eq!(got[0].2["alternate_screen"], true);
+        assert_eq!(got[0].2["read"], "typed");
+        assert!(got[2].2.get("alternate_screen").is_none());
+        assert!(notes.iter().any(|n| matches!(n,
+            Note::Anomaly { code, .. } if code == "twin_commands_not_reported")));
     }
 
     #[test]

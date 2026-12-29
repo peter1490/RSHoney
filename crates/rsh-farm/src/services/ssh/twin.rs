@@ -551,18 +551,24 @@ impl TwinConn {
             output_bytes: self.output_bytes,
             line_bytes: limits.max_line_bytes,
             commands: limits.max_commands,
+            alternate_lines: limits.max_alternate_lines,
             typed_bytes: limits.max_typed_bytes,
             reader_work: limits.reader_work,
             reader_work_per_byte: limits.reader_work_per_byte,
         };
+        let size = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
         let evidence = match (&request.kind, &request.pty) {
-            (SessionKind::Exec { command }, _) => Evidence::exec(origin, bounds, command.clone()),
-            (_, Some(pty)) => Evidence::terminal(
+            (SessionKind::Exec { command }, None) => {
+                Evidence::exec(origin, bounds, command.clone())
+            }
+            (SessionKind::Exec { command }, Some(pty)) => Evidence::exec_on_terminal(
                 origin,
                 bounds,
-                u16::try_from(pty.cols).unwrap_or(u16::MAX),
-                u16::try_from(pty.rows).unwrap_or(u16::MAX),
+                command.clone(),
+                size(pty.cols),
+                size(pty.rows),
             ),
+            (_, Some(pty)) => Evidence::terminal(origin, bounds, size(pty.cols), size(pty.rows)),
             (_, None) => Evidence::lines(origin, bounds),
         };
         channel::carry(

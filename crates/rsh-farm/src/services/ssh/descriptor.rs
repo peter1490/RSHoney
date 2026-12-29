@@ -175,6 +175,8 @@ pub struct TwinShellLimits {
     pub max_line_bytes: usize,
     /// Most command lines reported for one channel.
     pub max_commands: usize,
+    /// Most lines reported for one channel that were entered on the alternate screen.
+    pub max_alternate_lines: usize,
     /// Most bytes of what was typed on one shell channel that are kept: the last ones.
     pub max_typed_bytes: usize,
     /// Work reading one terminal's command lines may take at once, in screen cells and bytes
@@ -201,6 +203,7 @@ impl Default for TwinShellLimits {
             line_quiet_ms: 3_000,
             max_line_bytes: 8 * 1024,
             max_commands: 4_096,
+            max_alternate_lines: 512,
             max_typed_bytes: 1024 * 1024,
             reader_work: 8 * 1024 * 1024,
             reader_work_per_byte: 512,

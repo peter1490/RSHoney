@@ -5,8 +5,11 @@
 //! that completion, history and editing are already resolved. What was typed is kept beside
 //! it, and is what is reported when the screen cannot tell: the report says which of the two
 //! it is, and whether the typing was echoed at all. A line that was not echoed, or that
-//! answered a password prompt, is a secret and no command line. Nothing is reported while the
-//! alternate screen (an editor, a pager) is shown.
+//! answered a password prompt, is a secret and no command line.
+//!
+//! On the alternate screen (an editor, a pager, but also `tmux`, `screen`, or any program that
+//! asks for it) there is no line to follow: a line entered there is reported as typed, and
+//! marked so. Text typed into an editor appears that way too.
 //!
 //! How the start of a line is told from the prompt: the cursor's column when the first key
 //! of the line was typed. A key typed before the shell drew its prompt (a paste of several
@@ -57,6 +60,8 @@ pub(super) struct Line {
     /// `Some`: the terminal showed this where `text`, typed without any editing key, was
     /// echoed. The twin disagrees with what it was sent.
     pub shown: Option<Vec<u8>>,
+    /// Entered while the alternate screen was shown: `text` is what was typed.
+    pub alternate: bool,
     /// `Some`: a secret, not a command: typed and not shown, or typed at a password prompt.
     /// The prompt, as far as the terminal showed one. It has no output: what follows belongs
     /// to the command that asked.
@@ -82,6 +87,8 @@ struct Typing {
     edited: bool,
     cut: bool,
     anchor: Option<Anchor>,
+    /// Started on the alternate screen.
+    alternate: bool,
 }
 
 /// Where the typed bytes are inside an escape sequence.
@@ -152,6 +159,10 @@ pub(super) struct LineReader {
     pasting: bool,
     /// The last byte typed was a carriage return, so a line feed after it is part of it.
     after_return: bool,
+    /// Calls to [`LineReader::input`] so far: what came in one of them came together.
+    packet: u64,
+    /// A command entered on the alternate screen reads a secret next: the packet it came in.
+    asked_in: Option<u64>,
     /// The work that may still be done.
     budget: u64,
     /// All the work done.
@@ -475,6 +486,41 @@ fn asks_secret(prompt: &str) -> bool {
     WORDS.iter().any(|w| before.contains(w))
 }
 
+/// The command of `line` that reads secrets from the lines that follow, without a terminal
+/// to prompt on, and how many.
+pub(super) fn reads_secret(line: &[u8]) -> Option<(&'static str, u8)> {
+    let text = String::from_utf8_lossy(line);
+    let mut words = text.split_ascii_whitespace();
+    match words.next()?.rsplit('/').next()? {
+        "su" => Some(("su", 1)),
+        "passwd" => Some(("passwd", 2)),
+        "sudo" => {
+            let mut takes_value = false;
+            for word in words {
+                match word.strip_prefix('-') {
+                    Some(long) if long.starts_with('-') => {
+                        if long == "-stdin" {
+                            return Some(("sudo -S", 1));
+                        }
+                    }
+                    Some(short) => {
+                        if short.contains('S') {
+                            return Some(("sudo -S", 1));
+                        }
+                        takes_value =
+                            matches!(short, "p" | "u" | "g" | "C" | "h" | "r" | "t" | "U");
+                    }
+                    None if takes_value => takes_value = false,
+                    // The command sudo runs: its options are its own.
+                    None => break,
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Whether what stands before the cursor is a program's question.
 fn asks(prompt: &str) -> bool {
     prompt.trim_end().ends_with([':', '?', ']'])
@@ -661,6 +707,8 @@ impl LineReader {
             key: KeyState::Ground,
             pasting: false,
             after_return: false,
+            packet: 0,
+            asked_in: None,
             budget: limits.work,
             done_work: 0,
             state: State::Reading,
@@ -743,8 +791,12 @@ impl LineReader {
             if before.is_some() {
                 self.terminal.output(*byte);
             }
+            let alternate = self.terminal.screen.alternate();
             self.parser
                 .advance(&mut self.terminal, std::slice::from_ref(byte));
+            if alternate && !self.terminal.screen.alternate() {
+                self.left_alternate();
+            }
             self.charge();
         }
     }
@@ -753,6 +805,21 @@ impl LineReader {
     fn start(&mut self) -> &mut Typing {
         if self.current.is_none() {
             let terminal = &mut self.terminal;
+            if terminal.screen.alternate() {
+                // Only what stands before the cursor matters here: a password prompt.
+                let at = terminal.screen.cursor();
+                let line = terminal.screen.logical_line();
+                let prompt = prompt_end(line.text_to(at.row, at.col).unwrap_or_default());
+                return self.current.insert(Typing {
+                    anchor: Some(Anchor {
+                        at,
+                        prompt,
+                        loose: false,
+                    }),
+                    alternate: true,
+                    ..Typing::default()
+                });
+            }
             // A line typed behind one not yet read has no place on the screen yet.
             let ahead = !terminal.waiting.is_empty();
             let loose = terminal.announces && !terminal.reading;
@@ -801,7 +868,49 @@ impl LineReader {
         typing.edited |= edits;
     }
 
+    /// A line entered on the alternate screen: it is what was typed.
+    fn entered_alternate(&mut self, typing: Typing) {
+        let said = String::from_utf8_lossy(&typing.plain).trim_end().to_owned();
+        let asked = self.asked_in.take();
+        if said.is_empty() {
+            return;
+        }
+        let prompt = (typing.anchor.as_ref()).map_or("", |a| a.prompt.as_str());
+        // A password prompt on the screen, or the line after `sudo -S` or `su` in one
+        // packet: the prompt is not drawn yet.
+        if asks_secret(prompt) || asked == Some(self.packet) {
+            let prompt = prompt.to_owned();
+            self.terminal.secret(typing, prompt);
+            return;
+        }
+        self.asked_in = reads_secret(said.as_bytes()).map(|_| self.packet);
+        self.terminal.done.push(Line {
+            text: typing.plain,
+            echoed: true,
+            typed: typing.typed,
+            cut: typing.cut,
+            alternate: true,
+            ..Line::default()
+        });
+    }
+
+    /// The alternate screen is gone. What was typed there and not entered is left behind,
+    /// but for a line long enough to be more than the keys that quit a pager.
+    fn left_alternate(&mut self) {
+        if let Some(typing) = self.current.take_if(|t| t.alternate)
+            && typing.plain.len() > 2
+        {
+            self.entered_alternate(typing);
+        }
+    }
+
     fn enter(&mut self) {
+        if self.terminal.screen.alternate() {
+            if let Some(typing) = self.current.take() {
+                self.entered_alternate(typing);
+            }
+            return;
+        }
         let typing = match self.current.take() {
             Some(t) => t,
             None => {
@@ -843,14 +952,7 @@ impl LineReader {
         if self.state != State::Reading {
             return;
         }
-        if self.terminal.screen.alternate() {
-            // Keys for an editor or a pager, not a command line.
-            self.current = None;
-            self.key = KeyState::Ground;
-            self.pasting = false;
-            self.after_return = false;
-            return;
-        }
+        self.packet = self.packet.saturating_add(1);
         for &b in bytes {
             // What the byte before did is paid for first.
             if !self.charge() {
@@ -1166,8 +1268,17 @@ mod tests {
     #[test]
     fn captured_pagers_and_editors_hold_no_command_lines() {
         let lines = session!("bash-fullscreen");
-        // Nothing typed in `less` or `vi` is a command, `rm -rf /` written to a note
-        // neither.
+        // Nothing typed in `less` or `vi` is read off the screen as a command.
+        let (editor, lines): (Vec<Line>, Vec<Line>) = lines.into_iter().partition(|l| l.alternate);
+        assert!(
+            editor.iter().all(|l| !l.from_screen && l.output.is_empty()),
+            "{editor:?}"
+        );
+        // What was written to the note is there as typed, editor keys and all.
+        assert!(
+            text(&editor).iter().any(|t| t.starts_with("rm -rf /")),
+            "{editor:?}"
+        );
         assert_eq!(
             read(&lines),
             [
@@ -1464,15 +1575,50 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_read_in_an_editor() {
+    fn what_is_entered_on_the_alternate_screen_is_reported_as_typed() {
         let mut r = reader();
         r.output(b"$ ");
         typed_without_prompt(&mut r, "vi x");
         r.output(b"\x1b[?1049h\x1b[H\x1b[2J~\r\n~\r\n");
         r.input(b"ihello\rworld\x1b:wq\r");
-        r.output(b"hello\r\nworld\r\n\x1b[?1049l$ ");
+        // The keys that quit a pager are no part of the next line.
+        r.output(b"\x1b[?1049l$ \x1b[?1049h(END)");
+        r.input(b"q");
+        r.output(b"\x1b[?1049l\r\n$ ");
         typed(&mut r, "ls", "");
-        assert_eq!(text(&r.settle()), ["vi x", "ls"]);
+        let lines = r.settle();
+        assert_eq!(text(&lines), ["vi x", "ihello", "worldwq", "ls"]);
+        let alternate: Vec<bool> = lines.iter().map(|l| l.alternate).collect();
+        assert_eq!(alternate, [false, true, true, false]);
+        assert!(!lines[1].from_screen && lines[1].secret.is_none());
+    }
+
+    #[test]
+    fn commands_in_tmux_are_reported_and_its_passwords_are_secrets() {
+        let mut r = reader();
+        r.output(b"\x1b[?1049h\x1b[H\x1b[2J$ ");
+        r.input(b"id\r");
+        r.output(b"id\r\nuid=0\r\n$ ");
+        r.input(b"sudo id\r");
+        r.output(b"sudo id\r\n[sudo] password for admin: ");
+        r.input(b"hunter2\r");
+        r.output(b"\r\nuid=0\r\n$ ");
+        // The answer in one packet with its command: no prompt is drawn yet.
+        r.input(b"su\rtoor\r");
+        let lines = r.flush();
+        let read: Vec<(&[u8], bool)> = (lines.iter())
+            .map(|l| (l.text.as_slice(), l.secret.is_some()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (&b"id"[..], false),
+                (b"sudo id", false),
+                (b"hunter2", true),
+                (b"su", false),
+                (b"toor", true)
+            ]
+        );
     }
 
     #[test]
