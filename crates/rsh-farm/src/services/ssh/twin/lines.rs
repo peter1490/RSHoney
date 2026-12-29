@@ -52,6 +52,9 @@ struct Anchor {
     at: Position,
     /// What stood before the cursor: the prompt.
     prompt: String,
+    /// The shell had said it was not reading a line: the prompt is a program's, or that of
+    /// a shell run by the shell.
+    loose: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,6 +86,8 @@ const MAX_LEAVES: u32 = 4096;
 struct Waiting {
     typing: Typing,
     leaves: u32,
+    /// The rows read so far of a line with line ends in it, pasted whole.
+    shown: Vec<String>,
 }
 
 /// The screen and what it is compared with.
@@ -132,6 +137,17 @@ fn shows(whole: &str, typed: &str) -> bool {
 
 impl Terminal {
     fn leave(&mut self, line: &LogicalLine) {
+        if let Some(w) = self.waiting.front_mut()
+            && !w.shown.is_empty()
+        {
+            w.shown.push(line.text.clone());
+            let whole = w.shown.len() > breaks(&w.typing);
+            if whole && let Some(w) = self.waiting.pop_front() {
+                let text = w.shown.join("\n").trim_end().to_owned();
+                self.finish(w.typing, text.into_bytes(), true, true);
+            }
+            return;
+        }
         // The first line waiting that this line of the terminal can be.
         let found = self.waiting.iter().enumerate().find_map(|(at, w)| {
             let typing = &w.typing;
@@ -176,9 +192,17 @@ impl Terminal {
                 self.finish_typed(w.typing);
             }
         }
-        let Some(w) = self.waiting.pop_front() else {
+        let Some(mut w) = self.waiting.pop_front() else {
             return;
         };
+        // A shell redraws a pasted line of several rows: the rows below follow.
+        if breaks(&w.typing) > 0
+            && let Some(first) = &shown
+        {
+            w.shown.push(first.clone());
+            self.waiting.push_front(w);
+            return;
+        }
         self.decide(w.typing, line, shown);
     }
 
@@ -187,10 +211,16 @@ impl Terminal {
         let plain = String::from_utf8_lossy(&typing.plain).into_owned();
         let shown = shown.map(|s| s.trim_end().to_owned());
         let simple = !typing.edited;
+        let loose = typing.anchor.as_ref().is_some_and(|a| a.loose);
         let (text, from_screen, echoed) = if simple && plain.trim().is_empty() {
             return;
         } else if simple && shows(&whole.text, &plain) {
             (typing.plain.clone(), true, true)
+        } else if simple && loose {
+            // Where a program ran, what stands on the line may be the program's: only
+            // that nothing shows tells something.
+            let echoed = !shown.is_some_and(|s| s.is_empty());
+            (typing.plain.clone(), false, echoed)
         } else {
             match shown {
                 Some(s) if !s.is_empty() => (s.into_bytes(), true, true),
@@ -230,11 +260,19 @@ impl Terminal {
 
     /// No more output belongs to the line read last.
     fn close(&mut self) {
+        // A shell that does not say when it reads a line leaves its next prompt at the end
+        // of what it showed.
+        self.close_at(!self.announces);
+    }
+
+    fn close_at(&mut self, prompt_shown: bool) {
         if let Some(mut line) = self.open.take() {
-            // A shell that does not say when it reads a line leaves its next prompt at the
-            // end of what it showed.
-            if !self.announces {
+            if prompt_shown {
                 strip_prompt(&mut line.output, self.prompt.as_bytes());
+            }
+            // What bash says as it starts to run a line is not the line's output.
+            if line.output.starts_with(RUNS) {
+                line.output.drain(..RUNS.len());
             }
             self.done.push(line);
         }
@@ -276,6 +314,19 @@ impl Terminal {
             self.close();
         }
     }
+}
+
+/// Bracketed paste off, as readline writes it when a line has been entered.
+const RUNS: &[u8] = b"\x1b[?2004l\r";
+
+/// The line ends inside a line.
+fn breaks(typing: &Typing) -> usize {
+    typing.plain.iter().filter(|b| **b == b'\n').count()
+}
+
+/// Whether what stands before the cursor looks like a shell's prompt.
+fn shell_prompt(prompt: &str) -> bool {
+    prompt.trim_end().ends_with(['$', '#', '>', '%'])
 }
 
 fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -462,35 +513,24 @@ impl LineReader {
     fn start(&mut self) -> &mut Typing {
         if self.current.is_none() {
             let terminal = &mut self.terminal;
-            // A line typed before the shell reads it has no place on the screen yet.
-            let ahead = !terminal.waiting.is_empty() || (terminal.announces && !terminal.reading);
+            // A line typed behind one not yet read has no place on the screen yet.
+            let ahead = !terminal.waiting.is_empty();
+            let loose = terminal.announces && !terminal.reading;
             let at = terminal.screen.cursor();
             let line = terminal.screen.logical_line();
-            let before: String = line
-                .text_from(at.row, 0)
-                .map(|_| {
-                    let whole = line.text.clone();
-                    let tail = line.text_from(at.row, at.col).unwrap_or_default();
-                    whole
-                        .strip_suffix(&tail)
-                        .map(str::to_owned)
-                        .unwrap_or(whole)
-                })
-                .unwrap_or_default();
-            // The line as it stands holds only the prompt, its trailing blank cut off.
-            let anchor = (!ahead && at.col > 0).then(|| {
-                let prompt = if before.is_empty() {
-                    line.text.clone()
-                } else {
-                    before
-                };
-                Anchor { at, prompt }
+            let anchor = (!ahead && at.col > 0).then(|| Anchor {
+                at,
+                prompt: line.text_to(at.row, at.col).unwrap_or_default(),
+                loose,
             });
             if let Some(a) = &anchor {
-                terminal.prompt.clone_from(&a.prompt);
+                let shell = shell_prompt(&a.prompt);
+                if !loose || shell {
+                    terminal.prompt.clone_from(&a.prompt);
+                }
                 // What the previous line showed ends where the new one is typed.
-                if !terminal.announces {
-                    terminal.close();
+                if !terminal.announces || (loose && shell) {
+                    terminal.close_at(true);
                 }
             }
             self.current = Some(Typing {
@@ -538,9 +578,11 @@ impl LineReader {
         {
             self.terminal.finish_typed(w.typing);
         }
-        self.terminal
-            .waiting
-            .push_back(Waiting { typing, leaves: 0 });
+        self.terminal.waiting.push_back(Waiting {
+            typing,
+            leaves: 0,
+            shown: Vec::new(),
+        });
     }
 
     /// What the client typed, on its way to the shell.
@@ -701,6 +743,234 @@ mod tests {
         r.output(b"$ ");
     }
 
+    /// Plays a session recorded from OpenSSH and a real shell (PROVENANCE.md) as the
+    /// bridge sees it.
+    fn replay(session: &str) -> Vec<Line> {
+        #[derive(serde::Deserialize)]
+        struct Session {
+            cols: u16,
+            rows: u16,
+            events: Vec<(String, String)>,
+        }
+        let session: Session = serde_json::from_str(session).unwrap();
+        let mut r = LineReader::new(session.cols, session.rows, LIMITS);
+        let mut lines = Vec::new();
+        for (way, text) in &session.events {
+            // Bytes, written as Latin-1.
+            let bytes: Vec<u8> = text.chars().filter_map(|c| u8::try_from(c).ok()).collect();
+            if way == "i" {
+                r.input(&bytes);
+            } else {
+                r.output(&bytes);
+            }
+            lines.extend(r.take());
+        }
+        lines.extend(r.flush());
+        lines
+    }
+
+    macro_rules! session {
+        ($name:literal) => {
+            replay(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/twin/sessions/",
+                $name,
+                ".json"
+            )))
+        };
+    }
+
+    /// The lines of a captured session that were read off the screen, all of them.
+    fn read(lines: &[Line]) -> Vec<String> {
+        assert!(
+            lines.iter().all(|l| l.from_screen && l.echoed && !l.cut),
+            "{lines:?}"
+        );
+        text(lines)
+    }
+
+    /// The output of the first line that reads `line`.
+    fn output_of(lines: &[Line], line: &str) -> String {
+        lines
+            .iter()
+            .find(|l| l.text == line.as_bytes())
+            .map(|l| String::from_utf8_lossy(&l.output).into_owned())
+            .unwrap_or_else(|| panic!("no line {line:?}"))
+    }
+
+    #[test]
+    fn a_captured_bash_session_is_read() {
+        let lines = session!("bash-basics");
+        assert_eq!(
+            read(&lines),
+            [
+                "id",
+                "pwd",
+                "echo \"hello  world\"",
+                "uname -s -m",
+                "false; echo $?",
+                "exit"
+            ]
+        );
+        assert_eq!(output_of(&lines, "pwd"), "/home/admin\r\n");
+        assert_eq!(output_of(&lines, "false; echo $?"), "1\r\n");
+    }
+
+    #[test]
+    fn captured_completion_history_and_editing_are_read_as_bash_had_them() {
+        let lines = session!("bash-completion-history");
+        assert_eq!(
+            read(&lines),
+            [
+                // Completed with Tab, then recalled from the history.
+                "cat /etc/hostname",
+                "echo one two",
+                "cat /etc/hostname",
+                // Recalled and edited.
+                "echo one name",
+                "echo world end",
+                "echo hoge",
+                // Ctrl-C, Ctrl-U and Ctrl-W left no trace.
+                "echo after interrupt",
+                "echo cleared",
+                "echo keep this",
+                // Ctrl-R.
+                "cat /etc/hostname",
+                // Completion, and completion after a listing of the choices.
+                "ls /etc/ssh/ssh_config",
+                "ls /etc/ssh/sshd_config",
+                // Bash shows what it expanded `!!` to after the line was entered.
+                "echo !!",
+                "echo back",
+                "exit"
+            ]
+        );
+        assert_eq!(
+            output_of(&lines, "ls /etc/ssh/sshd_config"),
+            "/etc/ssh/sshd_config\r\n"
+        );
+    }
+
+    #[test]
+    fn captured_wrapped_lines_are_joined() {
+        let lines = session!("bash-wrapped");
+        let long = format!("echo {}END", "abcdefghij ".repeat(14));
+        let digits = "0123456789".repeat(9);
+        let edited = format!("echo {}X{}", &digits[..5], &digits[5..]);
+        let printf = format!("printf '%s\\n' {}", "w".repeat(75));
+        assert_eq!(
+            read(&lines),
+            [
+                long.as_str(),
+                edited.as_str(),
+                edited.as_str(),
+                printf.as_str(),
+                "exit"
+            ]
+        );
+    }
+
+    #[test]
+    fn captured_pastes_are_read_line_by_line() {
+        let lines = session!("bash-paste");
+        assert_eq!(
+            read(&lines),
+            [
+                "echo first",
+                "echo second",
+                "echo third",
+                "sleep 1; echo slept",
+                "echo typed-ahead",
+                // Between paste markers, bash takes both as one command.
+                "echo bracket-one\necho bracket-two",
+                // A here-document and a loop, typed at the second prompt.
+                "cat > /tmp/here <<EOF",
+                "line one",
+                "line two",
+                "EOF",
+                "cat /tmp/here",
+                "for i in 1 2; do",
+                "echo $i",
+                "done",
+                "exit"
+            ]
+        );
+        assert_eq!(output_of(&lines, "echo second"), "second\r\n");
+        assert_eq!(output_of(&lines, "done"), "1\r\n2\r\n");
+    }
+
+    #[test]
+    fn captured_pagers_and_editors_hold_no_command_lines() {
+        let lines = session!("bash-fullscreen");
+        // Nothing typed in `less` or `vi` is a command, `rm -rf /` written to a note
+        // neither.
+        assert_eq!(
+            read(&lines),
+            [
+                "seq 1 100 > /tmp/n",
+                "less /tmp/n",
+                "echo after less",
+                "vi /tmp/note",
+                "cat /tmp/note",
+                "exit"
+            ]
+        );
+        assert_eq!(
+            output_of(&lines, "cat /tmp/note"),
+            "secret note\r\nrm -rf /\r\n"
+        );
+    }
+
+    #[test]
+    fn captured_typing_that_was_not_echoed_is_marked() {
+        let lines = session!("bash-no-echo");
+        let got: Vec<(String, bool, bool)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    String::from_utf8_lossy(&l.text).into_owned(),
+                    l.from_screen,
+                    l.echoed,
+                )
+            })
+            .collect();
+        let shown = |t: &str| (t.to_owned(), true, true);
+        let hidden = |t: &str| (t.to_owned(), false, false);
+        assert_eq!(
+            got,
+            [
+                shown("read -s -p \"Password: \" x; echo; echo ok"),
+                hidden("hunter2"),
+                shown("su root"),
+                hidden("toor"),
+                shown("read -p \"Name: \" n; echo \"[$n]\""),
+                shown("bob"),
+                shown("echo done"),
+                shown("exit"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_captured_dash_inside_bash_is_read() {
+        let lines = session!("dash-basics");
+        assert_eq!(
+            read(&lines),
+            [
+                "sh",
+                "echo hi",
+                "echo mistake",
+                "echo p1",
+                "echo p2",
+                "cd /tmp && pwd",
+                "exit",
+                "exit"
+            ]
+        );
+        assert_eq!(output_of(&lines, "echo hi"), "hi\r\n");
+        assert_eq!(output_of(&lines, "cd /tmp && pwd"), "/tmp\r\n");
+    }
+
     #[test]
     fn a_typed_line_is_read_off_the_terminal_with_its_output() {
         let mut r = reader();
@@ -844,7 +1114,7 @@ mod tests {
         r.output(b"true\r\n\x1b[?2004l\r\x1b[?2004h$ ");
         let lines = r.take();
         assert_eq!(text(&lines), ["true"]);
-        assert_eq!(lines[0].output, b"\x1b[?2004l\r");
+        assert_eq!(lines[0].output, b"");
     }
 
     proptest! {

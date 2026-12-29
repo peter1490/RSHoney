@@ -38,6 +38,16 @@ pub(super) struct LogicalLine {
 }
 
 impl LogicalLine {
+    /// The text before column `col` of row `id`, trailing blanks kept: the prompt, when the
+    /// cursor stands there.
+    pub fn text_to(&self, id: u64, col: usize) -> Option<String> {
+        let at = self.rows.iter().position(|r| *r == id)?;
+        let mut out: String = self.parts.iter().take(at).map(String::as_str).collect();
+        out.extend(self.parts.get(at)?.chars().take(col));
+        out.retain(|c| c != SPACER);
+        Some(out)
+    }
+
     /// The text from column `col` of the row `id` to the end, or `None` when the row is not
     /// part of this line.
     pub fn text_from(&self, id: u64, col: usize) -> Option<String> {
