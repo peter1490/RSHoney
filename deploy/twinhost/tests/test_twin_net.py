@@ -792,6 +792,18 @@ class TwinNet(unittest.TestCase):
         self.assert_nothing_left()
         self.assertEqual(self.twin_net("check", check=False).returncode, 1)
 
+    def test_28_the_namespace_of_a_check_that_was_stopped_is_removed(self):
+        self.twin_net("up")
+        stopped = subprocess.Popen(["true"])
+        stopped.wait()
+        gone, running, other = f"{P}-check-{stopped.pid}", f"{P}-check-{os.getpid()}", f"{P}-check-mine"
+        for name in (gone, running, other):
+            run("ip", "netns", "add", name)
+            self.addCleanup(run, "ip", "netns", "del", name, check=False)
+        self.assertIn("ok: 2 slot(s)", self.twin_net("check").stdout)
+        left = [name for name in (gone, running, other) if os.path.exists(f"/run/netns/{name}")]
+        self.assertEqual(left, [running, other])
+
     def test_15_down_needs_no_usable_configuration(self):
         good, broken = self.broken_configurations()
         broken["another prefix"] = good.replace(f"PREFIX={P}", "PREFIX=otherpfx")

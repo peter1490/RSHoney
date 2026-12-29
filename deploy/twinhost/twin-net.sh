@@ -684,6 +684,7 @@ cmd_check() {
     cmd_down
     return 1
   fi
+  forget_stopped_checks
   SCRATCH=$PREFIX-check-$$
   if ! ip netns add "$SCRATCH"; then
     fail "cannot make the namespace $SCRATCH"
@@ -694,6 +695,16 @@ cmd_check() {
   ip netns del "$SCRATCH"
   [ "$status" != 0 ] || echo "ok: $SLOTS slot(s), rules in place, nothing is forwarded from a twin"
   return "$status"
+}
+
+# A check that was stopped leaves its empty namespace: remove those whose process is gone.
+forget_stopped_checks() {
+  local path name
+  for path in /run/netns/"$PREFIX"-check-*; do
+    name=${path##*/}
+    [[ ${name#"$PREFIX-check-"} =~ ^[0-9]+$ ]] || continue
+    [ -d "/proc/${name##*-}" ] || ip netns del "$name"
+  done
 }
 
 # A host table that is gone or changed is loaded again, which cuts every connection.
