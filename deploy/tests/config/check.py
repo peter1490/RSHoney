@@ -278,6 +278,27 @@ def quota_problems(farm: dict) -> list[str]:
     return problems
 
 
+def check_copy_checksums() -> None:
+    """`copy` compares its `checksum` as SHA-1; the pins here are SHA-256, so an
+    install given one fails on every real host. The digest is checked by `stat`
+    and `assert` before the copy instead."""
+    def walk(node):
+        if isinstance(node, dict):
+            yield node
+            node = list(node.values())
+        if isinstance(node, list):
+            for child in node:
+                yield from walk(child)
+
+    problems = []
+    for path in sorted((DEPLOY / "ansible/roles").glob("*/*/*.yml")):
+        for task in walk(yaml.safe_load(path.read_text())):
+            args = task.get("ansible.builtin.copy")
+            if isinstance(args, dict) and "checksum" in args:
+                problems.append(f"{path.relative_to(DEPLOY)}: {task.get('name')!r} gives copy a checksum")
+    report("ansible: no copy is given a SHA-256 as its SHA-1 checksum", problems)
+
+
 def check_farm_refusals() -> None:
     """Settings the role must refuse, with a message that says why."""
     host = "farm-1.rsh.internal.example"
@@ -1629,6 +1650,7 @@ def main() -> int:
             "farm_state_bucket": "",
         },
     )
+    check_copy_checksums()
     check_farm_refusals()
     check_ansible_twin_slots()
     check_ansible_twin_slots_on_a_twin_host()

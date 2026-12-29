@@ -31,7 +31,6 @@
         owner: root
         group: root
         mode: "0755"
-        checksum: "{{ farm_sha256 }}"
       notify: Restart rsh-farm
 
 # The farm's own strict parser, with the files this role installed. It pulls the

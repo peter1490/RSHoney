@@ -52,7 +52,6 @@
         owner: root
         group: root
         mode: "0755"
-        checksum: "{{ twin_slots_agent_sha256 }}"
       notify: Restart the twin agent
 
 - name: Look up the farm's group
@@ -95,7 +94,8 @@
 
 # The farm runs as another user and must reach the socket (mode 0660, its
 # group) through the directory. The agent cannot run without the slots, and
-# stops when they are removed.
+# stops when they are removed. The unit names the default directories and
+# address range: the configured ones replace them here.
 - name: Tie the agent to the slots and open its directory
   ansible.builtin.copy:
     dest: /etc/systemd/system/rsh-twin-agent.service.d/50-rsh-slots.conf
@@ -108,6 +108,10 @@
       [Service]
       RuntimeDirectory=rsh-twin-agent
       RuntimeDirectoryMode=0755
+      ExecStartPre=+/usr/bin/install -d -m 0755 {{ twin_slots_jail_dir }} {{ twin_slots_runtime_dir }}
+      ReadWritePaths=-{{ twin_slots_jail_dir }} -{{ twin_slots_runtime_dir }}
+      IPAddressAllow=
+      IPAddressAllow={{ twin_slots_range }}
     owner: root
     group: root
     mode: "0644"
