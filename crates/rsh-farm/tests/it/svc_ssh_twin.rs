@@ -495,6 +495,20 @@ impl SessionBackend for Programs {
                             log.push(format!("after eof {}", String::from_utf8_lossy(&rest)));
                             code(7)
                         }
+                        // The end as a program may say it: its exit before the end of its
+                        // output, or after it.
+                        "exit first" => {
+                            let _ = stdout.write_all(b"out\n").await;
+                            stdout.exit(code(3)).await;
+                            stdout.eof().await;
+                            code(3)
+                        }
+                        "eof first" => {
+                            let _ = stdout.write_all(b"out\n").await;
+                            stdout.eof().await;
+                            stdout.exit(code(3)).await;
+                            code(3)
+                        }
                         "wait" => {
                             let _ = stdout.write_all(b"waiting\n").await;
                             while let Some(signal) = signals.recv().await {
@@ -932,6 +946,41 @@ fn assert_password_only_in_credentials(events: &[serde_json::Value]) {
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_command_reaches_the_client_in_the_order_the_twin_said_it() {
+    let twin = engine_twin().await;
+    let (farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            host_key: Some(twin.key.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    for (command, expected) in [
+        ("exit first", ["data", "exit 3", "eof", "close"]),
+        ("eof first", ["data", "eof", "exit 3", "close"]),
+    ] {
+        let mut channel = ssh.channel_open_session().await.unwrap();
+        channel.exec(true, command).await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(WAIT, channel.wait()).await.unwrap() {
+                Some(ChannelMsg::Data { .. }) => seen.push("data".to_owned()),
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    seen.push(format!("exit {exit_status}"));
+                }
+                Some(ChannelMsg::Eof) => seen.push("eof".to_owned()),
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        seen.push("close".to_owned());
+        assert_eq!(seen, expected, "{command}");
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exec_channels_are_carried_to_the_twin_as_the_twin_answers() {

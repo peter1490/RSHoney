@@ -288,9 +288,11 @@ async fn from_twin(
                     break;
                 }
             }
+            // The end of the output and the exit reach the client as the twin says them.
             Some(ChannelMsg::Eof) => stdout.eof().await,
             Some(ChannelMsg::ExitStatus { exit_status }) => {
                 status = ExitStatus::Code { code: exit_status };
+                stdout.exit(status.clone()).await;
             }
             Some(ChannelMsg::ExitSignal {
                 signal_name: name,
@@ -303,6 +305,7 @@ async fn from_twin(
                     core_dumped,
                     message: error_message,
                 };
+                stdout.exit(status.clone()).await;
             }
             Some(ChannelMsg::Close) | None => break,
             Some(_) => {}

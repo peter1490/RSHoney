@@ -283,7 +283,9 @@ twin image have to agree.
   answered); they are not counted.
 - **Channels.** Shell and exec, the pty with its size and modes, window changes, signals, end
   of input, stdout and stderr apart, exit status and exit signal as the twin gives them,
-  back-pressure both ways. A client that closes its channel or goes away closes the twin's
+  back-pressure both ways. The end of the output and the exit reach the client **in the order
+  the twin says them** (`ChannelWriter::eof` and `::exit` of the engine), not in the order of
+  the decoy persona's close sequence. A client that closes its channel or goes away closes the twin's
   channel, and what runs there fares as the twin's own server has it. Login texts and prompts
   are the twin's; the farm adds nothing. Break requests are not passed on. Subsystems other
   than the engine's own SFTP are refused.

@@ -1,5 +1,5 @@
 //! What a backend that hands its sessions to another machine needs of the engine:
-//! `SessionBackend::admit`, `ChannelWriter::eof` and `SshFileSystem::write`.
+//! `SessionBackend::admit`, `ChannelWriter::eof` and `::exit`, and `SshFileSystem::write`.
 
 mod common;
 
@@ -73,7 +73,22 @@ impl SessionBackend for Admitting {
         } = io;
         Ok(Box::pin(async move {
             let _ = stdout.write_all(b"out\n").await;
-            if command == b"close" {
+            let pause = Duration::from_millis(50);
+            if command == b"exit, eof" || command == b"eof, exit" {
+                // A program carried from elsewhere, whose end is heard in two parts.
+                let status = ExitStatus::Code { code: 3 };
+                if command == b"exit, eof" {
+                    stdout.exit(status.clone()).await;
+                    tokio::time::sleep(pause).await;
+                    stdout.eof().await;
+                } else {
+                    stdout.eof().await;
+                    tokio::time::sleep(pause).await;
+                    stdout.exit(status.clone()).await;
+                }
+                tokio::time::sleep(pause).await;
+                status
+            } else if command == b"close" {
                 stdout.eof().await;
                 // Dropped: the channel has said it has no more.
                 let _ = stdout.write_all(b"after\n").await;
@@ -317,6 +332,35 @@ async fn a_program_can_say_it_has_no_more_output_and_go_on() {
     // It still reads; its status follows when it ends, and no second EOF.
     write.eof().await.unwrap();
     assert_eq!(drain(&mut read).await, ["exit 7", "close"]);
+}
+
+#[tokio::test]
+async fn a_program_carried_from_elsewhere_ends_in_the_order_it_said() {
+    let (_server, _log, session) = start().await;
+    for (command, order) in [
+        ("exit, eof", ["data", "exit 3", "eof", "close"]),
+        ("eof, exit", ["data", "eof", "exit 3", "close"]),
+    ] {
+        let (mut read, write) = session.channel_open_session().await.unwrap().split();
+        write.exec(true, command).await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match next(&mut read).await {
+                Some(ChannelMsg::Data { .. }) => seen.push("data".to_owned()),
+                Some(ChannelMsg::Eof) => seen.push("eof".to_owned()),
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    seen.push(format!("exit {exit_status}"));
+                }
+                Some(ChannelMsg::Close) => {
+                    seen.push("close".to_owned());
+                    break;
+                }
+                None => break,
+                Some(_) => {}
+            }
+        }
+        assert_eq!(seen, order, "{command}");
+    }
 }
 
 fn string(out: &mut Vec<u8>, s: &[u8]) {

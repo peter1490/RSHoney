@@ -208,13 +208,16 @@ pub(crate) struct Output {
     pub far_end: Option<FarEnd>,
 }
 
-/// What a relay tells the engine about the far end of its stream, in the order of the data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a relay, or a program carried from elsewhere, tells the engine about its far end, in
+/// the order of the data.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FarEnd {
     /// It will send nothing more.
     Ended,
     /// It takes nothing more: a write to it failed.
     Refuses,
+    /// A session's program ended this way, while its channel goes on.
+    Exited(ExitStatus),
 }
 
 /// Shared consumption counter used for flow control.
@@ -408,6 +411,16 @@ impl ChannelWriter {
     /// its exit status, as before.
     pub async fn eof(&mut self) {
         self.mark(FarEnd::Ended).await;
+    }
+
+    /// Says how the program ended, while the channel goes on: the client is sent
+    /// `exit-status` or `exit-signal` once, after what has been written so far, and what the
+    /// backend returns does not send it again. For a program that runs elsewhere and whose
+    /// end is heard before its output's: the two reach the client in the order they were
+    /// said here, this and [`eof`](Self::eof). Without this call the end is sent as the
+    /// persona orders it, when the backend returns.
+    pub async fn exit(&mut self, status: ExitStatus) {
+        self.mark(FarEnd::Exited(status)).await;
     }
 
     /// Records, once the client is done with the channel, that there was something to
