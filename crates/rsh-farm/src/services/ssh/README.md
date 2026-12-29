@@ -158,6 +158,8 @@ twin_shell:
     max_line_bytes: 8192
     max_commands: 4096             # reported per channel
     max_typed_bytes: 1048576       # of one shell channel, the last ones
+    reader_work: 8388608           # screen cells and bytes reading one terminal may take at once
+    reader_work_per_byte: 512      # what each byte typed or drawn earns it
     sftp_max_packet_bytes: 262144
     sftp_max_names: 20000          # in one directory
     sftp_max_listing_bytes: 4194304
@@ -301,6 +303,13 @@ twin image have to agree.
     "credential"`. `output` is what the terminal showed up to the next prompt;
   - a shell without a terminal: each line of its input, without output.
   Lines over `max_commands` are counted in the anomaly `twin_commands_not_reported`.
+- **A terminal that asks too much.** The client and the twin are both hostile: a few bytes can
+  redraw a whole screen, and thousands of lines can be typed ahead. At most 32 lines and 64 KiB
+  wait to be read (past that the oldest is reported as typed, without output), a line of the
+  terminal is compared with the 4 oldest, and a terminal's reader may do only the work its bytes
+  earn (`reader_work`, `reader_work_per_byte`; counted in cells and bytes touched). Beyond it
+  the reader stops, once, with the anomaly `twin_line_reader_stopped`: that channel's commands
+  are no longer reported, what was typed is still kept and the recording is whole.
 - **What was typed** on a shell channel is also one `rshoney.ssh` event: `typed_bytes`,
   `typed_truncated` and the raw bytes as the object `typed_data` (`access: credential`: a
   password typed at a prompt is in it).

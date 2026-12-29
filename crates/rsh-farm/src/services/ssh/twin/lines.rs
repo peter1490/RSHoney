@@ -11,6 +11,10 @@
 //! of the line was typed. A key typed before the shell drew its prompt (a paste of several
 //! lines, typing while a command runs) has no such column; the line is then the one that
 //! ends with what was typed, or what follows the last prompt seen.
+//!
+//! Both sides are hostile: the client types what it likes, and the twin, where the intruder
+//! may be root, draws what it likes. What is remembered is bounded, and so is the work: each
+//! byte earns a share of it, and a reader whose bytes ask for more than they earn stops.
 
 use std::collections::VecDeque;
 
@@ -25,6 +29,10 @@ pub(super) struct LineLimits {
     pub line_bytes: usize,
     /// Most output kept with one line.
     pub output_bytes: usize,
+    /// Work the reader starts with, in cells and bytes touched, and the most it can save up.
+    pub work: u64,
+    /// What each byte typed or drawn adds to it.
+    pub work_per_byte: u64,
 }
 
 /// One line the shell was given.
@@ -78,16 +86,35 @@ enum KeyState {
     Sequence(Vec<u8>),
 }
 
-/// Most lines waiting to be read off the terminal (typed ahead of the shell).
-const MAX_WAITING: usize = 1024;
+/// Most lines waiting to be read off the terminal (typed ahead of the shell), and most
+/// bytes held for them together. Past either, the oldest is given as typed.
+const MAX_WAITING: usize = 32;
+const MAX_WAITING_BYTES: usize = 64 * 1024;
+/// Waiting lines, oldest first, that a line of the terminal is compared with.
+const COMPARED: usize = 4;
 /// Lines of output a line typed ahead waits through before it is given up.
 const MAX_LEAVES: u32 = 4096;
+/// Most characters of a prompt that are remembered: its end.
+const MAX_PROMPT: usize = 256;
+/// What a change of the terminal's size earns: about what its request takes on the wire.
+const RESIZE_BYTES: u64 = 32;
 
 struct Waiting {
     typing: Typing,
+    /// What was typed as text, without the blanks that end it: compared at every line the
+    /// terminal leaves, so made once.
+    said: String,
     leaves: u32,
+    /// The line ends in what was typed for it.
+    breaks: usize,
     /// The rows read so far of a line with line ends in it, pasted whole.
     shown: Vec<String>,
+    shown_bytes: usize,
+}
+
+/// What a waiting line holds.
+fn held(typing: &Typing) -> usize {
+    typing.typed.len().saturating_add(typing.plain.len())
 }
 
 /// The screen and what it is compared with.
@@ -103,6 +130,8 @@ struct Terminal {
     announces: bool,
     reading: bool,
     limits: LineLimits,
+    /// Bytes compared and copied since it was last asked; the screen counts its own.
+    work: u64,
 }
 
 /// Follows one terminal.
@@ -115,6 +144,21 @@ pub(super) struct LineReader {
     pasting: bool,
     /// The last byte typed was a carriage return, so a line feed after it is part of it.
     after_return: bool,
+    /// The work that may still be done.
+    budget: u64,
+    /// All the work done.
+    done_work: u64,
+    state: State,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    Reading,
+    /// Out of work: nothing is read any more.
+    Stopped,
+    /// Stopped, and the caller has been told.
+    Told,
 }
 
 impl std::fmt::Debug for LineReader {
@@ -136,22 +180,34 @@ fn shows(whole: &str, typed: &str) -> bool {
 }
 
 impl Terminal {
+    fn touch(&mut self, bytes: usize) {
+        self.work = self
+            .work
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
     fn leave(&mut self, line: &LogicalLine) {
+        let most = self.limits.line_bytes;
+        self.touch(line.text.len());
         if let Some(w) = self.waiting.front_mut()
             && !w.shown.is_empty()
         {
+            w.shown_bytes = w.shown_bytes.saturating_add(line.text.len());
             w.shown.push(line.text.clone());
-            let whole = w.shown.len() > breaks(&w.typing);
+            // More rows than a line may be long are not worth joining.
+            let whole = w.shown.len() > w.breaks || w.shown_bytes > most;
             if whole && let Some(w) = self.waiting.pop_front() {
                 let text = w.shown.join("\n").trim_end().to_owned();
+                self.touch(text.len());
                 self.finish(w.typing, text.into_bytes(), true, true);
             }
             return;
         }
         // The first line waiting that this line of the terminal can be.
-        let found = self.waiting.iter().enumerate().find_map(|(at, w)| {
+        self.touch(line.text.len().saturating_mul(COMPARED));
+        let waiting = self.waiting.iter().take(COMPARED).enumerate();
+        let found = waiting.into_iter().find_map(|(at, w)| {
             let typing = &w.typing;
-            let plain = String::from_utf8_lossy(&typing.plain);
             let from_prompt = typing.anchor.as_ref().and_then(|a| {
                 line.text_from(a.at.row, a.at.col).or_else(|| {
                     // The line was drawn again elsewhere (a listing, a cleared screen).
@@ -164,7 +220,7 @@ impl Terminal {
             if typing.anchor.is_some() && at == 0 {
                 return Some((at, from_prompt));
             }
-            if !typing.edited && shows(&line.text, &plain) {
+            if !typing.edited && shows(&line.text, &w.said) {
                 return Some((at, from_prompt));
             }
             if typing.edited && !self.prompt.is_empty() {
@@ -196,35 +252,35 @@ impl Terminal {
             return;
         };
         // A shell redraws a pasted line of several rows: the rows below follow.
-        if breaks(&w.typing) > 0
+        if w.breaks > 0
             && let Some(first) = &shown
         {
+            w.shown_bytes = first.len();
             w.shown.push(first.clone());
             self.waiting.push_front(w);
             return;
         }
-        self.decide(w.typing, line, shown);
+        self.decide(w.typing, &w.said, line, shown);
     }
 
     /// The line `typing` was for, from what the terminal shows.
-    fn decide(&mut self, typing: Typing, whole: &LogicalLine, shown: Option<String>) {
-        let plain = String::from_utf8_lossy(&typing.plain).into_owned();
+    fn decide(&mut self, typing: Typing, said: &str, whole: &LogicalLine, shown: Option<String>) {
         let shown = shown.map(|s| s.trim_end().to_owned());
         let simple = !typing.edited;
         let loose = typing.anchor.as_ref().is_some_and(|a| a.loose);
-        let (text, from_screen, echoed) = if simple && plain.trim().is_empty() {
+        let (text, from_screen, echoed) = if simple && said.is_empty() {
             return;
-        } else if simple && shows(&whole.text, &plain) {
+        } else if simple && shows(&whole.text, said) {
             (typing.plain.clone(), true, true)
         } else if simple && loose {
             // Where a program ran, what stands on the line may be the program's; but what
             // was typed and echoed stands first, after the prompt.
-            let echoed = shown.is_none_or(|s| s.starts_with(plain.trim_end()));
+            let echoed = shown.is_none_or(|s| s.starts_with(said));
             (typing.plain.clone(), false, echoed)
         } else {
             match shown {
                 Some(s) if !s.is_empty() => (s.into_bytes(), true, true),
-                Some(_) if plain.trim().is_empty() => return,
+                Some(_) if said.is_empty() => return,
                 Some(_) => (typing.plain.clone(), false, false),
                 None => (typing.plain.clone(), false, true),
             }
@@ -267,6 +323,7 @@ impl Terminal {
 
     fn close_at(&mut self, prompt_shown: bool) {
         if let Some(mut line) = self.open.take() {
+            self.touch(line.output.len());
             if prompt_shown {
                 strip_prompt(&mut line.output, self.prompt.as_bytes());
             }
@@ -308,21 +365,26 @@ impl Terminal {
     /// The end of an announced line: the prompt that follows is not the line's output.
     fn prompt_begins(&mut self) {
         if let Some(line) = &mut self.open {
+            let searched = line.output.len();
             if let Some(at) = find_last(&line.output, b"\x1b[?2004h") {
                 line.output.truncate(at);
             }
+            self.touch(searched);
             self.close();
         }
+    }
+
+    /// A line that waited too long to be read: it is given as typed, with no output, and
+    /// none is taken from the line being collected for it.
+    fn give_up(&mut self, typing: Typing) {
+        self.close();
+        self.finish_typed(typing);
+        self.close_at(false);
     }
 }
 
 /// Bracketed paste off, as readline writes it when a line has been entered.
 const RUNS: &[u8] = b"\x1b[?2004l\r";
-
-/// The line ends inside a line.
-fn breaks(typing: &Typing) -> usize {
-    typing.plain.iter().filter(|b| **b == b'\n').count()
-}
 
 /// Whether what stands before the cursor looks like a shell's prompt.
 fn shell_prompt(prompt: &str) -> bool {
@@ -338,10 +400,18 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Cuts a prompt that ends `output`, with the blank after it.
 fn strip_prompt(output: &mut Vec<u8>, prompt: &[u8]) {
-    if let Some(found) = find_last(output, prompt)
-        && found.saturating_add(prompt.len()).saturating_add(2) >= output.len()
-    {
-        output.truncate(found);
+    // Only a prompt at the very end counts, with at most two bytes after it.
+    let from = output.len().saturating_sub(prompt.len().saturating_add(2));
+    if let Some(found) = output.get(from..).and_then(|end| find_last(end, prompt)) {
+        output.truncate(from.saturating_add(found));
+    }
+}
+
+/// The last [`MAX_PROMPT`] characters.
+fn prompt_end(text: String) -> String {
+    match text.char_indices().rev().nth(MAX_PROMPT.saturating_sub(1)) {
+        Some((at, _)) if at > 0 => text.get(at..).unwrap_or_default().to_owned(),
+        _ => text,
     }
 }
 
@@ -491,22 +561,88 @@ impl LineReader {
                 announces: false,
                 reading: false,
                 limits,
+                work: 0,
             },
             current: None,
             key: KeyState::Ground,
             pasting: false,
             after_return: false,
+            budget: limits.work,
+            done_work: 0,
+            state: State::Reading,
         }
     }
 
+    /// Adds what `bytes` typed or drawn earn.
+    fn earn(&mut self, bytes: u64) {
+        let limits = self.terminal.limits;
+        self.budget = self
+            .budget
+            .saturating_add(bytes.saturating_mul(limits.work_per_byte))
+            .min(limits.work);
+    }
+
+    /// Takes what was just done off the budget; `false` when there is not that much.
+    fn charge(&mut self) -> bool {
+        let work = self
+            .terminal
+            .screen
+            .take_work()
+            .saturating_add(std::mem::take(&mut self.terminal.work));
+        self.done_work = self.done_work.saturating_add(work);
+        match self.budget.checked_sub(work) {
+            Some(left) => {
+                self.budget = left;
+                true
+            }
+            None => {
+                self.stop();
+                false
+            }
+        }
+    }
+
+    /// Nothing more is read. The line being collected is kept as it is; those not yet read
+    /// are only in the typed bytes, which the caller keeps.
+    fn stop(&mut self) {
+        self.budget = 0;
+        self.current = None;
+        self.terminal.waiting.clear();
+        self.terminal.close_at(false);
+        self.state = State::Stopped;
+    }
+
+    /// All the work done so far, in cells and bytes touched.
+    pub fn work_done(&self) -> u64 {
+        self.done_work
+    }
+
+    /// Whether the reader has stopped since the last call.
+    pub fn take_stopped(&mut self) -> bool {
+        let stopped = self.state == State::Stopped;
+        if stopped {
+            self.state = State::Told;
+        }
+        stopped
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        if self.state != State::Reading {
+            return;
+        }
         let (cols, rows) = size(cols, rows);
+        self.earn(RESIZE_BYTES);
         self.terminal.screen.resize(cols, rows);
+        self.charge();
     }
 
     /// What the terminal is sent by the shell.
     pub fn output(&mut self, bytes: &[u8]) {
         for byte in bytes {
+            if self.state != State::Reading {
+                return;
+            }
+            self.earn(1);
             // The byte that ends a line is not its output; a byte of the sequence that
             // starts the next prompt is, until the sequence is whole.
             let before = self.terminal.open.as_ref().map(|l| l.output.len());
@@ -515,6 +651,7 @@ impl LineReader {
             }
             self.parser
                 .advance(&mut self.terminal, std::slice::from_ref(byte));
+            self.charge();
         }
     }
 
@@ -529,7 +666,7 @@ impl LineReader {
             let line = terminal.screen.logical_line();
             let anchor = (!ahead && at.col > 0).then(|| Anchor {
                 at,
-                prompt: line.text_to(at.row, at.col).unwrap_or_default(),
+                prompt: prompt_end(line.text_to(at.row, at.col).unwrap_or_default()),
                 loose,
             });
             if let Some(a) = &anchor {
@@ -582,20 +719,35 @@ impl LineReader {
                 t
             }
         };
-        if self.terminal.waiting.len() >= MAX_WAITING
-            && let Some(w) = self.terminal.waiting.pop_front()
+        let terminal = &mut self.terminal;
+        let mut bytes: usize = terminal.waiting.iter().map(|w| held(&w.typing)).sum();
+        while terminal.waiting.len() >= MAX_WAITING
+            || bytes.saturating_add(held(&typing)) > MAX_WAITING_BYTES
         {
-            self.terminal.finish_typed(w.typing);
+            let Some(w) = terminal.waiting.pop_front() else {
+                break;
+            };
+            bytes = bytes.saturating_sub(held(&w.typing));
+            terminal.give_up(w.typing);
         }
-        self.terminal.waiting.push_back(Waiting {
+        let breaks = typing.plain.iter().filter(|b| **b == b'\n').count();
+        let said = String::from_utf8_lossy(&typing.plain).trim_end().to_owned();
+        terminal.touch(said.len());
+        terminal.waiting.push_back(Waiting {
             typing,
+            said,
             leaves: 0,
+            breaks,
             shown: Vec::new(),
+            shown_bytes: 0,
         });
     }
 
     /// What the client typed, on its way to the shell.
     pub fn input(&mut self, bytes: &[u8]) {
+        if self.state != State::Reading {
+            return;
+        }
         if self.terminal.screen.alternate() {
             // Keys for an editor or a pager, not a command line.
             self.current = None;
@@ -605,6 +757,11 @@ impl LineReader {
             return;
         }
         for &b in bytes {
+            // What the byte before did is paid for first.
+            if !self.charge() {
+                return;
+            }
+            self.earn(1);
             let after_return = std::mem::replace(&mut self.after_return, false);
             match std::mem::take(&mut self.key) {
                 KeyState::Ground => match b {
@@ -674,6 +831,7 @@ impl LineReader {
                 }
             }
         }
+        self.charge();
     }
 
     /// The lines whose output is complete.
@@ -727,6 +885,8 @@ mod tests {
     const LIMITS: LineLimits = LineLimits {
         line_bytes: 4096,
         output_bytes: 4096,
+        work: 8 << 20,
+        work_per_byte: 512,
     };
 
     fn reader() -> LineReader {
@@ -1155,6 +1315,66 @@ mod tests {
         assert_eq!(lines[0].output, b"");
     }
 
+    #[test]
+    fn a_terminal_that_asks_for_more_work_than_its_bytes_earn_is_no_longer_read() {
+        let mut r = LineReader::new(500, 200, LIMITS);
+        typed(&mut r, "id", "uid=0\r\n");
+        assert!(!r.take_stopped());
+        // 100 000 cells erased for four bytes, again and again.
+        let flood = b"\x1b[2J".repeat(256);
+        r.output(&flood);
+        assert!(r.take_stopped());
+        assert!(!r.take_stopped(), "said once");
+        let bytes = u64::try_from(flood.len()).unwrap() + 64;
+        assert!(r.work_done() <= LIMITS.work + LIMITS.work_per_byte * bytes + MOST_AT_ONCE);
+        assert_eq!(text(&r.take()), ["id"], "what was read is kept");
+        let done = r.work_done();
+        typed(&mut r, "whoami", "root\r\n");
+        r.output(&flood);
+        assert!(r.flush().is_empty());
+        assert_eq!(r.work_done(), done, "nothing more is done");
+    }
+
+    /// The most one byte can set off before it is paid for: a screen erased or drawn anew,
+    /// or a line compared with those waiting.
+    const MOST_AT_ONCE: u64 = 1 << 20;
+
+    #[test]
+    fn lines_typed_ahead_are_held_only_so_far() {
+        let mut r = reader();
+        for n in 0..100 {
+            r.input(format!("echo {n}\r").as_bytes());
+        }
+        let given = r.take();
+        assert_eq!(given.len(), 100 - MAX_WAITING);
+        assert!(given.iter().all(|l| !l.from_screen && l.output.is_empty()));
+        assert_eq!(text(&given[..2]), ["echo 0", "echo 1"]);
+
+        let long = LineLimits {
+            line_bytes: 8192,
+            ..LIMITS
+        };
+        let mut r = LineReader::new(80, 24, long);
+        let line = [b"a".repeat(8000), b"\r".to_vec()].concat();
+        for _ in 0..20 {
+            r.input(&line);
+        }
+        let held = 20 - r.take().len();
+        assert!(held * 16_000 <= MAX_WAITING_BYTES, "{held}");
+    }
+
+    #[test]
+    fn a_line_of_the_terminal_is_compared_with_the_oldest_waiting_ones_only() {
+        let mut r = reader();
+        for n in 0..10 {
+            r.input(format!("echo {n}\r").as_bytes());
+        }
+        r.output(b"echo 9\r\n");
+        assert!(r.take().is_empty(), "the tenth is not looked at yet");
+        r.output(b"echo 2\r\n");
+        assert_eq!(text(&r.take()), ["echo 0", "echo 1"], "the third is");
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -1165,7 +1385,7 @@ mod tests {
             cols in any::<u16>(),
             rows in any::<u16>(),
         ) {
-            let limits = LineLimits { line_bytes: 64, output_bytes: 128 };
+            let limits = LineLimits { line_bytes: 64, output_bytes: 128, ..LIMITS };
             let mut r = LineReader::new(cols, rows, limits);
             let mut lines = Vec::new();
             for (typed, bytes) in &steps {
@@ -1180,6 +1400,40 @@ mod tests {
             lines.extend(r.flush());
             for l in &lines {
                 prop_assert!(l.text.len() <= 64 && l.typed.len() <= 64 && l.output.len() <= 128);
+            }
+        }
+
+        #[test]
+        fn the_work_done_is_bounded_by_the_bytes_given(
+            steps in proptest::collection::vec(
+                (0u8..3, prop_oneof![
+                    Just("\r\n".to_owned()), Just("\n".to_owned()), Just("a".to_owned()),
+                    Just("x\r".to_owned()), Just("$ ".to_owned()),
+                    Just("\x1b[2J".to_owned()), Just("\x1b[65535b".to_owned()),
+                    Just("\x1b[65535@".to_owned()), Just("\x1b[65535L".to_owned()),
+                    Just("\x1b[65535M".to_owned()), Just("\x1b[65535S".to_owned()),
+                    Just("\x1b[?1049h".to_owned()), Just("\x1b[?1049l".to_owned()),
+                    Just("\x1b[200;500H".to_owned()), Just("\x1b[?2004h".to_owned()),
+                ], 1usize..200),
+                0..60),
+            cols in any::<u16>(),
+            rows in any::<u16>(),
+        ) {
+            let limits = LineLimits { work: 1 << 16, work_per_byte: 16, ..LIMITS };
+            let mut r = LineReader::new(cols, rows, limits);
+            let mut bytes = 0u64;
+            for (way, part, times) in &steps {
+                let data = part.repeat(*times);
+                match way {
+                    0 => r.input(data.as_bytes()),
+                    1 => r.output(data.as_bytes()),
+                    _ => r.resize(rows.wrapping_add(u16::try_from(*times).unwrap()), cols),
+                }
+                bytes += if *way < 2 { u64::try_from(data.len()).unwrap() } else { RESIZE_BYTES };
+                prop_assert!(
+                    r.work_done() <= limits.work + limits.work_per_byte * bytes + MOST_AT_ONCE,
+                    "{} units for {bytes} bytes", r.work_done()
+                );
             }
         }
 

@@ -3,7 +3,9 @@
 //! scrolling, wrapping, the alternate screen); colours, titles and the rest are ignored.
 //!
 //! The bytes come from the twin, which the intruder controls: the size is clamped, there is
-//! no scrollback, and every count taken from a sequence is bounded by the screen.
+//! no scrollback, and every count taken from a sequence is bounded by the screen. A few bytes
+//! can still make the screen do much (erase it, insert lines): what each operation touched is
+//! counted, so that the reader can stop when the bytes do not account for it.
 
 use std::collections::VecDeque;
 
@@ -96,6 +98,8 @@ pub(super) struct Screen {
     last: char,
     /// Lines that have scrolled off the top since the start.
     scrolled: u64,
+    /// Cells and rows touched since it was last asked.
+    work: u64,
 }
 
 fn count(n: u16, most: usize) -> usize {
@@ -119,6 +123,7 @@ impl Screen {
             main: None,
             last: ' ',
             scrolled: 0,
+            work: 0,
         };
         for _ in 0..height {
             let row = screen.blank();
@@ -127,7 +132,19 @@ impl Screen {
         screen
     }
 
+    fn touch(&mut self, cells: usize) {
+        self.work = self
+            .work
+            .saturating_add(u64::try_from(cells).unwrap_or(u64::MAX));
+    }
+
+    /// What was touched since the last call, in cells and rows.
+    pub fn take_work(&mut self) -> u64 {
+        std::mem::take(&mut self.work)
+    }
+
     fn blank(&mut self) -> Row {
+        self.touch(self.cols);
         self.next_id = self.next_id.saturating_add(1);
         Row {
             id: self.next_id,
@@ -169,7 +186,7 @@ impl Screen {
     }
 
     /// The logical line the cursor is on.
-    pub fn logical_line(&self) -> LogicalLine {
+    pub fn logical_line(&mut self) -> LogicalLine {
         let mut first = self.row;
         while first > 0
             && self
@@ -187,6 +204,7 @@ impl Screen {
                 break;
             }
         }
+        self.touch(line.rows.len().saturating_mul(self.cols));
         line.text = line.parts.concat();
         line.text.retain(|c| c != SPACER);
         line.text.truncate(line.text.trim_end().len());
@@ -196,6 +214,14 @@ impl Screen {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = usize::from(cols.clamp(2, MAX_COLS));
         let height = usize::from(rows.clamp(1, MAX_ROWS));
+        if cols == self.cols && height == self.height() {
+            return;
+        }
+        self.touch(
+            height
+                .max(self.height())
+                .saturating_mul(cols.max(self.cols)),
+        );
         if cols != self.cols {
             self.cols = cols;
             for row in &mut self.rows {
@@ -228,11 +254,14 @@ impl Screen {
     fn scroll_up(&mut self, n: usize) {
         for _ in 0..n {
             let row = self.blank();
+            self.touch(1);
             if self.top == 0 && self.bottom.saturating_add(1) >= self.height() {
                 self.rows.pop_front();
                 self.rows.push_back(row);
                 self.scrolled = self.scrolled.saturating_add(1);
             } else if self.rows.remove(self.top).is_some() {
+                // The rows between are moved.
+                self.touch(self.height());
                 self.rows.insert(self.bottom.min(self.rows.len()), row);
             }
         }
@@ -241,6 +270,7 @@ impl Screen {
     fn scroll_down(&mut self, n: usize) {
         for _ in 0..n {
             let row = self.blank();
+            self.touch(self.height());
             if self.rows.remove(self.bottom).is_some() {
                 self.rows.insert(self.top.min(self.rows.len()), row);
             }
@@ -278,6 +308,7 @@ impl Screen {
             self.line_feed();
         }
         let col = self.col;
+        self.touch(width);
         if let Some(row) = self.rows.get_mut(self.row) {
             if let Some(cell) = row.cells.get_mut(col) {
                 *cell = c;
@@ -298,11 +329,10 @@ impl Screen {
         }
     }
 
-    /// `CSI n b`: the last character again.
+    /// `CSI n b`: the last character again, a row of it at most.
     pub fn repeat(&mut self, n: u16) {
-        let most = self.cols.saturating_mul(self.height());
         let c = self.last;
-        for _ in 0..count(n, most) {
+        for _ in 0..count(n, self.cols) {
             self.print(c);
         }
     }
@@ -361,6 +391,7 @@ impl Screen {
     }
 
     fn erase(&mut self, row: usize, from: usize, to: usize) {
+        self.touch(to.saturating_sub(from));
         if let Some(r) = self.rows.get_mut(row) {
             let to = to.min(r.cells.len());
             if let Some(cells) = r.cells.get_mut(from.min(to)..to) {
@@ -417,10 +448,10 @@ impl Screen {
     pub fn insert_chars(&mut self, n: u16) {
         let n = count(n, self.cols);
         let (col, cols) = (self.col, self.cols);
+        self.touch(cols);
         if let Some(r) = self.rows.get_mut(self.row) {
-            for _ in 0..n {
-                r.cells.insert(col.min(r.cells.len()), ' ');
-            }
+            let at = col.min(r.cells.len());
+            r.cells.splice(at..at, std::iter::repeat_n(' ', n));
             r.cells.truncate(cols);
         }
     }
@@ -429,6 +460,7 @@ impl Screen {
     pub fn delete_chars(&mut self, n: u16) {
         let n = count(n, self.cols);
         let (col, cols) = (self.col, self.cols);
+        self.touch(cols);
         if let Some(r) = self.rows.get_mut(self.row) {
             let from = col.min(r.cells.len());
             let to = col.saturating_add(n).min(r.cells.len());
@@ -451,6 +483,7 @@ impl Screen {
         }
         for _ in 0..count(n, self.height()) {
             let row = self.blank();
+            self.touch(self.height());
             if self.rows.remove(self.bottom).is_some() {
                 self.rows.insert(self.row.min(self.rows.len()), row);
             }
@@ -464,6 +497,7 @@ impl Screen {
         }
         for _ in 0..count(n, self.height()) {
             let row = self.blank();
+            self.touch(self.height());
             if self.rows.remove(self.row).is_some() {
                 self.rows.insert(self.bottom.min(self.rows.len()), row);
             }
@@ -589,6 +623,14 @@ mod tests {
         let mut s = Screen::new(6, 2);
         write(&mut s, "ab\u{4e16}\u{754c}x");
         assert_eq!(s.logical_line().text, "ab\u{4e16}\u{754c}x");
+    }
+
+    #[test]
+    fn a_character_is_repeated_over_a_row_at_most() {
+        let mut s = Screen::new(10, 5);
+        write(&mut s, "x");
+        s.repeat(u16::MAX);
+        assert_eq!(s.logical_line().text, "x".repeat(11));
     }
 
     #[test]

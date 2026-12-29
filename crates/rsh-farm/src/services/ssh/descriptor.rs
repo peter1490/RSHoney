@@ -177,6 +177,11 @@ pub struct TwinShellLimits {
     pub max_commands: usize,
     /// Most bytes of what was typed on one shell channel that are kept: the last ones.
     pub max_typed_bytes: usize,
+    /// Work reading one terminal's command lines may take at once, in screen cells and bytes
+    /// touched; also what the reader starts with. Past what its bytes earn it stops.
+    pub reader_work: u64,
+    /// What each byte typed or drawn earns it.
+    pub reader_work_per_byte: u64,
     /// Largest SFTP packet taken from the twin.
     pub sftp_max_packet_bytes: usize,
     /// Most names of one directory of the twin.
@@ -196,6 +201,8 @@ impl Default for TwinShellLimits {
             max_line_bytes: 8 * 1024,
             max_commands: 4_096,
             max_typed_bytes: 1024 * 1024,
+            reader_work: 8 * 1024 * 1024,
+            reader_work_per_byte: 512,
             sftp_max_packet_bytes: 256 * 1024,
             sftp_max_names: 20_000,
             sftp_max_listing_bytes: 4 * 1024 * 1024,

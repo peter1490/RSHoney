@@ -30,6 +30,9 @@ pub(super) struct EvidenceLimits {
     pub commands: usize,
     /// Most typed bytes kept: the last ones.
     pub typed_bytes: usize,
+    /// Work a terminal's reader starts with and can save up, and what each byte adds.
+    pub reader_work: u64,
+    pub reader_work_per_byte: u64,
 }
 
 /// Everything typed on a shell channel.
@@ -296,6 +299,8 @@ impl Evidence {
             LineLimits {
                 line_bytes: limits.line_bytes,
                 output_bytes: limits.output_bytes,
+                work: limits.reader_work,
+                work_per_byte: limits.reader_work_per_byte,
             },
         );
         let kind = Kind::Terminal {
@@ -341,6 +346,31 @@ impl Evidence {
                 }
             }
         }
+        self.stopped();
+    }
+
+    /// Says, once, that a terminal is no longer read.
+    fn stopped(&mut self) {
+        let Kind::Terminal { reader, .. } = &mut self.kind else {
+            return;
+        };
+        if !reader.take_stopped() {
+            return;
+        }
+        for line in reader.take() {
+            self.commands.terminal_line(&line);
+        }
+        let detail = format!(
+            "channel {}: the terminal asked for more work than its bytes allow ({} cells and \
+             bytes touched); its command lines are no longer read, what is typed is still kept",
+            self.commands.channel,
+            reader.work_done()
+        );
+        self.commands.notes.push(Note::Anomaly {
+            protocol: "service",
+            code: "twin_line_reader_stopped".into(),
+            detail,
+        });
     }
 
     /// What the twin sent.
@@ -364,6 +394,7 @@ impl Evidence {
             }
             Kind::Lines { .. } => {}
         }
+        self.stopped();
     }
 
     /// The terminal's new size.
@@ -371,6 +402,7 @@ impl Evidence {
         if let Kind::Terminal { reader, .. } = &mut self.kind {
             reader.resize(cols, rows);
         }
+        self.stopped();
     }
 
     /// Whether a command is read and not reported: [`Evidence::quiet`] would report it.
@@ -487,6 +519,8 @@ mod tests {
         line_bytes: 32,
         commands: 3,
         typed_bytes: 24,
+        reader_work: 8 << 20,
+        reader_work_per_byte: 512,
     };
 
     fn origin() -> Origin {
@@ -558,6 +592,27 @@ mod tests {
         );
         assert!(notes.iter().any(|n| matches!(n,
             Note::Anomaly { code, .. } if code == "twin_commands_not_reported")));
+    }
+
+    #[test]
+    fn a_terminal_no_longer_read_says_so_once_and_keeps_what_is_typed() {
+        let limits = EvidenceLimits {
+            reader_work: 4096,
+            reader_work_per_byte: 1,
+            ..LIMITS
+        };
+        let mut e = Evidence::terminal(origin(), limits, 80, 24);
+        e.input(b"id\r");
+        e.output(&b"\x1b[2J".repeat(64));
+        e.input(b"whoami\r");
+        e.output(b"root\r\n");
+        e.finish(None);
+        let notes = e.take();
+        let said = |n: &&Note| matches!(n, Note::Anomaly { code, .. } if code == "twin_line_reader_stopped");
+        assert_eq!(notes.iter().filter(said).count(), 1);
+        assert!(commands(&notes).is_empty());
+        assert!(notes.iter().any(|n| matches!(n,
+            Note::TwinTyped { data, .. } if data == b"id\rwhoami\r")));
     }
 
     #[test]

@@ -539,6 +539,8 @@ impl TwinConn {
             line_bytes: limits.max_line_bytes,
             commands: limits.max_commands,
             typed_bytes: limits.max_typed_bytes,
+            reader_work: limits.reader_work,
+            reader_work_per_byte: limits.reader_work_per_byte,
         };
         let evidence = match (&request.kind, &request.pty) {
             (SessionKind::Exec { command }, _) => Evidence::exec(origin, bounds, command.clone()),
