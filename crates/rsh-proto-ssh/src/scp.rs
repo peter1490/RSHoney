@@ -774,6 +774,9 @@ impl Scp {
         self.current = Some(capture);
         let mut left = size;
         let mut buf = vec![0u8; 16_384];
+        // The first write the file system refused: the rest is still read, as `scp -t`
+        // reads it, and the error is its answer to the file.
+        let mut refused = None;
         while left > 0 {
             let want = usize::try_from(left.min(16_384)).unwrap_or(16_384);
             let Some(chunk) = buf.get_mut(..want) else {
@@ -786,6 +789,11 @@ impl Scp {
             };
             if let (Some(c), Some(data)) = (self.current.as_mut(), buf.get(..n)) {
                 c.append(data);
+                if refused.is_none() {
+                    let offset = size.saturating_sub(left);
+                    let write = self.svc.fs.write(&self.svc.ctx, dest, offset, data);
+                    refused = self.svc.call(write).await.err();
+                }
             }
             left = left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
         }
@@ -795,6 +803,11 @@ impl Scp {
                 .store(&c.finish(FileProtocol::Scp, matches!(ok, Ok(true))));
         }
         ok?;
+        if let Some(e) = refused {
+            self.svc.operation("scp:C", dest, None, Some(e), None);
+            let reason = self.reason(e);
+            return self.warn(shown, reason).await;
+        }
         self.send(&[0]).await
     }
 

@@ -1995,7 +1995,7 @@ impl Session {
             "shell" => {
                 self.emit(SshEvent::Shell { channel: id });
                 self.request_end(request, r.remaining()).await?;
-                self.start_session(id, SessionKind::Shell)
+                self.admit_and_start(id, SessionKind::Shell).await?
             }
             "exec" => {
                 let Ok(command) = r.string() else {
@@ -2012,12 +2012,9 @@ impl Session {
                 });
                 self.no_embedded_nul(bad_nul, "exec").await?;
                 self.request_end(request, r.remaining()).await?;
-                self.start_session(
-                    id,
-                    SessionKind::Exec {
-                        command: command.to_vec(),
-                    },
-                )
+                let command = command.to_vec();
+                self.admit_and_start(id, SessionKind::Exec { command })
+                    .await?
             }
             "subsystem" => {
                 let Ok(name) = r.string() else {
@@ -2032,7 +2029,8 @@ impl Session {
                 });
                 self.no_embedded_nul(bad_nul, "subsystem").await?;
                 self.request_end(request, r.remaining()).await?;
-                self.start_session(id, SessionKind::Subsystem { name })
+                self.admit_and_start(id, SessionKind::Subsystem { name })
+                    .await?
             }
             "window-change" => {
                 let (Ok(cols), Ok(rows), Ok(wpx), Ok(hpx)) = (r.u32(), r.u32(), r.u32(), r.u32())
@@ -2289,6 +2287,33 @@ impl Session {
         (SessionKind::Exec { command }, original)
     }
 
+    /// [`Session::start_session`], after whatever the backend does first
+    /// (`SessionBackend::admit`).
+    async fn admit_and_start(&mut self, id: u32, kind: SessionKind) -> Result<bool, super::Stop> {
+        let admission = match (&self.auth.authenticated, self.channels.get(&id)) {
+            (Some((username, principal)), Some(ch)) if !ch.started => {
+                self.handler.backend().admit(&SessionRequest {
+                    conn: self.conn.clone(),
+                    principal: principal.clone(),
+                    username: username.clone(),
+                    channel: id,
+                    kind: kind.clone(),
+                    pty: ch.pty.clone(),
+                    env: ch.env.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(admission) = admission {
+            // The client has the answers to what it asked before, however long this takes.
+            self.flush().await?;
+            if !admission.await {
+                return Ok(false);
+            }
+        }
+        Ok(self.start_session(id, kind))
+    }
+
     /// Hands a session channel to the engine's own file service or to the backend; whether
     /// it was accepted.
     fn start_session(&mut self, id: u32, kind: SessionKind) -> bool {
@@ -2488,6 +2513,10 @@ impl Session {
                 // What the client still sends has nobody to take it.
                 FarEnd::Refuses => ch.unwanted = true,
             }
+            // A session's program said it has no more output (`ChannelWriter::eof`).
+            if ch.kind == ChannelKind::Session && ch.far_ended {
+                return self.pump(id);
+            }
             return self.try_finish(id);
         }
         if ch.stdout_refused && !o.stderr {
@@ -2553,6 +2582,20 @@ impl Session {
                     w.u32(1);
                 }
                 w.string(&head);
+                messages.push(w.into_vec());
+            }
+            // The EOF a session's program asked for follows the last of its output.
+            if ch.kind == ChannelKind::Session
+                && ch.far_ended
+                && ch.pending.is_empty()
+                && !ch.eof_sent
+                && !ch.close_sent
+                && !ch.close_received
+                && !ch.stdout_refused
+            {
+                ch.eof_sent = true;
+                let mut w = Writer::message(msg::CHANNEL_EOF);
+                w.u32(ch.peer);
                 messages.push(w.into_vec());
             }
         }

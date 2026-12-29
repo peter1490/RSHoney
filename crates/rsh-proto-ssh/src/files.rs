@@ -306,6 +306,22 @@ pub trait SshFileSystem: Send + Sync + 'static {
         })
     }
 
+    /// The bytes of one write to a file opened with [`SshFileSystem::create`], as they
+    /// arrive: at `offset`, or at the end of the file whatever `offset` says when it was
+    /// opened to append. For a file system that keeps the content itself (another machine
+    /// behind the session): an error is the client's answer to that write. The default does
+    /// nothing, and the [`FileSink`] gets the upload whole when it is closed, which it does
+    /// either way.
+    fn write<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        _path: &'a str,
+        _offset: u64,
+        _data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Creates a directory. Default: refused.
     fn make_dir<'a>(
         &'a self,
