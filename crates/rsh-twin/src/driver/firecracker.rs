@@ -3,19 +3,20 @@
 //! * [`FirecrackerApi`]: a small HTTP/1.1 client for the Firecracker API socket (machine
 //!   configuration, boot source, drives, network interfaces with rate limiters, instance
 //!   start, pause/resume, snapshot create and load). Portable; tested against a mock server.
-//! * `FirecrackerDriver` (Linux only): spawns one `firecracker` process per twin, restores it
-//!   from a memory snapshot (or cold-boots it), attaches it to a pre-provisioned tap device on
-//!   the isolated twin bridge, and kills it on destroy.
+//! * `FirecrackerDriver` (Linux only): spawns one `firecracker` process per twin, cold-boots
+//!   it (or restores it from a memory snapshot), attaches it to a network slot (a namespace of
+//!   its own) or to a pre-provisioned tap device, and kills it on destroy.
 //!
-//! The guest's addresses, gateway and resolver are set at boot through the kernel `ip=`
-//! argument built from [`NetworkAttachment`]; a snapshot carries the network it was taken
-//! with, and the driver refuses a snapshot whose recorded network differs from the configured
-//! one (fail closed).
+//! A cold-booted guest gets its address, gateway and resolver from the kernel `ip=` argument
+//! built from [`NetworkAttachment`], or configures itself ([`NetworkSetup::Guest`]). A
+//! snapshot carries the network it was taken with, and the driver refuses a snapshot whose
+//! recorded network differs from the configured one (fail closed).
 //!
-//! API request and response shapes follow the published Firecracker API (v1.x); they have
-//! not been exercised against a real Firecracker binary in this repository.
+//! Booting with a private copy of a Debian 13 disk, under the jailer, has been run against
+//! Firecracker 1.19.0 on arm64 (`tests/firecracker_real.rs`). Snapshot loading, pause and
+//! resume follow the published API and have not been run against a real Firecracker here.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,13 +50,49 @@ pub enum FirecrackerSource {
         /// configured attachment.
         baked_network: NetworkAttachment,
     },
-    /// Cold-boot a kernel and root filesystem (used to build snapshots, or when none exists).
+    /// Cold-boot a kernel and root filesystem.
     Boot {
+        /// Uncompressed kernel image.
         kernel_path: PathBuf,
+        /// Initial RAM disk, for a kernel whose disk drivers are modules (Debian's own).
+        #[serde(default)]
+        initrd_path: Option<PathBuf>,
+        /// The image of the root disk (the first virtio disk, `/dev/vda` in Linux).
         rootfs_path: PathBuf,
-        /// Kernel arguments without `ip=` (the driver appends it).
+        /// How the guest gets that image.
+        #[serde(default)]
+        rootfs: DiskMode,
+        /// Who configures the guest's network.
+        #[serde(default)]
+        network_setup: NetworkSetup,
+        /// Kernel arguments, without `ip=`. When they name a `root=`, the root disk is not
+        /// declared as the root device, which would have Firecracker append its own `root=`
+        /// after it.
         base_boot_args: String,
     },
+}
+
+/// How a twin gets a disk image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskMode {
+    /// The image itself, shared between twins and attached read-only.
+    #[default]
+    ReadOnly,
+    /// A writable copy of the twin's own, destroyed with it. Its size counts against
+    /// `limits.disk_mib`. The image itself is only read.
+    PrivateCopy,
+}
+
+/// Who configures a cold-booted guest's network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkSetup {
+    /// The driver appends the kernel `ip=` argument built from the kind's `network`.
+    #[default]
+    KernelArgument,
+    /// The image configures itself; nothing about the network is given to the kernel.
+    Guest,
 }
 
 /// Firecracker-specific part of a twin descriptor.
@@ -66,7 +103,8 @@ pub struct FirecrackerSpec {
     /// Interface identifier inside the VM configuration.
     #[serde(default = "d_iface")]
     pub iface_id: String,
-    /// Guest MAC address (`aa:bb:cc:dd:ee:ff`), persona data.
+    /// Guest MAC address (`aa:bb:cc:dd:ee:ff`), persona data. Without one a cold-booted
+    /// guest gets a locally administered address of its own.
     #[serde(default)]
     pub guest_mac: Option<String>,
     /// Attach a writable scratch drive with this identifier: a sparse file of exactly
@@ -75,7 +113,7 @@ pub struct FirecrackerSpec {
     /// at the jail path `/scratch.img`, so this needs the jailer.
     #[serde(default)]
     pub scratch_drive_id: Option<String>,
-    /// Extra files linked into the jail (jailer only) at `/<jail_name>`, such as the root
+    /// Extra files placed in the jail (jailer only) at `/<jail_name>`, such as the root
     /// filesystem a snapshot refers to.
     #[serde(default)]
     pub jail_files: Vec<JailFile>,
@@ -89,11 +127,25 @@ pub struct JailFile {
     pub host_path: PathBuf,
     /// File name inside the jail root (`[a-z0-9._-]`).
     pub jail_name: String,
+    /// `private_copy` for a disk the snapshot refers to and the guest writes (snapshot
+    /// sources only).
+    #[serde(default)]
+    pub mode: DiskMode,
 }
 
-/// File names the driver itself uses inside a jail.
-const RESERVED_JAIL_NAMES: [&str; 6] =
-    ["kernel", "rootfs", "snapshot", "mem", "scratch.img", "run"];
+/// Names the driver and the jailer use inside a jail.
+const RESERVED_JAIL_NAMES: [&str; 7] = [
+    "snapshot",
+    "mem",
+    "scratch.img",
+    "run",
+    "dev",
+    "sys",
+    "firecracker",
+];
+
+/// Names a cold boot uses besides. A snapshot may refer to its root disk by one of them.
+const BOOT_JAIL_NAMES: [&str; 3] = ["kernel", "initrd", "rootfs"];
 
 pub(crate) fn is_mac(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
@@ -118,11 +170,6 @@ impl FirecrackerSpec {
         {
             return Err(TwinError::config(format!("invalid MAC {mac:?}")));
         }
-        if network.twin_address.is_none() {
-            return Err(TwinError::config(
-                "firecracker twins need network.subnet and network.twin_address",
-            ));
-        }
         if let Some(d) = &self.scratch_drive_id
             && (!is_label(d, 32) || d == "rootfs")
         {
@@ -131,18 +178,26 @@ impl FirecrackerSpec {
         if self.jail_files.len() > 16 {
             return Err(TwinError::config("at most 16 jail_files"));
         }
-        for f in &self.jail_files {
+        let boot = matches!(self.source, FirecrackerSource::Boot { .. });
+        for (i, f) in self.jail_files.iter().enumerate() {
+            let name = f.jail_name.as_str();
             if !path_ok(&f.host_path)
-                || !is_label(&f.jail_name, 64)
-                || RESERVED_JAIL_NAMES.contains(&f.jail_name.as_str())
+                || !is_label(name, 64)
+                || RESERVED_JAIL_NAMES.contains(&name)
+                || (boot && BOOT_JAIL_NAMES.contains(&name))
+                || self.jail_files.iter().take(i).any(|g| g.jail_name == name)
             {
                 return Err(TwinError::config(format!(
-                    "invalid jail file {:?} (names {RESERVED_JAIL_NAMES:?} are reserved)",
-                    f.jail_name
+                    "invalid jail file {name:?} (names are used once; {RESERVED_JAIL_NAMES:?} \
+                     are reserved, and {BOOT_JAIL_NAMES:?} for a cold boot)"
                 )));
             }
         }
-        match &self.source {
+        let private_jail_file = self
+            .jail_files
+            .iter()
+            .any(|f| f.mode == DiskMode::PrivateCopy);
+        let private_disk = match &self.source {
             FirecrackerSource::Snapshot {
                 snapshot_path,
                 mem_path,
@@ -156,14 +211,21 @@ impl FirecrackerSpec {
                         "snapshot was taken with a different network attachment",
                     ));
                 }
+                private_jail_file
             }
             FirecrackerSource::Boot {
                 kernel_path,
+                initrd_path,
                 rootfs_path,
+                rootfs,
+                network_setup,
                 base_boot_args,
             } => {
-                if !path_ok(kernel_path) || !path_ok(rootfs_path) {
-                    return Err(TwinError::config("invalid kernel or rootfs path"));
+                if !path_ok(kernel_path)
+                    || !path_ok(rootfs_path)
+                    || initrd_path.as_deref().is_some_and(|p| !path_ok(p))
+                {
+                    return Err(TwinError::config("invalid kernel, initrd or rootfs path"));
                 }
                 let ok = base_boot_args.len() <= 1024
                     && base_boot_args.bytes().all(|b| (0x20..0x7f).contains(&b))
@@ -173,13 +235,55 @@ impl FirecrackerSpec {
                         "base_boot_args must be printable ASCII without ip=",
                     ));
                 }
-                if network.dns_servers.iter().any(IpAddr::is_ipv6) {
-                    return Err(TwinError::config("kernel ip= supports IPv4 resolvers only"));
+                if *network_setup == NetworkSetup::KernelArgument {
+                    if network.twin_address.is_none() {
+                        return Err(TwinError::config(
+                            "network_setup: kernel_argument needs network.subnet and \
+                             network.twin_address",
+                        ));
+                    }
+                    if network.dns_servers.iter().any(IpAddr::is_ipv6) {
+                        return Err(TwinError::config("kernel ip= supports IPv4 resolvers only"));
+                    }
                 }
+                if private_jail_file {
+                    return Err(TwinError::config(
+                        "private_copy jail files are for the disks a snapshot refers to; a \
+                         cold boot takes rootfs: private_copy",
+                    ));
+                }
+                *rootfs == DiskMode::PrivateCopy
             }
+        };
+        if private_disk && self.scratch_drive_id.is_some() {
+            return Err(TwinError::config(
+                "a private copy is the guest's writable disk and takes limits.disk_mib: no \
+                 scratch_drive_id with it",
+            ));
         }
         Ok(())
     }
+}
+
+/// Whether the kernel arguments choose the root file system themselves.
+#[cfg(any(target_os = "linux", test))]
+fn names_root(base_boot_args: &str) -> bool {
+    base_boot_args
+        .split(' ')
+        .take_while(|a| *a != "--")
+        .any(|a| a.starts_with("root="))
+}
+
+/// The kernel command line: the kind's arguments with `ip=` among the kernel's own (before a
+/// `--`, after which everything goes to init).
+#[cfg(any(target_os = "linux", test))]
+fn kernel_command_line(base_boot_args: &str, ip: Option<&str>) -> String {
+    let line = match (ip, base_boot_args.split_once(" -- ")) {
+        (None, _) => base_boot_args.to_owned(),
+        (Some(ip), Some((kernel, init))) => format!("{kernel} {ip} -- {init}"),
+        (Some(ip), None) => format!("{base_boot_args} {ip}"),
+    };
+    line.trim().to_owned()
 }
 
 /// Kernel `ip=` argument for `network` (device `eth0`, no autoconfiguration).
@@ -215,6 +319,8 @@ pub struct MachineConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootSource {
     pub kernel_image_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrd_path: Option<String>,
     pub boot_args: String,
 }
 
@@ -634,6 +740,9 @@ fn d_api_timeout() -> u64 {
 fn d_hold() -> u64 {
     300
 }
+fn d_disk_reserve() -> u64 {
+    2048
+}
 
 fn d_jailer_binary() -> PathBuf {
     PathBuf::from("/usr/bin/jailer")
@@ -825,7 +934,23 @@ impl JailerConfig {
     }
 }
 
+/// A network namespace made for one twin at a time, with its tap device (owned by the
+/// jailer's uid and gid) and the address the host reaches its guest at. Slots are set up
+/// outside the driver: the namespace forwards the services' ports from `address` to the
+/// guest and has the guest's traffic leave with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSlot {
+    /// The namespace, such as `/run/netns/twin0`.
+    pub netns: PathBuf,
+    /// Name of the tap device inside the namespace.
+    pub tap: String,
+    /// The slot's address as the host sees it.
+    pub address: Ipv4Addr,
+}
+
 /// Configuration of the Firecracker driver (parsed on every platform, used on Linux).
+/// Exactly one of `slots` and `tap_devices` is given.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirecrackerDriverConfig {
@@ -834,8 +959,23 @@ pub struct FirecrackerDriverConfig {
     pub firecracker_binary: PathBuf,
     /// Directory holding one sub-directory (API socket) per twin.
     pub runtime_dir: PathBuf,
-    /// Pre-provisioned tap devices on the isolated twin bridge, one per concurrent twin.
+    /// Pre-provisioned tap devices on one isolated twin bridge, one per concurrent twin.
+    /// Twins on one bridge must differ in address, so this serves one twin per address.
+    #[serde(default)]
     pub tap_devices: Vec<String>,
+    /// Network slots, one per concurrent twin: every twin may have the same address inside.
+    /// Needs the jailer, which enters the namespace.
+    #[serde(default)]
+    pub slots: Vec<NetworkSlot>,
+    /// Start Firecracker with `--enable-pci`: virtio devices on a PCI bus, as in an ordinary
+    /// cloud VM, and a faster boot than over MMIO.
+    #[serde(default)]
+    pub enable_pci: bool,
+    /// Free space left on the file system of the per-twin disks, in MiB. A twin is refused
+    /// when its disk and what the disks of the other live twins may still take do not fit
+    /// above it.
+    #[serde(default = "d_disk_reserve")]
+    pub disk_reserve_mib: u64,
     /// Bound on each API call and on the socket appearing.
     #[serde(default = "d_api_timeout")]
     pub api_timeout_ms: u64,
@@ -848,33 +988,102 @@ pub struct FirecrackerDriverConfig {
     pub jailer: Option<JailerConfig>,
 }
 
+/// Longest path a Unix socket address holds.
+const MAX_SOCKET_PATH: usize = 107;
+
+/// A twin identifier's length, for the socket paths made from one.
+const TWIN_ID_LEN: usize = 19;
+
 impl FirecrackerDriverConfig {
-    /// Validates paths and device names.
+    /// Validates paths, device names and slots.
     pub fn validate(&self) -> Result<(), TwinError> {
         if !path_ok(&self.firecracker_binary) || !path_ok(&self.runtime_dir) {
             return Err(TwinError::config(
                 "firecracker paths must be safe absolute paths",
             ));
         }
-        if self.tap_devices.is_empty() || self.tap_devices.iter().any(|t| !is_label(t, 15)) {
+        if self.tap_devices.is_empty() == self.slots.is_empty() {
             return Err(TwinError::config(
-                "tap_devices: at least one name of up to 15 characters",
+                "exactly one of slots and tap_devices is needed",
             ));
         }
+        if self.tap_devices.iter().any(|t| !is_label(t, 15)) {
+            return Err(TwinError::config(
+                "tap_devices: names of up to 15 characters",
+            ));
+        }
+        self.validate_slots()?;
         if self.api_timeout_ms == 0 || self.health_hold_ms == 0 {
             return Err(TwinError::config("timeouts must be positive"));
         }
+        let exec = self
+            .firecracker_binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        // The socket of a twin is `<dir>/<id>/api.sock`, or inside its jail.
+        let mut socket = self.runtime_dir.as_os_str().len() + TWIN_ID_LEN + "//api.sock".len();
         if let Some(j) = &self.jailer {
             j.validate()?;
-            let name_ok = self
-                .firecracker_binary
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains("firecracker"));
-            if !name_ok {
+            if !exec.contains("firecracker") {
                 return Err(TwinError::config(
                     "with the jailer, the firecracker binary's file name must contain \"firecracker\"",
                 ));
+            }
+            socket = j.chroot_base_dir.as_os_str().len()
+                + exec.len()
+                + TWIN_ID_LEN
+                + "///root/run/firecracker.socket".len();
+        }
+        if socket > MAX_SOCKET_PATH {
+            return Err(TwinError::config(format!(
+                "the API socket's path would take {socket} bytes of {MAX_SOCKET_PATH}: shorten \
+                 the runtime_dir or the jailer's chroot_base_dir"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_slots(&self) -> Result<(), TwinError> {
+        if self.slots.is_empty() {
+            return Ok(());
+        }
+        match &self.jailer {
+            None => {
+                return Err(TwinError::config(
+                    "slots need the jailer, which enters the namespace",
+                ));
+            }
+            Some(j) if j.netns.is_some() => {
+                return Err(TwinError::config(
+                    "jailer.netns and slots exclude each other: each slot names its namespace",
+                ));
+            }
+            Some(_) => {}
+        }
+        if self.slots.len() > 1024 {
+            return Err(TwinError::config("at most 1024 slots"));
+        }
+        for (i, s) in self.slots.iter().enumerate() {
+            let a = s.address;
+            if !path_ok(&s.netns)
+                || !is_label(&s.tap, 15)
+                || a.is_unspecified()
+                || a.is_loopback()
+                || a.is_multicast()
+                || a.is_broadcast()
+            {
+                return Err(TwinError::config(format!("invalid slot {i}")));
+            }
+            if self
+                .slots
+                .iter()
+                .take(i)
+                .any(|o| o.netns == s.netns || o.address == a)
+            {
+                return Err(TwinError::config(format!(
+                    "slot {i}: its namespace or address is another slot's"
+                )));
             }
         }
         Ok(())
@@ -885,792 +1094,7 @@ impl FirecrackerDriverConfig {
 pub use linux::FirecrackerDriver;
 
 #[cfg(target_os = "linux")]
-mod linux {
-    //! The Linux-only driver.
-
-    use std::collections::{BTreeSet, HashMap};
-    use std::ffi::OsString;
-    use std::net::SocketAddr;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use rsh_base::BoxFuture;
-    use tokio::sync::Mutex as AsyncMutex;
-
-    use super::*;
-    use crate::driver::vmm::{
-        ProcessLauncher, SharedLauncher, UnixSocketConnector, VmmProcess, probe_service,
-        remove_runtime_dir, wait_for_control,
-    };
-    use crate::driver::{
-        DriverCapabilities, EnforcedLimits, ServiceEndpoint, TwinDriver, TwinHealth,
-    };
-    use crate::id::TwinId;
-    use crate::spec::{BackendSpec, TwinSpec};
-
-    const DRIVER: &str = "firecracker";
-
-    /// A twin on record. It stays on record, its tap device reserved, until its process is
-    /// confirmed gone and its files are removed: a failed or cancelled attempt to destroy it
-    /// can be repeated, and can never be mistaken for a success.
-    struct FcTwin {
-        process: Box<dyn VmmProcess>,
-        api: FirecrackerApi,
-        dir: PathBuf,
-        /// The jail directory (parent of the chroot), with the jailer.
-        jail: Option<PathBuf>,
-        /// Taken when the tap goes back to the free set.
-        tap: Option<String>,
-        snapshot: bool,
-        endpoints: Vec<ServiceEndpoint>,
-    }
-
-    /// Paths as the VMM sees them (inside the jail, or host paths without the jailer).
-    struct VmPaths {
-        kernel: String,
-        rootfs: String,
-        snapshot: String,
-        mem: String,
-        scratch: Option<String>,
-    }
-
-    fn path_str(p: &std::path::Path) -> String {
-        p.to_string_lossy().into_owned()
-    }
-
-    /// Makes `src` visible at `dst` inside a jail: a hard link (the file keeps its owner and
-    /// mode, so it must be readable by the jail's uid or gid), else a copy owned by the jail.
-    fn link_into_jail(
-        src: &std::path::Path,
-        dst: &std::path::Path,
-        uid: u32,
-        gid: u32,
-    ) -> std::io::Result<()> {
-        match std::fs::hard_link(src, dst) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                std::fs::copy(src, dst)?;
-                std::os::unix::fs::chown(dst, Some(uid), Some(gid))
-            }
-        }
-    }
-
-    /// A sparse file of `mib` MiB.
-    fn create_scratch(path: &std::path::Path, mib: u32) -> std::io::Result<()> {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        f.set_len(u64::from(mib).saturating_mul(1024 * 1024))
-    }
-
-    /// One `firecracker` process per twin.
-    pub struct FirecrackerDriver {
-        config: FirecrackerDriverConfig,
-        launcher: SharedLauncher,
-        free_taps: parking_lot::Mutex<BTreeSet<String>>,
-        /// Never locked across an `await`.
-        twins: parking_lot::Mutex<HashMap<TwinId, Arc<AsyncMutex<FcTwin>>>>,
-    }
-
-    impl std::fmt::Debug for FirecrackerDriver {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("FirecrackerDriver")
-                .field("config", &self.config)
-                .finish()
-        }
-    }
-
-    impl FirecrackerDriver {
-        /// A driver spawning real processes.
-        pub fn new(config: FirecrackerDriverConfig) -> Result<Self, TwinError> {
-            Self::with_launcher(config, Arc::new(ProcessLauncher))
-        }
-
-        /// A driver with a custom process launcher (tests).
-        pub fn with_launcher(
-            config: FirecrackerDriverConfig,
-            launcher: SharedLauncher,
-        ) -> Result<Self, TwinError> {
-            config.validate()?;
-            let free_taps = config.tap_devices.iter().cloned().collect();
-            Ok(Self {
-                config,
-                launcher,
-                free_taps: parking_lot::Mutex::new(free_taps),
-                twins: parking_lot::Mutex::new(HashMap::new()),
-            })
-        }
-
-        fn timeout(&self) -> Duration {
-            Duration::from_millis(self.config.api_timeout_ms)
-        }
-
-        fn twin(&self, id: &TwinId) -> Result<Arc<AsyncMutex<FcTwin>>, TwinError> {
-            self.twins
-                .lock()
-                .get(id)
-                .cloned()
-                .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))
-        }
-
-        /// The twin's API, without holding the twin while it is used.
-        async fn api(&self, id: &TwinId) -> Result<(FirecrackerApi, bool), TwinError> {
-            let twin = self.twin(id)?;
-            let t = twin.lock().await;
-            Ok((t.api.clone(), t.snapshot))
-        }
-
-        /// Lays out the jail (or the runtime directory) of a twin and returns the paths the VMM
-        /// will use.
-        fn stage_files(
-            &self,
-            id: &TwinId,
-            spec: &TwinSpec,
-            fc: &FirecrackerSpec,
-            dir: &std::path::Path,
-        ) -> Result<(VmPaths, Option<PathBuf>, PathBuf), TwinError> {
-            let io = |e: std::io::Error| TwinError::driver(DRIVER, "prepare", e.to_string());
-            std::fs::create_dir_all(dir).map_err(io)?;
-            let Some(j) = &self.config.jailer else {
-                if !fc.jail_files.is_empty() {
-                    return Err(TwinError::config("jail_files need the jailer"));
-                }
-                let (kernel, rootfs, snapshot, mem) = match &fc.source {
-                    FirecrackerSource::Boot {
-                        kernel_path,
-                        rootfs_path,
-                        ..
-                    } => (
-                        path_str(kernel_path),
-                        path_str(rootfs_path),
-                        String::new(),
-                        String::new(),
-                    ),
-                    FirecrackerSource::Snapshot {
-                        snapshot_path,
-                        mem_path,
-                        ..
-                    } => {
-                        if fc.scratch_drive_id.is_some() {
-                            return Err(TwinError::config(
-                                "a scratch drive with a snapshot source needs the jailer",
-                            ));
-                        }
-                        (
-                            String::new(),
-                            String::new(),
-                            path_str(snapshot_path),
-                            path_str(mem_path),
-                        )
-                    }
-                };
-                let scratch = match &fc.scratch_drive_id {
-                    Some(_) => {
-                        let p = dir.join("scratch.img");
-                        create_scratch(&p, spec.limits.disk_mib).map_err(io)?;
-                        Some(path_str(&p))
-                    }
-                    None => None,
-                };
-                let paths = VmPaths {
-                    kernel,
-                    rootfs,
-                    snapshot,
-                    mem,
-                    scratch,
-                };
-                return Ok((paths, None, dir.join("api.sock")));
-            };
-            let jail = j.jail_dir(&self.config.firecracker_binary, id.as_str());
-            let root = jail.join("root");
-            std::fs::create_dir_all(root.join("run")).map_err(io)?;
-            std::os::unix::fs::chown(root.join("run"), Some(j.uid), Some(j.gid)).map_err(io)?;
-            let link = |src: &std::path::Path, name: &str| -> Result<String, TwinError> {
-                link_into_jail(src, &root.join(name), j.uid, j.gid).map_err(io)?;
-                Ok(format!("/{name}"))
-            };
-            let (kernel, rootfs, snapshot, mem) = match &fc.source {
-                FirecrackerSource::Boot {
-                    kernel_path,
-                    rootfs_path,
-                    ..
-                } => (
-                    link(kernel_path, "kernel")?,
-                    link(rootfs_path, "rootfs")?,
-                    String::new(),
-                    String::new(),
-                ),
-                FirecrackerSource::Snapshot {
-                    snapshot_path,
-                    mem_path,
-                    ..
-                } => (
-                    String::new(),
-                    String::new(),
-                    link(snapshot_path, "snapshot")?,
-                    link(mem_path, "mem")?,
-                ),
-            };
-            for f in &fc.jail_files {
-                link(&f.host_path, &f.jail_name)?;
-            }
-            let scratch = match &fc.scratch_drive_id {
-                Some(_) => {
-                    let p = root.join("scratch.img");
-                    create_scratch(&p, spec.limits.disk_mib).map_err(io)?;
-                    std::os::unix::fs::chown(&p, Some(j.uid), Some(j.gid)).map_err(io)?;
-                    Some("/scratch.img".to_owned())
-                }
-                None => None,
-            };
-            let paths = VmPaths {
-                kernel,
-                rootfs,
-                snapshot,
-                mem,
-                scratch,
-            };
-            Ok((
-                paths,
-                Some(jail),
-                root.join("run").join("firecracker.socket"),
-            ))
-        }
-
-        async fn configure(
-            &self,
-            api: &FirecrackerApi,
-            spec: &TwinSpec,
-            fc: &FirecrackerSpec,
-            tap: &str,
-            paths: &VmPaths,
-        ) -> Result<bool, TwinError> {
-            let bw = RateLimiter::bandwidth(spec.limits.bandwidth_bytes_per_sec());
-            match &fc.source {
-                FirecrackerSource::Snapshot { .. } => {
-                    api.load_snapshot(&SnapshotLoad {
-                        snapshot_path: paths.snapshot.clone(),
-                        mem_backend: MemBackend {
-                            backend_type: "File".into(),
-                            backend_path: paths.mem.clone(),
-                        },
-                        enable_diff_snapshots: false,
-                        resume_vm: false,
-                        network_overrides: vec![NetworkOverride {
-                            iface_id: fc.iface_id.clone(),
-                            host_dev_name: tap.to_owned(),
-                        }],
-                    })
-                    .await?;
-                    api.patch_network_interface(&NetworkInterfaceUpdate {
-                        iface_id: fc.iface_id.clone(),
-                        rx_rate_limiter: Some(bw),
-                        tx_rate_limiter: Some(bw),
-                    })
-                    .await?;
-                    Ok(true)
-                }
-                FirecrackerSource::Boot { base_boot_args, .. } => {
-                    let vcpus = spec.limits.cpu_millis.div_ceil(1000).clamp(1, 32);
-                    api.put_machine_config(&MachineConfig {
-                        vcpu_count: u8::try_from(vcpus).unwrap_or(1),
-                        mem_size_mib: spec.limits.memory_mib,
-                        smt: false,
-                        track_dirty_pages: false,
-                    })
-                    .await?;
-                    let ip = kernel_ip_arg(&spec.network).ok_or_else(|| {
-                        TwinError::config("firecracker twins need subnet and twin_address")
-                    })?;
-                    api.put_boot_source(&BootSource {
-                        kernel_image_path: paths.kernel.clone(),
-                        boot_args: format!("{base_boot_args} {ip}").trim().to_owned(),
-                    })
-                    .await?;
-                    api.put_drive(&Drive {
-                        drive_id: "rootfs".into(),
-                        path_on_host: paths.rootfs.clone(),
-                        is_root_device: true,
-                        is_read_only: true,
-                        rate_limiter: None,
-                    })
-                    .await?;
-                    if let (Some(drive_id), Some(path)) = (&fc.scratch_drive_id, &paths.scratch) {
-                        api.put_drive(&Drive {
-                            drive_id: drive_id.clone(),
-                            path_on_host: path.clone(),
-                            is_root_device: false,
-                            is_read_only: false,
-                            rate_limiter: None,
-                        })
-                        .await?;
-                    }
-                    api.put_network_interface(&NetworkInterface {
-                        iface_id: fc.iface_id.clone(),
-                        host_dev_name: tap.to_owned(),
-                        guest_mac: fc.guest_mac.clone(),
-                        rx_rate_limiter: Some(bw),
-                        tx_rate_limiter: Some(bw),
-                    })
-                    .await?;
-                    Ok(false)
-                }
-            }
-        }
-
-        /// Ends a twin on record. The record and the tap reservation go only once the
-        /// process is gone and its files are removed.
-        async fn release(
-            &self,
-            id: &TwinId,
-            twin: Arc<AsyncMutex<FcTwin>>,
-        ) -> Result<(), TwinError> {
-            let mut t = twin.lock().await;
-            t.process.kill().await;
-            if t.process.is_running() {
-                return Err(TwinError::driver(
-                    DRIVER,
-                    "destroy",
-                    "process still running",
-                ));
-            }
-            remove_runtime_dir(&self.config.runtime_dir, &t.dir)?;
-            if let Some(jail) = &t.jail {
-                self.remove_jail(id, jail)?;
-            }
-            if let Some(tap) = t.tap.take() {
-                self.free_taps.lock().insert(tap);
-                // Not reached by a second caller, which finds the tap already taken.
-                self.twins.lock().remove(id);
-            }
-            Ok(())
-        }
-
-        /// Processes of this driver instance (by runtime directory or chroot base), tracked or
-        /// left by an earlier run.
-        fn processes(&self) -> Vec<crate::driver::vmm::leftovers::Leftover> {
-            use crate::driver::vmm::leftovers;
-            let fc = &self.config.firecracker_binary;
-            let runtime = &self.config.runtime_dir;
-            let jailer = &self.config.jailer;
-            let mut programs: Vec<&std::ffi::OsStr> = Vec::new();
-            if let Some(n) = fc.file_name() {
-                programs.push(n);
-            }
-            if let Some(n) = jailer.as_ref().and_then(|j| j.jailer_binary.file_name()) {
-                programs.push(n);
-            }
-            let owned = |pid: i32, twin: &TwinId, args: &[&std::ffi::OsStr]| -> bool {
-                let sock = runtime.join(twin.as_str()).join("api.sock");
-                let flag = |name: &str, value: &std::path::Path| {
-                    args.windows(2).any(|w| {
-                        matches!(w, [k, v] if *k == std::ffi::OsStr::new(name) && std::path::Path::new(v) == value)
-                    })
-                };
-                if flag("--api-sock", &sock) {
-                    return true;
-                }
-                if let Some(j) = jailer {
-                    let jail = j.jail_dir(fc, twin.as_str());
-                    if leftovers::process_root(pid).is_some_and(|r| r.starts_with(&jail)) {
-                        return true;
-                    }
-                    if flag("--chroot-base-dir", &j.chroot_base_dir) {
-                        return true;
-                    }
-                }
-                false
-            };
-            let id_of = |v: &str| TwinId::parse(v).ok();
-            leftovers::find(&programs, "--id", &id_of, &owned)
-        }
-
-        /// Twin directories of this driver instance: runtime directories, jails, cgroups.
-        fn directories(&self) -> Result<Vec<(TwinId, PathBuf, PathBuf)>, TwinError> {
-            use crate::driver::vmm::runtime_dirs;
-            let io = |e: std::io::Error| TwinError::driver(DRIVER, "list", e.to_string());
-            let mut roots = vec![self.config.runtime_dir.clone()];
-            if let Some(j) = &self.config.jailer {
-                let fc = &self.config.firecracker_binary;
-                if let Some(jails) = j.jail_dir(fc, "x").parent() {
-                    roots.push(jails.to_owned());
-                }
-                roots.extend(j.cgroup_parent_dir(fc));
-            }
-            let mut out = Vec::new();
-            for root in roots {
-                for (id, dir) in runtime_dirs(&root).map_err(io)? {
-                    out.push((id, root.clone(), dir));
-                }
-            }
-            Ok(out)
-        }
-
-        /// Ends what an earlier run left of one twin that is not on record.
-        async fn release_untracked(&self, id: &TwinId) -> Result<(), TwinError> {
-            let mut victims = self.processes();
-            victims.retain(|v| v.twin == *id);
-            crate::driver::vmm::leftovers::kill(&victims, Duration::from_secs(10))
-                .await
-                .map_err(|alive| {
-                    TwinError::driver(
-                        DRIVER,
-                        "destroy",
-                        format!("processes still alive: {alive:?}"),
-                    )
-                })?;
-            let dir = self.config.runtime_dir.join(id.as_str());
-            remove_runtime_dir(&self.config.runtime_dir, &dir)?;
-            if let Some(j) = &self.config.jailer {
-                let jail = j.jail_dir(&self.config.firecracker_binary, id.as_str());
-                self.remove_jail(id, &jail)?;
-            }
-            Ok(())
-        }
-
-        /// Removes a twin's jail directory and cgroups.
-        fn remove_jail(&self, id: &TwinId, jail: &std::path::Path) -> Result<(), TwinError> {
-            let Some(j) = &self.config.jailer else {
-                return Ok(());
-            };
-            let fc = &self.config.firecracker_binary;
-            let expected = j.jail_dir(fc, id.as_str());
-            if jail != expected {
-                return Err(TwinError::driver(
-                    DRIVER,
-                    "destroy",
-                    "foreign jail directory",
-                ));
-            }
-            if let Some(parent) = expected.parent() {
-                remove_runtime_dir(parent, &expected)?;
-            }
-            for parent in j.cgroup_parent_dir(fc) {
-                match std::fs::remove_dir(parent.join(id.as_str())) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(TwinError::driver(
-                            DRIVER,
-                            "destroy",
-                            format!("cgroup of {id}: {e}"),
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        /// Kills VMM processes and removes runtime directories, jails and cgroups left by an
-        /// earlier run of a driver with the same runtime directory or chroot base. Twins on
-        /// record are left to [`release`](Self::release).
-        async fn sweep_leftovers(&self) -> Result<usize, TwinError> {
-            let tracked: BTreeSet<TwinId> = self.twins.lock().keys().cloned().collect();
-            let mut victims = self.processes();
-            victims.retain(|v| !tracked.contains(&v.twin));
-            let mut n = crate::driver::vmm::leftovers::kill(&victims, Duration::from_secs(10))
-                .await
-                .map_err(|alive| {
-                    TwinError::driver(DRIVER, "sweep", format!("processes still alive: {alive:?}"))
-                })?;
-            let cgroups: Vec<PathBuf> = match &self.config.jailer {
-                Some(j) => j.cgroup_parent_dir(&self.config.firecracker_binary),
-                None => Vec::new(),
-            };
-            for (id, root, dir) in self.directories()? {
-                if tracked.contains(&id) {
-                    continue;
-                }
-                if cgroups.contains(&root) {
-                    // A cgroup is removed, never walked.
-                    std::fs::remove_dir(&dir).map_err(|e| {
-                        TwinError::driver(DRIVER, "sweep", format!("cgroup of {id}: {e}"))
-                    })?;
-                } else {
-                    remove_runtime_dir(&root, &dir)?;
-                }
-                n += 1;
-            }
-            Ok(n)
-        }
-    }
-
-    impl TwinDriver for FirecrackerDriver {
-        fn name(&self) -> &'static str {
-            DRIVER
-        }
-
-        fn capabilities(&self, spec: &TwinSpec) -> DriverCapabilities {
-            let snapshot = matches!(
-                &spec.backend,
-                BackendSpec::Firecracker(FirecrackerSpec {
-                    source: FirecrackerSource::Snapshot { .. },
-                    ..
-                })
-            );
-            DriverCapabilities {
-                pause: true,
-                snapshot_restore: snapshot,
-                default_route: true,
-                dns: true,
-                enforced: EnforcedLimits {
-                    // A cgroup CPU quota with the jailer; otherwise only the vCPU count.
-                    cpu: self.config.jailer.is_some(),
-                    memory: true,
-                    // Root filesystem attached read-only; the only writable disk is the
-                    // fixed-size scratch drive.
-                    disk: true,
-                    bandwidth: true,
-                    pids: self.config.jailer.is_some(),
-                },
-            }
-        }
-
-        fn prepare<'a>(
-            &'a self,
-            id: &'a TwinId,
-            spec: &'a TwinSpec,
-        ) -> BoxFuture<'a, Result<(), TwinError>> {
-            Box::pin(async move {
-                let BackendSpec::Firecracker(fc) = &spec.backend else {
-                    return Err(TwinError::Unsupported {
-                        driver: DRIVER,
-                        what: format!("{} descriptors", spec.backend.driver_name()),
-                    });
-                };
-                spec.validate()?;
-                let ip = spec
-                    .network
-                    .twin_address
-                    .ok_or_else(|| TwinError::config("firecracker twins need twin_address"))?;
-                if self.twins.lock().contains_key(id) {
-                    return Err(TwinError::driver(
-                        DRIVER,
-                        "prepare",
-                        "a twin of this id is on record",
-                    ));
-                }
-                let tap = {
-                    let mut free = self.free_taps.lock();
-                    let tap = free.iter().next().cloned().ok_or_else(|| {
-                        TwinError::driver(DRIVER, "prepare", "no free tap device")
-                    })?;
-                    free.remove(&tap);
-                    tap
-                };
-                let dir = self.config.runtime_dir.join(id.as_str());
-                let staged = self.stage_files(id, spec, fc, &dir);
-                let (paths, jail, socket) = match staged {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.free_taps.lock().insert(tap);
-                        let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
-                        if self.config.jailer.is_some() {
-                            let jail =
-                                self.config.jailer.as_ref().map(|j| {
-                                    j.jail_dir(&self.config.firecracker_binary, id.as_str())
-                                });
-                            if let Some(jail) = jail {
-                                let _ = self.remove_jail(id, &jail);
-                            }
-                        }
-                        return Err(e);
-                    }
-                };
-                let launched = match &self.config.jailer {
-                    None => {
-                        let args: Vec<OsString> = vec![
-                            "--api-sock".into(),
-                            socket.clone().into_os_string(),
-                            "--id".into(),
-                            id.as_str().into(),
-                        ];
-                        self.launcher.launch(&self.config.firecracker_binary, &args)
-                    }
-                    Some(j) => {
-                        let mut args =
-                            j.args(id.as_str(), &self.config.firecracker_binary, &spec.limits);
-                        args.push("--api-sock".into());
-                        args.push("/run/firecracker.socket".into());
-                        self.launcher.launch(&j.jailer_binary, &args)
-                    }
-                };
-                let process = match launched {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.free_taps.lock().insert(tap);
-                        let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
-                        if let Some(jail) = &jail {
-                            let _ = self.remove_jail(id, jail);
-                        }
-                        return Err(TwinError::driver(DRIVER, "launch", e.to_string()));
-                    }
-                };
-                let connector = Arc::new(UnixSocketConnector::new(&socket));
-                let api = FirecrackerApi::new(connector.clone(), self.timeout());
-                // On record from here on, without an `await` since the launch: whatever
-                // happens to this call, `destroy` finds the process.
-                let twin = Arc::new(AsyncMutex::new(FcTwin {
-                    process,
-                    api: api.clone(),
-                    dir,
-                    jail,
-                    tap: Some(tap.clone()),
-                    snapshot: false,
-                    endpoints: Vec::new(),
-                }));
-                self.twins.lock().insert(id.clone(), twin.clone());
-                let configured = async {
-                    wait_for_control(connector.as_ref(), self.timeout())
-                        .await
-                        .map_err(|e| TwinError::driver(DRIVER, "prepare", e))?;
-                    self.configure(&api, spec, fc, &tap, &paths).await
-                }
-                .await;
-                match configured {
-                    Ok(snapshot) => {
-                        let mut t = twin.lock().await;
-                        t.snapshot = snapshot;
-                        t.endpoints = spec
-                            .services
-                            .iter()
-                            .map(|s| ServiceEndpoint {
-                                name: s.name.clone(),
-                                addr: SocketAddr::new(ip.into(), s.port),
-                            })
-                            .collect();
-                        // Destroyed while it was being configured.
-                        if t.tap.is_none() {
-                            return Err(TwinError::UnknownTwin(id.to_string()));
-                        }
-                        Ok(())
-                    }
-                    Err(e) => {
-                        // A process that will not die stays on record, and the pool's own
-                        // `destroy` reports it.
-                        let _ = self.release(id, twin).await;
-                        Err(e)
-                    }
-                }
-            })
-        }
-
-        fn start<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
-            Box::pin(async move {
-                let (api, snapshot) = self.api(id).await?;
-                if snapshot {
-                    api.resume().await?;
-                } else {
-                    api.start_instance().await?;
-                }
-                Ok(())
-            })
-        }
-
-        fn health<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<TwinHealth, TwinError>> {
-            Box::pin(async move {
-                let twin = self.twin(id)?;
-                let (api, endpoints, running) = {
-                    let mut t = twin.lock().await;
-                    (t.api.clone(), t.endpoints.clone(), t.process.is_running())
-                };
-                if !running {
-                    return Ok(TwinHealth::Unhealthy {
-                        reason: "firecracker process exited".into(),
-                    });
-                }
-                let info = api.instance_info().await?;
-                if info.state != "Running" {
-                    return Ok(TwinHealth::Unhealthy {
-                        reason: format!("vm state {}", info.state),
-                    });
-                }
-                let hold = Duration::from_millis(self.config.health_hold_ms);
-                for ep in endpoints {
-                    if let Err(reason) = probe_service(ep.addr, hold).await {
-                        return Ok(TwinHealth::Unhealthy {
-                            reason: format!("service {}: {reason}", ep.name),
-                        });
-                    }
-                }
-                Ok(TwinHealth::Healthy)
-            })
-        }
-
-        fn endpoints<'a>(
-            &'a self,
-            id: &'a TwinId,
-        ) -> BoxFuture<'a, Result<Vec<ServiceEndpoint>, TwinError>> {
-            Box::pin(async move {
-                let twin = self.twin(id)?;
-                let t = twin.lock().await;
-                Ok(t.endpoints.clone())
-            })
-        }
-
-        fn pause<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
-            Box::pin(async move {
-                let (api, _) = self.api(id).await?;
-                api.pause().await.map_err(Into::into)
-            })
-        }
-
-        fn resume<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
-            Box::pin(async move {
-                let (api, _) = self.api(id).await?;
-                api.resume().await.map_err(Into::into)
-            })
-        }
-
-        fn destroy<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
-            Box::pin(async move {
-                let twin = self.twins.lock().get(id).cloned();
-                match twin {
-                    Some(t) => self.release(id, t).await,
-                    None => self.release_untracked(id).await,
-                }
-            })
-        }
-
-        fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
-            Box::pin(async move {
-                let all: Vec<(TwinId, Arc<AsyncMutex<FcTwin>>)> = self
-                    .twins
-                    .lock()
-                    .iter()
-                    .map(|(id, t)| (id.clone(), t.clone()))
-                    .collect();
-                let n = all.len();
-                let mut failed = 0usize;
-                for (id, t) in all {
-                    if self.release(&id, t).await.is_err() {
-                        failed += 1;
-                    }
-                }
-                let leftovers = self.sweep_leftovers().await;
-                if failed > 0 {
-                    return Err(TwinError::driver(
-                        DRIVER,
-                        "sweep",
-                        format!("{failed} twin(s) not released"),
-                    ));
-                }
-                Ok(n.saturating_add(leftovers?))
-            })
-        }
-
-        fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
-            Box::pin(async move {
-                let mut ids: BTreeSet<TwinId> = self.twins.lock().keys().cloned().collect();
-                ids.extend(self.directories()?.into_iter().map(|(id, _, _)| id));
-                ids.extend(self.processes().into_iter().map(|v| v.twin));
-                Ok(Some(ids.into_iter().collect()))
-            })
-        }
-    }
-}
+mod linux;
 
 #[cfg(test)]
 mod tests {
@@ -1736,7 +1160,10 @@ mod tests {
         let spec = |args: &str| FirecrackerSpec {
             source: FirecrackerSource::Boot {
                 kernel_path: "/srv/vmlinux".into(),
+                initrd_path: None,
                 rootfs_path: "/srv/rootfs.ext4".into(),
+                rootfs: DiskMode::ReadOnly,
+                network_setup: NetworkSetup::KernelArgument,
                 base_boot_args: args.into(),
             },
             iface_id: "eth0".into(),
@@ -1747,6 +1174,190 @@ mod tests {
         assert!(spec("console=ttyS0 reboot=k panic=1").validate(&n).is_ok());
         assert!(spec("ip=1.2.3.4").validate(&n).is_err());
         assert!(spec("a\nb").validate(&n).is_err());
+    }
+
+    /// The driver configuration and kind of a slotted Debian twin, as operators write them.
+    const DRIVER_YAML: &str = "
+firecracker_binary: /usr/local/bin/firecracker
+runtime_dir: /run/rsh-twin
+enable_pci: true
+slots:
+  - { netns: /run/netns/rshtw0, tap: tap0, address: 10.99.0.2 }
+  - { netns: /run/netns/rshtw1, tap: tap0, address: 10.99.1.2 }
+jailer: { chroot_base_dir: /srv/rsh-jail, uid: 65010, gid: 65010 }
+";
+    const SOURCE_YAML: &str = "
+source:
+  from: boot
+  kernel_path: /var/lib/rsh-twin/debian/vmlinuz
+  initrd_path: /var/lib/rsh-twin/debian/initrd.img
+  rootfs_path: /var/lib/rsh-twin/debian/disk.img
+  rootfs: private_copy
+  network_setup: guest
+  base_boot_args: \"root=/dev/vda1 ro console=tty0 console=ttyS0,115200\"
+";
+
+    fn driver_config() -> FirecrackerDriverConfig {
+        serde_yaml_ng::from_str(DRIVER_YAML).expect("driver")
+    }
+
+    #[test]
+    fn a_slotted_driver_and_a_self_configured_kind_are_read() {
+        let c = driver_config();
+        c.validate().expect("valid");
+        assert!(c.enable_pci);
+        assert!(c.tap_devices.is_empty());
+        assert_eq!(c.disk_reserve_mib, 2048);
+        assert_eq!(c.slots[1].address, Ipv4Addr::new(10, 99, 1, 2));
+        let spec: FirecrackerSpec = serde_yaml_ng::from_str(SOURCE_YAML).expect("kind");
+        // The image configures itself: the kind needs no network.
+        spec.validate(&NetworkAttachment::default()).expect("valid");
+        let FirecrackerSource::Boot {
+            rootfs,
+            network_setup,
+            initrd_path,
+            ..
+        } = &spec.source
+        else {
+            panic!("a boot source");
+        };
+        assert_eq!(*rootfs, DiskMode::PrivateCopy);
+        assert_eq!(*network_setup, NetworkSetup::Guest);
+        assert!(initrd_path.is_some());
+        // Left out, the image is shared and read-only and the driver writes `ip=`.
+        let plain: FirecrackerSpec = serde_yaml_ng::from_str(
+            "source: { from: boot, kernel_path: /k, rootfs_path: /r, base_boot_args: '' }",
+        )
+        .expect("kind");
+        let FirecrackerSource::Boot {
+            rootfs,
+            network_setup,
+            initrd_path,
+            ..
+        } = &plain.source
+        else {
+            panic!("a boot source");
+        };
+        assert_eq!(
+            (*rootfs, *network_setup, initrd_path),
+            (DiskMode::ReadOnly, NetworkSetup::KernelArgument, &None)
+        );
+        assert!(plain.validate(&NetworkAttachment::default()).is_err());
+    }
+
+    #[test]
+    fn slots_and_taps_exclude_each_other_and_slots_need_the_jailer() {
+        let refused = |change: &dyn Fn(&mut FirecrackerDriverConfig), why: &str| {
+            let mut c = driver_config();
+            change(&mut c);
+            let e = c.validate().expect_err(why).to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        refused(&|c| c.slots.clear(), "exactly one");
+        refused(&|c| c.tap_devices = vec!["tap0".into()], "exactly one");
+        refused(&|c| c.jailer = None, "need the jailer");
+        refused(
+            &|c| {
+                if let Some(j) = &mut c.jailer {
+                    j.netns = Some("/run/netns/other".into());
+                }
+            },
+            "exclude each other",
+        );
+        refused(&|c| c.slots[1].netns = c.slots[0].netns.clone(), "slot 1");
+        refused(&|c| c.slots[1].address = c.slots[0].address, "slot 1");
+        refused(&|c| c.slots[0].address = Ipv4Addr::UNSPECIFIED, "slot 0");
+        refused(&|c| c.slots[0].tap = "a".repeat(16), "slot 0");
+        refused(&|c| c.slots[0].netns = "relative".into(), "slot 0");
+        refused(
+            &|c| {
+                if let Some(j) = &mut c.jailer {
+                    j.chroot_base_dir = format!("/{}", "d".repeat(80)).into();
+                }
+            },
+            "socket",
+        );
+    }
+
+    #[test]
+    fn writable_disks_and_jail_names_are_restricted() {
+        let n = NetworkAttachment::default();
+        let kind = |yaml: &str| serde_yaml_ng::from_str::<FirecrackerSpec>(yaml).expect("yaml");
+        let boot = "source: { from: boot, kernel_path: /k, rootfs_path: /r, network_setup: guest, \
+                    rootfs: private_copy, base_boot_args: '' }";
+        kind(boot).validate(&n).expect("private root");
+        let both = format!("{boot}\nscratch_drive_id: scratch");
+        let e = kind(&both).validate(&n).expect_err("two writable disks");
+        assert!(e.to_string().contains("scratch"), "{e}");
+        for (jail_files, ok) in [
+            ("[{ host_path: /a, jail_name: extra }]", true),
+            ("[{ host_path: /a, jail_name: rootfs }]", false),
+            ("[{ host_path: /a, jail_name: dev }]", false),
+            (
+                "[{ host_path: /a, jail_name: x }, { host_path: /b, jail_name: x }]",
+                false,
+            ),
+            (
+                "[{ host_path: /a, jail_name: extra, mode: private_copy }]",
+                false,
+            ),
+        ] {
+            let spec = kind(&format!("{boot}\njail_files: {jail_files}"));
+            assert_eq!(spec.validate(&n).is_ok(), ok, "{jail_files}");
+        }
+        // A snapshot's disk: a private copy under the name the snapshot knows it by.
+        let snapshot = "source: { from: snapshot, snapshot_path: /s, mem_path: /m, \
+                        baked_network: {} }\n\
+                        jail_files: [{ host_path: /a, jail_name: rootfs, mode: private_copy }]";
+        kind(snapshot).validate(&n).expect("snapshot disk");
+        assert!(
+            kind(&format!("{snapshot}\nscratch_drive_id: scratch"))
+                .validate(&n)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_kernel_command_line_and_the_root_device() {
+        assert!(names_root("console=ttyS0 root=/dev/vda1 ro"));
+        assert!(!names_root("console=ttyS0 rootfstype=ext4"));
+        assert!(!names_root("console=ttyS0 -- root=/x"));
+        assert_eq!(kernel_command_line("a b ", None), "a b");
+        assert_eq!(kernel_command_line("a", Some("ip=1")), "a ip=1");
+        assert_eq!(kernel_command_line("a -- b", Some("ip=1")), "a ip=1 -- b");
+        assert_eq!(kernel_command_line("", Some("ip=1")), "ip=1");
+    }
+
+    #[test]
+    fn the_jail_lets_the_vmm_write_the_whole_disk() {
+        let j: JailerConfig =
+            serde_yaml_ng::from_str("{ uid: 65010, gid: 65010 }").expect("jailer");
+        let limits = crate::spec::ResourceLimits {
+            cpu_millis: 2000,
+            memory_mib: 1024,
+            disk_mib: 8192,
+            bandwidth_kbit: 1000,
+            max_pids: 64,
+        };
+        let args = j.args(
+            "twn0123456789abcdef",
+            "/usr/bin/firecracker".as_ref(),
+            &limits,
+        );
+        let fsize: u64 = args
+            .iter()
+            .filter_map(|a| a.to_str())
+            .find_map(|a| a.strip_prefix("fsize="))
+            .and_then(|v| v.parse().ok())
+            .expect("fsize");
+        assert!(fsize >= 8192 * 1024 * 1024);
+        for cgroup in [
+            "cpu.max=200000 100000",
+            "memory.max=1140850688",
+            "pids.max=64",
+        ] {
+            assert!(args.iter().any(|a| a == cgroup), "{cgroup}: {args:?}");
+        }
     }
 
     #[test]
