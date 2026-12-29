@@ -16,6 +16,7 @@ everything else a binary says about its configuration is fatal.
 """
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -315,6 +316,78 @@ def check_base_apt_sources() -> None:
     if first.get("ansible.builtin.import_tasks") != "apt_sources.yml":
         problems.append("roles/base/tasks/packages.yml does not start with the APT sources")
     report("ansible base: one APT source, the role's, before the first apt action", problems)
+
+
+def check_guide_image_copy() -> None:
+    """The commands of the guide's step 9, run as they are written: the agent copies
+    the image's disk for each twin it starts, so a new image is unpacked beside the
+    one in use and goes in only once its digests match; the old one stays beside it."""
+    name = "gcp guide: a new twin image goes beside the one in use, and in once checked"
+    guide = (DEPLOY / "runbooks/gcp.md").read_text()
+    step = guide.split("\n### 9.")[1].split("\n### 10.")[0]
+    blocks = re.findall(r"^```sh\n(.*?)^```", step, re.M | re.S)
+    copy = next((b for b in blocks if "tar -C" in b), None)
+    place = next((b for b in blocks if "sha256sum -c" in b), None)
+    if copy is None:
+        return report(name, ["step 9 has no command that copies the image"])
+
+    base = Path("/tmp/render/guide")
+    shutil.rmtree(base, ignore_errors=True)
+    build, farm = base / "build", base / "farm"
+    build.mkdir(parents=True)
+    write(base / "bin/sudo", '#!/bin/sh\nexec "$@"\n', 0o755)
+    # `ssh ... HOST COMMAND`: run here, each host with its own /var/lib/rsh-twin.
+    write(base / "bin/ssh",
+          f'#!/bin/sh\nroot={farm}\nfor arg; do [ "$arg" != BUILD ] || root={build}; last=$arg; done\n'
+          'exec sh -c "$(printf %s "$last" | sed "s|/var/lib/rsh-twin|$root|g")"\n', 0o755)
+    env = {"PATH": f"{base / 'bin'}:/usr/local/bin:/usr/bin:/bin"}
+
+    def built(tag: str) -> str:
+        image = build / "debian"
+        shutil.rmtree(image, ignore_errors=True)
+        image.mkdir()
+        files = {}
+        for part in ("vmlinuz", "initrd.img", "disk.img"):
+            data = f"{part} of build {tag}\n".encode()
+            (image / part).write_bytes(data)
+            files[part] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        (image / "manifest.json").write_text(json.dumps({"files": files}, indent=2))
+        return hashlib.sha256((image / "manifest.json").read_bytes()).hexdigest()
+
+    def disk(where: str) -> str:
+        path = farm / where / "disk.img"
+        return path.read_text().split()[-1] if path.is_file() else "none"
+
+    problems: list[str] = []
+
+    def deliver(tag: str, in_use: str, corrupt=False, pinned=None) -> int:
+        digest = built(tag)
+        if corrupt:
+            (build / "debian/disk.img").write_text("half of a disk\n")
+        status, out, err = run(["bash", "-c", copy], env=env)
+        if status:
+            problems.append(f"the copy of build {tag} failed: {out}{err}")
+        if disk("debian") != in_use:
+            problems.append(f"the copy of build {tag} changed the image in use: {disk('debian')!r}, was {in_use!r}")
+        if place is None:
+            return 0
+        text = place.replace("/var/lib/rsh-twin", str(farm)).replace("MANIFEST_SHA256", pinned or digest)
+        return run(["bash", "-c", text], env=env)[0]
+
+    if place is None:
+        problems.append("step 9 has no command that checks the copy before it is used")
+    if deliver("one", "none") or (place and disk("debian") != "one"):
+        problems.append(f"the first image is not in place: {disk('debian')!r}")
+    if deliver("two", disk("debian")) or (place and (disk("debian"), disk("next/debian")) != ("two", "one")):
+        problems.append(f"after the second: in use {disk('debian')!r}, beside it {disk('next/debian')!r}")
+    for label, extra in (("a disk that is not the build's", {"corrupt": True}),
+                         ("a manifest that is not the pinned one", {"pinned": "0" * 64})):
+        before = disk("debian")
+        if deliver("three", before, **extra) == 0 and place:
+            problems.append(f"{label}: the command ends well")
+        if disk("debian") != before:
+            problems.append(f"{label}: it went in")
+    report(name, problems)
 
 
 def check_copy_checksums() -> None:
@@ -1802,6 +1875,7 @@ def main() -> int:
         },
     )
     check_base_apt_sources()
+    check_guide_image_copy()
     check_copy_checksums()
     check_farm_refusals()
     check_ansible_twin_slots()

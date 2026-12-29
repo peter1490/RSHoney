@@ -302,16 +302,34 @@ curl -fL -o deploy/ansible/artifacts/firecracker-v1.19.0-x86_64.tgz \
 ```
 
 Copy the image to the farm VM. It holds passwords and private host keys. `BUILD` is the
-build machine:
+build machine. The image is unpacked in `next/`, beside the one in use: the agent copies the
+disk for each twin it starts, so that one must never be written over.
 
 ```sh
 ssh BUILD 'sudo tar -C /var/lib/rsh-twin -cSzf - debian' |
   ssh -J rsh-admin@BASTION_ADDRESS -o UserKnownHostsFile=~/.ssh/known_hosts.rsh rsh-admin@10.66.1.10 \
-    'sudo install -d -m 0755 /var/lib/rsh-twin && sudo tar -C /var/lib/rsh-twin -xSzf -'
+    'sudo rm -rf /var/lib/rsh-twin/next && sudo install -d -m 0755 /var/lib/rsh-twin /var/lib/rsh-twin/next && sudo tar -C /var/lib/rsh-twin/next -xSzf -'
 ```
 
-Check: `sudo ls /var/lib/rsh-twin/debian` on the farm VM shows `manifest.json`, `kind.yaml`,
-`disk.img`, `vmlinuz`, `initrd.img` and `host-keys`.
+Then, on the farm VM, check it and put it in place with one command. `MANIFEST_SHA256` is the
+third digest printed above, for `manifest.json`. The swap happens only if every digest
+matches, and it is one step: there is no moment with half an image.
+
+```sh
+sudo mkdir -p /var/lib/rsh-twin/debian    # the first time there is nothing to swap with
+cd /var/lib/rsh-twin/next/debian
+echo 'MANIFEST_SHA256  manifest.json' | sha256sum -c &&
+  python3 -c 'import json; [print(f["sha256"], " " + n) for n, f in json.load(open("manifest.json"))["files"].items()]' | sudo sha256sum -c &&
+  sudo mv -T --exchange /var/lib/rsh-twin/next/debian /var/lib/rsh-twin/debian
+```
+
+Check: every line says `OK`, and `sudo ls /var/lib/rsh-twin/debian` shows `manifest.json`,
+`kind.yaml`, `disk.img`, `vmlinuz`, `initrd.img` and `host-keys`.
+
+For a later image: run step 11 right after the swap. Until then the agent holds the old
+`kind.yaml` and the farm the old host keys, and a twin that cannot start leaves the emulator
+to answer. The image you replaced is now in `next/`: the same `mv` puts it back. Remove it
+with `sudo rm -rf /var/lib/rsh-twin/next` once the play has passed.
 
 ### 10. Secrets and settings
 
@@ -450,8 +468,9 @@ The state bucket and the project are yours to delete afterwards.
 ## Upgrade
 
 [farm-upgrade.md](farm-upgrade.md). In short: new binaries in `deploy/ansible/artifacts/`,
-new `farm_version` and digests, a new image if the persona or Debian changed (step 9, then
-the role checks it), then `site.yml --limit farm`. Debian's security updates come through
+new `farm_version` and digests, a new image if the persona or Debian changed (step 9: unpack
+beside, check, swap; then its digest in `twin_slots_manifest_sha256`), then `site.yml --limit
+farm`. Debian's security updates come through
 your mirror; reboots are yours to plan.
 
 ## Known gaps

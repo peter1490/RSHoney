@@ -34,7 +34,8 @@ EXTERNAL = {
     "journalctl", "kubectl", "kustomize", "nats", "nc", "nft", "openssl", "python3",
     "cat", "rm", "sh", "ss", "systemctl", "tar", "tofu", "touch", "wg",
     # The operator's own machine and a cloud's (runbooks/gcp.md).
-    "apt-get", "cd", "export", "for", "gcloud", "ls", "sha256sum", "ssh", "ssh-keygen", "ssh-keyscan",
+    "apt-get", "cd", "echo", "export", "for", "gcloud", "ls", "mkdir", "mv", "sha256sum", "ssh", "ssh-keygen",
+    "ssh-keyscan",
 }
 # Guides that stand a deployment up, and the roles that deployment runs: each
 # secret a role's defaults name must be named in the guide.
