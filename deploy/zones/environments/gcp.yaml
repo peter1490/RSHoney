@@ -1,0 +1,78 @@
+# Address plan of the `gcp` environment — PLACEHOLDERS (deploy/runbooks/gcp.md).
+#
+# One Compute Engine VM is the farm node and holds its Firecracker twins; a
+# bastion VM is the way in; the control plane runs on a Kubernetes machine of
+# the owner's, outside this cloud. Every public address is from the
+# documentation ranges (RFC 5737); private ranges are RFC 1918 placeholders.
+# Replace them with what the apply prints, regenerate, and check.
+#
+# This departs from docs/07 §2.3, which wants twins on hosts that run nothing
+# else: the guide says what still separates an intruder from the farm.
+
+environment: gcp
+
+# No `k8s` and no `corp`: the control plane's NetworkPolicies are not written
+# for this environment (the guide, "What the control plane must accept").
+outputs: [nft, cloud]
+
+# A GCE firewall filters every interface of an instance, the VPC's included, so
+# the cloud rules list the private-network flows between hosts as well.
+provider_firewall: all_interfaces
+
+# Twin network slots on the farm host (deploy/twinhost/twin-net.conf: the same
+# SLOTS and RANGE). The slot zones' addresses are derived from this.
+twin_slots: { host: z1_farm, count: 4, range: 10.99.0.0/16 }
+
+zones:
+  internet: { public: ["0.0.0.0/0"] }
+  corp: { public: ["192.0.2.0/26"] }
+  # Where the administrators connect from.
+  admin_clients: { public: ["192.0.2.64/28"] }
+  # An apt mirror or caching proxy you run, at fixed addresses (the public Debian
+  # mirrors sit behind changing ones). Name resolution and time come from GCE.
+  ops_mirror: { public: ["203.0.113.200/32"] }
+  provider_metadata: { local: ["169.254.169.254/32"] }
+  provider_resolver: { local: ["169.254.169.254/32"] }
+  idp: { public: ["203.0.113.220/32"] }
+  secret_store: { public: ["203.0.113.221/32"] }
+  ext_integrations: { public: ["203.0.113.224/28"] }
+  # The S3-compatible store of the captures.
+  objstore: { public: ["203.0.113.240/28"] }
+  z4_lab: {}
+
+  z0_sensor: { public: ["198.51.100.0/26"] }
+  z0_sensor_internal: {}
+
+  # The farm VM: its reserved external address and its address in the VPC.
+  z1_farm: { public: ["203.0.113.10/32"], private: ["10.66.1.10/32"] }
+  z1_decoys: { local: ["198.51.100.128/25"] }
+
+  # No separate twin host in the first form (and no bridge twin network).
+  z2_twin_host: {}
+  z2_twin: {}
+  z2_fakenet: {}
+  z2_fetch_egress: {}
+
+  # The Kubernetes machine's address as these hosts reach it (its node routes,
+  # NATS and intake listen there; every one of them is TLS with its own
+  # credential).
+  z3_gateway: { private: ["203.0.113.100/32"] }
+  z3_sso: {}
+  z3_console: {}
+  z3_api: { private: ["203.0.113.100/32"] }
+  z3_workers: {}
+  z3_intake: { private: ["203.0.113.100/32"] }
+  z3_nats: { private: ["203.0.113.100/32"] }
+  z3_clickhouse: {}
+  z3_clickhouse_keeper: {}
+  z3_postgres: {}
+  z3_kube_api: { private: ["203.0.113.100/32"] }
+  z3_kube_dns: {}
+  z3_monitoring: {}
+  z3_op_envoy_gateway: {}
+  z3_op_cnpg: {}
+  z3_op_clickhouse: {}
+
+  z5_bastion: { public: ["203.0.113.5/32"], private: ["10.66.1.5/32"] }
+
+twin_networks: []

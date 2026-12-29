@@ -1,0 +1,9 @@
+# Deliberately bad: a twin reaches the provider's metadata service.
+fixture: nft
+env: gcp
+zone: z1_farm
+inject:
+  chain: forward
+  rule: 'iifname "rshtw*" ip saddr @z2_slot_loc4 ip daddr @provider_metadata_loc4 tcp dport { 80 } accept comment "flow:ops-metadata"'
+expect:
+  - "permits z2_slot -> provider_metadata tcp/80, which no flow of the model lists"

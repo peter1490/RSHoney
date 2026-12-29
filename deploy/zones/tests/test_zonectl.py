@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -199,6 +200,156 @@ class CheckerTests(unittest.TestCase):
 
     def test_extra_table_is_refused(self):
         self.assertTrue(any("unexpected top-level" in v for v in self.check(self.farm + "table ip nat {\n}\n")))
+
+
+class TwinSlotTests(unittest.TestCase):
+    """`twin_slots`: the slots of deploy/twinhost on the host an environment names."""
+
+    GUEST = [f"10.99.{i}.2/32" for i in range(4)]
+    GATE = [f"10.99.{i}.1/32" for i in range(4)]
+    FAKENET = ('iifname "rshtw*" ip saddr @z2_slot_loc4 ip daddr @z2_slot_fakenet_loc4 '
+               '{} dport {{ {} }} accept comment "flow:{}"')
+    EGRESS = 'iifname "rshtw*" counter name "twin_egress_blocked" drop comment "guard:twin-egress"'
+    INPUT = 'iifname "rshtw*" counter name "twin_input_blocked" drop comment "guard:twin-input"'
+
+    def setUp(self):
+        self.model = zc.load_model()
+        self.gcp = zc.load_env("gcp", self.model)
+
+    def variant(self, base: str, change) -> zc.Env:
+        data = zc.yaml_load((zc.ENV_DIR / f"{base}.yaml").read_text(encoding="utf-8"))
+        change(data)
+        data["environment"] = "t"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "t.yaml").write_text(miniyaml.dump(data), encoding="utf-8")
+            return zc.load_env("t", self.model, Path(tmp))
+
+    def separate_host(self) -> zc.Env:
+        def change(d):
+            d["twin_slots"] = {"host": "z2_twin_host", "count": 2, "range": "10.99.0.0/16"}
+            d["twin_networks"] = []
+            d["zones"]["z2_twin"] = {}
+            d["zones"]["z2_fakenet"] = {}
+        return self.variant("prod", change)
+
+    def rules(self, env, host, chain):
+        parsed, errs = zc.parse_nft(zc.gen_nft(self.model, env, host))
+        self.assertEqual(errs, [])
+        return parsed["chains"].get(chain, {}).get("rules", [])
+
+    def test_addresses_are_derived_from_the_section(self):
+        self.assertEqual(self.gcp.slot_host, "z1_farm")
+        self.assertEqual(self.gcp.addrs("z2_slot", "local"), self.GUEST)
+        self.assertEqual(self.gcp.addrs("z2_slot_fakenet", "local"), self.GATE)
+
+    def test_a_slot_gets_the_two_listeners_and_nothing_else(self):
+        rules = self.rules(self.gcp, "z1_farm", "input")
+        self.assertEqual([r for r in rules if "rshtw" in r], [
+            self.FAKENET.format("tcp", 19000, "slot-to-fakenet"),
+            self.FAKENET.format("udp", 19053, "slot-to-fakenet-dns"),
+            self.INPUT,
+        ])
+        # Only the replies to what the host opened come before them.
+        before = rules[:rules.index(self.INPUT)]
+        self.assertEqual([r for r in before if "rshtw" not in r],
+                         [r for r in zc.INFRA["input"] if zc._infra_name(r) in ("loopback", "invalid", "stateful")])
+
+    def test_forwarding_stays_closed(self):
+        forward = self.rules(self.gcp, "z1_farm", "forward")
+        self.assertEqual([r for r in forward if " accept " in f"{r} "], zc.INFRA["forward"][1:])
+        self.assertIn(self.EGRESS, forward)
+        # The redirect is twin-net.sh's, in its own table.
+        self.assertEqual(self.rules(self.gcp, "z1_farm", "prerouting"), [])
+
+    def test_the_slot_host_reaches_the_service_ports(self):
+        out = [r for r in self.rules(self.gcp, "z1_farm", "output") if "z2_slot" in r]
+        self.assertEqual(out, ['oifname "rshtw*" ip daddr @z2_slot_loc4 tcp dport { 22 } accept '
+                               'comment "flow:slot-host-to-twin"'])
+
+    def test_no_other_host_hears_of_the_slots(self):
+        for host in zc.host_zones(self.model):
+            if host == "z1_farm":
+                continue
+            with self.subTest(host=host):
+                text = zc.gen_nft(self.model, self.gcp, host)
+                self.assertNotIn("z2_slot", text)
+                self.assertNotIn("10.99.", text)
+                self.assertNotIn("flow:slot", text)
+
+    def test_a_separate_slot_host(self):
+        env = self.separate_host()
+        for host in ("z1_farm", "z2_twin_host"):
+            with self.subTest(host=host):
+                self.assertEqual(zc.check_nft(self.model, env, host, zc.gen_nft(self.model, env, host), "t"), [])
+        holder = zc.gen_nft(self.model, env, "z2_twin_host")
+        self.assertIn('oifname "rshtw*" ip daddr @z2_slot_loc4 tcp dport { 22 } accept '
+                      'comment "flow:slot-host-to-twin"', holder)
+        self.assertIn('ip saddr @z1_farm_prv4 oifname "rshtw*" ip daddr @z2_slot_loc4 tcp dport { 22 } '
+                      'accept comment "flow:farm-to-remote-slot"', holder)
+        self.assertIn(self.FAKENET.format("tcp", 19000, "slot-to-fakenet"), holder)
+        self.assertEqual(holder.count(self.EGRESS), 1)
+        farm = zc.gen_nft(self.model, env, "z1_farm")
+        self.assertIn('ip daddr @z2_slot_loc4 tcp dport { 22 } accept comment "flow:farm-to-remote-slot"', farm)
+        self.assertNotIn("rshtw", farm)
+
+    def test_a_ruleset_of_one_placement_fails_in_the_other(self):
+        farm = zc.gen_nft(self.model, self.gcp, "z1_farm")
+        moved = self.variant("gcp", lambda d: d.update(twin_slots={**d["twin_slots"], "host": "z2_twin_host"},
+                                                       provider_firewall="public_interfaces"))
+        self.assertTrue(zc.check_nft(self.model, moved, "z1_farm", farm, "t"))
+        none = self.variant("gcp", lambda d: d.pop("twin_slots"))
+        found = zc.check_nft(self.model, none, "z1_farm", farm, "t")
+        self.assertTrue(any("set z2_slot_loc4 holds" in v for v in found), found)
+
+    def test_the_checker_wants_both_guards_first(self):
+        farm = zc.gen_nft(self.model, self.gcp, "z1_farm")
+        check = lambda text: "\n".join(zc.check_nft(self.model, self.gcp, "z1_farm", text, "t"))
+        for guard, name in ((self.INPUT, "guard:twin-input"), (self.EGRESS, "guard:twin-egress")):
+            with self.subTest(guard=name):
+                self.assertIn(f"missing {name}", check(farm.replace(f"    {guard}\n", "")))
+        # A rule of the host, legal in itself, moved in front of the guard.
+        ssh = '    ip saddr @z5_bastion_prv4 tcp dport { 22 } accept comment "flow:bastion-ssh-hosts"\n'
+        self.assertIn(ssh, farm)
+        moved = farm.replace(ssh, "").replace(f"    {self.INPUT}\n", ssh + f"    {self.INPUT}\n")
+        self.assertIn("comes before guard:twin-input", check(moved))
+
+    def test_bad_sections_are_refused(self):
+        def slots(**over):
+            return lambda d: d.update(twin_slots={**d["twin_slots"], **over})
+        cases = {
+            "count 0": slots(count=0),
+            "count 65": slots(count=65),
+            "count true": slots(count=True),
+            "a host without slots": slots(host="z5_bastion"),
+            "a /24": slots(range="10.99.1.0/24"),
+            "a public range": slots(range="100.0.0.0/16"),
+            "the VPC's own range": slots(range="10.66.0.0/16"),
+            "an unknown key": slots(prefix="x"),
+            "addresses written by hand": lambda d: d["zones"].update(z2_slot={"local": ["10.99.0.2/32"]}),
+            "a bridge of a slot's name": lambda d: (
+                d.update(twin_slots={**d["twin_slots"], "host": "z2_twin_host"},
+                         twin_networks=[{"name": "rshtw0", "subnet": "10.77.0.0/24", "gateway": "10.77.0.1"}]),
+                d["zones"].update(z2_twin={"local": ["10.77.0.0/24"]}, z2_fakenet={"local": ["10.77.0.1/32"]})),
+            "an unknown provider firewall": lambda d: d.update(provider_firewall="all"),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name), self.assertRaises(zc.ModelError):
+                self.variant("gcp", change)
+
+    def test_cloud_rules_list_private_flows_for_an_all_interfaces_firewall_only(self):
+        flows = lambda env: {(z, d, r["flow"]) for z, v in json.loads(zc.gen_cloud(self.model, env))["zones"].items()
+                             for d in ("inbound", "outbound") for r in v[d]}
+        gcp = flows(self.gcp)
+        for want in (("z1_farm", "inbound", "bastion-ssh-hosts"), ("z1_farm", "outbound", "farm-config-pull"),
+                     ("z5_bastion", "outbound", "bastion-ssh-hosts")):
+            self.assertIn(want, gcp)
+        self.assertNotIn(("z1_farm", "inbound", "bastion-ssh-hosts"), flows(zc.load_env("prod", self.model)))
+        text = zc.gen_cloud(self.model, self.gcp)
+        self.assertEqual(zc.check_cloud(self.model, self.gcp, text, "t"), [])
+        self.assertNotIn("10.99.", text)
+        narrow = copy.copy(self.gcp)
+        narrow.provider_filters_private = False
+        self.assertTrue(any("bastion-ssh-hosts" in v for v in zc.check_cloud(self.model, narrow, text, "t")))
 
 
 if __name__ == "__main__":
