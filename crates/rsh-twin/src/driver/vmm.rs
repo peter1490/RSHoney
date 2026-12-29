@@ -231,7 +231,7 @@ pub(crate) fn runtime_dirs(root: &Path) -> std::io::Result<Vec<(crate::id::TwinI
 pub(crate) mod leftovers {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::time::Duration;
 
     use crate::id::TwinId;
@@ -255,9 +255,18 @@ pub(crate) mod leftovers {
         Some(out)
     }
 
-    /// The process's root directory (`/proc/<pid>/root`), for jailed processes.
-    pub(crate) fn process_root(pid: i32) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{pid}/root")).ok()
+    /// Whether `dir` is the root directory of the process, for jailed processes. The link
+    /// `/proc/<pid>/root` of a process that changed its root with `pivot_root` reads `/`,
+    /// so the two directories are compared as files.
+    pub(crate) fn has_root(pid: i32, dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (
+            std::fs::metadata(format!("/proc/{pid}/root")),
+            std::fs::metadata(dir),
+        ) {
+            (Ok(root), Ok(dir)) => root.dev() == dir.dev() && root.ino() == dir.ino(),
+            _ => false,
+        }
     }
 
     /// Processes whose program file name is in `programs` and whose arguments carry

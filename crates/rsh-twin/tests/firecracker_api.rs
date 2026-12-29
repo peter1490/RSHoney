@@ -205,6 +205,7 @@ async fn cold_boot_sequence() {
     .expect("machine");
     api.put_boot_source(&BootSource {
         kernel_image_path: "/srv/vmlinux".into(),
+        initrd_path: None,
         boot_args: "console=ttyS0 ip=10.77.0.10::10.77.0.1:255.255.255.0::eth0:off".into(),
     })
     .await

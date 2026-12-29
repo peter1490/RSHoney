@@ -18,7 +18,8 @@ use common::kind;
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, TestEnv};
 use rsh_twin::driver::firecracker::{
-    FirecrackerDriver, FirecrackerDriverConfig, FirecrackerSource, FirecrackerSpec, JailerConfig,
+    DiskMode, FirecrackerDriver, FirecrackerDriverConfig, FirecrackerSource, FirecrackerSpec,
+    JailerConfig, NetworkSetup, NetworkSlot,
 };
 use rsh_twin::driver::qemu::{
     DiskFormat, QemuAccel, QemuDriver, QemuDriverConfig, QemuNetworkMode, QemuRestore, QemuSpec,
@@ -49,6 +50,10 @@ struct Control {
     silent: Arc<AtomicBool>,
     /// New processes ignore `kill`.
     stubborn: Arc<AtomicBool>,
+    /// The arguments of every launch.
+    launches: Arc<Mutex<Vec<Vec<String>>>>,
+    /// Every Firecracker API call: the request line and the body.
+    requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Control {
@@ -103,7 +108,7 @@ async fn serve_qmp(s: UnixStream) {
     }
 }
 
-async fn serve_firecracker(mut s: UnixStream) {
+async fn serve_firecracker(mut s: UnixStream, requests: Arc<Mutex<Vec<(String, String)>>>) {
     let mut buf = Vec::new();
     loop {
         let head_end = loop {
@@ -129,6 +134,14 @@ async fn serve_firecracker(mut s: UnixStream) {
                 _ => return,
             }
         }
+        let line = String::from_utf8_lossy(&buf[..head_end])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(" HTTP/1.1")
+            .to_owned();
+        let sent = String::from_utf8_lossy(&buf[head_end..head_end + body]).into_owned();
+        requests.lock().push((line, sent));
         let reply: &[u8] = if head.starts_with("get ") {
             b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"state\":\"Running\"}"
         } else {
@@ -159,6 +172,7 @@ impl VmmLauncher for Control {
                 .and_then(|r| r.strip_suffix(",server=on,wait=off"))
                 .map(PathBuf::from)
         });
+        self.launches.lock().push(args.clone());
         let is_qmp = qmp.is_some();
         let socket = match qmp {
             Some(p) => p,
@@ -179,12 +193,13 @@ impl VmmLauncher for Control {
             None
         } else {
             let listener = UnixListener::bind(socket)?;
+            let requests = self.requests.clone();
             Some(tokio::spawn(async move {
                 while let Ok((s, _)) = listener.accept().await {
                     if is_qmp {
                         tokio::spawn(serve_qmp(s));
                     } else {
-                        tokio::spawn(serve_firecracker(s));
+                        tokio::spawn(serve_firecracker(s, requests.clone()));
                     }
                 }
             }))
@@ -251,7 +266,10 @@ fn fc_spec(dir: &Path) -> TwinSpec {
     twin_spec(BackendSpec::Firecracker(FirecrackerSpec {
         source: FirecrackerSource::Boot {
             kernel_path: file("vmlinux"),
+            initrd_path: None,
             rootfs_path: file("rootfs.ext4"),
+            rootfs: DiskMode::ReadOnly,
+            network_setup: NetworkSetup::KernelArgument,
             base_boot_args: "console=ttyS0".into(),
         },
         iface_id: "eth0".into(),
@@ -259,6 +277,13 @@ fn fc_spec(dir: &Path) -> TwinSpec {
         scratch_drive_id: Some("scratch".into()),
         jail_files: Vec::new(),
     }))
+}
+
+/// `spec` for a twin at 10.77.0.`last`.
+fn readdressed(spec: &TwinSpec, last: u8) -> TwinSpec {
+    let mut other = spec.clone();
+    other.network.twin_address = Some(std::net::Ipv4Addr::new(10, 77, 0, last));
+    other
 }
 
 fn taps(n: usize) -> Vec<String> {
@@ -300,6 +325,9 @@ fn fc_driver(
                 firecracker_binary: "/usr/bin/firecracker".into(),
                 runtime_dir: runtime.to_owned(),
                 tap_devices: taps(n_taps),
+                slots: Vec::new(),
+                enable_pci: false,
+                disk_reserve_mib: 0,
                 api_timeout_ms: 400,
                 health_hold_ms: 100,
                 jailer,
@@ -435,10 +463,15 @@ async fn failed_prepare_keeps_an_unkillable_vm(
 }
 
 /// One VM that will not die does not stop the sweep from ending the others.
-async fn sweep_goes_on(driver: &dyn TwinDriver, control: &Control, spec: &TwinSpec) {
+async fn sweep_goes_on(
+    driver: &dyn TwinDriver,
+    control: &Control,
+    spec: &TwinSpec,
+    other: &TwinSpec,
+) {
     let (a, b) = (twin_id(), second_id());
     driver.prepare(&a, spec).await.expect("prepare");
-    driver.prepare(&b, spec).await.expect("prepare");
+    driver.prepare(&b, other).await.expect("prepare");
     // Whichever is swept first, one of the two refuses.
     for stubborn in 0..2 {
         control
@@ -457,7 +490,7 @@ async fn sweep_goes_on(driver: &dyn TwinDriver, control: &Control, spec: &TwinSp
         if stubborn == 0 {
             control.procs.lock().clear();
             driver.prepare(&a, spec).await.expect("prepare");
-            driver.prepare(&b, spec).await.expect("prepare");
+            driver.prepare(&b, other).await.expect("prepare");
         }
     }
 }
@@ -492,7 +525,7 @@ async fn qemu_sweep_goes_on_past_an_unkillable_vm() {
     let (_d, runtime) = root();
     let control = Control::default();
     let driver = qemu_driver(&runtime, 2, &control);
-    sweep_goes_on(driver.as_ref(), &control, &qemu_spec()).await;
+    sweep_goes_on(driver.as_ref(), &control, &qemu_spec(), &qemu_spec()).await;
 }
 
 #[tokio::test]
@@ -524,7 +557,10 @@ async fn firecracker_sweep_goes_on_past_an_unkillable_vm() {
     let (_d, dir) = root();
     let control = Control::default();
     let driver = fc_driver(&dir.join("run"), 2, None, &control);
-    sweep_goes_on(driver.as_ref(), &control, &fc_spec(&dir)).await;
+    // Two twins at once on one bridge need two addresses.
+    let spec = fc_spec(&dir);
+    let other = readdressed(&spec, 11);
+    sweep_goes_on(driver.as_ref(), &control, &spec, &other).await;
 }
 
 #[tokio::test]
@@ -784,6 +820,306 @@ async fn the_pool_ends_vms_of_an_earlier_run() {
         left.assert_killed();
         pool.shutdown().await;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Firecracker: slots, private disks and the boot configuration
+// ---------------------------------------------------------------------------------------------
+
+/// A jailed driver over `n` slots whose namespaces are stand-in files.
+fn slot_driver(
+    dir: &Path,
+    n: u8,
+    control: &Control,
+    change: impl FnOnce(&mut FirecrackerDriverConfig),
+) -> Option<Arc<FirecrackerDriver>> {
+    let Some(j) = jailer(dir) else {
+        eprintln!("skipped: the jailer needs a uid and gid other than 0");
+        return None;
+    };
+    let slots = (0..n)
+        .map(|i| {
+            let netns = dir.join(format!("netns{i}"));
+            std::fs::write(&netns, []).expect("netns stand-in");
+            NetworkSlot {
+                netns,
+                tap: "tap0".into(),
+                address: std::net::Ipv4Addr::new(10, 98, i, 2),
+            }
+        })
+        .collect();
+    let mut config = FirecrackerDriverConfig {
+        firecracker_binary: "/usr/bin/firecracker".into(),
+        runtime_dir: dir.join("run"),
+        tap_devices: Vec::new(),
+        slots,
+        enable_pci: true,
+        disk_reserve_mib: 0,
+        api_timeout_ms: 400,
+        health_hold_ms: 100,
+        jailer: Some(j),
+    };
+    change(&mut config);
+    Some(Arc::new(
+        FirecrackerDriver::with_launcher(config, Arc::new(control.clone())).expect("driver"),
+    ))
+}
+
+/// A Debian-like kind: an initrd, a private root disk of 8 MiB named by `root=`, and a guest
+/// that configures itself.
+fn debian_spec(dir: &Path) -> TwinSpec {
+    let mut spec = fc_spec(dir);
+    let initrd = dir.join("initrd");
+    std::fs::write(&initrd, "initrd").expect("initrd");
+    let disk = dir.join("disk.img");
+    let file = std::fs::File::create(&disk).expect("disk");
+    file.set_len(8 << 20).expect("size");
+    std::os::unix::fs::FileExt::write_all_at(&file, b"superblock", 1 << 20).expect("data");
+    let BackendSpec::Firecracker(fc) = &mut spec.backend else {
+        panic!("firecracker");
+    };
+    fc.scratch_drive_id = None;
+    fc.source = FirecrackerSource::Boot {
+        kernel_path: dir.join("vmlinux"),
+        initrd_path: Some(initrd),
+        rootfs_path: disk,
+        rootfs: DiskMode::PrivateCopy,
+        network_setup: NetworkSetup::Guest,
+        base_boot_args: "root=/dev/vda1 ro console=ttyS0".into(),
+    };
+    spec.network = NetworkAttachment::default();
+    spec
+}
+
+fn body(control: &Control, line: &str) -> Vec<serde_json::Value> {
+    control
+        .requests
+        .lock()
+        .iter()
+        .filter(|(l, _)| l == line)
+        .map(|(_, b)| serde_json::from_str(b).expect("json"))
+        .collect()
+}
+
+#[tokio::test]
+async fn two_twins_of_one_address_do_not_share_a_bridge() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let driver = fc_driver(&dir.join("run"), 2, None, &control);
+    let spec = fc_spec(&dir);
+    let (a, b) = (twin_id(), second_id());
+    driver.prepare(&a, &spec).await.expect("prepare");
+    let e = driver.prepare(&b, &spec).await.expect_err("same address");
+    assert!(e.to_string().contains("10.77.0.10"), "{e}");
+    assert!(e.to_string().contains("`slots`"), "{e}");
+    assert_eq!(control.procs.lock().len(), 1, "nothing was launched");
+    // Another address fits, and the address is free again with its twin gone.
+    driver
+        .prepare(&b, &readdressed(&spec, 11))
+        .await
+        .expect("another address");
+    driver.destroy(&a).await.expect("destroy");
+    driver.destroy(&b).await.expect("destroy");
+    driver.prepare(&a, &spec).await.expect("free again");
+    driver.destroy(&a).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn every_slot_serves_one_twin_at_a_time() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let Some(driver) = slot_driver(&dir, 2, &control, |_| {}) else {
+        return;
+    };
+    let spec = debian_spec(&dir);
+    let (a, b) = (twin_id(), second_id());
+    let c = TwinId::parse("twnfedcba9876543210").expect("id");
+    driver.prepare(&a, &spec).await.expect("first");
+    driver.prepare(&b, &spec).await.expect("second");
+    let e = driver.prepare(&c, &spec).await.expect_err("two slots");
+    assert!(e.to_string().contains("no free network slot"), "{e}");
+
+    for (i, id) in [&a, &b].into_iter().enumerate() {
+        let address = std::net::Ipv4Addr::new(10, 98, u8::try_from(i).expect("i"), 2);
+        let endpoints = driver.endpoints(id).await.expect("endpoints");
+        assert_eq!(endpoints[0].addr, (address, 8080).into());
+        let identity = driver.network_identity(id).await.expect("identity");
+        assert_eq!(identity.twin_address, Some(address.into()));
+        assert_eq!(identity.source_addresses, [std::net::IpAddr::from(address)]);
+        // The jailer enters the slot's namespace; the VMM is told to use PCI.
+        let args = control.launches.lock()[i].clone();
+        let netns = dir.join(format!("netns{i}")).display().to_string();
+        assert_eq!(arg_after(&args, "--netns"), Some(netns));
+        let separator = args.iter().position(|a| a == "--").expect("--");
+        assert!(args[separator..].iter().any(|a| a == "--enable-pci"));
+    }
+
+    // The slot of a VM that will not die stays taken.
+    control.proc(0).stubborn.store(true, Ordering::SeqCst);
+    assert!(driver.destroy(&a).await.is_err());
+    assert!(driver.prepare(&c, &spec).await.is_err());
+    control.proc(0).stubborn.store(false, Ordering::SeqCst);
+    driver.destroy(&a).await.expect("destroy");
+    assert!(driver.network_identity(&a).await.is_none());
+    driver.prepare(&c, &spec).await.expect("the slot is free");
+    let endpoints = driver.endpoints(&c).await.expect("endpoints");
+    assert_eq!(endpoints[0].addr.ip().to_string(), "10.98.0.2");
+
+    // A slot that was never set up is refused before anything runs.
+    driver.destroy(&c).await.expect("destroy");
+    std::fs::remove_file(dir.join("netns0")).expect("remove");
+    let e = driver.prepare(&a, &spec).await.expect_err("no namespace");
+    assert!(e.to_string().contains("does not exist"), "{e}");
+    driver.sweep().await.expect("sweep");
+    assert!(!control.alive(1));
+}
+
+#[tokio::test]
+async fn a_private_root_disk_is_the_twins_own() {
+    use std::os::unix::fs::MetadataExt;
+    let (_d, dir) = root();
+    let control = Control::default();
+    let Some(driver) = slot_driver(&dir, 2, &control, |_| {}) else {
+        return;
+    };
+    let spec = debian_spec(&dir);
+    let original = std::fs::read(dir.join("disk.img")).expect("disk");
+    let (a, b) = (twin_id(), second_id());
+    driver.prepare(&a, &spec).await.expect("prepare");
+    driver.prepare(&b, &spec).await.expect("prepare");
+    let jail = |id: &TwinId| dir.join("jails/firecracker").join(id.as_str()).join("root");
+    let copy = jail(&a).join("rootfs");
+    let meta = std::fs::metadata(&copy).expect("copy");
+    assert_eq!((meta.len(), meta.mode() & 0o777), (8 << 20, 0o600));
+    assert_ne!(
+        meta.ino(),
+        std::fs::metadata(dir.join("disk.img")).expect("disk").ino()
+    );
+    assert!(std::fs::read(&copy).expect("copy") == original);
+    std::fs::write(&copy, b"scribbled").expect("write");
+    assert!(std::fs::read(dir.join("disk.img")).expect("disk") == original);
+    assert!(std::fs::read(jail(&b).join("rootfs")).expect("copy") == original);
+    for f in ["kernel", "initrd"] {
+        assert!(jail(&a).join(f).exists(), "{f}");
+    }
+
+    // What Firecracker is told.
+    let drive = &body(&control, "PUT /drives/rootfs")[0];
+    assert_eq!(drive["path_on_host"], "/rootfs");
+    assert_eq!(
+        drive["is_root_device"], false,
+        "base_boot_args name the root"
+    );
+    assert_eq!(drive["is_read_only"], false);
+    let boot = &body(&control, "PUT /boot-source")[0];
+    assert_eq!(boot["initrd_path"], "/initrd");
+    // The guest configures itself, and nothing else is added.
+    assert_eq!(boot["boot_args"], "root=/dev/vda1 ro console=ttyS0");
+    let macs: Vec<String> = body(&control, "PUT /network-interfaces/eth0")
+        .iter()
+        .map(|n| n["guest_mac"].as_str().expect("mac").to_owned())
+        .collect();
+    assert!(
+        macs.iter().all(|m| m.starts_with("02:") && m.len() == 17),
+        "{macs:?}"
+    );
+    assert_ne!(macs[0], macs[1]);
+    assert!(body(&control, "PUT /mmds/config").is_empty());
+    assert!(body(&control, "PUT /vsock").is_empty());
+
+    driver.destroy(&a).await.expect("destroy");
+    driver.destroy(&b).await.expect("destroy");
+    assert!(!jail(&a).exists() && !jail(&b).exists());
+}
+
+#[tokio::test]
+async fn a_disk_over_the_limit_or_without_room_is_refused() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let spec = debian_spec(&dir);
+    let left = || {
+        std::fs::read_dir(dir.join("jails/firecracker"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+
+    // 8 MiB of disk, 4 MiB allowed.
+    let Some(driver) = slot_driver(&dir, 1, &control, |_| {}) else {
+        return;
+    };
+    let mut small = spec.clone();
+    small.limits.disk_mib = 4;
+    let e = driver
+        .prepare(&twin_id(), &small)
+        .await
+        .expect_err("too big");
+    assert!(e.to_string().contains("disk_mib = 4"), "{e}");
+    assert_eq!(left(), 0);
+    driver
+        .prepare(&twin_id(), &spec)
+        .await
+        .expect("the slot is free");
+    driver.sweep().await.expect("sweep");
+
+    // A reserve no disk has.
+    let driver = slot_driver(&dir, 1, &control, |c| c.disk_reserve_mib = 1 << 40).expect("driver");
+    let launched = control.procs.lock().len();
+    for _ in 0..2 {
+        let e = driver
+            .prepare(&twin_id(), &spec)
+            .await
+            .expect_err("no room");
+        assert!(e.to_string().contains("not enough free space"), "{e}");
+    }
+    assert_eq!(control.procs.lock().len(), launched, "nothing was launched");
+    assert_eq!(left(), 0);
+}
+
+#[tokio::test]
+async fn a_preparation_dropped_while_the_disk_is_copied_leaves_nothing() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let Some(driver) = slot_driver(&dir, 1, &control, |_| {}) else {
+        return;
+    };
+    let spec = debian_spec(&dir);
+    // Data enough for the copy to outlast the caller's patience.
+    std::fs::write(dir.join("disk.img"), vec![7u8; 8 << 20]).expect("disk");
+    let id = twin_id();
+    let _ = tokio::time::timeout(Duration::from_millis(1), driver.prepare(&id, &spec)).await;
+    driver.destroy(&id).await.expect("destroy");
+    assert!(!dir.join("jails/firecracker").join(id.as_str()).exists());
+    assert!(!dir.join("run").join(id.as_str()).exists());
+    assert!(
+        control
+            .procs
+            .lock()
+            .iter()
+            .all(|p| !p.alive.load(Ordering::SeqCst))
+    );
+    driver
+        .prepare(&second_id(), &spec)
+        .await
+        .expect("the slot is free");
+    driver.sweep().await.expect("sweep");
+}
+
+#[tokio::test]
+async fn a_vm_that_ends_by_itself_is_noticed() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let driver = fc_driver(&dir.join("run"), 1, None, &control);
+    let id = twin_id();
+    driver.prepare(&id, &fc_spec(&dir)).await.expect("prepare");
+    driver.start(&id).await.expect("start");
+    let early = tokio::time::timeout(Duration::from_millis(600), driver.watch(&id)).await;
+    assert!(early.is_err(), "{early:?}");
+    control.proc(0).alive.store(false, Ordering::SeqCst);
+    let why = tokio::time::timeout(Duration::from_secs(5), driver.watch(&id))
+        .await
+        .expect("noticed");
+    assert!(why.contains("ended"), "{why}");
+    driver.destroy(&id).await.expect("destroy");
 }
 
 // ---------------------------------------------------------------------------------------------
