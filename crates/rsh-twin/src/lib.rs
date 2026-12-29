@@ -6,7 +6,10 @@
 //!
 //! * [`driver`] — the [`TwinDriver`] trait and its implementations: Docker (development and
 //!   Linux containers), Firecracker (Linux micro-VMs, snapshot restore), QEMU/KVM (Windows and
-//!   vendor images, QMP snapshot load and revert), and an in-memory driver for tests.
+//!   vendor images, QMP snapshot load and revert), the client of the twin agent, and an
+//!   in-memory driver for tests.
+//! * [`agent`] — the twin agent: the root process that runs the driver for a farm with no
+//!   privilege (program `rsh-twin-agent`).
 //! * [`pool`] — [`TwinPool`]: warm twins per kind, session pinning, per-session time and idle
 //!   limits, destroy-and-replace after every session, health monitoring, capacity limits,
 //!   metrics, per-actor and per-source quotas ([`quota`]), concurrent bounded replenishment,
@@ -22,6 +25,7 @@
 //! allow-list before use.
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod driver;
 pub mod error;
 pub mod events;
