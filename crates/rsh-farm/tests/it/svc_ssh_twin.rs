@@ -2,7 +2,7 @@
 //! SSH engine, serving on loopback under the test's control, behind the memory twin driver.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use rsh_proto_ssh::{
     HostKeySet, OpenFlags, SessionBackend, SessionIo, SessionKind, SessionRequest, SessionSignal,
     SshEvent, SshFileSystem, SshHandler, SshPersona,
 };
+use rsh_recorder::{MemorySink, ObjectSink, ObjectUpload, StorageError};
 use russh::client::{self, Handle, Msg};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelMsg, Sig};
@@ -781,6 +782,10 @@ struct Setup {
     agent: Option<std::path::PathBuf>,
     /// The node remembers no actor: each connection gets a twin of its own.
     no_actor_key: bool,
+    /// Lines of the descriptor's `capture` block, besides those it has.
+    capture: &'static str,
+    /// The object store, when not the usual.
+    sink: Option<Arc<dyn ObjectSink>>,
 }
 
 /// What the farm's twins are and which decoy hands sessions to them.
@@ -831,7 +836,9 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
 /// A farm with `parts`; of `setup`, only the descriptor and the host key.
 async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let text = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml")).unwrap();
+    let text = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml"))
+        .unwrap()
+        .replace("capture:\n", &format!("capture:\n{}", setup.capture));
     let descriptor = dir.path().join("ssh.yaml");
     let keys = if setup.host_key.is_some() {
         "  host_keys: [twin-key]\n"
@@ -875,6 +882,7 @@ async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
                 put("ssh-hostkey", "twin-key", key);
             }
         })),
+        object_sink: setup.sink,
         twin_pools: vec![pool],
         decoys_from: Some(Box::new(move |f: &Fleet| vec![decoy(f)])),
         ..FarmOpts::default()
@@ -1566,6 +1574,75 @@ async fn an_actor_given_a_twin_does_not_meet_the_emulator_later() {
     farm.wait_summaries(2).await;
     farm.stop().await;
     // Across a restart it is the twin manager's memory, kept in the state store.
+}
+
+/// A store that takes what a client sends and never says whether it has it.
+struct NoAnswer(Arc<MemorySink>);
+
+impl ObjectSink for NoAnswer {
+    fn begin<'a>(
+        &'a self,
+        media_type: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        self.0.begin(media_type)
+    }
+
+    fn begin_body<'a>(
+        &'a self,
+        _media_type: &'a str,
+        _from: IpAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_never_answers_holds_up_no_command() {
+    let twin = engine_twin().await;
+    let sink = Arc::new(MemorySink::new());
+    let setup = Setup {
+        capture: "  queue: 16\n  max_queued_objects: 2\n  store_timeout_ms: 1000\n",
+        sink: Some(Arc::new(NoAnswer(sink.clone()))),
+        ..Setup::default()
+    };
+    let (mut farm, _dir) = twin_farm(twin.addr, setup).await;
+    farm.sink = sink;
+    let start = Instant::now();
+    let ssh = login(&farm).await;
+    for _ in 0..30 {
+        assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    }
+    drop(ssh);
+    let events = farm.wait_summaries(1).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    // Every command is reported, and none names an object that is not there.
+    let commands: Vec<_> = events
+        .iter()
+        .filter(|e| str_at(e, "/process/command_line") == "id")
+        .collect();
+    assert_eq!(commands.len(), 30, "{events:?}");
+    for command in &commands {
+        let detail = &command["rshoney"]["command"];
+        assert_eq!(detail["stored"], false, "{command}");
+        assert!(detail.get("output").is_none(), "{command}");
+        assert_eq!(str_at(command, "/rshoney/command/body_sha256").len(), 64);
+    }
+    let lost = events
+        .iter()
+        .find(|e| str_at(e, "/rshoney/anomaly/code") == "bodies_not_stored")
+        .unwrap_or_else(|| panic!("no report: {events:?}"));
+    let detail = str_at(lost, "/rshoney/anomaly/detail");
+    let count: usize = detail
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    assert!(count >= 30, "{detail}");
+    farm.stop().await;
 }
 
 /// The twins the farm's pool has handed out and not taken back.

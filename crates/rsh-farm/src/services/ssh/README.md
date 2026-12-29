@@ -18,7 +18,8 @@ The code that both services share lives here, in `services/ssh/`. `services/teln
 | `input.rs`, `refused.rs` | What the client sent to `exec` commands: what they read, and what nobody read |
 | `departed.rs` | The command lines that go on after their client left |
 | `actorfs.rs` | The per-actor world: rsh-vfs over `shared::overlay::StateOverlayStore` (the node's `StateStore`, shared with FTP and SMB), rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
-| `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events and stored bodies |
+| `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events |
+| `telemetry/bodies.rs` | The bounded queue of objects waiting for the store, and the events that name them |
 | `twin.rs`, `twin/` | SSH sessions on the decoy's twin (`twin_shell`): the choice of who answers (`twin.rs`), the SSH client and its captured profile (`client.rs`, `openssh-client.json`), the channels (`channel.rs`), the twin's files over a bounded SFTP client (`files.rs`, `sftp.rs`), and the evidence: the terminal model and line reader (`screen.rs`, `lines.rs`), the command events (`evidence.rs`) and the recorded clear text (`record.rs`) |
 
 ## Public API
@@ -116,7 +117,9 @@ capture:                        # not visible to the attacker; all optional
   store_command_output: true
   max_forward_bytes: 65536
   queue: 4096
-  max_queued_bytes: 33554432
+  max_queued_bytes: 33554432    # in the telemetry queue; apart from it, waiting to be stored
+  max_queued_objects: 256
+  store_timeout_ms: 5000
 cancel_grace_ms: 2000           # time a cancelled session gets to save the actor's world
 client_gone_ms: 30000           # time a command line has once its client has left
 ```
@@ -256,6 +259,17 @@ twin image have to agree.
   session summary carries a close reason: `client_disconnect`, `client_closed`, `server_*`,
   `io_error`, the Telnet limits, or `cancelled`. The telemetry queue is bounded by count and by
   queued file bytes; anything dropped is counted and reported as `telemetry_dropped`.
+- **Stored objects.** A task of the session's own stores them (`telemetry/bodies.rs`), so that
+  a slow object store holds up neither the shell nor the other events. An event that names an
+  object leaves once the object is stored; while the store keeps up, events leave in the order
+  of what they report. Objects wait within `capture.max_queued_objects` and
+  `capture.max_queued_bytes` (one object alone may be larger). A note waits 250 ms at most for
+  a store that answers nothing, then not again until it does. An object that finds no room, is
+  refused, or is not stored within `capture.store_timeout_ms` is not named: its event says
+  `stored: false` with `body_sha256` and `body_size` (a file event: `stored: false` beside its
+  own hash and size), and the session ends with the anomaly `bodies_not_stored` and their
+  number. When the session ends, what is queued has `store_timeout_ms` in all; then it is
+  given up, and its events leave as above.
 - **Cancellation.** When `ctx.cancel` fires, SSH and Telnet sessions stop. Running command lines get
   `cancel_grace_ms` to save the world, then the connection is dropped and the session ends with
   `cancelled`.
@@ -409,7 +423,8 @@ With the defaults, one connection holds at most:
   captures, the `exec` input kept, and the input that command lines hold (a file being
   written by `cat`, a script read from the input). A command line that would hold more than is
   left is killed. SFTP and SCP uploads over it are accepted and left out of the capture;
-- 32 MiB of file content in the telemetry queue (`capture.max_queued_bytes`);
+- 32 MiB of file content in the telemetry queue and as much waiting to be stored
+  (`capture.max_queued_bytes`);
 - its copy of the actor's world: names and metadata of the tree (at most `load.max_nodes`
   objects), and the bytes of what was changed (`filesystem.load.max_bytes`, plus what it
   writes, within the filesystem's quota). Generated file content that was read is kept for the
