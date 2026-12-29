@@ -25,8 +25,8 @@ Hetzner's object storage is not managed by its provider) and `kubernetes`
 
 Rules: firewall rules come only from `zone-rules` (generated JSON); servers get
 no SSH key (certificates only); data volumes are labelled `encryption=luks`
-and opened with LUKS by role `farm` (neither provider encrypts block volumes
-with a customer key by default); names of sensors are validated as neutral.
+(no role sets LUKS up yet: a gap, `runbooks/gcp.md` says what protects the
+disk on Google Cloud); names of sensors are validated as neutral.
 
 ## Google Cloud
 

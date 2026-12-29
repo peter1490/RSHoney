@@ -2,8 +2,9 @@
 rsh_zone: z1_farm
 base_ssh_listen_addresses: ["{{ ansible_host }}"]
 base_auto_reboot: false
-# The data disk of the OpenTofu module google/host (encrypt it with LUKS first,
-# as on the other providers).
+# The data disk of the OpenTofu module google/host. Role farm makes an XFS file
+# system on it when it is empty. It does not set up LUKS: Compute Engine's own
+# encryption at rest is what protects it (deploy/runbooks/gcp.md).
 farm_storage_device: /dev/disk/by-id/google-rsh-data
 farm_version: "0.0.0-placeholder"
 # Twins on this node, in slots (role twin_slots); as twin_slots of the
