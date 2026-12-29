@@ -1401,11 +1401,15 @@ pub struct QualifiedActor {
     /// Furthest exploit stage its sessions reached (a command in a shell, CLI or webshell is
     /// post-exploitation activity).
     pub exploit_stage: ExploitStage,
+    /// The decoy gave the actor's SSH session a twin (`twin_shell`): it has seen that
+    /// machine, and must not meet another one unnoticed.
+    pub had_twin: bool,
 }
 
 impl QualifiedActor {
     fn merge(&mut self, other: QualifiedActor) {
         self.honey_credential_used |= other.honey_credential_used;
+        self.had_twin |= other.had_twin;
         self.exploit_stage = self.exploit_stage.max(other.exploit_stage);
         if !other.reason.is_empty() {
             self.reason = other.reason;
@@ -1413,12 +1417,16 @@ impl QualifiedActor {
     }
 
     fn worth_keeping(&self) -> bool {
-        self.honey_credential_used || self.exploit_stage > ExploitStage::None
+        self.honey_credential_used || self.had_twin || self.exploit_stage > ExploitStage::None
     }
 
     /// What qualifies (the reason only says why).
-    fn facts(&self) -> (bool, ExploitStage) {
-        (self.honey_credential_used, self.exploit_stage)
+    fn facts(&self) -> (bool, bool, ExploitStage) {
+        (
+            self.honey_credential_used,
+            self.had_twin,
+            self.exploit_stage,
+        )
     }
 }
 
@@ -2339,12 +2347,7 @@ impl TwinManager {
                         }
                     });
                 }
-                let mut addresses: Vec<IpAddr> = self
-                    .kind_network(&dt.kind)
-                    .and_then(|n| n.twin_address)
-                    .map(IpAddr::V4)
-                    .into_iter()
-                    .collect();
+                let mut addresses: Vec<IpAddr> = Vec::new();
                 let mut gateway_tag = lease.twin_id().to_string();
                 if let Some(id) = identity {
                     if let Some(t) = id.gateway_tag.filter(|t| !t.is_empty()) {
@@ -2355,6 +2358,21 @@ impl TwinManager {
                             addresses.push(ip);
                         }
                     }
+                }
+                // A driver that names the sources of one twin names all of them: the kind's
+                // address is the one every twin of the kind has inside (Firecracker's
+                // slots), and would tie the traffic of one to the session of another.
+                // Docker's gateway sources come on top of the twin's own address.
+                let kind_address = self
+                    .kind_network(&dt.kind)
+                    .and_then(|n| n.twin_address)
+                    .map(IpAddr::V4);
+                let docker = matches!(self.cfg.driver, TwinDriverConfig::Docker { .. });
+                if let Some(ip) = kind_address
+                    && (docker || addresses.is_empty())
+                    && !addresses.contains(&ip)
+                {
+                    addresses.insert(0, ip);
                 }
                 let tag = SessionTag {
                     decoy_id: dt.decoy_id.clone(),
@@ -2832,8 +2850,28 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
+        // A decoy that gave an actor a twin keeps that too, with nothing else known.
+        let gave = QualifiedActor {
+            had_twin: true,
+            ..QualifiedActor::default()
+        };
+        first.qualify_actor("d1", "198.51.100.8", gave);
+        for _ in 0..100 {
+            let kept = store.get(&actor_key_of("d1", "198.51.100.8")).await;
+            if kept.is_ok_and(|v| v.is_some()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
         // After the restart nothing is in memory until the store is asked.
         let second = start().await;
+        second.recall_actor("d1", "198.51.100.8").await;
+        assert!(
+            second
+                .qualified_actor("d1", "198.51.100.8")
+                .is_some_and(|q| q.had_twin && !q.honey_credential_used)
+        );
         assert_eq!(second.qualified_actor("d1", "198.51.100.7"), None);
         // A decoy without twin settings is not asked about.
         second.recall_actor("d2", "198.51.100.7").await;

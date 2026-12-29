@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::descriptor::{ForwardAction, ForwardingSpec, RemoteForwardAction};
+use super::twin::SharedSlot;
 use crate::events::Emitter;
 use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::auth::HoneyAuth;
@@ -90,11 +91,17 @@ impl Forwarding {
         }))
     }
 
-    /// The policy of one connection.
-    pub fn for_connection(self: &Arc<Self>, ctx: SessionCtx) -> Arc<ConnForward> {
+    /// The policy of one connection. `slot`: the twin its sessions hold too, when they are
+    /// carried to one (`twin_shell`).
+    pub fn for_connection(
+        self: &Arc<Self>,
+        ctx: SessionCtx,
+        slot: Option<Arc<SharedSlot>>,
+    ) -> Arc<ConnForward> {
         Arc::new(ConnForward {
             shared: self.clone(),
             ctx,
+            slot,
         })
     }
 }
@@ -139,6 +146,7 @@ fn wildcard(pattern: &str, text: &str) -> bool {
 pub struct ConnForward {
     shared: Arc<Forwarding>,
     ctx: SessionCtx,
+    slot: Option<Arc<SharedSlot>>,
 }
 
 impl std::fmt::Debug for ConnForward {
@@ -208,11 +216,12 @@ impl ConnForward {
         }
         // Counted by the pool's quotas against the actor key and the source address.
         let requester = TwinManager::requester(self.ctx.actor.as_deref(), self.ctx.conn.peer.ip());
-        let slot = match twin
-            .manager
-            .acquire_for(&twin.decoy, &facts, &requester)
-            .await
-        {
+        let acquiring = twin.manager.acquire_for(&twin.decoy, &facts, &requester);
+        let acquired = match &self.slot {
+            Some(shared) => shared.acquire(acquiring).await,
+            None => acquiring.await.map(Arc::new),
+        };
+        let slot = match acquired {
             Ok(s) => s,
             Err(refusal) => {
                 let event = self.twin_event(
@@ -298,7 +307,7 @@ impl ForwardPolicy for ConnForward {
 /// engine drops the stream.
 struct TwinChannel {
     stream: TcpStream,
-    slot: Option<TwinSlot>,
+    slot: Option<Arc<TwinSlot>>,
     emitter: Arc<Emitter>,
     pool: String,
     id: String,

@@ -1,0 +1,1586 @@
+//! `twin_shell`: the ssh decoy hands sessions to a twin. The twin here is this project's
+//! SSH engine, serving on loopback under the test's control, behind the memory twin driver.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, CapturedSecret, ConnInfo, Env,
+    SystemEnv,
+};
+use rsh_core::fleet::{Decoy, TwinPoolSpec};
+use rsh_farm::config::{NodeConfig, TwinsSection};
+use rsh_proto_ssh::files::IdNames;
+use rsh_proto_ssh::{
+    BackendRefusal, DirEntry, ExitStatus, FileAttributes, FileContext, FsError, HostKey,
+    HostKeySet, OpenFlags, SessionBackend, SessionIo, SessionKind, SessionRequest, SessionSignal,
+    SshEvent, SshFileSystem, SshHandler, SshPersona,
+};
+use russh::client::{self, Handle, Msg};
+use russh::keys::PublicKeyOrCertificate;
+use russh::{Channel, ChannelMsg, Sig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use crate::common::*;
+use crate::svc_shell_support::*;
+
+const POOL: &str = "ssh-twin";
+const WAIT: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------------------------
+// The twin
+// ---------------------------------------------------------------------------------------------
+
+/// What the twin was asked and told, in order.
+#[derive(Default)]
+struct Log(Mutex<Vec<String>>);
+
+impl Log {
+    fn push(&self, line: impl Into<String>) {
+        self.0.lock().unwrap().push(line.into());
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn has(&self, part: &str) -> bool {
+        self.lines().iter().any(|l| l.contains(part))
+    }
+
+    async fn wait_for(&self, part: &str) {
+        let start = Instant::now();
+        while !self.has(part) {
+            assert!(start.elapsed() < WAIT, "no {part:?} in {:?}", self.lines());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Says in the log that the program was dropped with its channel.
+struct Ended(Arc<Log>, String);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.push(format!("ended {}", self.1));
+    }
+}
+
+#[derive(Clone)]
+struct Node {
+    data: Vec<u8>,
+    mode: u32,
+    mtime: u32,
+}
+
+/// The twin's files.
+struct MemFs(Mutex<BTreeMap<String, Node>>);
+
+const DIR: u32 = 0o040_000;
+const FILE: u32 = 0o100_000;
+
+impl MemFs {
+    fn new() -> Self {
+        let mut all = BTreeMap::new();
+        for dir in ["/", "/etc", "/home", "/home/admin", "/tmp"] {
+            all.insert(
+                dir.to_owned(),
+                Node {
+                    data: Vec::new(),
+                    mode: DIR | 0o755,
+                    mtime: 1_700_000_000,
+                },
+            );
+        }
+        all.insert(
+            "/etc/hostname".to_owned(),
+            Node {
+                data: b"twin-host\n".to_vec(),
+                mode: FILE | 0o644,
+                mtime: 1_700_000_000,
+            },
+        );
+        Self(Mutex::new(all))
+    }
+
+    fn get(&self, path: &str) -> Option<Node> {
+        self.0.lock().unwrap().get(path).cloned()
+    }
+
+    fn attributes(node: &Node) -> FileAttributes {
+        FileAttributes {
+            size: Some(node.data.len() as u64),
+            uid: Some(1000),
+            gid: Some(1000),
+            permissions: Some(node.mode),
+            atime: Some(node.mtime),
+            mtime: Some(node.mtime),
+            owner: Some("admin".into()),
+            group: Some("admin".into()),
+            nlink: Some(1),
+            extended: Vec::new(),
+        }
+    }
+
+    fn parent(path: &str) -> &str {
+        match path.rfind('/') {
+            Some(0) | None => "/",
+            Some(i) => &path[..i],
+        }
+    }
+}
+
+fn now<T>(value: T) -> BoxFuture<'static, T>
+where
+    T: Send + 'static,
+{
+    Box::pin(async move { value })
+}
+
+impl SshFileSystem for MemFs {
+    fn supports_names_by_id(&self) -> bool {
+        true
+    }
+
+    fn names_by_id<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        users: &'a [u32],
+        groups: &'a [u32],
+    ) -> BoxFuture<'a, Result<IdNames, FsError>> {
+        let name = |ids: &[u32]| {
+            ids.iter()
+                .map(|id| if *id == 1000 { "admin" } else { "" }.to_owned())
+                .collect()
+        };
+        now(Ok(IdNames {
+            users: name(users),
+            groups: name(groups),
+        }))
+    }
+
+    fn home<'a>(&'a self, _ctx: &'a FileContext) -> BoxFuture<'a, String> {
+        now("/home/admin".to_owned())
+    }
+
+    fn stat<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+        _follow: bool,
+    ) -> BoxFuture<'a, Result<FileAttributes, FsError>> {
+        now(self
+            .get(path)
+            .map(|n| Self::attributes(&n))
+            .ok_or(FsError::NotFound))
+    }
+
+    fn read_dir<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<DirEntry>, FsError>> {
+        let all = self.0.lock().unwrap();
+        now(Ok(all
+            .iter()
+            .filter(|(p, _)| *p != "/" && Self::parent(p) == path)
+            .map(|(p, n)| DirEntry {
+                name: p.rsplit('/').next().unwrap_or_default().to_owned(),
+                attributes: Self::attributes(n),
+            })
+            .collect()))
+    }
+
+    fn read<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+        offset: u64,
+        len: u32,
+    ) -> BoxFuture<'a, Result<Bytes, FsError>> {
+        now(match self.get(path) {
+            Some(n) if n.mode & DIR == 0 => {
+                let from = (offset as usize).min(n.data.len());
+                let to = from.saturating_add(len as usize).min(n.data.len());
+                Ok(Bytes::copy_from_slice(&n.data[from..to]))
+            }
+            Some(_) => Err(FsError::IsADirectory),
+            None => Err(FsError::NotFound),
+        })
+    }
+
+    fn create<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+        flags: OpenFlags,
+        attributes: &'a FileAttributes,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let mut all = self.0.lock().unwrap();
+        let result = if all
+            .get(Self::parent(path))
+            .is_none_or(|p| p.mode & DIR == 0)
+        {
+            Err(FsError::NotFound)
+        } else {
+            match all.get_mut(path) {
+                Some(_) if flags.exclusive => Err(FsError::AlreadyExists),
+                Some(n) if n.mode & DIR != 0 => Err(FsError::IsADirectory),
+                Some(n) => {
+                    if flags.truncate {
+                        n.data.clear();
+                    }
+                    Ok(())
+                }
+                None if flags.create => {
+                    // The twin's umask.
+                    let mode = attributes.permissions.unwrap_or(0o666) & 0o7755;
+                    all.insert(
+                        path.to_owned(),
+                        Node {
+                            data: Vec::new(),
+                            mode: FILE | mode,
+                            mtime: 1_800_000_000,
+                        },
+                    );
+                    Ok(())
+                }
+                None => Err(FsError::NotFound),
+            }
+        };
+        now(result)
+    }
+
+    fn write<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+        offset: u64,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let mut all = self.0.lock().unwrap();
+        let result = match all.get_mut(path) {
+            // A file system with no room for much.
+            Some(n) if offset as usize + data.len() <= 8 << 20 => {
+                let from = offset as usize;
+                if n.data.len() < from + data.len() {
+                    n.data.resize(from + data.len(), 0);
+                }
+                n.data[from..from + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+            Some(_) => Err(FsError::NoSpace),
+            None => Err(FsError::NotFound),
+        };
+        now(result)
+    }
+
+    fn make_dir<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+        _attributes: &'a FileAttributes,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let mut all = self.0.lock().unwrap();
+        let result = if all.contains_key(path) {
+            Err(FsError::Failure)
+        } else {
+            all.insert(
+                path.to_owned(),
+                Node {
+                    data: Vec::new(),
+                    mode: DIR | 0o755,
+                    mtime: 1_800_000_000,
+                },
+            );
+            Ok(())
+        };
+        now(result)
+    }
+
+    fn remove_file<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let removed = self.0.lock().unwrap().remove(path);
+        now(removed.map(drop).ok_or(FsError::NotFound))
+    }
+
+    fn rename<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        from: &'a str,
+        to: &'a str,
+        _overwrite: bool,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let mut all = self.0.lock().unwrap();
+        let result = match all.remove(from) {
+            Some(n) => {
+                all.insert(to.to_owned(), n);
+                Ok(())
+            }
+            None => Err(FsError::NotFound),
+        };
+        now(result)
+    }
+
+    fn set_attributes<'a>(
+        &'a self,
+        _ctx: &'a FileContext,
+        path: &'a str,
+        attributes: &'a FileAttributes,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        let mut all = self.0.lock().unwrap();
+        let result = match all.get_mut(path) {
+            Some(n) => {
+                if let Some(mode) = attributes.permissions {
+                    n.mode = (n.mode & !0o7777) | (mode & 0o7777);
+                }
+                if let Some(mtime) = attributes.mtime {
+                    n.mtime = mtime;
+                }
+                if let Some(size) = attributes.size {
+                    n.data.resize(size as usize, 0);
+                }
+                Ok(())
+            }
+            None => Err(FsError::NotFound),
+        };
+        now(result)
+    }
+}
+
+/// The toy shell and commands of the twin.
+struct Programs(Arc<Log>);
+
+async fn line_shell(
+    log: Arc<Log>,
+    terminal: bool,
+    mut stdin: rsh_proto_ssh::ChannelReader,
+    mut stdout: rsh_proto_ssh::ChannelWriter,
+) -> ExitStatus {
+    if terminal {
+        let _ = stdout.write_all(b"Welcome to the twin\r\n$ ").await;
+    }
+    let mut line = String::new();
+    let mut secret = false;
+    let mut byte = [0u8; 1];
+    loop {
+        match stdin.read(&mut byte).await {
+            Ok(0) | Err(_) => return ExitStatus::Code { code: 0 },
+            Ok(_) => {}
+        }
+        match byte[0] {
+            b'\r' | b'\n' => {
+                let run = std::mem::take(&mut line);
+                if terminal {
+                    let _ = stdout.write_all(b"\r\n").await;
+                }
+                let end = if terminal { "\r\n" } else { "\n" };
+                let answer = if std::mem::take(&mut secret) {
+                    log.push(format!("secret {run}"));
+                    format!("updated{end}")
+                } else {
+                    log.push(format!("ran {run}"));
+                    match run.as_str() {
+                        "exit" => return ExitStatus::Code { code: 0 },
+                        "" => String::new(),
+                        "whoami" => format!("admin{end}"),
+                        "cat /etc/hostname" => format!("twin-host{end}"),
+                        "passwd" => {
+                            secret = true;
+                            String::new()
+                        }
+                        other => format!("sh: {other}: not found{end}"),
+                    }
+                };
+                let _ = stdout.write_all(answer.as_bytes()).await;
+                if terminal {
+                    let prompt: &[u8] = if secret { b"Password: " } else { b"$ " };
+                    let _ = stdout.write_all(prompt).await;
+                }
+            }
+            0x7f => {
+                if line.pop().is_some() && terminal && !secret {
+                    let _ = stdout.write_all(b"\x08 \x08").await;
+                }
+            }
+            b'\t' if line == "cat /etc/hostn" => {
+                line.push_str("ame");
+                let _ = stdout.write_all(b"ame").await;
+            }
+            b'\t' => {}
+            other => {
+                line.push(char::from(other));
+                if terminal && !secret {
+                    let _ = stdout.write_all(&[other]).await;
+                }
+            }
+        }
+    }
+}
+
+impl SessionBackend for Programs {
+    fn start(
+        &self,
+        request: SessionRequest,
+        io: SessionIo,
+    ) -> Result<BoxFuture<'static, ExitStatus>, BackendRefusal> {
+        let log = self.0.clone();
+        let pty = request
+            .pty
+            .as_ref()
+            .map(|p| format!("{} {}x{}", p.term, p.cols, p.rows));
+        log.push(format!(
+            "start {:?} user {} pty {pty:?} env {:?}",
+            request.kind, request.username, request.env
+        ));
+        let SessionIo {
+            mut stdin,
+            mut stdout,
+            mut stderr,
+            mut signals,
+            ..
+        } = io;
+        match request.kind {
+            SessionKind::Shell => Ok(Box::pin(line_shell(log, pty.is_some(), stdin, stdout))),
+            SessionKind::Subsystem { name } => Err(BackendRefusal(name)),
+            SessionKind::Exec { command } => {
+                let command = String::from_utf8_lossy(&command).into_owned();
+                let env = request.env;
+                Ok(Box::pin(async move {
+                    let _ended = Ended(log.clone(), command.clone());
+                    let code = |code| ExitStatus::Code { code };
+                    match command.as_str() {
+                        "id" => {
+                            let _ = stdout.write_all(b"uid=1000(admin) twin\n").await;
+                            code(0)
+                        }
+                        "fail" => {
+                            let _ = stderr.write_all(b"boom\n").await;
+                            code(3)
+                        }
+                        "cat" => {
+                            let mut all = Vec::new();
+                            let _ = stdin.read_to_end(&mut all).await;
+                            let _ = stdout.write_all(&all).await;
+                            code(0)
+                        }
+                        "env" => {
+                            for (k, v) in env {
+                                let _ = stdout.write_all(format!("{k}={v}\n").as_bytes()).await;
+                            }
+                            code(0)
+                        }
+                        "sig" => ExitStatus::Signal {
+                            name: "TERM".into(),
+                            core_dumped: true,
+                            message: "bye".into(),
+                        },
+                        "big" => {
+                            let _ = stdout.write_all(&big()).await;
+                            code(0)
+                        }
+                        "half" => {
+                            let _ = stdout.write_all(b"first\n").await;
+                            stdout.eof().await;
+                            let mut rest = Vec::new();
+                            let _ = stdin.read_to_end(&mut rest).await;
+                            log.push(format!("after eof {}", String::from_utf8_lossy(&rest)));
+                            code(7)
+                        }
+                        "wait" => {
+                            let _ = stdout.write_all(b"waiting\n").await;
+                            while let Some(signal) = signals.recv().await {
+                                match signal {
+                                    SessionSignal::WindowChange { cols, rows, .. } => {
+                                        let said = format!("size {cols} {rows}\n");
+                                        let _ = stdout.write_all(said.as_bytes()).await;
+                                    }
+                                    SessionSignal::Signal { name } => {
+                                        return ExitStatus::Signal {
+                                            name,
+                                            core_dumped: false,
+                                            message: String::new(),
+                                        };
+                                    }
+                                    SessionSignal::Break { .. } => {}
+                                }
+                            }
+                            code(0)
+                        }
+                        "hang" => {
+                            // It goes on writing, so that a closed channel shows: the
+                            // server ends a program that writes for nobody.
+                            let _ = stdout.write_all(b"hanging\n").await;
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                if stdout.write_all(b".").await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                        _ => code(127),
+                    }
+                }))
+            }
+        }
+    }
+}
+
+fn big() -> Vec<u8> {
+    (0..4usize << 20).map(|i| (i % 251) as u8).collect()
+}
+
+struct TwinHandler {
+    keys: HostKeySet,
+    log: Arc<Log>,
+    refuse: Arc<AtomicBool>,
+    programs: Programs,
+    files: Arc<MemFs>,
+}
+
+impl AuthPolicy for TwinHandler {
+    fn check<'a>(
+        &'a self,
+        _conn: &'a ConnInfo,
+        _service: &'a str,
+        credential: &'a CapturedCredential,
+    ) -> BoxFuture<'a, AuthDecision> {
+        let user = credential.username.clone().unwrap_or_default();
+        let right = matches!(&credential.secret,
+            CapturedSecret::Plaintext { password } if password == PASSWORD);
+        self.log.push(format!("login {user} right {right}"));
+        let accept = right && !self.refuse.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if accept {
+                AuthDecision::Accept { principal: user }
+            } else {
+                AuthDecision::Reject
+            }
+        })
+    }
+
+    fn known_password(&self, _s: &str, _user: &str, _d: Option<&str>) -> Option<String> {
+        None
+    }
+}
+
+struct Twin(Arc<TwinHandler>);
+
+impl SshHandler for Twin {
+    fn host_keys(&self) -> &HostKeySet {
+        &self.0.keys
+    }
+
+    fn auth_policy(&self) -> &dyn AuthPolicy {
+        self.0.as_ref()
+    }
+
+    fn backend(&self) -> &dyn SessionBackend {
+        &self.0.programs
+    }
+
+    fn event(&self, _conn: &ConnInfo, event: SshEvent) {
+        if let SshEvent::ClientIdentification { text, .. } = event {
+            self.0.log.push(format!("client {text}"));
+        }
+    }
+
+    fn file_system(&self) -> Option<Arc<dyn SshFileSystem>> {
+        Some(self.0.files.clone())
+    }
+}
+
+fn captured_persona() -> std::path::PathBuf {
+    crate_dir().join("../rsh-proto-ssh/tests/fixtures/captured-openssh-10.0p1/persona.yaml")
+}
+
+struct EngineTwin {
+    addr: SocketAddr,
+    log: Arc<Log>,
+    refuse: Arc<AtomicBool>,
+    files: Arc<MemFs>,
+    connections: Arc<AtomicU64>,
+    key: String,
+}
+
+async fn engine_twin() -> EngineTwin {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(Log::default());
+    let refuse = Arc::new(AtomicBool::new(false));
+    let files = Arc::new(MemFs::new());
+    let connections = Arc::new(AtomicU64::new(0));
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let key = HostKey::generate("ssh-ed25519", env.as_ref()).unwrap();
+    let public = key.openssh_public();
+    let keys = HostKeySet::new().with(key);
+    let text = std::fs::read_to_string(captured_persona()).unwrap();
+    let mut persona: SshPersona = serde_yaml_ng::from_str(&text).unwrap();
+    // One key is enough, and quick to make: the re-keying offer too.
+    persona
+        .kexinit
+        .server_host_key_algorithms
+        .retain(|a| a == "ssh-ed25519");
+    if let Some(again) = &mut persona.rekey.rekey_kexinit {
+        again
+            .server_host_key_algorithms
+            .retain(|a| a == "ssh-ed25519");
+    }
+    let persona = Arc::new(persona);
+    let handler = Arc::new(TwinHandler {
+        keys,
+        log: log.clone(),
+        refuse: refuse.clone(),
+        programs: Programs(log.clone()),
+        files: files.clone(),
+    });
+    let count = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(rsh_proto_ssh::serve_connection(
+                stream,
+                ConnInfo::for_test(),
+                persona.clone(),
+                Arc::new(Twin(handler.clone())),
+                env.clone(),
+            ));
+        }
+    });
+    EngineTwin {
+        addr,
+        log,
+        refuse,
+        files,
+        connections,
+        key: public,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The farm
+// ---------------------------------------------------------------------------------------------
+
+fn twins(target: SocketAddr) -> TwinsSection {
+    let kind = serde_json::json!({
+        "spec": {
+            "kind": POOL,
+            "services": [{ "name": "ssh", "port": 22 }],
+            "limits": serde_json::to_value(rsh_twin::ResourceLimits::conservative()).unwrap(),
+            "network": serde_json::to_value(rsh_twin::NetworkAttachment::default()).unwrap(),
+            "backend": {
+                "driver": "docker",
+                "image": "illustrative/ssh-twin:latest",
+                "read_only_root": true,
+                "tmpfs": [],
+                "cap_add": [],
+                "user": null,
+                "hostname": null,
+                "env": {},
+            },
+        },
+        "warm": 1,
+        "max_twins": 4,
+        "session_time_limit_ms": 300_000,
+        "session_idle_limit_ms": 120_000,
+    });
+    serde_json::from_value(serde_json::json!({
+        "driver": { "kind": "memory", "targets": { "ssh": target.to_string() } },
+        "pool": {
+            "kinds": [kind],
+            "max_total_twins": 4,
+            "probe_max_age_ms": 30_000,
+            "probe_timeout_ms": 1_000,
+            "allow_without_probes": false,
+            "destroy_attempts": 2,
+            "timeouts": { "ready_poll_ms": 10 },
+        },
+        "node_rules": [{
+            "name": "lab-grant",
+            "effect": "grant",
+            "when": { "exposure_class_in": ["lab"] },
+        }],
+        "maintain_interval_ms": 50,
+    }))
+    .unwrap_or_else(|e| panic!("twins section: {e}"))
+}
+
+fn pool_spec() -> TwinPoolSpec {
+    serde_json::from_value(serde_json::json!({
+        "name": POOL,
+        "hypervisor": "firecracker",
+        "image": "illustrative/ssh-twin",
+        "image_sha256": "0".repeat(64),
+        "min_warm": 1,
+        "max_size": 4,
+        "idle_timeout_seconds": 120,
+        "max_session_seconds": 600,
+        "limits": { "vcpus": 1, "memory_mib": 256, "disk_mib": 512, "bandwidth_kbps": 1000 },
+    }))
+    .unwrap_or_else(|e| panic!("pool spec: {e}"))
+}
+
+fn twin_decoy(f: &Fleet) -> Decoy {
+    let mut d = f.decoy_with(&f.decoy, DECOY_IP, vec![surface(SSH_PORT, "ssh")]);
+    d.twin_policy.enabled = true;
+    d.twin_policy.pool = Some(POOL.into());
+    d
+}
+
+/// How the farm under test is set up.
+#[derive(Default)]
+struct Setup {
+    /// Lines of the `twin_shell` block besides the service.
+    twin_shell: String,
+    /// The rest of the descriptor's additions.
+    more: String,
+    /// Public key documents the twin must present.
+    host_key: Option<String>,
+}
+
+async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml")).unwrap();
+    let descriptor = dir.path().join("ssh.yaml");
+    let keys = if setup.host_key.is_some() {
+        "  host_keys: [twin-key]\n"
+    } else {
+        ""
+    };
+    let text = format!(
+        "{text}\ntwin_shell:\n  service: ssh\n{keys}{}{}",
+        setup.twin_shell, setup.more
+    );
+    std::fs::write(&descriptor, text).unwrap();
+    let key = setup.host_key.map(|k| {
+        let path = dir.path().join("twin-key.pub");
+        std::fs::write(&path, k).unwrap();
+        path
+    });
+    let section = twins(target);
+    let farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(move |c: &mut NodeConfig, _| {
+            shell_catalog(c);
+            c.twins = Some(section);
+            let mut put = |kind: &str, name: &str, path: std::path::PathBuf| {
+                c.catalog
+                    .descriptors
+                    .entry(kind.to_owned())
+                    .or_default()
+                    .insert(name.to_owned(), path);
+            };
+            put("ssh-persona", "illustrative-modern", captured_persona());
+            put("ssh", PROFILE_NAME, descriptor);
+            if let Some(key) = key {
+                put("ssh-hostkey", "twin-key", key);
+            }
+        })),
+        twin_pools: vec![pool_spec()],
+        decoys_from: Some(Box::new(|f: &Fleet| vec![twin_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    (farm, dir)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The intruder
+// ---------------------------------------------------------------------------------------------
+
+struct AnyKey;
+
+impl client::Handler for AnyKey {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, _k: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+async fn login(farm: &Farm) -> Handle<AnyKey> {
+    let config = Arc::new(client::Config::default());
+    let mut handle = client::connect(config, farm.addr(DECOY_IP, SSH_PORT), AnyKey)
+        .await
+        .unwrap();
+    assert!(
+        handle
+            .authenticate_password(USER, PASSWORD)
+            .await
+            .unwrap()
+            .success()
+    );
+    handle
+}
+
+#[derive(Debug, Default)]
+struct Run {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: Option<u32>,
+    signal: Option<(String, bool, String)>,
+    refused: bool,
+}
+
+impl Run {
+    fn out(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+async fn take(channel: &mut Channel<Msg>, run: &mut Run) -> bool {
+    let message = tokio::time::timeout(WAIT, channel.wait())
+        .await
+        .unwrap_or_else(|_| panic!("the channel is silent: {run:?}"));
+    match message {
+        Some(ChannelMsg::Data { data }) => run.stdout.extend_from_slice(&data),
+        Some(ChannelMsg::ExtendedData { data, .. }) => run.stderr.extend_from_slice(&data),
+        Some(ChannelMsg::ExitStatus { exit_status }) => run.status = Some(exit_status),
+        Some(ChannelMsg::ExitSignal {
+            signal_name,
+            core_dumped,
+            error_message,
+            ..
+        }) => run.signal = Some((format!("{signal_name:?}"), core_dumped, error_message)),
+        Some(ChannelMsg::Failure) => run.refused = true,
+        Some(ChannelMsg::Close) | None => return false,
+        Some(_) => {}
+    }
+    true
+}
+
+async fn finish(mut channel: Channel<Msg>, mut run: Run) -> Run {
+    while !run.refused && take(&mut channel, &mut run).await {}
+    run
+}
+
+async fn read_until(channel: &mut Channel<Msg>, run: &mut Run, needle: &str) {
+    while !run.out().ends_with(needle) && !run.out().contains(needle) {
+        assert!(
+            take(channel, run).await,
+            "closed before {needle:?}: {run:?}"
+        );
+    }
+}
+
+async fn exec(handle: &Handle<AnyKey>, command: &str) -> Run {
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, command).await.unwrap();
+    finish(channel, Run::default()).await
+}
+
+fn str_at<'a>(e: &'a serde_json::Value, p: &str) -> &'a str {
+    e.pointer(p).and_then(|v| v.as_str()).unwrap_or_default()
+}
+
+fn twin_events<'a>(events: &'a [serde_json::Value], state: &str) -> Vec<&'a serde_json::Value> {
+    of_dataset(events, "rshoney.twin")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/twin/state") == state)
+        .collect()
+}
+
+fn command<'a>(events: &'a [serde_json::Value], line: &str) -> &'a serde_json::Value {
+    let commands = of_dataset(events, "rshoney.command");
+    commands
+        .iter()
+        .find(|c| str_at(c, "/process/command_line") == line)
+        .copied()
+        .unwrap_or_else(|| {
+            let lines: Vec<_> = commands
+                .iter()
+                .map(|c| str_at(c, "/process/command_line"))
+                .collect();
+            panic!("no command {line:?} in {lines:?}")
+        })
+}
+
+/// The honey password is in credential events and nowhere else.
+fn assert_password_only_in_credentials(events: &[serde_json::Value]) {
+    for e in events {
+        if dataset(e) != "rshoney.credential" {
+            assert!(!e.to_string().contains(PASSWORD), "{e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_channels_are_carried_to_the_twin_as_the_twin_answers() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            host_key: Some(twin.key.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+
+    let run = exec(&ssh, "id").await;
+    assert_eq!(run.out(), "uid=1000(admin) twin\n", "{run:?}");
+    assert_eq!(run.status, Some(0));
+
+    let run = exec(&ssh, "fail").await;
+    assert_eq!(
+        (run.status, run.stderr.as_slice()),
+        (Some(3), &b"boom\n"[..])
+    );
+    assert!(run.stdout.is_empty());
+
+    // Standard input and its end.
+    let channel = ssh.channel_open_session().await.unwrap();
+    channel.exec(true, "cat").await.unwrap();
+    channel.data_bytes(&b"piped\n"[..]).await.unwrap();
+    channel.eof().await.unwrap();
+    let run = finish(channel, Run::default()).await;
+    assert_eq!((run.out().as_str(), run.status), ("piped\n", Some(0)));
+
+    let run = exec(&ssh, "sig").await;
+    assert_eq!(
+        run.signal,
+        Some(("TERM".into(), true, "bye".into())),
+        "{run:?}"
+    );
+    assert_eq!(run.status, None);
+
+    // Only what the persona accepts of the client's environment, and nothing of the farm's.
+    let channel = ssh.channel_open_session().await.unwrap();
+    channel.set_env(false, "LANG", "C.UTF-8").await.unwrap();
+    channel.set_env(false, "FARM_SECRET", "1").await.unwrap();
+    channel.exec(true, "env").await.unwrap();
+    let run = finish(channel, Run::default()).await;
+    assert_eq!(run.out(), "LANG=C.UTF-8\n");
+
+    let run = exec(&ssh, "big").await;
+    assert_eq!(run.stdout.len(), big().len());
+    assert!(run.stdout == big(), "the bytes came through in order");
+
+    // The program closes its output, the client goes on sending.
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel.exec(true, "half").await.unwrap();
+    let mut run = Run::default();
+    loop {
+        match tokio::time::timeout(WAIT, channel.wait()).await.unwrap() {
+            Some(ChannelMsg::Data { data }) => run.stdout.extend_from_slice(&data),
+            Some(ChannelMsg::Eof) => break,
+            Some(ChannelMsg::Close) | None => panic!("closed before its end of output"),
+            Some(_) => {}
+        }
+    }
+    assert_eq!(run.out(), "first\n");
+    channel.data_bytes(&b"more"[..]).await.unwrap();
+    channel.eof().await.unwrap();
+    let run = finish(channel, run).await;
+    assert_eq!(run.status, Some(7));
+    assert!(twin.log.has("after eof more"));
+
+    // Window changes and signals.
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel.exec(true, "wait").await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "waiting\n").await;
+    channel.window_change(100, 40, 0, 0).await.unwrap();
+    read_until(&mut channel, &mut run, "size 100 40\n").await;
+    channel.signal(Sig::INT).await.unwrap();
+    let run = finish(channel, run).await;
+    assert_eq!(run.signal.map(|s| s.0), Some("INT".into()));
+
+    // The client closes the channel: the twin's is closed as sshd would.
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel.exec(true, "hang").await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "hanging\n").await;
+    channel.close().await.unwrap();
+    twin.log.wait_for("ended hang").await;
+    drop(channel);
+
+    // One twin, one login, with the client of a captured OpenSSH.
+    assert_eq!(twin.connections.load(Ordering::SeqCst), 1);
+    let log = twin.log.lines();
+    assert_eq!(
+        log.iter().filter(|l| l.starts_with("login ")).count(),
+        1,
+        "{log:?}"
+    );
+    assert!(twin.log.has("login admin right true"));
+    assert!(
+        twin.log
+            .has("client SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4")
+    );
+    drop(ssh);
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    assert_password_only_in_credentials(&events);
+    let attached = twin_events(&events, "attached");
+    assert_eq!(attached.len(), 1, "{attached:?}");
+    assert_eq!(str_at(attached[0], "/rshoney/twin/pool"), POOL);
+    assert_eq!(twin_events(&events, "detached").len(), 1);
+    assert!(twin_events(&events, "unavailable").is_empty());
+
+    let fail = command(&events, "fail");
+    assert_eq!(
+        fail.pointer("/process/exit_code"),
+        Some(&3.into()),
+        "{fail}"
+    );
+    assert_eq!(
+        fail.pointer("/rshoney/command/twin"),
+        Some(&true.into()),
+        "{fail}"
+    );
+    assert_eq!(str_at(fail, "/rshoney/command/interface"), "shell");
+    let output = str_at(fail, "/rshoney/command/output/sha256");
+    assert_eq!(farm.object(output).as_deref(), Some(&b"boom\n"[..]));
+    let sig = command(&events, "sig");
+    assert_eq!(str_at(sig, "/rshoney/command/exit_signal"), "TERM", "{sig}");
+    command(&events, "id");
+    command(&events, "hang");
+    let big = command(&events, "big");
+    assert_eq!(
+        big.pointer("/rshoney/command/output_truncated"),
+        Some(&true.into()),
+        "{big}"
+    );
+
+    // What the command read of its input is kept, as the emulator keeps it.
+    assert!(
+        of_dataset(&events, "rshoney.ssh")
+            .iter()
+            .any(|e| e.pointer("/rshoney/ssh/input_bytes") == Some(&6.into())),
+    );
+
+    // The clear text of the channels is in the recording, both ways.
+    let summary = summaries(&events)[0];
+    let digest = str_at(summary, "/rshoney/capture/manifest_sha256");
+    let bytes = farm.object(digest).expect("manifest stored");
+    let key = farm.node().manifest_key();
+    let manifest = rsh_recorder::verify_manifest_json(&bytes, std::slice::from_ref(&key))
+        .unwrap_or_else(|e| panic!("manifest: {e}"));
+    let channels: Vec<_> = manifest
+        .streams
+        .iter()
+        .filter(|s| {
+            s.label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("ssh-twin-channel:"))
+        })
+        .collect();
+    assert!(!channels.is_empty(), "{:?}", manifest.streams);
+    assert!(channels.iter().any(|s| s.bytes_seen.inbound > 0));
+    assert!(
+        channels.iter().any(|s| s.bytes_seen.outbound >= 4 << 20),
+        "{channels:?}"
+    );
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_on_a_terminal_is_read_line_by_line() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            twin_shell: "  limits: { line_quiet_ms: 300 }\n".into(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm-256color", 100, 30, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    // MOTD and prompt are the twin's; nothing is added.
+    assert_eq!(run.out(), "Welcome to the twin\r\n$ ");
+    let type_line = async |channel: &mut Channel<Msg>, run: &mut Run, keys: &str, answer: &str| {
+        run.stdout.clear();
+        for key in keys.bytes() {
+            channel.data_bytes(vec![key]).await.unwrap();
+            if key != b'\r' && key != b'\t' {
+                // The echo, so that the line is typed after the prompt.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        read_until(channel, run, answer).await;
+    };
+    type_line(&mut channel, &mut run, "whoami\r", "admin\r\n$ ").await;
+    type_line(
+        &mut channel,
+        &mut run,
+        "cat /etc/hostn\t\r",
+        "twin-host\r\n$ ",
+    )
+    .await;
+    type_line(&mut channel, &mut run, "passwd\r", "Password: ").await;
+    type_line(&mut channel, &mut run, "hunter2x\r", "updated\r\n$ ").await;
+    // The quiet after it: the command is reported though nothing else is typed.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    channel.data_bytes(&b"exit\r"[..]).await.unwrap();
+    let run = finish(channel, run).await;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        twin.log
+            .has("start Shell user admin pty Some(\"xterm-256color 100x30\")")
+    );
+    drop(ssh);
+
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    for line in ["whoami", "cat /etc/hostname", "passwd", "exit"] {
+        let c = command(&events, line);
+        assert_eq!(str_at(c, "/rshoney/command/read"), "screen", "{c}");
+        assert!(c.pointer("/process/exit_code").is_none(), "{c}");
+    }
+    let secret = command(&events, "hunter2x");
+    assert_eq!(
+        secret.pointer("/rshoney/command/echoed"),
+        Some(&false.into())
+    );
+    assert_eq!(str_at(secret, "/rshoney/command/access"), "credential");
+    let whoami = command(&events, "whoami");
+    let output = str_at(whoami, "/rshoney/command/output/sha256");
+    assert!(
+        farm.object(output).is_some_and(|o| o.starts_with(b"admin")),
+        "{whoami}"
+    );
+    // Everything typed, as one object.
+    let typed = of_dataset(&events, "rshoney.ssh")
+        .iter()
+        .find_map(|e| {
+            let d = str_at(e, "/rshoney/ssh/typed_data/sha256");
+            (!d.is_empty()).then(|| d.to_owned())
+        })
+        .unwrap_or_else(|| panic!("nothing typed was stored"));
+    assert_eq!(
+        farm.object(&typed).as_deref(),
+        Some(&b"whoami\rcat /etc/hostn\t\rpasswd\rhunter2x\rexit\r"[..])
+    );
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_without_a_terminal_takes_lines() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    let channel = ssh.channel_open_session().await.unwrap();
+    channel.request_shell(true).await.unwrap();
+    channel.data_bytes(&b"whoami\nnope\n"[..]).await.unwrap();
+    channel.eof().await.unwrap();
+    let run = finish(channel, Run::default()).await;
+    assert_eq!(run.out(), "admin\nsh: nope: not found\n");
+    assert_eq!(run.status, Some(0));
+    drop(ssh);
+    let events = farm.wait_summaries(1).await;
+    for line in ["whoami", "nope"] {
+        assert_eq!(
+            str_at(command(&events, line), "/rshoney/command/read"),
+            "typed"
+        );
+    }
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_twin_the_fallback_answers() {
+    // The twin refuses the login.
+    let twin = engine_twin().await;
+    twin.refuse.store(true, Ordering::SeqCst);
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    let run = exec(&ssh, "id").await;
+    assert_eq!(
+        run.out(),
+        "uid=0(root) gid=0(root)\n",
+        "the emulator: {run:?}"
+    );
+    let run = exec(&ssh, "id").await;
+    assert_eq!(run.status, Some(0));
+    drop(ssh);
+    let events = farm.wait_summaries(1).await;
+    assert_password_only_in_credentials(&events);
+    let unavailable = twin_events(&events, "unavailable");
+    assert_eq!(
+        unavailable.len(),
+        1,
+        "tried once a connection: {unavailable:?}"
+    );
+    assert!(
+        str_at(unavailable[0], "/rshoney/twin/reason").contains("refused the login"),
+        "{unavailable:?}"
+    );
+    assert!(twin_events(&events, "attached").is_empty());
+    farm.stop().await;
+
+    // The same, refusing: no session at all.
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            twin_shell: "  fallback: refuse\n".into(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    let run = exec(&ssh, "id").await;
+    assert!(run.refused && run.stdout.is_empty(), "{run:?}");
+    farm.stop().await;
+}
+
+/// A server that does to each connection what `mode` says.
+async fn broken_twin(mode: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    if mode == "closed port" {
+        return addr;
+    }
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            match mode {
+                "silent" => held.push(stream),
+                "banner then silent" => {
+                    let _ = stream.write_all(b"SSH-2.0-OpenSSH_10.0p2\r\n").await;
+                    held.push(stream);
+                }
+                "garbage" => {
+                    let _ = stream.write_all(&[0xff; 4096]).await;
+                    held.push(stream);
+                }
+                "garbage after banner" => {
+                    let _ = stream.write_all(b"SSH-2.0-x\r\n").await;
+                    let _ = stream.write_all(&[0xff; 4096]).await;
+                    held.push(stream);
+                }
+                _ => drop(stream),
+            }
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_twin_that_stalls_sends_garbage_or_closes_is_given_up_in_time() {
+    for mode in [
+        "silent",
+        "banner then silent",
+        "garbage",
+        "garbage after banner",
+        "closes",
+        "closed port",
+    ] {
+        let target = broken_twin(mode).await;
+        let (mut farm, _dir) = twin_farm(
+            target,
+            Setup {
+                twin_shell: "  login_timeout_ms: 1500\n".into(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let ssh = login(&farm).await;
+        let start = Instant::now();
+        let run = exec(&ssh, "id").await;
+        assert_eq!(run.out(), "uid=0(root) gid=0(root)\n", "{mode}: {run:?}");
+        assert!(start.elapsed() < Duration::from_secs(15), "{mode}");
+        drop(ssh);
+        let events = farm.wait_summaries(1).await;
+        assert_eq!(twin_events(&events, "unavailable").len(), 1, "{mode}");
+        farm.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_twin_that_presents_another_key_is_not_used() {
+    let twin = engine_twin().await;
+    let other = HostKey::generate("ssh-ed25519", &SystemEnv::new())
+        .unwrap()
+        .openssh_public();
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            host_key: Some(other),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    let run = exec(&ssh, "id").await;
+    assert_eq!(run.out(), "uid=0(root) gid=0(root)\n", "{run:?}");
+    drop(ssh);
+    let events = farm.wait_summaries(1).await;
+    let unavailable = twin_events(&events, "unavailable");
+    assert!(
+        str_at(unavailable[0], "/rshoney/twin/reason").contains("host key SHA256:"),
+        "{unavailable:?}"
+    );
+    assert!(!twin.log.has("login"), "the password was not sent to it");
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actor_given_a_twin_does_not_meet_the_emulator_later() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), "uid=1000(admin) twin\n");
+    drop(ssh);
+    farm.wait_summaries(1).await;
+
+    // No twin to be had any more: the emulator would be another machine.
+    twin.refuse.store(true, Ordering::SeqCst);
+    let ssh = login(&farm).await;
+    let run = exec(&ssh, "id").await;
+    assert!(run.refused && run.stdout.is_empty(), "{run:?}");
+    drop(ssh);
+    farm.wait_summaries(2).await;
+    farm.stop().await;
+    // Across a restart it is the twin manager's memory, kept in the state store.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_ends_the_channels_on_a_twin() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel.exec(true, "hang").await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "hanging\n").await;
+    let start = Instant::now();
+    let stopping = tokio::spawn(async move {
+        farm.stop().await;
+        farm
+    });
+    let run = finish(channel, run).await;
+    assert_eq!(
+        run.status, None,
+        "a machine that goes away says nothing: {run:?}"
+    );
+    let farm = stopping.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(20));
+    twin.log.wait_for("ended hang").await;
+    let events = farm.event_values();
+    command(&events, "hang");
+    assert_eq!(twin_events(&events, "detached").len(), 1, "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_channel_and_a_shell_share_one_twin() {
+    let twin = engine_twin().await;
+    let forwarding = "forwarding:\n  direct_tcpip:\n    rules:\n      - { ports: [2222], action: !twin { service: ssh } }\n";
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            more: forwarding.into(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.status, Some(0));
+    // A forwarded channel to the twin, closed again.
+    let mut forwarded = ssh
+        .channel_open_direct_tcpip("127.0.0.1", 2222, "127.0.0.1", 40000)
+        .await
+        .unwrap();
+    let mut run = Run::default();
+    read_until(&mut forwarded, &mut run, "SSH-2.0-OpenSSH").await;
+    forwarded.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The shell's twin is still there.
+    assert_eq!(exec(&ssh, "id").await.out(), "uid=1000(admin) twin\n");
+    drop(forwarded);
+    drop(ssh);
+    let events = farm.wait_summaries(1).await;
+    assert!(twin_events(&events, "unavailable").is_empty(), "{events:?}");
+    let ids: std::collections::BTreeSet<_> = twin_events(&events, "attached")
+        .iter()
+        .map(|e| str_at(e, "/rshoney/twin/id").to_owned())
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    farm.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files, with the OpenSSH tools
+// ---------------------------------------------------------------------------------------------
+
+/// Runs `sftp` or `scp` with the password given, against the farm's port.
+async fn tool(ssh: &OpenSsh, name: &str, port: u16, args: &[&str]) -> Option<std::process::Output> {
+    let bin = find_tool(name)?;
+    let mut c = tokio::process::Command::new(bin);
+    c.args(["-F", "/dev/null", "-P", &port.to_string()]);
+    let known = format!("UserKnownHostsFile={}", ssh.known_hosts().display());
+    for o in [
+        known.as_str(),
+        "GlobalKnownHostsFile=/dev/null",
+        "StrictHostKeyChecking=accept-new",
+        "HostKeyAlias=rsh-farm-ssh-twin",
+        "IdentityAgent=none",
+        "IdentitiesOnly=yes",
+        "PubkeyAuthentication=no",
+        "PreferredAuthentications=password",
+        "NumberOfPasswordPrompts=1",
+        "UpdateHostKeys=no",
+        "ControlMaster=no",
+        "ControlPath=none",
+        // `sftp -b` turns batch mode on, after this.
+        "BatchMode=no",
+    ] {
+        c.arg("-o").arg(o);
+    }
+    c.args(args)
+        .env("SSH_ASKPASS", ssh.dir.path().join("askpass.sh"))
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("DISPLAY", ":0")
+        .env("HOME", ssh.dir.path())
+        .env("RSH_TEST_PASSWORD", PASSWORD)
+        .current_dir(ssh.dir.path())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(WAIT, c.output())
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not end"))
+        .unwrap();
+    Some(out)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_sftp_and_scp_work_on_the_twins_files() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    if find_tool("sftp").is_none() || find_tool("scp").is_none() {
+        eprintln!("skipped: no sftp or scp on PATH");
+        return;
+    }
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    let local = ssh.dir.path();
+    let payload: Vec<u8> = (0..300_000usize).map(|i| (i % 253) as u8).collect();
+    std::fs::write(local.join("payload.bin"), &payload).unwrap();
+    let batch = "mkdir /tmp/x\n\
+                 put payload.bin /tmp/x/p.bin\n\
+                 chmod 700 /tmp/x/p.bin\n\
+                 rename /tmp/x/p.bin /tmp/x/run\n\
+                 ls -l /tmp/x\n\
+                 get /tmp/x/run back.bin\n\
+                 get /etc/hostname name.txt\n\
+                 -get /etc/absent nothing\n\
+                 rm /etc/hostname\n";
+    std::fs::write(local.join("batch"), batch).unwrap();
+    let out = tool(&ssh, "sftp", port, &["-b", "batch", "admin@127.0.0.1"])
+        .await
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("not found") || stderr.contains("No such file"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("-rwx------") && stdout.contains("admin"),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read(local.join("back.bin")).unwrap(), payload);
+    assert_eq!(
+        std::fs::read(local.join("name.txt")).unwrap(),
+        b"twin-host\n"
+    );
+    let run = twin.files.get("/tmp/x/run").expect("renamed in the twin");
+    assert_eq!(run.data, payload);
+    assert_eq!(run.mode & 0o7777, 0o700);
+    assert!(twin.files.get("/etc/hostname").is_none());
+
+    // scp in both its protocols, with times and mode preserved.
+    std::fs::write(local.join("old.sh"), b"#!/bin/sh\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(local.join("old.sh"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+    }
+    for (flag, name) in [("-O", "/tmp/legacy.sh"), ("-s", "/tmp/sftp.sh")] {
+        let target = format!("admin@127.0.0.1:{name}");
+        let out = tool(&ssh, "scp", port, &[flag, "-p", "old.sh", &target])
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{flag}: {out:?}");
+        let written = twin.files.get(name).expect("uploaded to the twin");
+        assert_eq!(written.data, b"#!/bin/sh\n");
+        assert_eq!(written.mode & 0o7777, 0o777, "{flag}: kept past the umask");
+        let source = std::fs::metadata(local.join("old.sh")).unwrap();
+        let mtime = source
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(u64::from(written.mtime), mtime, "{flag}");
+    }
+    let out = tool(
+        &ssh,
+        "scp",
+        port,
+        &["-O", "admin@127.0.0.1:/tmp/x/run", "again.bin"],
+    )
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(local.join("again.bin")).unwrap(), payload);
+
+    // What the twin's file system refuses is the client's answer.
+    std::fs::write(local.join("huge.bin"), vec![0u8; 9 << 20]).unwrap();
+    let out = tool(
+        &ssh,
+        "scp",
+        port,
+        &["-s", "huge.bin", "admin@127.0.0.1:/tmp/huge"],
+    )
+    .await
+    .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+
+    let events = farm.wait_summaries(5).await;
+    assert_events_valid(&events);
+    assert_password_only_in_credentials(&events);
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&payload));
+    let files = of_dataset(&events, "rshoney.file");
+    assert!(
+        files
+            .iter()
+            .any(|f| str_at(f, "/file/path") == "/tmp/x/p.bin"
+                && str_at(f, "/file/hash/sha256") == digest),
+        "{files:?}"
+    );
+    assert_eq!(farm.object(&digest).as_deref(), Some(payload.as_slice()));
+    assert_eq!(
+        twin.connections.load(Ordering::SeqCst),
+        5,
+        "one twin a connection"
+    );
+    farm.stop().await;
+}
