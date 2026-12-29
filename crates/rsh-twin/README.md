@@ -156,6 +156,9 @@ length and a JSON object `{"v":1,"request":…}` / `{"v":1,"reply":…}`. The re
 `TwinDriver` operations and `describe` (instance, driver, capabilities per kind, slot
 addresses, `abandon_after_ms`); `watch` answers when the twin ends. Errors keep the
 `TwinError` kind, with host paths removed (the agent's log has the whole text).
+The farm and the agent beside it are of one release: a request or answer of another version, or
+of another shape, is refused, and the farm then serves without twins and says that its agent
+does not answer. Raise `VERSION` with every change of a request or reply once a release has one.
 
 **Instances.** A restarted agent gives its slots out again from the first, while the farm may
 still hold a lease on a twin that was in one: another session's traffic would bear the same

@@ -186,6 +186,9 @@ systemctl daemon-reload
 systemctl enable --now rsh-twin-agent.service
 ```
 
+Install it from the release of `rsh-farm`, and restart both after an upgrade: with another
+version of the agent the farm serves without twins (alert `RshTwinAgentAway`).
+
 ```yaml
 # /etc/rsh/twin-agent.yaml
 socket: { path: /run/rsh-twin-agent/agent.sock, group: 65533, mode: "0660", allow_uids: [65533] }
