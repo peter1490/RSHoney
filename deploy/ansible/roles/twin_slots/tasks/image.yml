@@ -1,8 +1,8 @@
 ---
 # The image was built elsewhere (twins/debian/build.sh needs the network of
-# snapshot.debian.org, which a farm node has not) and copied here whole. The
-# digests of its manifest are checked after ownership is root's, so that what is
-# checked is what stays.
+# snapshot.debian.org, which a farm node has not) and copied here whole. Its
+# manifest lists every file of the directory; the digests are checked after
+# ownership is root's, so that what is checked is what stays.
 - name: Look at the image directory
   ansible.builtin.stat:
     path: "{{ twin_slots_image_dir }}"
@@ -26,6 +26,9 @@
     - host-keys/ssh_host_ed25519_key
     - host-keys/ssh_host_ecdsa_key
     - host-keys/ssh_host_rsa_key
+    - host-keys/ssh_host_ed25519_key.pub
+    - host-keys/ssh_host_ecdsa_key.pub
+    - host-keys/ssh_host_rsa_key.pub
   register: twin_slots_files
 
 - name: Refuse an image directory that is not one
@@ -68,6 +71,9 @@
     - { path: /host-keys/ssh_host_ed25519_key, mode: "0600" }
     - { path: /host-keys/ssh_host_ecdsa_key, mode: "0600" }
     - { path: /host-keys/ssh_host_rsa_key, mode: "0600" }
+    - { path: /host-keys/ssh_host_ed25519_key.pub, mode: "0600" }
+    - { path: /host-keys/ssh_host_ecdsa_key.pub, mode: "0600" }
+    - { path: /host-keys/ssh_host_rsa_key.pub, mode: "0600" }
   loop_control:
     label: "{{ item.path | default('.', true) }}"
 
@@ -126,12 +132,44 @@
     fail_msg: "twin-net.conf of {{ twin_slots_image_dir }} does not agree with its kind.yaml"
     quiet: true
 
+- name: List what is in the image directory
+  ansible.builtin.find:
+    paths: "{{ twin_slots_image_dir }}"
+    file_type: any
+    recurse: true
+    hidden: true
+  register: twin_slots_found
+
+- name: Refuse a manifest that does not list exactly the files of the image
+  ansible.builtin.assert:
+    that:
+      - required | difference(listed) | length == 0
+      - there | symmetric_difference(listed) | length == 0
+      - twin_slots_found.files | selectattr('islnk') | list | length == 0
+    fail_msg: >-
+      manifest.json of {{ twin_slots_image_dir }} does not list exactly the files
+      of the image, none of them a link. On one side only:
+      {{ there | symmetric_difference(listed) | join(' ') | default('none', true) }}.
+      Needed and not listed: {{ required | difference(listed) | join(' ') | default('none', true) }}.
+      An image built by an older twins/debian/build.sh lists its boot files only:
+      build it again and copy the whole directory.
+    quiet: true
+  vars:
+    listed: "{{ twin_slots_manifest.files.keys() | list }}"
+    required: >-
+      {{ twin_slots_files.results | map(attribute='item')
+         | reject('in', ['manifest.json', 'host-keys']) | list }}
+    there: >-
+      {{ twin_slots_found.files | rejectattr('isdir') | map(attribute='path')
+         | map('regex_replace', '^' ~ (twin_slots_image_dir | regex_escape) ~ '/', '')
+         | reject('equalto', 'manifest.json') | list }}
+
 - name: Digest the image
   ansible.builtin.stat:
     path: "{{ twin_slots_image_dir }}/{{ item }}"
     checksum_algorithm: sha256
   register: twin_slots_digests
-  loop: [vmlinuz, initrd.img, disk.img]
+  loop: "{{ twin_slots_manifest.files.keys() | list }}"
 
 - name: Refuse a file that is not the one the build wrote
   ansible.builtin.assert:

@@ -36,7 +36,7 @@ snapshot.debian.org), `INSTALL_DIR` (where the output will live, for the paths i
 | `disk.img` | GPT, one ext4 root (`/dev/vda1`), sparse; 8 GiB virtual and about 650 MB real for the shipped persona |
 | `kind.yaml` | the entry for `twins.pool.kinds` of a farm: driver `firecracker`, boot source, private writable root, network set up by the guest |
 | `host-keys/` | the image's SSH host keys (`ssh_host_{rsa,ecdsa,ed25519}_key` and `.pub`), mode 0600. **Secret** |
-| `manifest.json` | snapshot date, kernel, every package with its version, digests of the three boot files and of the persona file |
+| `manifest.json` | snapshot date, kernel, every package with its version, the digest of the persona source, and the digest and size of every other file of this directory (`files`, by path). `deploy` refuses a directory that does not hold exactly those |
 | `persona.json` | the checked persona, passwords included, mode 0600 |
 | `twin-net.conf` | `GUEST_ADDRESS`, `GUEST_PREFIX`, `GATEWAY`, `SERVICE_PORTS` for the slots |
 

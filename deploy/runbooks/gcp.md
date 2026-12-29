@@ -317,19 +317,30 @@ ssh BUILD 'sudo tar -C /var/lib/rsh-twin -cSzf - debian' |
 ```
 
 Then, on the farm VM, check it and put it in place with one command. `MANIFEST_SHA256` is the
-third digest printed above, for `manifest.json`. The swap happens only if every digest
-matches, and it is one step: there is no moment with half an image.
+third digest printed above, for `manifest.json`, which lists every file of the image. The
+swap happens only if the directory holds exactly the files the manifest lists and every
+digest matches, and it is one step: there is no moment with half an image.
 
 ```sh
 sudo mkdir -p /var/lib/rsh-twin/debian    # the first time there is nothing to swap with
 cd /var/lib/rsh-twin/next/debian
 echo 'MANIFEST_SHA256  manifest.json' | sha256sum -c &&
-  python3 -c 'import json; [print(f["sha256"], " " + n) for n, f in json.load(open("manifest.json"))["files"].items()]' | sudo sha256sum -c &&
+  sudo python3 -I -c '
+import json, os
+listed = json.load(open("manifest.json"))["files"]
+there = {os.path.relpath(os.path.join(d, n)) for d, _, names in os.walk(".") for n in names}
+if there - {"manifest.json"} != set(listed):
+    raise SystemExit(f"listed and there differ: {sorted(there ^ set(listed))}")
+for name, f in listed.items():
+    print(f["sha256"], " " + name)
+' | sudo sha256sum -c &&
   sudo mv -T --exchange /var/lib/rsh-twin/next/debian /var/lib/rsh-twin/debian
 ```
 
 Check: every line says `OK`, and `sudo ls /var/lib/rsh-twin/debian` shows `manifest.json`,
-`kind.yaml`, `disk.img`, `vmlinuz`, `initrd.img` and `host-keys`.
+`kind.yaml`, `twin-net.conf`, `persona.json`, `disk.img`, `vmlinuz`, `initrd.img` and
+`host-keys`. If it stops with "listed and there differ" and names most of the files, the
+image was built by an older `build.sh`: build it again.
 
 For a later image: run step 11 right after the swap. Until then the agent holds the old
 `kind.yaml` and the farm the old host keys, and a twin that cannot start leaves the emulator
