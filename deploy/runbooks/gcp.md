@@ -480,5 +480,9 @@ your mirror; reboots are yours to plan.
   the data disk is labelled `encryption=google-managed`. The recordings on it hold what intruders typed, passwords
   included: decide with your DPO whether that is enough.
 - A farm with twins has no fetch egress host: `farm_fetch_proxy` is refused.
+- The farm's account can query Google's resolver (169.254.169.254, port 53), which answers
+  for public names: a process that took over the farm could send data out in the queries. The
+  farm needs the resolver for its own names, so no firewall rule of the VM closes it
+  ([zones](../zones/README.md)).
 - Not tried: x86_64, Secure Boot with nested virtualisation, the sensor image on Compute
   Engine, the control plane reached across the internet.
