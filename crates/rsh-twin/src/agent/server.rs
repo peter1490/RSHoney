@@ -86,6 +86,8 @@ struct Inner {
     kinds: BTreeMap<TwinKind, TwinSpec>,
     slots: Vec<IpAddr>,
     twins: Mutex<HashMap<TwinId, Twin>>,
+    /// The ids whose destroy is under way. Locked after `twins`.
+    ending: Mutex<HashMap<TwinId, Turns>>,
     connections: Arc<Semaphore>,
     requests: Semaphore,
     watches: Semaphore,
@@ -108,6 +110,33 @@ impl std::fmt::Debug for Server {
             .field("driver", &self.inner.driver.name())
             .field("socket", &self.inner.options.socket.path)
             .finish_non_exhaustive()
+    }
+}
+
+/// The destroys of one id.
+#[derive(Default)]
+struct Turns {
+    /// Held by the one that runs.
+    lock: Arc<tokio::sync::Mutex<()>>,
+    /// Running and waiting.
+    count: usize,
+}
+
+/// A destroy under way: its id is not given out until the last one of it is dropped.
+struct Ending<'a> {
+    inner: &'a Inner,
+    id: &'a TwinId,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        let mut ending = self.inner.ending.lock();
+        if let Some(turns) = ending.get_mut(self.id) {
+            turns.count = turns.count.saturating_sub(1);
+            if turns.count == 0 {
+                ending.remove(self.id);
+            }
+        }
     }
 }
 
@@ -154,6 +183,7 @@ impl Server {
                 kinds: by_name,
                 slots,
                 twins: Mutex::new(HashMap::new()),
+                ending: Mutex::new(HashMap::new()),
                 activity: Mutex::new(Activity {
                     last: Instant::now(),
                     busy: 0,
@@ -615,6 +645,12 @@ impl Server {
             if self.inner.stopping.load(Ordering::SeqCst) {
                 return Err(Failure::Busy("the twin agent is stopping"));
             }
+            // What a destroy still removes must not be the new twin's.
+            if self.inner.ending.lock().contains_key(&id) {
+                return Err(Failure::Busy(
+                    "the twin of this id is still being destroyed",
+                ));
+            }
             if twins.contains_key(&id) {
                 return Err(TwinError::driver(
                     self.inner.driver.name(),
@@ -664,10 +700,25 @@ impl Server {
         }
     }
 
+    /// Destroys one twin. The destroys of an id take turns, and until the last has ended no
+    /// `prepare` of it is taken: a driver finds what it removes by the id. A `prepare`
+    /// already running is not waited for; the driver's destroy ends it.
     async fn destroy(&self, id: &TwinId) -> Result<(), TwinError> {
-        if let Some(t) = self.inner.twins.lock().get_mut(id) {
-            t.doomed = true;
-        }
+        let (lock, _ending) = {
+            let mut twins = self.inner.twins.lock();
+            if let Some(t) = twins.get_mut(id) {
+                t.doomed = true;
+            }
+            let mut ending = self.inner.ending.lock();
+            let turns = ending.entry(id.clone()).or_default();
+            turns.count = turns.count.saturating_add(1);
+            let ending = Ending {
+                inner: &self.inner,
+                id,
+            };
+            (turns.lock.clone(), ending)
+        };
+        let _turn = lock.lock().await;
         let ms = self.inner.options.timeouts.destroy_ms;
         bounded("destroy", ms, self.inner.driver.destroy(id)).await?;
         self.forget(id);

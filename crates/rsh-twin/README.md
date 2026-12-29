@@ -171,7 +171,9 @@ kind it does not have, or whose spec is not equal to its own (the error names th
 differ; limits may be lower, never higher), or that counts on another instance; a second twin
 of a live id; more twins than `max_twins`. Ids are `TwinId`s, so
 nothing a caller sends becomes a path or an argument. Connections, operations at once, watches,
-the time to send a request and each operation's time are bounded. A destroy waits for no turn.
+the time to send a request and each operation's time are bounded. A destroy waits for no turn
+but that of another destroy of the same id; until the last has ended, a `prepare` of the id is
+refused.
 
 **What it undoes.** Operations run in tasks of their own, so a caller that leaves cancels
 nothing half-way; a twin made for a caller that left is destroyed, as is one destroyed while

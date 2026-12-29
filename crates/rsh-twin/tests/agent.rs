@@ -43,6 +43,10 @@ struct TestDriver {
     /// While set, a `prepare` waits for a permit.
     gate: Mutex<Option<Arc<Semaphore>>>,
     preparing: AtomicUsize,
+    /// While set, a `destroy` waits for a permit.
+    destroy_gate: Mutex<Option<Arc<Semaphore>>>,
+    /// The `destroy`s that reached the driver.
+    destroys: AtomicUsize,
     identity: Mutex<Option<TwinNetworkIdentity>>,
     /// The spec of the last `prepare`.
     given: Mutex<Option<TwinSpec>>,
@@ -120,8 +124,15 @@ impl TwinDriver for TestDriver {
     }
 
     fn destroy<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
-        self.called();
-        self.memory.destroy(id)
+        Box::pin(async move {
+            self.called();
+            self.destroys.fetch_add(1, Ordering::SeqCst);
+            let gate = self.destroy_gate.lock().clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("gate").forget();
+            }
+            self.memory.destroy(id).await
+        })
     }
 
     fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
@@ -1160,6 +1171,44 @@ async fn a_prepare_that_counts_on_another_instance_is_refused() {
     let (why, _) = refused(ask(&socket, &stale).await);
     assert_eq!(why, ErrorKind::Restarted);
     assert_eq!(fresh.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn one_destroy_of_an_id_runs_at_a_time_and_the_id_is_not_given_out_meanwhile() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let gate = Arc::new(Semaphore::new(0));
+    *driver.destroy_gate.lock() = Some(gate.clone());
+    let _agent = Agent::start(options(&socket), driver.clone());
+    let destroy = |n: u32| {
+        let socket = socket.clone();
+        tokio::spawn(async move { ask(&socket, &Request::Destroy { id: id(n) }).await })
+    };
+    let reached = || driver.destroys.load(Ordering::SeqCst);
+
+    // A twin the agent does not know: the driver still looks for what is left of it.
+    let first = destroy(1);
+    until("the driver destroys", || reached() == 1).await;
+    let second = destroy(1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(reached(), 1, "the second waits for the first");
+    // Another id is not held up.
+    let other = destroy(2);
+    until("the other is destroyed beside it", || reached() == 2).await;
+    // What is still being removed must not be the new twin's.
+    let (why, detail) = refused(ask(&socket, &prepare_of(&socket, 1).await).await);
+    assert_eq!(why, ErrorKind::Busy, "{detail}");
+
+    gate.add_permits(8);
+    for done in [first, second, other] {
+        assert_eq!(done.await.expect("task"), Reply::Done);
+    }
+    assert_eq!(reached(), 3);
+    assert_eq!(
+        ask(&socket, &prepare_of(&socket, 1).await).await,
+        Reply::Done
+    );
 }
 
 /// An agent whose answers the test chooses. It never answers a watch.
