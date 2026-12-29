@@ -12,6 +12,7 @@ on the private host, to see what the guest sends arrive.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import select
@@ -31,6 +32,37 @@ PLATFORM = r"rshoney|rsh-twin|rsh_twin|rshtw|honeypot|honeytoken|\bhoney|\bdecoy
 # What the stand-in listener answers every name with.
 SINK = "198.51.100.77"
 SO_ORIGINAL_DST = 80
+# What the health checks of the farm and of the twin driver do: connect, then leave without
+# logging in. Prints how many of the connections were answered with a banner.
+PROBES = """
+import socket, sys
+answered = 0
+for _ in range(int(sys.argv[2])):
+    with socket.create_connection((sys.argv[1], 22), timeout=5) as s:
+        answered += s.recv(64).startswith(b"SSH-2.0-")
+print(answered)
+"""
+# No file of the image is older than what it was made from.
+DATES = """stat -c %Y /boot/vmlinuz-* /boot/initrd.img-* | tr '\\n' ' '; echo
+echo "newer-than-their-list: $(for f in /var/lib/dpkg/info/*.md5sums; do
+  l=${f%.md5sums}.list
+  [ "$(stat -c %Y "$f")" -le "$(stat -c %Y "$l")" ] || basename "$f"
+done | head -3 | tr '\\n' ' ')"
+[ "$(stat -c %Y /usr/sbin/sshd)" -le "$(stat -c %Y /var/lib/dpkg/info/openssh-server.list)" ] && echo sshd-before-its-list
+"""
+HOME_DATES = """for h in /root /home/*; do find "$h" -mindepth 1 -newer "$h" -print -quit; done"""
+
+
+def farm_logins(hostname):
+    """The SSH logins of the farm's persona of this host, from the repository's catalogue."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    logins = {}
+    for path in glob.glob(os.path.join(here, "../../../deploy/compose/catalog/personas/*.yaml")):
+        with open(path, encoding="utf-8") as fh:
+            document = yaml.safe_load(fh)
+        if document["host"]["hostname"] == hostname:
+            logins.update({a["username"]: a["password"] for a in document["accounts"] if "ssh" in a["services"]})
+    return logins
 
 
 def dns_answer(query):
@@ -160,10 +192,9 @@ class Vm:
             self.process.wait()
         if os.path.exists(f"/run/netns/{self.host_ns}"):
             self.net("down")
+            # What twin-net.sh kept for this run's own private host.
+            shutil.rmtree(f"/run/rsh-twin-net/{os.stat(f'/run/netns/{self.host_ns}').st_ino}", ignore_errors=True)
             subprocess.run(["ip", "netns", "del", self.host_ns], check=False)
-        # twin-net.sh's lock of this run's own prefix.
-        if os.path.exists(f"/run/twin-net-{self.prefix}.lock"):
-            os.unlink(f"/run/twin-net-{self.prefix}.lock")
 
     def options(self):
         return [
@@ -223,6 +254,28 @@ def run(vm, checks):
     code, out, err = guest("systemctl --failed --no-legend --plain\n")
     checks.check("systemctl --failed is empty", code == 0 and out == "", out + err)
 
+    # Before anything is written in the guest.
+    code, out, err = guest(DATES)
+    lines = out.split("\n")
+    kernel, initrd = (int(n) for n in lines[0].split())
+    checks.check("the initrd is not older than its kernel", initrd >= kernel, out)
+    checks.check("dpkg's lists are not older than what they list", lines[1:] == ["newer-than-their-list: ", "sshd-before-its-list"], out + err)
+    if admin:
+        code, out, err = guest(f"{sudo('sh -c ' + shlex.quote(HOME_DATES))}\n", admin)
+        checks.check("no home directory is older than what is in it", code == 0 and out == "", out + err)
+
+    probed = vm.on_host(["python3", "-I", "-c", PROBES, vm.address, "60"], capture_output=True, text=True, timeout=120)
+    checks.check("60 connections that leave at once are all answered", probed.stdout.strip() == "60", probed.stdout + probed.stderr)
+    after = vm.ssh(first["name"], first["password"], "true\n")
+    checks.check("a login from the same address still works after them", after.returncode == 0, after.stderr)
+    if admin:
+        code, out, err = guest(f"{sudo('journalctl -b -t sshd -t sshd-session --no-pager -o cat')} | grep -F {net['gateway']} | sed 's/port [0-9]*/port N/' | sort | uniq -c | sort -rn | head -5\n", admin)
+        print("  info  what the journal keeps of them:\n" + "\n".join("          " + l for l in out.split("\n")))
+
+    for name, secret in farm_logins(host["hostname"]).items():
+        answer = vm.ssh(name, secret, "id -un\n")
+        checks.check(f"farm persona's {name}: its password logs in", answer.stdout.split() == [name], answer.stderr)
+
     for account in accounts:
         name = account["name"]
         code, out, err = guest("id -un; hostname; hostname -f\n", account)
@@ -272,6 +325,8 @@ rm ~/probe /tmp/probe /var/tmp/probe; sudo rm /etc/probe /opt/probe
     done = vm.transfer("sftp", first["name"], first["password"], ["-b", batch, remote])
     same = done.returncode == 0 and open(payload, "rb").read() == open(payload + ".sftp", "rb").read()
     checks.check("sftp upload and download", same, done.stderr)
+    done = vm.transfer("sftp", first["name"], first["password"], ["-s", "/usr/lib/openssh/sftp-server", "-b", batch, remote])
+    checks.check("sftp-server also runs as a command", done.returncode == 0, done.stderr)
     up = vm.transfer("scp", first["name"], first["password"], [payload, f"{remote}:copy.bin"])
     down = vm.transfer("scp", first["name"], first["password"], ["-O", f"{remote}:copy.bin", payload + ".scp"])
     same = up.returncode == 0 and down.returncode == 0 and open(payload, "rb").read() == open(payload + ".scp", "rb").read()

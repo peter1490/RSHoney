@@ -3,9 +3,13 @@
     python3 -m unittest discover -s twins/debian/tests
 """
 
+import ast
 import copy
 import importlib.util
+import os
+import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -19,13 +23,18 @@ ENGINE = HERE.parent.parent / "crates/rsh-proto-ssh/tests/fixtures/captured-open
 PERSONA = HERE / "personas/illustrative-jump-01.yaml"
 
 
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"lib/{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 @unittest.skipIf(yaml is None, "PyYAML is not installed")
 class PersonaTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("persona", HERE / "lib/persona.py")
-        cls.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.module)
+        cls.module, cls.assemble = (load(name) for name in ("persona", "assemble"))
         cls.base = yaml.safe_load(PERSONA.read_text())
         cls.base["ssh"]["engine_persona"] = str(ENGINE)
 
@@ -46,7 +55,7 @@ class PersonaTest(unittest.TestCase):
         self.assertEqual(out["ssh"]["banner"], "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4")
         self.assertEqual(out["network"]["subnet"], "10.20.4.0/24")
         self.assertEqual(out["host"]["domain"], "demo.example.test")
-        self.assertEqual(out["install_date"], 1762077600)
+        self.assertEqual(out["install_date"], 1797843600)
         self.assertIn("openssh-server", out["packages"])
 
     def test_the_accounts_are_those_of_the_farm_persona(self):
@@ -93,6 +102,53 @@ class PersonaTest(unittest.TestCase):
         self.refused(lambda d: d["files"][0].update(mode="644"), "mode")
         self.refused(lambda d: d["files"].append(dict(d["files"][0])), "twice")
         self.refused(lambda d: d["files"].append(dict(d["files"][0], path="/home/admin/maintenance.txt/x")), "both a file")
+
+    def test_nothing_the_build_writes_can_be_a_file_of_the_persona(self):
+        tree = ast.parse((HERE / "lib/customize.py").read_text())
+        written = {
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and node.value.startswith(("/etc/", "/var/", "/root/", "/usr/sbin/policy"))
+        } - {"/etc/"}
+        self.assertGreater(len(written), 30)
+        for literal in sorted(written):
+            path = literal.replace("*", "x")
+            if path.endswith("_"):
+                path += "x"
+            if path in ("/var/lib/dbus", "/var/lib/systemd"):
+                path += "/x"
+            with self.subTest(path=path):
+                self.refused(lambda d: d["files"][0].update(path=path), "files")
+        # What the tools it runs make, and other names of the same places.
+        for path in ("/etc/default/locale", "/etc/locale.conf", "/etc/subuid", "/etc/shadow-", "/var/lib/dpkg/status",
+                     "/var/run/x", "/bin/ls", "/lib/x", "/usr/sbin/policy-rc.d",
+                     "/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"):
+            with self.subTest(path=path):
+                self.refused(lambda d: d["files"][0].update(path=path), "files")
+
+    def test_the_install_date_is_not_before_the_packages(self):
+        snapshot = re.search(r"SNAPSHOT=\$\{SNAPSHOT:-(\w+)\}", (HERE / "build.sh").read_text()).group(1)
+        self.module.resolve(str(PERSONA), snapshot=snapshot)  # the shipped one, as build.sh runs it
+        self.assertIn('--snapshot "$SNAPSHOT"', (HERE / "build.sh").read_text())
+        with self.assertRaisesRegex(self.module.Invalid, "earlier than the packages"):
+            self.module.resolve(str(PERSONA), snapshot="20261222T000000Z")
+
+    def test_a_package_file_dated_after_the_installation_stops_the_build(self):
+        install, started = 1_700_000_000, time.time() - 1
+        with tempfile.TemporaryDirectory() as root:
+            packaged = Path(root) / "binary"
+            packaged.write_text("x")
+            os.utime(packaged, (install - 100, install - 100))
+            self.assemble.set_times(root, install, started)
+            self.assertEqual(packaged.stat().st_mtime, install - 100)
+            os.utime(packaged, (install + 100, install + 100))
+            os.utime(root)  # as a directory the build has just written in
+            with self.assertRaisesRegex(SystemExit, "after install_date: \\['/binary'\\]"):
+                self.assemble.set_times(root, install, started)
+
+    def test_a_boot_is_not_throttled(self):
+        document = self.assemble.kind_yaml(self.module.resolve(str(PERSONA)), "arm64", "/srv/image")
+        self.assertEqual(yaml.safe_load(document)[0]["spec"]["limits"]["cpu_millis"], 2000)
 
     def test_bad_networks_are_refused(self):
         self.refused(lambda d: d["network"].update(gateway="10.20.5.1"), "gateway")

@@ -51,6 +51,9 @@ snapshot.debian.org), `INSTALL_DIR` (where the output will live, for the paths i
   ([rsh-farm's SSH service](../../crates/rsh-farm/src/services/ssh/README.md)).
   The shipped catalogue generates its own keys: it has to be changed for this.
 - **Slots.** The values of `twin-net.conf` go in the twin host's configuration.
+- **Boot time.** `kind.yaml` asks for 2 CPUs and 1 GiB (`limits.cpu_millis: 2000`). Set the
+  pool's `timeouts.ready_ms` to 120000: the VM answers 8 to 9 s after its start on an idle
+  host; up to 67 s was seen under the driver on a host short of free memory.
 - **Root.** `PermitRootLogin` is Debian's `prohibit-password`. A persona with a root login on
   the farm needs `ssh: { permit_root_login: "yes" }`.
 
@@ -63,14 +66,14 @@ repeated key or a bad value stops the build.
 |---|---|
 | `kind` | the twin kind's name |
 | `host` | `hostname`, `fqdn` (hostname first), `timezone`, `locale` (`xx_YY.UTF-8`) |
-| `install_date` | when the machine claims to have been installed (UTC, 2023 or later) |
+| `install_date` | when the machine claims to have been installed (UTC). In the past, and not before the build's `SNAPSHOT` date: no machine is older than what is installed on it |
 | `network` | `address`, `prefix`, `gateway`, `resolvers`; none inside the twin host's `10.99.0.0/16` |
 | `machine` | `vcpus`, `memory_mib`, `disk_gib`, `bandwidth_kbit` |
 | `ssh` | `engine_persona` (a captured persona of rsh-proto-ssh, relative to the file), `permit_root_login` |
 | `accounts` | `name`, `uid`, `gecos`, `shell`, `primary_group` (optional), `groups`, `password`, `sudo` |
 | `root_password` | root's password (for `su`) |
 | `motd` | `/etc/motd` |
-| `files` | `path`, `owner`, `mode`, `content` |
+| `files` | `path`, `owner`, `mode`, `content`. Paths the build writes or removes (`/etc/fstab`, `/etc/machine-id`, apt's and dpkg's directories, …) and paths through a link such as `/bin/` are refused |
 | `packages` | installed on top of Debian's `important` set; `openssh-server` is required, the kernel is not listed |
 
 The passwords are honey passwords. They open a VM with no way out and nothing else. Never put
@@ -86,8 +89,10 @@ a password that anybody really uses in a persona.
 - Network: `systemd-networkd` with a static address, as a Debian cloud image; `ifupdown` is
   removed. Nothing about the network is on the kernel command line, there is no cloud-init, and
   boot does not wait for the network.
-- sshd: password logins, `UseDNS no`, and no per-source penalty for the gateway (every
-  relayed session comes from that address).
+- sshd: password logins, `UseDNS no`, and no per-source penalty for the gateway
+  (`PerSourcePenaltyExemptList`). Every login and every health check comes from that one
+  address; without the line, OpenSSH 10 shuts it out after some 17 connections that leave
+  without logging in.
 - apt is left with `deb.debian.org` and `security.debian.org`. The package lists of the
   snapshot date stay, under those names, as on a machine that has run `apt update`.
 - Host keys, `machine-id` and the random seed are new in every build. Build logs and caches
@@ -106,8 +111,15 @@ times, and therefore `initrd.img` and `disk.img` as bytes. A later security fix 
   is no shell history, `/var/log` has no old files. The farm's own command engine may claim a
   different boot time.
 - No trace of an installation or of upgrades: `dpkg.log` and the apt history are empty.
-- File dates are set by the build: package files keep the package's dates, what the build wrote
-  says the install date. The inode change times were written with `debugfs`, not lived.
+- File dates are set by the build: package files keep the package's dates, all before the
+  install date, and what the build wrote says the install date. No file is older than what it
+  was made from. The inode change times were written with `debugfs`, not lived.
+- The machine looks installed a few days before its image was built: it cannot say it was
+  installed months ago and upgraded since, having no such history. The farm's persona of
+  `jump-01` still says 2025-11-02.
+- `/etc/ssh/sshd_config.d/10-access.conf` names the gateway in `PerSourcePenaltyExemptList`,
+  and the journal keeps a `Connection closed by 10.20.4.1` line for every health check
+  (`[preauth]`, one per probe). Root in the twin can read both.
 - `systemd-detect-virt` prints `none` on arm64 Firecracker (x86 would say `kvm`: not run).
   The PCI bus has virtio devices only, and there is no firmware or DMI to read.
 - `/proc/cmdline` ends with `earlycon=uart,mmio,…`, which Firecracker adds.
@@ -120,11 +132,14 @@ times, and therefore `initrd.img` and `disk.img` as bytes. A later security fix 
 
 Verified on arm64 with Firecracker 1.19.0 (`--enable-pci`) in the Mac's KVM VM, by
 `check.sh`: boot with no failed unit (about 4 s to userspace, first SSH login 7 to 9 s after
-the VM starts), password logins, a wrong password refused, `sudo`, `su`, `useradd`,
-`chpasswd`, `userdel`, writing files, sftp and scp, apt's configuration, sshd's version,
-address, route, resolvers, time zone, locale, disk size, the three host keys, nothing naming
-the platform in `dmesg`, files or journal, `last`, TCP and DNS arriving at a stand-in on the
-host, and `reboot` ending the VM.
+the VM starts, on an idle host), password logins (every account, and every `ssh` account of
+the farm's persona), 60 connections that leave at once followed by a login from the same
+address, a wrong password refused, `sudo`, `su`, `useradd`, `chpasswd`, `userdel`, writing
+files, sftp and scp, `sftp-server` run as a command, apt's configuration, sshd's version,
+address, route, resolvers, time zone, locale, disk size, the dates of the initrd, dpkg's lists
+and the home directories, the three host keys, nothing naming the platform in `dmesg`, files
+or journal, `last`, TCP and DNS arriving at a stand-in on the host, and `reboot` ending the VM.
+`kind.yaml` was loaded and validated with the pool's types of rsh-twin's Firecracker branch.
 
 Not verified:
 

@@ -80,12 +80,15 @@ def set_times(root, install, started):
     """Gives the files the build wrote the dates of the persona's installation.
 
     What a package shipped keeps the modification date of the package, as after a real
-    installation. What the build created or changed gets the install date, spread as the build
-    spread it. Returns the change and creation time of every path, which only the file system
+    installation, and none of those may be later than the installation. What the build created
+    or changed gets the install date, spread as the build spread it. Returns the change and creation time of every path, which only the file system
     can be given.
     """
     entries = list(tree(root))
     seen, stamps = set(), []
+    newer = [p[len(root) :] for p, info in entries if info.st_mtime < started - 5 and info.st_mtime > install]
+    if newer:
+        raise SystemExit(f"assemble: {len(newer)} file(s) are dated after install_date: {sorted(newer)[:5]}")
     for path, info in entries:
         if (info.st_dev, info.st_ino) in seen:
             continue

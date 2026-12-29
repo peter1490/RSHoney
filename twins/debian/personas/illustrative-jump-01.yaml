@@ -1,8 +1,8 @@
 # UNVERIFIED — not captured from a reference system
 #
 # Persona of a Debian 13 jump host: the Linux behind the decoy `jump-01` of the single-host
-# deployment (deploy/compose/catalog/personas, whose `jump-01` has these logins and this
-# install date). Every name, address and file here is invented.
+# deployment (deploy/compose/catalog/personas, whose `jump-01` has these logins). Every name,
+# address and file here is invented.
 #
 # The passwords are honey passwords. They are meant to be guessed and used, they open nothing
 # but a throwaway VM with no way out, and they must never be a real password of anyone. The
@@ -20,8 +20,10 @@ host:
   locale: en_US.UTF-8
 
 # When the machine claims to have been installed. Dates of the files the build writes (accounts,
-# home directories, package database) follow it; see the README.
-install_date: 2025-11-02T10:00:00Z
+# home directories, package database) follow it; see the README. It cannot be earlier than
+# the packages (the build's snapshot date): the catalogue's `jump-01` says 2025-11-02, which no
+# image of these packages can.
+install_date: 2026-12-21T09:00:00Z
 
 # The address the VM configures itself with. The twin host's slots must use the same values
 # (deploy/twinhost: GUEST_ADDRESS, GUEST_PREFIX, GATEWAY).
@@ -32,7 +34,8 @@ network:
   resolvers: [10.20.0.10]
 
 machine:
-  vcpus: 1
+  # Two, so that the pool gives a booting twin two CPUs' time (limits.cpu_millis: 2000).
+  vcpus: 2
   memory_mib: 1024
   disk_gib: 8
   bandwidth_kbit: 20000

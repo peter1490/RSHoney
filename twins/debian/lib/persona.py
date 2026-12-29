@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Strict loader of a Debian twin persona (twins/debian/personas/*.yaml).
 
-    persona.py <persona.yaml> <out.json> [--slot-range 10.99.0.0/16]
+    persona.py <persona.yaml> <out.json> [--slot-range 10.99.0.0/16] [--snapshot 20261220T000000Z]
 
 Writes the validated persona, with everything the build needs resolved (the SSH banner read
 from the engine persona, the packages sorted), as JSON. An unknown key, a repeated key, a bad
@@ -34,6 +34,26 @@ PATH_PART = re.compile(r"[A-Za-z0-9._+@-]+")
 TIMEZONE = re.compile(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*")
 LOCALE = re.compile(r"[a-z]{2,3}_[A-Z]{2}\.UTF-8")
 MODE = re.compile(r"0[0-7]{3}|[0-7]{4}")
+SNAPSHOT = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+# What lib/customize.py writes, links or removes, and what the tools it runs make: a file of
+# the persona there would be lost without a word, or would undo the build.
+BUILD_FILES = frozenset(
+    """/etc/hostname /etc/hosts /etc/localtime /etc/locale.gen /etc/locale.conf /etc/default/locale
+    /etc/resolv.conf /etc/fstab /etc/machine-id /etc/systemd/network/10-cloud.network
+    /etc/ssh/sshd_config.d/10-access.conf /etc/apt/sources.list /etc/apt/apt.conf.d/99mmdebstrap
+    /etc/dpkg/dpkg.cfg.d/99mmdebstrap /etc/initramfs-tools/conf.d/resume /etc/initramfs-tools/conf.d/fstype
+    /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/passwd- /etc/shadow- /etc/group- /etc/gshadow-
+    /etc/subuid /etc/subgid /etc/subuid- /etc/subgid- /usr/sbin/policy-rc.d /root/.bash_history
+    /var/log/wtmp /var/log/btmp /var/log/lastlog /var/log/faillog /var/log/dpkg.log
+    /var/log/alternatives.log /var/log/bootstrap.log /var/log/fontconfig.log /root/.cache""".split()
+)
+BUILD_TREES = (
+    "/etc/ssh/ssh_host_", "/etc/apt/sources.list.d/", "/etc/network/", "/var/lib/apt/", "/var/cache/apt/",
+    "/var/log/apt/", "/var/log/journal/", "/var/cache/debconf/", "/var/lib/dpkg/", "/var/cache/ldconfig/",
+    "/var/lib/dbus/", "/var/lib/systemd/", "/var/lib/initramfs-tools/", "/root/.cache/", "/var/tmp/",
+)
+# Second names of places checked above (Debian's links into /usr and /run): no file through them.
+ALIASES = ("/bin/", "/sbin/", "/lib/", "/lib64/", "/var/run/", "/var/lock/")
 # Accounts and groups Debian's base-passwd and the packages create: a persona account must not
 # take one of these names.
 SYSTEM_NAMES = frozenset(
@@ -103,7 +123,7 @@ def password(value, where):
     return text(value, where, max_len=256)
 
 
-def install_date(value):
+def install_date(value, snapshot=None):
     if isinstance(value, datetime.datetime):
         stamp = value if value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)
     else:
@@ -115,6 +135,12 @@ def install_date(value):
     now = datetime.datetime.now(datetime.timezone.utc)
     if not datetime.datetime(2023, 1, 1, tzinfo=datetime.timezone.utc) <= stamp < now:
         raise Invalid("install_date: must be in the past, 2023 or later")
+    if snapshot is not None:
+        # A package is dated no later than the snapshot it comes from, and no machine was
+        # installed before what is installed on it was made.
+        newest = datetime.datetime.strptime(text(snapshot, "snapshot", SNAPSHOT), "%Y%m%dT%H%M%SZ")
+        if stamp < newest.replace(tzinfo=datetime.timezone.utc):
+            raise Invalid(f"install_date: earlier than the packages, which are of the snapshot {snapshot}")
     return stamp.astimezone(datetime.timezone.utc)
 
 
@@ -170,8 +196,6 @@ def file_path(value, where):
         raise Invalid(f"{where}: {path!r} has a component that is not allowed")
     if parts[0] in ("proc", "sys", "dev", "run", "tmp", "boot"):
         raise Invalid(f"{where}: {path!r} is not kept, or is the build's own")
-    if path.startswith("/etc/ssh/ssh_host_") or path in ("/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow"):
-        raise Invalid(f"{where}: {path!r} is made by the build")
     return path
 
 
@@ -233,6 +257,12 @@ def extra_files(value, account_list):
         where = f"files[{i}]"
         fields(item, where, ("path", "owner", "mode", "content"))
         path = file_path(item["path"], f"{where}.path")
+        if path.startswith(ALIASES):
+            raise Invalid(f"{where}.path: {path} goes through a link: give the path it leads to")
+        if path == "/etc/motd":
+            raise Invalid(f"{where}.path: {path} is made by the build: use `motd`")
+        if path in BUILD_FILES or path.startswith(BUILD_TREES) or (".wants/systemd-networkd" in path):
+            raise Invalid(f"{where}.path: {path} is made by the build")
         if path in seen:
             raise Invalid(f"{where}.path: {path} is given twice")
         seen.add(path)
@@ -270,7 +300,7 @@ def engine_banner(value, persona_path):
     return banner, root_login
 
 
-def resolve(path, slot_range=DEFAULT_SLOT_RANGE):
+def resolve(path, slot_range=DEFAULT_SLOT_RANGE, snapshot=None):
     doc = load_yaml(path)
     fields(
         doc,
@@ -310,7 +340,7 @@ def resolve(path, slot_range=DEFAULT_SLOT_RANGE):
             "timezone": text(host["timezone"], "host.timezone", TIMEZONE, 64),
             "locale": text(host["locale"], "host.locale", LOCALE, 32),
         },
-        "install_date": int(install_date(doc["install_date"]).timestamp()),
+        "install_date": int(install_date(doc["install_date"], snapshot).timestamp()),
         "network": network(doc["network"], slot_range),
         "machine": {
             "vcpus": number(machine["vcpus"], "machine.vcpus", 1, 32),
@@ -332,9 +362,10 @@ def main(argv=None):
     parser.add_argument("persona")
     parser.add_argument("out")
     parser.add_argument("--slot-range", default=DEFAULT_SLOT_RANGE)
+    parser.add_argument("--snapshot", help="the packages' date: install_date may not be earlier")
     args = parser.parse_args(argv)
     try:
-        resolved = resolve(args.persona, args.slot_range)
+        resolved = resolve(args.persona, args.slot_range, args.snapshot)
     except (Invalid, OSError, yaml.YAMLError, ValueError) as err:
         print(f"persona: {err}", file=sys.stderr)
         return 1

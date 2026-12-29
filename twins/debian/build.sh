@@ -56,7 +56,7 @@ trap 'rm -rf --one-file-system "$work"' EXIT
 umask 022
 
 echo "== persona"
-python3 -I "$here/lib/persona.py" "$persona" "$work/persona.json"
+python3 -I "$here/lib/persona.py" "$persona" "$work/persona.json" --snapshot "$SNAPSHOT"
 packages=$(python3 -I -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["packages"]))' "$work/persona.json")
 packages+=",linux-image-cloud-$arch,debian-archive-keyring"
 
