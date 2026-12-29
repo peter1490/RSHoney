@@ -142,10 +142,11 @@ Placeholders: `PROJECT`, `BILLING`, `BUCKET`. Region `europe-west1`, zone `europ
 Not run: needs an account.
 
 ```sh
+gcloud auth login                        # for the gcloud commands of this guide
 gcloud projects create PROJECT
 gcloud billing projects link PROJECT --billing-account=BILLING
 gcloud services enable compute.googleapis.com orgpolicy.googleapis.com --project=PROJECT
-gcloud auth application-default login
+gcloud auth application-default login    # for OpenTofu: a separate login
 ```
 
 Check: `gcloud services list --enabled --project=PROJECT` shows both.
@@ -191,6 +192,10 @@ ssh-keygen -s ssh-user-ca -I you -n rsh-admin -V +12h ~/.ssh/id_ed25519.pub
 The second command writes `id_ed25519-cert.pub` next to your key, where `ssh` finds it.
 
 Check: `ssh-keygen -L -f ~/.ssh/id_ed25519-cert.pub` shows the principal `rsh-admin`.
+
+The certificate lasts 12 hours; `ssh` and Ansible are then refused. To renew it, run the second
+command again wherever the CA key is kept, and copy the new `id_ed25519-cert.pub` back if that
+is another machine. Nothing renews it by itself.
 
 ### 5. The environment file
 
@@ -302,24 +307,57 @@ curl -fL -o deploy/ansible/artifacts/firecracker-v1.19.0-x86_64.tgz \
 ```
 
 Copy the image to the farm VM. It holds passwords and private host keys. `BUILD` is the
-build machine:
+build machine. The image is unpacked in `next/`, beside the one in use: the agent copies the
+disk for each twin it starts, so that one must never be written over.
 
 ```sh
 ssh BUILD 'sudo tar -C /var/lib/rsh-twin -cSzf - debian' |
   ssh -J rsh-admin@BASTION_ADDRESS -o UserKnownHostsFile=~/.ssh/known_hosts.rsh rsh-admin@10.66.1.10 \
-    'sudo install -d -m 0755 /var/lib/rsh-twin && sudo tar -C /var/lib/rsh-twin -xSzf -'
+    'sudo rm -rf /var/lib/rsh-twin/next && sudo install -d -m 0755 /var/lib/rsh-twin /var/lib/rsh-twin/next && sudo tar -C /var/lib/rsh-twin/next -xSzf -'
 ```
 
-Check: `sudo ls /var/lib/rsh-twin/debian` on the farm VM shows `manifest.json`, `kind.yaml`,
-`disk.img`, `vmlinuz`, `initrd.img` and `host-keys`.
+Then, on the farm VM, check it and put it in place with one command. `MANIFEST_SHA256` is the
+third digest printed above, for `manifest.json`. The swap happens only if every digest
+matches, and it is one step: there is no moment with half an image.
+
+```sh
+sudo mkdir -p /var/lib/rsh-twin/debian    # the first time there is nothing to swap with
+cd /var/lib/rsh-twin/next/debian
+echo 'MANIFEST_SHA256  manifest.json' | sha256sum -c &&
+  python3 -c 'import json; [print(f["sha256"], " " + n) for n, f in json.load(open("manifest.json"))["files"].items()]' | sudo sha256sum -c &&
+  sudo mv -T --exchange /var/lib/rsh-twin/next/debian /var/lib/rsh-twin/debian
+```
+
+Check: every line says `OK`, and `sudo ls /var/lib/rsh-twin/debian` shows `manifest.json`,
+`kind.yaml`, `disk.img`, `vmlinuz`, `initrd.img` and `host-keys`.
+
+For a later image: run step 11 right after the swap. Until then the agent holds the old
+`kind.yaml` and the farm the old host keys, and a twin that cannot start leaves the emulator
+to answer. The image you replaced is now in `next/`: the same `mv` puts it back. Remove it
+with `sudo rm -rf /var/lib/rsh-twin/next` once the play has passed.
 
 ### 10. Secrets and settings
 
-In the secret store, create the paths role `farm` reads (`farm/<host>/hub-key`,
-`node-token`, `nats-publish-creds`, `s3-access-key-id`, `s3-secret-access-key`,
-`recorder-key`, `log-relay-cert`, `log-relay-key`; `pki/control-ca-cert`,
-`pki/bus-ca-cert`, `pki/sensor-ca-cert`), as in [bootstrap.md](bootstrap.md) step 2 and
-[rotate-keys.md](rotate-keys.md). `<host>` is the inventory name.
+In the secret store, create every path below, as in [bootstrap.md](bootstrap.md) step 2 and
+[rotate-keys.md](rotate-keys.md). `<host>` is the inventory name. A missing one stops the
+play that reads it.
+
+| Path | For | What |
+|---|---|---|
+| `pki/log-ca-cert` | both hosts | CA of the log intake |
+| `hosts/<host>/log-client-cert` | both hosts: the farm and the bastion | client certificate of off-host logging |
+| `hosts/<host>/log-client-key` | both hosts: the farm and the bastion | its key |
+| `farm/<host>/hub-key` | the farm | tunnel key of the hub (`rsh-edge genkey`) |
+| `farm/<host>/node-token` | the farm | token of the node at the control plane |
+| `farm/<host>/nats-publish-creds` | the farm | bus credentials |
+| `farm/<host>/s3-access-key-id` | the farm | object store key |
+| `farm/<host>/s3-secret-access-key` | the farm | its secret |
+| `farm/<host>/recorder-key` | the farm | recording signing seed, 64 hex digits |
+| `farm/<host>/log-relay-cert` | the farm | certificate of the sensors' log relay |
+| `farm/<host>/log-relay-key` | the farm | its key |
+| `pki/control-ca-cert` | the farm | CA of the control plane |
+| `pki/bus-ca-cert` | the farm | CA of the bus |
+| `pki/sensor-ca-cert` | the farm | CA of the sensors' log certificates |
 
 In `deploy/ansible/inventories/gcp`:
 
@@ -364,6 +402,9 @@ for i in 0 1 2 3; do ssh-keyscan -T 3 -t ed25519 10.99.$i.2; done
 
 A note from `check` that nothing listens on tcp/19000 means the farm is not running: the
 fake internet is part of it.
+
+One source address holds at most half of the slots at once (`twin_slots_quota`, so two here):
+past that, a decoy it logs into shows the emulator, not a machine.
 
 ### 13. Sensors, a decoy, and a login that ends in a VM
 
@@ -418,8 +459,9 @@ Not run: needs an account.
 - Start: `gcloud compute instances start` with the same flags. Slots, agent and farm start at
   boot.
 - Stop the twins only, keep the farm answering with the emulator:
-  `sudo systemctl start rsh-twin-contain.service` on the farm VM. It does not outlast a
-  reboot; lifting it is in [kill-switches.md](kill-switches.md).
+  `sudo systemctl start rsh-twin-contain.service` on the farm VM. It lasts: a restart of the
+  farm, a converge and a reboot leave the twins down until an operator lifts it
+  ([kill-switches.md](kill-switches.md)). A failed slot check does the same by itself.
 - Remove: export what you must keep ([evidence-export.md](evidence-export.md)), then turn off
   deletion protection on both VMs and destroy:
 
@@ -434,16 +476,21 @@ The state bucket and the project are yours to delete afterwards.
 ## Upgrade
 
 [farm-upgrade.md](farm-upgrade.md). In short: new binaries in `deploy/ansible/artifacts/`,
-new `farm_version` and digests, a new image if the persona or Debian changed (step 9, then
-the role checks it), then `site.yml --limit farm`. Debian's security updates come through
+new `farm_version` and digests, a new image if the persona or Debian changed (step 9: unpack
+beside, check, swap; then its digest in `twin_slots_manifest_sha256`), then `site.yml --limit
+farm`. Debian's security updates come through
 your mirror; reboots are yours to plan.
 
 ## Known gaps
 
 - Twins and farm share a VM (above).
-- No LUKS: the data disk is labelled for it, no role sets it up. Compute Engine encrypts
-  disks at rest with its own keys. The recordings on it hold what intruders typed, passwords
+- No LUKS: no role sets it up. Compute Engine encrypts disks at rest with its own keys, and
+  the data disk is labelled `encryption=google-managed`. The recordings on it hold what intruders typed, passwords
   included: decide with your DPO whether that is enough.
 - A farm with twins has no fetch egress host: `farm_fetch_proxy` is refused.
+- The farm's account can query Google's resolver (169.254.169.254, port 53), which answers
+  for public names: a process that took over the farm could send data out in the queries. The
+  farm needs the resolver for its own names, so no firewall rule of the VM closes it
+  ([zones](../zones/README.md)).
 - Not tried: x86_64, Secure Boot with nested virtualisation, the sensor image on Compute
   Engine, the control plane reached across the internet.

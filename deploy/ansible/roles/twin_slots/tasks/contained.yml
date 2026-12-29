@@ -1,0 +1,19 @@
+---
+# A contained host (rsh-twin-contain ran) stays contained until an operator lifts
+# it. The role configures it as any other, starts neither the slots nor the agent,
+# and never touches the marker.
+- name: Look for the containment marker
+  ansible.builtin.stat:
+    path: /var/lib/rsh-twin-contained
+  register: twin_slots_marker
+
+- name: Remember whether the twins are contained
+  ansible.builtin.set_fact:
+    twin_slots_contained: "{{ twin_slots_marker.stat.exists }}"
+
+- name: Say that the twins are contained
+  ansible.builtin.debug:
+    msg: >-
+      TWINS ARE CONTAINED ON THIS HOST (/var/lib/rsh-twin-contained). This role starts neither
+      the slots nor the agent. Lift it after review: deploy/runbooks/kill-switches.md.
+  when: twin_slots_contained

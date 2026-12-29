@@ -159,7 +159,7 @@ shielded(b) if {
 nested(b) if has_block(b, "advanced_machine_features")
 
 nested_capable(t) if {
-	regex.match(`^(n1|n2|n4|n4d|c2|c3|c4|m4|m4n)-[a-z0-9-]+$`, t)
+	regex.match(`^(n2|n4|n4d|c2|c3|c4|m4|m4n)-[a-z0-9-]+$`, t)
 	not contains(t, "metal")
 }
 
@@ -179,11 +179,13 @@ deny contains sprintf("google_compute_instance.%s: nested virtualization needs a
 	not contains(sprintf("%v", [object.get(b, "lifecycle", "")]), "nested_capable")
 }
 
-deny contains sprintf("google_compute_disk.%s: label it encryption = \"luks\" and open it with LUKS (role farm), or give it a customer key", [n]) if {
+# Compute Engine encrypts every disk at rest and no role here sets up LUKS: a disk says
+# that this is what protects it, or brings a customer key.
+deny contains sprintf("google_compute_disk.%s: label it encryption = \"google-managed\" (encrypted at rest by Compute Engine; no LUKS is set up here), or give it a customer key", [n]) if {
 	some n, blocks in input.resource.google_compute_disk
 	some b in blocks
 	not b.disk_encryption_key
-	not regex.match(`encryption\W+luks\b`, sprintf("%v", [object.get(b, "labels", "")]))
+	not regex.match(`encryption\W+google-managed\b`, sprintf("%v", [object.get(b, "labels", "")]))
 }
 
 # --- no secret literal -------------------------------------------------------------

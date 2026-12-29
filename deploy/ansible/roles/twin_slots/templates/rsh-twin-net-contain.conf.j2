@@ -1,0 +1,5 @@
+# Managed by Ansible (role twin_slots).
+# While the containment marker is there the slots are not made: not at boot, not by
+# a converge, not by hand (deploy/runbooks/kill-switches.md).
+[Unit]
+ConditionPathExists=!/var/lib/rsh-twin-contained

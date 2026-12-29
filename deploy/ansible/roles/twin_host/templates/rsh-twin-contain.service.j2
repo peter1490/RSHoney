@@ -1,15 +1,26 @@
 # {{ ansible_managed }} (role twin_host)
-# Fail closed: a failed self-test stops the twin agent and takes every twin
-# bridge down, which cuts every twin from everything (including the farm).
+# Fail closed, when the egress self-test fails or by the kill switch: a marker is
+# written, the twin agent stops and every twin bridge is taken down, which cuts
+# every twin from everything (including the farm). While the marker
+# /var/lib/rsh-twin-contained is there the agent does not start, after a reboot
+# either. Only an operator lifts it, after review
+# (deploy/runbooks/kill-switches.md): playbooks/kill-switch.yml with
+# kill_scope=clear and kill_clear_twins=true, or by hand: delete that file, then
+# reboot, or bring the bridges up and start {{ twin_host_agent_unit }}
 [Unit]
-Description=RSHoney twin containment (self-test failed)
+Description=RSHoney twin containment (agent stopped, bridges down)
 
 [Service]
 Type=oneshot
+# The marker first: it is what keeps the twins down afterwards. A marker that cannot
+# be written is logged and the rest runs all the same. The first reason is kept.
+# (systemd sets $MONITOR_UNIT from the OnFailure= relation however the unit was
+# started: only a result other than success tells that a check failed.)
+ExecStart=-/bin/sh -c 'umask 022; m=/var/lib/rsh-twin-contained; why="by hand or by the kill switch"; case "$$MONITOR_SERVICE_RESULT" in ""|success) ;; *) why="$$MONITOR_UNIT failed ($$MONITOR_SERVICE_RESULT)" ;; esac; [ -s "$$m" ] || echo "$$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) contained: $$why" > "$$m" || logger -p auth.crit -t rsh-twin-contain "$$m is NOT written: a reboot brings the twins back"'
 # Every step is tried whatever the others did ("-"): a missing agent unit must
 # not keep the bridges up.
 ExecStart=-/bin/systemctl stop {{ twin_host_agent_unit }}
 {% for n in twin_host_networks %}
 ExecStart=-/usr/sbin/ip link set {{ n.name }} down
 {% endfor %}
-ExecStart=/usr/bin/logger -p auth.crit -t rsh-twin-contain "twin egress self-test failed: agent stopped, twin bridges down"
+ExecStart=/usr/bin/logger -p auth.crit -t rsh-twin-contain "twins contained: agent stopped, twin bridges down (/var/lib/rsh-twin-contained)"

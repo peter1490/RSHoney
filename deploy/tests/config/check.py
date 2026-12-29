@@ -16,6 +16,7 @@ everything else a binary says about its configuration is fatal.
 """
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -26,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -173,7 +175,7 @@ def workers_check(config: Path, env: dict, user: int) -> list[str]:
 
 
 def ansible_render(role: str, host: str, variables: dict, secrets: Path, extra_inventory=None,
-                   inventory: str = "prod") -> list[str]:
+                   inventory: str = "prod", recap: list | None = None) -> list[str]:
     out = Path("/tmp/render") / host
     out.mkdir(parents=True, exist_ok=True)
     variables = {
@@ -201,6 +203,8 @@ def ansible_render(role: str, host: str, variables: dict, secrets: Path, extra_i
     status, stdout, stderr = run(argv, env=env, cwd=str(DEPLOY / "ansible"), timeout=300)
     if status != 0:
         return [f"ansible-playbook status {status}", stdout[-2000:], stderr[-1500:]]
+    if recap is not None:
+        recap.append(stdout[-500:])
     return []
 
 
@@ -276,6 +280,114 @@ def quota_problems(farm: dict) -> list[str]:
         if not any(Path(spool).is_relative_to(q) for q in quotas):
             problems.append(f"the spool {spool} is under no quota ({', '.join(quotas)})")
     return problems
+
+
+def check_base_apt_sources() -> None:
+    """Role base leaves one APT source, the one it writes, whatever the image
+    brought, and before the first apt action."""
+    apt = Path("/etc/apt")
+    for name, text in (
+        ("sources.list", "deb http://deb.example.net/debian trixie main\n"),
+        ("sources.list.d/google-cloud.list", "deb http://packages.cloud.example.net/apt cloud-sdk main\n"),
+        ("sources.list.d/vendor.sources",
+         "Types: deb\nURIs: http://vendor.example.net/debian\nSuites: trixie\nComponents: main\n"),
+        ("keyrings/vendor.asc", "not a key\n"),
+    ):
+        write(apt / name, text, 0o644)
+    link = apt / "sources.list.d/linked.list"
+    link.unlink(missing_ok=True)
+    link.symlink_to("/nowhere/linked.list")
+
+    host, variables = "farm-1.rsh.internal.example", {"rsh_tasks_from": "apt_sources", "rsh_gather_facts": True}
+    problems = ansible_render("base", host, variables, Path("/tmp/secrets/apt"))
+    if not problems:
+        left = sorted(p.name for p in (apt / "sources.list.d").iterdir() if p.suffix in (".list", ".sources"))
+        if left != ["debian.sources"]:
+            problems.append(f"sources.list.d holds {left}")
+        if (apt / "sources.list").exists():
+            problems.append("sources.list is left")
+        if not (apt / "keyrings/vendor.asc").exists():
+            problems.append("a keyring was removed")
+        recap: list[str] = []
+        problems += ansible_render("base", host, variables, Path("/tmp/secrets/apt"), recap=recap)
+        if recap and not re.search(r"\bchanged=0\b", recap[0]):
+            problems.append(f"a second run changes something: {recap[0]}")
+    first = yaml.safe_load((DEPLOY / "ansible/roles/base/tasks/packages.yml").read_text())[0]
+    if first.get("ansible.builtin.import_tasks") != "apt_sources.yml":
+        problems.append("roles/base/tasks/packages.yml does not start with the APT sources")
+    report("ansible base: one APT source, the role's, before the first apt action", problems)
+
+
+def check_guide_image_copy() -> None:
+    """The commands of the guide's step 9, run as they are written: the agent copies
+    the image's disk for each twin it starts, so a new image is unpacked beside the
+    one in use and goes in only once its digests match; the old one stays beside it."""
+    name = "gcp guide: a new twin image goes beside the one in use, and in once checked"
+    guide = (DEPLOY / "runbooks/gcp.md").read_text()
+    step = guide.split("\n### 9.")[1].split("\n### 10.")[0]
+    blocks = re.findall(r"^```sh\n(.*?)^```", step, re.M | re.S)
+    copy = next((b for b in blocks if "tar -C" in b), None)
+    place = next((b for b in blocks if "sha256sum -c" in b), None)
+    if copy is None:
+        return report(name, ["step 9 has no command that copies the image"])
+
+    base = Path("/tmp/render/guide")
+    shutil.rmtree(base, ignore_errors=True)
+    build, farm = base / "build", base / "farm"
+    build.mkdir(parents=True)
+    write(base / "bin/sudo", '#!/bin/sh\nexec "$@"\n', 0o755)
+    # `ssh ... HOST COMMAND`: run here, each host with its own /var/lib/rsh-twin.
+    write(base / "bin/ssh",
+          f'#!/bin/sh\nroot={farm}\nfor arg; do [ "$arg" != BUILD ] || root={build}; last=$arg; done\n'
+          'exec sh -c "$(printf %s "$last" | sed "s|/var/lib/rsh-twin|$root|g")"\n', 0o755)
+    env = {"PATH": f"{base / 'bin'}:/usr/local/bin:/usr/bin:/bin"}
+
+    def built(tag: str) -> str:
+        image = build / "debian"
+        shutil.rmtree(image, ignore_errors=True)
+        image.mkdir()
+        files = {}
+        for part in ("vmlinuz", "initrd.img", "disk.img"):
+            data = f"{part} of build {tag}\n".encode()
+            (image / part).write_bytes(data)
+            files[part] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        (image / "manifest.json").write_text(json.dumps({"files": files}, indent=2))
+        return hashlib.sha256((image / "manifest.json").read_bytes()).hexdigest()
+
+    def disk(where: str) -> str:
+        path = farm / where / "disk.img"
+        return path.read_text().split()[-1] if path.is_file() else "none"
+
+    problems: list[str] = []
+
+    def deliver(tag: str, in_use: str, corrupt=False, pinned=None) -> int:
+        digest = built(tag)
+        if corrupt:
+            (build / "debian/disk.img").write_text("half of a disk\n")
+        status, out, err = run(["bash", "-c", copy], env=env)
+        if status:
+            problems.append(f"the copy of build {tag} failed: {out}{err}")
+        if disk("debian") != in_use:
+            problems.append(f"the copy of build {tag} changed the image in use: {disk('debian')!r}, was {in_use!r}")
+        if place is None:
+            return 0
+        text = place.replace("/var/lib/rsh-twin", str(farm)).replace("MANIFEST_SHA256", pinned or digest)
+        return run(["bash", "-c", text], env=env)[0]
+
+    if place is None:
+        problems.append("step 9 has no command that checks the copy before it is used")
+    if deliver("one", "none") or (place and disk("debian") != "one"):
+        problems.append(f"the first image is not in place: {disk('debian')!r}")
+    if deliver("two", disk("debian")) or (place and (disk("debian"), disk("next/debian")) != ("two", "one")):
+        problems.append(f"after the second: in use {disk('debian')!r}, beside it {disk('next/debian')!r}")
+    for label, extra in (("a disk that is not the build's", {"corrupt": True}),
+                         ("a manifest that is not the pinned one", {"pinned": "0" * 64})):
+        before = disk("debian")
+        if deliver("three", before, **extra) == 0 and place:
+            problems.append(f"{label}: the command ends well")
+        if disk("debian") != before:
+            problems.append(f"{label}: it went in")
+    report(name, problems)
 
 
 def check_copy_checksums() -> None:
@@ -474,6 +586,8 @@ def check_twin_farm_config(host: str, manifest: dict, private: dict, seed: str) 
         problems.append("twins.pool.kinds is not the image's kind.yaml")
     if twins.get("pool", {}).get("max_total_twins") != 4:
         problems.append("twins.pool.max_total_twins is not the number of slots")
+    if twins.get("pool", {}).get("quotas") != {"max_twins_per_source": 2, "max_twins_per_actor": 2}:
+        problems.append(f"twins.pool.quotas is {twins.get('pool', {}).get('quotas')}, not half of the 4 slots")
     identity = twins.get("identities", {}).get(manifest["kind"], {})
     if identity != {"image": manifest["kind"], "image_sha256": manifest["files"]["disk.img"]["sha256"]}:
         problems.append(f"twins.identities is {identity}")
@@ -512,9 +626,93 @@ def check_twin_unit(host: str, plain_unit: str) -> list[str]:
     directives = lambda text: {line for line in text.splitlines() if "=" in line and not line.startswith("#")}
     problems = [f"the unit loses {line}" for line in sorted(directives(plain_unit) - directives(unit))]
     added = directives(unit) - directives(plain_unit)
-    if added != {"After=rsh-twin-net.service rsh-twin-agent.service", "Wants=rsh-twin-agent.service"}:
+    # Order only. Wants= would start contained twins again with every start of the farm.
+    if added != {"After=rsh-twin-net.service rsh-twin-agent.service"}:
         problems.append(f"the unit gains {sorted(added)}")
     return problems
+
+
+TWIN_MARKER = "/var/lib/rsh-twin-contained"
+
+
+def containment_problems(contain: str, dropins: list[Path]) -> list[str]:
+    """Containment lasts: rsh-twin-contain writes the marker before it does
+    anything else, and the units that bring twins back do not start while it is
+    there. The command that writes it is run here, its unit escapes undone."""
+    problems = [f"{path.name}: does not hold its unit back while contained (ConditionPathExists=)"
+                for path in dropins
+                if not path.is_file() or f"ConditionPathExists=!{TWIN_MARKER}" not in path.read_text().splitlines()]
+    if "ExecStart=-/bin/systemctl stop rsh-twin-agent.service" not in contain.splitlines():
+        problems.append("containment leaves the agent, and so the twins, running")
+    starts = [line for line in contain.splitlines() if line.startswith("ExecStart=")]
+    match = re.fullmatch(r"ExecStart=-/bin/sh -c '(.*)'", starts[0]) if starts else None
+    if not match or TWIN_MARKER not in match[1]:
+        return [*problems, f"containment: the first step does not write {TWIN_MARKER}: {starts[:1]}"]
+    work = Path(tempfile.mkdtemp())
+    marker, log = work / "contained", work / "log"
+    write(work / "logger", f'#!/bin/sh\necho "$@" >>{log}\n', 0o755)
+    command = match[1].replace("$$", "$").replace("%%", "%")
+
+    def mark(path: Path, **env) -> tuple[int, str, str]:
+        return run(["/bin/sh", "-c", command.replace(TWIN_MARKER, str(path))],
+                   env={"PATH": f"{work}:/usr/bin:/bin", **env})
+
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ contained: "
+    for env, why in (
+        ({"MONITOR_UNIT": "rsh-twin-net-check.service", "MONITOR_SERVICE_RESULT": "exit-code"},
+         "rsh-twin-net-check.service failed (exit-code)"),
+        ({}, "by hand or by the kill switch"),
+        # What systemd 257 gives a unit started by hand that is some unit's OnFailure=.
+        ({"MONITOR_UNIT": "rsh-twin-net-check.service", "MONITOR_SERVICE_RESULT": "success"},
+         "by hand or by the kill switch"),
+    ):
+        marker.unlink(missing_ok=True)
+        status, _, err = mark(marker, **env)
+        text = marker.read_text() if marker.is_file() else ""
+        if status != 0 or not re.fullmatch(stamp + re.escape(why) + "\n", text) or marker.stat().st_mode & 0o777 != 0o644:
+            problems.append(f"containment: the marker is {text!r} (status {status}: {err[-300:]}), not '... {why}'")
+    mark(marker, MONITOR_UNIT="later.service")
+    if "later.service" in marker.read_text():
+        problems.append("containment: a second run replaces the first reason")
+    mark(work / "no-such-directory/contained")
+    if not log.is_file() or "NOT written" not in log.read_text():
+        problems.append("containment: a marker that cannot be written is not logged")
+    return problems
+
+
+def check_a_failed_check_contains() -> None:
+    """A failed slot check, or egress self-test, contains the twins by itself."""
+    roles = DEPLOY / "ansible/roles"
+    dropin = "/etc/systemd/system/rsh-twin-net-check.service.d/50-rsh-contain.conf"
+    contents = [copy["content"].splitlines()
+                for task in tasks_of(yaml.safe_load((roles / "twin_slots/tasks/containment.yml").read_text()))
+                if (copy := task.get("ansible.builtin.copy") or {}).get("dest") == dropin and "when" not in task]
+    selftest = (roles / "twin_host/templates/rsh-twin-egress-selftest.service.j2").read_text()
+    problems = [f"{what}: a failure does not start rsh-twin-contain.service (OnFailure=)"
+                for what, lines in (("the slot check", contents[0] if contents else []),
+                                    ("the egress self-test", selftest.splitlines()))
+                if "OnFailure=rsh-twin-contain.service" not in lines]
+    report("containment: a failed slot check or self-test starts it", problems)
+
+
+def check_contained_twins_are_not_started() -> None:
+    """No task of role twin_slots starts, restarts or checks the slots or the
+    agent of a contained host."""
+    problems, seen = [], 0
+    role = DEPLOY / "ansible/roles/twin_slots"
+    for path in sorted([*role.glob("tasks/*.yml"), *role.glob("handlers/*.yml")]):
+        for task in tasks_of(yaml.safe_load(path.read_text())):
+            service = task.get("ansible.builtin.systemd_service") or {}
+            command = str(task.get("ansible.builtin.command", ""))
+            units = [service.get("name"), *(task.get("loop") or [] if service else [])]
+            starts = service.get("state") and any("rsh-twin" in str(unit) for unit in units)
+            if starts or "twin-net.sh check" in command:
+                seen += 1
+                if "twin_slots_contained" not in f"{service.get('state')} {task.get('when')}":
+                    problems.append(f"{path.name}: {task.get('name')!r} runs on a contained host")
+    if seen < 5:
+        problems.append(f"only {seen} tasks start the twins: the check lost sight of them")
+    report(f"ansible twin_slots: a contained host is not started again ({seen} tasks)", problems)
 
 
 def check_twin_host_files(host: str) -> list[str]:
@@ -540,6 +738,10 @@ def check_twin_host_files(host: str) -> list[str]:
     if status != 0:
         problems += [f"rsh-twin-agent --check: status {status}", err[-1500:]]
     contain = (out / "rsh-twin-contain.service").read_text()
+    dropins = [out / "rsh-twin-net.service.conf"]
+    if (out / "twin-agent.yaml").exists():
+        dropins.append(out / "rsh-twin-agent.service.conf")
+    problems += containment_problems(contain, dropins)
     for line in contain.splitlines():
         if re.match(r"ExecStart=(?!-)", line) and "logger" not in line:
             problems.append(f"containment: a failure of this step skips the rest: {line}")
@@ -602,6 +804,85 @@ def slot_host_inventory() -> Path:
     return inventory / "hosts.yml"
 
 
+def check_twin_quotas() -> None:
+    """One intruder cannot hold every slot: half of them, at least one, unless the
+    role's variable or farm_twins says otherwise."""
+    host = "farm-1.rsh.internal.example"
+    made = farm_secrets("twin-quotas", host)
+    if made is None:
+        return
+    secrets, seed, _ = made
+
+    def both(n):
+        return {"max_twins_per_source": n, "max_twins_per_actor": n}
+
+    problems = []
+    for label, variables, wanted in (
+        ("one slot", {"twin_slots_count": 1}, both(1)),
+        ("three slots", {"twin_slots_count": 3}, both(1)),
+        ("the role's variable", {"twin_slots_quota": 3}, both(3)),
+        ("farm_twins", {"farm_twins": {"pool": {"quotas": {"max_twins_per_source": 1, "max_grants_per_source": 5}}}},
+         {**both(2), "max_twins_per_source": 1, "max_grants_per_source": 5}),
+    ):
+        twin_image()
+        firewall_of_role_base()
+        shutil.rmtree("/etc/rsh", ignore_errors=True)
+        errors = ansible_render("farm", host, {**twin_variables(seed), **variables}, secrets, inventory="gcp")
+        if errors:
+            problems.append(f"{label}: {errors[-1][-600:] or errors[-2][-600:]}")
+            continue
+        got = yaml.safe_load(Path("/etc/rsh/farm/farm.yaml").read_text())["twins"]["pool"].get("quotas")
+        if got != wanted:
+            problems.append(f"{label}: quotas are {got}, not {wanted}")
+    report("ansible farm with twin slots: one intruder cannot hold every slot", problems)
+
+
+def check_twin_agent_follows_the_image() -> None:
+    """The agent reads the kinds at its start and its configuration holds only
+    their path: a new image and a changed kind must both change that file, or
+    nothing restarts the agent. The same image twice must not."""
+    host = "farm-1.rsh.internal.example"
+    made = farm_secrets("twin-restart", host)
+    if made is None:
+        return
+    secrets, seed, _ = made
+    firewall_of_role_base()
+    name = "ansible twin_slots: a new image or a changed kind restarts the agent"
+
+    def render() -> str:
+        failed = ansible_render("twin_slots", host, twin_variables(seed), secrets, inventory="gcp")
+        if failed:
+            raise RuntimeError("\n".join(failed)[-1500:])
+        return Path(f"/tmp/render/{host}/twin-agent.yaml").read_text()
+
+    try:
+        twin_image()
+        failed = ansible_render("farm", host, twin_variables(seed), secrets, inventory="gcp")  # the farm's account
+        if failed:
+            raise RuntimeError("\n".join(failed)[-1500:])
+        first, again = render(), render()
+        kind = TWIN_IMAGE / "kind.yaml"
+        changed = kind.read_text().replace("max_pids: 128", "max_pids: 64")
+        if changed == kind.read_text():
+            report(name, ["the stand-in kind.yaml has no max_pids: 128 to change"])
+            return
+        write(kind, changed, 0o644)
+        limit = render()
+        twin_image()  # the same persona, another disk: only the manifest differs
+        image = render()
+    except RuntimeError as error:
+        report(name, [str(error)])
+        return
+    problems = []
+    if first != again:
+        problems.append("the same image renders two configurations: every converge would restart the agent")
+    if limit == first:
+        problems.append("a limit changed in kind.yaml leaves twin-agent.yaml as it was")
+    if image == first:
+        problems.append("another image leaves twin-agent.yaml as it was")
+    report(name, problems)
+
+
 def check_ansible_twin_slots_on_a_twin_host() -> None:
     """A separate slot host: the role accepts its ruleset and installs no agent."""
     host = "twin-1.rsh.internal.example"
@@ -619,6 +900,8 @@ def check_ansible_twin_slots_on_a_twin_host() -> None:
             problems = [f"twin-net.sh slots: status {status}", err[-1500:]]
         if (out / "twin-agent.yaml").exists():
             problems.append("a twin host got an agent configuration")
+        problems += containment_problems((out / "rsh-twin-contain.service").read_text(),
+                                         [out / "rsh-twin-net.service.conf"])
     report("ansible twin_slots: a separate slot host", problems)
 
 
@@ -646,6 +929,10 @@ def check_twin_slot_refusals() -> None:
         ("a fetch proxy", None, {"farm_fetch_proxy": "10.66.1.30:3128", "farm_fakenet": {"config": {}}},
          "gcp", "zone model has no flow"),
         ("a firewall that flushes", None, {}, "gcp", "flush ruleset"),
+        ("an agent socket in a directory the unit does not make", None,
+         {"twin_slots_agent_socket": "/run/rsh/agent.sock"}, "gcp", "twin_slots_agent_socket must be"),
+        ("an agent socket that climbs out of its directory", None,
+         {"twin_slots_agent_socket": "/run/rsh-twin-agent/../agent.sock"}, "gcp", "twin_slots_agent_socket must be"),
     ):
         twin_image(image)
         if label == "a firewall that flushes":
@@ -1566,6 +1853,12 @@ def check_units() -> None:
             problems.append(f"rsh-twin-contain.service: a failure of this step skips the rest: {line}")
     report("containment unit: every step is tried", problems)
 
+    out = Path("/tmp/render/twin-1.rsh.internal.example")
+    report("containment unit of a bridge host: it lasts",
+           containment_problems((out / "rsh-twin-contain.service").read_text(),
+                                [out / "rsh-twin-agent-containment.conf"])
+           if (out / "rsh-twin-contain.service").is_file() else ["not rendered"])
+
     problems = []
     for unit in ("rsh-farm.service", "rsh-edge.service", "rsh-edge-keygen.service", "rsh-node-relay.service"):
         found = list(Path("/tmp/render").glob(f"*/{unit}"))
@@ -1637,11 +1930,17 @@ def main() -> int:
             "farm_state_bucket": "",
         },
     )
+    check_base_apt_sources()
+    check_guide_image_copy()
     check_copy_checksums()
     check_farm_refusals()
     check_ansible_twin_slots()
+    check_twin_quotas()
+    check_twin_agent_follows_the_image()
     check_ansible_twin_slots_on_a_twin_host()
     check_twin_slot_refusals()
+    check_contained_twins_are_not_started()
+    check_a_failed_check_contains()
     check_upgrade_restarts_once()
     check_ansible_sensor(
         "ansible sensor: external, with the control plane", "sensor_external",

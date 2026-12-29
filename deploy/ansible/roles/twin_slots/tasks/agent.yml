@@ -97,21 +97,9 @@
 # stops when they are removed. The unit names the default directories and
 # address range: the configured ones replace them here.
 - name: Tie the agent to the slots and open its directory
-  ansible.builtin.copy:
+  ansible.builtin.template:
+    src: rsh-twin-agent-slots.conf.j2
     dest: /etc/systemd/system/rsh-twin-agent.service.d/50-rsh-slots.conf
-    content: |
-      # Managed by Ansible (role twin_slots).
-      [Unit]
-      Requires=rsh-twin-net.service
-      After=rsh-twin-net.service
-
-      [Service]
-      RuntimeDirectory=rsh-twin-agent
-      RuntimeDirectoryMode=0755
-      ExecStartPre=+/usr/bin/install -d -m 0755 {{ twin_slots_jail_dir }} {{ twin_slots_runtime_dir }}
-      ReadWritePaths=-{{ twin_slots_jail_dir }} -{{ twin_slots_runtime_dir }}
-      IPAddressAllow=
-      IPAddressAllow={{ twin_slots_range }}
     owner: root
     group: root
     mode: "0644"
@@ -126,6 +114,6 @@
   ansible.builtin.systemd_service:
     name: rsh-twin-agent.service
     enabled: true
-    state: started
+    state: "{{ twin_slots_contained | ternary(omit, 'started') }}"
     daemon_reload: true
   when: twin_slots_install_binaries and not twin_slots_container_test

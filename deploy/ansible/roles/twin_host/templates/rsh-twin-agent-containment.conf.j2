@@ -1,0 +1,6 @@
+# Managed by Ansible (role twin_host).
+[Unit]
+# A contained host stays contained until an operator lifts it.
+ConditionPathExists=!/var/lib/rsh-twin-contained
+Requires=rsh-twin-egress-selftest.service
+After=rsh-twin-egress-selftest.service nftables.service systemd-networkd.service

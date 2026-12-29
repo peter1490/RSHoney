@@ -117,12 +117,27 @@ test_google_e2_with_twins_denied if {
 	contains(m, "e2-standard-8 cannot run nested virtualization")
 }
 
+test_google_n1_with_twins_denied if {
+	some m in tofu.deny with input as instance({"machine_type": "n1-standard-8", "advanced_machine_features": [{"enable_nested_virtualization": true}]})
+	contains(m, "n1-standard-8 cannot run nested virtualization")
+}
+
 test_google_twins_without_a_precondition_denied if {
 	some m in tofu.deny with input as instance({"dynamic": {"advanced_machine_features": [{"for_each": "${var.x}"}]}})
 	contains(m, "precondition")
 }
 
-test_google_disk_without_luks_denied if {
+test_google_disk_without_stated_encryption_denied if {
 	some m in tofu.deny with input as {"resource": {"google_compute_disk": {"d": [{"name": "d"}]}}}
-	contains(m, "LUKS")
+	contains(m, "no LUKS is set up here")
+}
+
+# A label that claims LUKS where nothing opens the disk with it does not pass.
+test_google_disk_claiming_luks_denied if {
+	some m in tofu.deny with input as {"resource": {"google_compute_disk": {"d": [{"name": "d", "labels": "${merge(var.labels, { encryption = \"luks\" })}"}]}}}
+	contains(m, "google-managed")
+}
+
+test_google_disk_with_provider_encryption_allowed if {
+	count(tofu.deny) == 0 with input as {"resource": {"google_compute_disk": {"d": [{"name": "d", "labels": "${merge(var.labels, { encryption = \"google-managed\" })}"}]}}}
 }

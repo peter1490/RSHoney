@@ -313,6 +313,14 @@ class TwinSlotTests(unittest.TestCase):
         moved = farm.replace(ssh, "").replace(f"    {self.INPUT}\n", ssh + f"    {self.INPUT}\n")
         self.assertIn("comes before guard:twin-input", check(moved))
 
+    def test_a_flow_to_a_twin_counts_only_as_the_slots_are_placed(self):
+        # The farm holds the slots here, so the flow of a farm on another machine
+        # than the slots permits nothing: its label on the same rule is refused.
+        farm = zc.gen_nft(self.model, self.gcp, "z1_farm")
+        self.assertEqual(farm.count("flow:slot-host-to-twin"), 1)
+        relabelled = farm.replace("flow:slot-host-to-twin", "flow:farm-to-remote-slot")
+        self.assertTrue(zc.check_nft(self.model, self.gcp, "z1_farm", relabelled, "t"))
+
     def test_bad_sections_are_refused(self):
         def slots(**over):
             return lambda d: d.update(twin_slots={**d["twin_slots"], **over})

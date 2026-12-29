@@ -32,10 +32,14 @@ BINARIES = ("rsh", "rsh-farm", "rsh-edge", "rsh-api", "rsh-workers")
 EXTERNAL = {
     "ansible", "ansible-playbook", "cargo", "curl", "docker", "grep", "install", "ip",
     "journalctl", "kubectl", "kustomize", "nats", "nc", "nft", "openssl", "python3",
-    "sh", "ss", "systemctl", "tar", "tofu", "touch", "wg",
+    "cat", "rm", "sh", "ss", "systemctl", "tar", "tofu", "touch", "wg",
     # The operator's own machine and a cloud's (runbooks/gcp.md).
-    "apt-get", "cd", "export", "for", "gcloud", "ls", "sha256sum", "ssh", "ssh-keygen", "ssh-keyscan",
+    "apt-get", "cd", "echo", "export", "for", "gcloud", "ls", "mkdir", "mv", "sha256sum", "ssh", "ssh-keygen",
+    "ssh-keyscan",
 }
+# Guides that stand a deployment up, and the roles that deployment runs: each
+# secret a role's defaults name must be named in the guide.
+GUIDE_ROLES = {"gcp.md": ("base", "farm", "bastion", "twin_slots")}
 # Ignored by git: what a runbook has its reader put there.
 UNTRACKED = ("deploy/ansible/artifacts/",)
 # What a program's name looks like: not a setting (`serial: 1`), a status or a
@@ -402,6 +406,28 @@ class Checker:
                 and not head.startswith("deploy/") and not head.endswith((".py", ".sh"))):
             self.fail(book, snippet, f"unknown command {head}")
 
+    def secrets(self, book: str, text: str, roles: tuple[str, ...]) -> None:
+        refs = []
+        for role in roles:
+            defaults = ANSIBLE / "roles" / role / "defaults/main.yml"
+            refs += re.findall(r'^\w+_ref:\s*"([^"]+)"', defaults.read_text(), re.M)
+        if not refs:
+            self.fail(book, "*_ref", "no role default names a secret: this check lost sight of them")
+        for ref in refs:
+            path = ref.replace("{{ inventory_hostname }}", "<host>")
+            self.seen += 1
+            if f"`{path}`" not in text:
+                self.fail(book, path, "a role of this deployment reads this secret and the guide does not name it")
+
+    def gcloud_login(self, book: str, text: str) -> None:
+        """A guide logs gcloud in before its first other gcloud command."""
+        blocks = "\n".join(re.findall(r"^```sh\n(.*?)^```", text, re.M | re.S))
+        used = re.search(r"^gcloud (?!auth )", blocks, re.M)
+        login = re.search(r"^gcloud auth login\b", blocks, re.M)
+        self.seen += 1
+        if used and not (login and login.start() < used.start()):
+            self.fail(book, "gcloud auth login", "gcloud commands come before gcloud is logged in")
+
     def run(self) -> int:
         books = sorted(self.books.glob("*.md"))
         for book in books:
@@ -416,6 +442,9 @@ class Checker:
                     self.fail(book.name, f"{link}#{anchor}", "no such heading")
             for snippet in snippets(text):
                 self.command(book.name, snippet)
+            if book.name in GUIDE_ROLES:
+                self.secrets(book.name, text, GUIDE_ROLES[book.name])
+                self.gcloud_login(book.name, text)
             prose = re.sub(r"^```.*?^```|`[^`]*`|\]\([^)]*\)", " ", text, flags=re.M | re.S)
             for path in re.findall(r"(?<![\w/.-])(?:deploy|crates|schemas)/[\w./-]*[\w/]", prose):
                 self.seen += 1

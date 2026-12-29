@@ -1080,7 +1080,13 @@ _RULE_TOKENS = [
 
 
 def parse_nft(text: str) -> tuple[dict, list[str]]:
-    """Returns ({sets, counters, chains: {name: {hook, type, policy, rules}}}, structural errors)."""
+    """Returns ({sets, counters, chains: {name: {hook, type, policy, rules}}}, structural errors).
+
+    nft merges what is defined twice and runs what is written after the table, so
+    anything a later line would hide from the checks is an error: a second table,
+    chain, set, counter, `type` or `elements` line, and any statement outside the
+    table but the two the generator writes before it (which empty the table first).
+    """
     errs: list[str] = []
     sets: dict[str, list[str]] = {}
     chains: dict[str, dict] = {}
@@ -1091,6 +1097,7 @@ def parse_nft(text: str) -> tuple[dict, list[str]]:
     cur_set = None
     cur_chain = None
     tables_seen = 0
+    outside: list[str] = []  # the statements outside the table, in order
     while i < len(lines):
         ln = lines[i]
         i += 1
@@ -1098,8 +1105,10 @@ def parse_nft(text: str) -> tuple[dict, list[str]]:
             continue
         if depth == 0:
             if ln == f"table inet {TABLE} {{}}" or ln == f"delete table inet {TABLE}":
+                outside.append(ln)
                 continue
             if ln == f"table inet {TABLE} {{":
+                outside.append(ln)
                 depth = 1
                 tables_seen += 1
                 continue
@@ -1109,16 +1118,22 @@ def parse_nft(text: str) -> tuple[dict, list[str]]:
             m = re.fullmatch(r"set ([a-z0-9_]+) \{", ln)
             if m:
                 cur_set = m.group(1)
+                if cur_set in sets:
+                    errs.append(f"set {cur_set} is defined twice (nft would merge the two)")
                 sets[cur_set] = []
                 depth = 2
                 continue
             m = re.fullmatch(r"counter ([a-z0-9_]+) \{ \}", ln)
             if m:
+                if m.group(1) in counters:
+                    errs.append(f"counter {m.group(1)} is defined twice")
                 counters.add(m.group(1))
                 continue
             m = re.fullmatch(r"chain ([a-z_]+) \{", ln)
             if m:
                 cur_chain = m.group(1)
+                if cur_chain in chains:
+                    errs.append(f"chain {cur_chain} is defined twice (nft would merge the two, the first one's rules first)")
                 chains[cur_chain] = {"rules": [], "hook": None, "type": None, "policy": None}
                 depth = 2
                 continue
@@ -1136,17 +1151,25 @@ def parse_nft(text: str) -> tuple[dict, list[str]]:
         if cur_set is not None:
             m = re.fullmatch(r"elements = \{ (.+) \}", ln)
             if m:
+                if sets[cur_set]:
+                    errs.append(f"set {cur_set}: a second elements line (nft would merge the two)")
                 sets[cur_set] = [e.strip() for e in m.group(1).split(",")]
             elif not re.fullmatch(r"type ipv[46]_addr; flags interval;", ln):
                 errs.append(f"set {cur_set}: unexpected {ln!r}")
             continue
         m = re.fullmatch(r"type (filter|nat) hook ([a-z]+) priority ([a-z]+); policy (accept|drop);", ln)
         if m:
+            if chains[cur_chain]["type"] is not None:
+                errs.append(f"chain {cur_chain}: a second type line")
             chains[cur_chain].update(type=m.group(1), hook=m.group(2), policy=m.group(4))
             continue
         chains[cur_chain]["rules"].append(ln)
     if tables_seen != 1:
         errs.append(f"expected exactly one table inet {TABLE}, found {tables_seen}")
+    prelude = [f"table inet {TABLE} {{}}", f"delete table inet {TABLE}", f"table inet {TABLE} {{"]
+    if outside != prelude:
+        errs.append(f"outside the table only `table inet {TABLE} {{}}` then `delete table inet {TABLE}` may stand, "
+                    f"once, before it; found {outside}")
     return {"sets": sets, "counters": counters, "chains": chains}, errs
 
 
@@ -1346,8 +1369,11 @@ def check_nft(model: Model, env: Env, host: str, text: str, label: str) -> list[
                 out.append(f"{label}: chain {cname}: missing {guard} ({drop})")
                 continue
             early = {r for r in INFRA[cname] if _infra_name(r) in ("loopback", "invalid", "stateful")}
+            # What the slots themselves send: a twin can put any address in a packet, so a
+            # rule of the slot links that does not name its own addresses is not one of these.
+            own = f'iifname "{iface}" ip saddr @{_set_name(z, "local", 4)} '
             for n, rule in enumerate(rules[:rules.index(drop)]):
-                if rule not in early and not rule.startswith(f'iifname "{iface}" '):
+                if rule not in early and not rule.startswith(own):
                     out.append(f"{label}: chain {cname} rule {n + 1}: comes before {guard}, so a twin may reach it")
     # Required guards.
     if "z1_decoys" in hosted and "guard:decoy-leak" not in text:
@@ -1571,8 +1597,9 @@ def run_fixture(path: Path) -> tuple[list[str], list[str]]:
 
     Fixture kinds (YAML):
       model:  `extends` + `add_flows` — a model that adds a forbidden flow.
-      nft:    `zone` + `inject: {chain, rule}` — a rule added to a freshly
-              generated ruleset (so the fixture never goes stale).
+      nft:    `zone` + any of `inject: {chain, rule}` (a rule added to a freshly
+              generated ruleset, so the fixture never goes stale), `replace:
+              {old, new}` (the first occurrence) and `append` (text at the end).
       k8s:    `documents` appended to the generated NetworkPolicies.
       cloud:  `zone`, `direction`, `rule` appended to the generated cloud rules.
     """
@@ -1585,13 +1612,15 @@ def run_fixture(path: Path) -> tuple[list[str], list[str]]:
     env = load_env(fx.get("env", "prod"), model)
     if kind == "nft":
         text = gen_nft(model, env, fx["zone"])
-        chain = fx["inject"]["chain"]
-        marker = f"  chain {chain} {{\n"
-        start = text.index(marker)
-        line_end = text.index("\n", text.index("policy", start)) + 1
-        text = text[:line_end] + f"    {fx['inject']['rule']}\n" + text[line_end:]
+        if fx.get("inject"):
+            start = text.index(f"  chain {fx['inject']['chain']} {{\n")
+            line_end = text.index("\n", text.index("policy", start)) + 1
+            text = text[:line_end] + f"    {fx['inject']['rule']}\n" + text[line_end:]
         if fx.get("replace"):
-            text = text.replace(fx["replace"]["old"], fx["replace"]["new"])
+            if fx["replace"]["old"] not in text:
+                raise ModelError(f"{path}: the text to replace is not in the generated ruleset")
+            text = text.replace(fx["replace"]["old"], fx["replace"]["new"], 1)
+        text += fx.get("append", "")
         return check_nft(model, env, fx["zone"], text, path.name), expect
     if kind == "k8s":
         text = gen_k8s(model, env) + miniyaml.dump_all(fx["documents"])

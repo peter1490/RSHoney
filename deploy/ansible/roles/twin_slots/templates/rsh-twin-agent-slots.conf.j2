@@ -1,0 +1,14 @@
+# Managed by Ansible (role twin_slots).
+[Unit]
+# Not while the twins are contained (rsh-twin-contain).
+ConditionPathExists=!/var/lib/rsh-twin-contained
+Requires=rsh-twin-net.service
+After=rsh-twin-net.service
+
+[Service]
+RuntimeDirectory=rsh-twin-agent
+RuntimeDirectoryMode=0755
+ExecStartPre=+/usr/bin/install -d -m 0755 {{ twin_slots_jail_dir }} {{ twin_slots_runtime_dir }}
+ReadWritePaths=-{{ twin_slots_jail_dir }} -{{ twin_slots_runtime_dir }}
+IPAddressAllow=
+IPAddressAllow={{ twin_slots_range }}

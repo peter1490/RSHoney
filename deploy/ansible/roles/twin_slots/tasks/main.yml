@@ -1,6 +1,9 @@
 ---
 # Host side of the slots. A farm node runs farm.yml of this role first (from
 # role farm), which needs the farm's user and directories.
+- name: Containment state
+  ansible.builtin.import_tasks: contained.yml
+
 - name: Preconditions
   ansible.builtin.import_tasks: preconditions.yml
 

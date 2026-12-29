@@ -1,0 +1,10 @@
+# Deliberately bad: ahead of the guard, a rule of the slot links that believes the
+# source address a twin wrote: the flow exists in the model, the slot does not.
+fixture: nft
+env: gcp
+zone: z1_farm
+inject:
+  chain: input
+  rule: 'iifname "rshtw*" ip saddr @z5_bastion_prv4 tcp dport { 22 } accept comment "flow:bastion-ssh-hosts"'
+expect:
+  - "comes before guard:twin-input, so a twin may reach it"

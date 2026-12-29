@@ -115,3 +115,11 @@ route to `10.99.0.0/16` and provider rules for it, which are not generated. A
 farm with slots has no flow to the fetch egress host, so a twin's downloads are
 not fetched. The prefix `rshtw` and the service port 22 are fixed in
 `zones.yaml`.
+
+Known gap, the provider's resolver: every account of a host may query it
+(`ops-resolver-dns`), the farm's included, and it answers for public names. Data
+can leave in those queries, which no rule here reads. An owner rule
+(`only_uid`) does not close it: the farm needs that resolver for the names of
+the control plane, the bus and the object store (on Google Compute Engine it is
+all there is), and so does apt, under its own account. Where a local stub
+answers, the query to the provider is the stub's, whoever asked.

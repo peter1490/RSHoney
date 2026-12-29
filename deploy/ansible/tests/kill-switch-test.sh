@@ -128,6 +128,18 @@ check no-addr not_in_table 198.51.100.130
 check no-plane-after not_in_table kill:plane
 check no-hub not_in_table "udp dport 51820"
 
+echo "## contained twins stay contained until they are lifted by name"
+MARK=/var/lib/rsh-twin-contained
+echo "2026-01-01T00:00:00Z contained: test" >"$MARK"
+pb ok clear-contained -e kill_scope=clear
+check marker-kept test -f "$MARK"
+check says-contained says clear-contained "TWINS STAY CONTAINED"
+pb ok zone-contained -e kill_scope=zone
+check marker-kept-by-zone test -f "$MARK"
+pb ok clear-twins -e kill_scope=clear -e kill_clear_twins=true
+check marker-lifted absent "$MARK"
+check says-no-more test "$(grep -c 'TWINS STAY CONTAINED' /tmp/clear-twins.log)" = 0
+
 echo "## the farm file system is full"
 reset
 dd if=/dev/zero of="$STATE/fill" bs=4k 2>/dev/null
@@ -163,6 +175,18 @@ reset
 pb fail no-load -e kill_scope=all -e farm_hub_port=notaport
 check no-load-node-file test -f "$STATE/KILL"
 check no-load-says says no-load "drop rules NOT loaded"
+
+echo "## a lookup that fails is said, not taken for 'no twins here'"
+reset
+[ ! -e /etc/systemd ] || mv /etc/systemd /etc/systemd.aside
+: >/etc/systemd # the unit's path then fails with "not a directory"
+pb fail no-unit-lookup -e kill_scope=zone
+check no-unit-lookup-says says no-unit-lookup "could not look for rsh-twin-contain.service"
+check no-unit-lookup-cut in_table "udp dport 51820"
+mv /etc/systemd /tmp/systemd.spent
+[ ! -e /etc/systemd.aside ] || mv /etc/systemd.aside /etc/systemd
+pb fail no-marker-lookup -e kill_scope=clear -e kill_twin_marker=/etc/rsh/farm/farm.yaml/marker
+check no-marker-lookup-says says no-marker-lookup "could not look whether the twins are contained"
 
 echo "## an inventory without farm nodes"
 printf 'all:\n  hosts:\n    other: {ansible_connection: local}\n' >/tmp/other.yml

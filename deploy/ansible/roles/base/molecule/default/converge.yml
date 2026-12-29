@@ -4,4 +4,17 @@
   become: true
   vars_files:
     - ../../../../tests/container-vars.yml
+  pre_tasks:
+    # What a provider image brings. Planted once: the second converge of the
+    # idempotence test must change nothing.
+    - name: Plant foreign APT sources
+      ansible.builtin.shell: |
+        set -e
+        echo 'deb http://packages.cloud.example.net/apt cloud-sdk main' > /etc/apt/sources.list.d/google-cloud.list
+        printf 'Types: deb\nURIs: http://vendor.example.net/debian\nSuites: trixie\nComponents: main\n' > /etc/apt/sources.list.d/vendor.sources
+        echo 'deb http://deb.example.net/debian trixie main' > /etc/apt/sources.list
+        touch /var/lib/rsh-test-planted-apt-sources
+      args:
+        creates: /var/lib/rsh-test-planted-apt-sources
+      changed_when: false
   roles: [base]

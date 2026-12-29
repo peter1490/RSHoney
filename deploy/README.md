@@ -223,7 +223,9 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
   needs a driver the farm can reach over the network (the agent listens on a
   local socket), and on Compute Engine also routes and rules the modules do not
   make. A farm with slots has no flow to the fetch egress host.
-- **No role sets up LUKS** on the data volumes the modules label for it.
+- **No role sets up LUKS**: the Hetzner and Scaleway modules label their data
+  volumes for it, and a Google data disk has only Compute Engine's encryption at
+  rest.
 - **No NetworkPolicy is generated for the `gcp` environment**: the control
   plane's firewall is set by hand ([runbooks/gcp.md](runbooks/gcp.md)).
 
