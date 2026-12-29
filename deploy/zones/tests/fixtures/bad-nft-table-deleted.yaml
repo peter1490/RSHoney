@@ -1,0 +1,7 @@
+# Deliberately bad: the table deleted after it is loaded: no firewall at all.
+fixture: nft
+env: gcp
+zone: z1_farm
+append: "delete table inet rsh_zone\n"
+expect:
+  - "outside the table only"

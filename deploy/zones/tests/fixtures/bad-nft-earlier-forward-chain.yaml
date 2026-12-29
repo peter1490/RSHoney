@@ -1,0 +1,10 @@
+# Deliberately bad: the same for forward: a twin's packets are accepted before
+# the guard drops them.
+fixture: nft
+env: gcp
+zone: z1_farm
+replace:
+  old: "  chain forward {\n"
+  new: "  chain forward {\n    type filter hook forward priority filter; policy drop;\n    accept\n  }\n  chain forward {\n"
+expect:
+  - "chain forward is defined twice"
