@@ -1,8 +1,10 @@
 //! What a channel on a twin shows, turned into the events the emulator's command line gives,
 //! so that the console, alerting and attribution read one kind of command whatever answered.
+//! A secret typed at a prompt is a credential there, and here too: never a command.
 //!
 //! Nothing here is asynchronous: the notes pile up and the caller delivers them.
 
+use rsh_base::{CapturedCredential, CapturedSecret};
 use rsh_clishell::event::{ParsedCommand, ParsedLine};
 use rsh_clishell::raw::RawText;
 use rsh_clishell::shell::syntax::{self, Assign, ParseLimits, Redir, Script, Word};
@@ -68,9 +70,16 @@ struct Commands {
     decoy_id: String,
     session_id: String,
     seq: u64,
+    /// Secrets reported; they count against the same bound as commands.
+    secrets: u64,
     left_out: u64,
     limits: EvidenceLimits,
     notes: Vec<Note>,
+    /// The account the twin was logged in to.
+    account: String,
+    /// Lines to come that a command reads as secrets (a shell without a terminal), and the
+    /// command.
+    asked: Option<(&'static str, u8)>,
 }
 
 /// The words the event gives for a line, from the shell's grammar.
@@ -150,9 +159,49 @@ impl Commands {
         }
     }
 
-    fn report(&mut self, report: Report<'_>) {
-        if self.seq >= u64::try_from(self.limits.commands).unwrap_or(u64::MAX) {
+    /// Whether another command or secret may be reported; else it is counted as left out.
+    fn room(&mut self) -> bool {
+        let reported = self.seq.saturating_add(self.secrets);
+        let room = reported < u64::try_from(self.limits.commands).unwrap_or(u64::MAX);
+        if !room {
             self.left_out = self.left_out.saturating_add(1);
+        }
+        room
+    }
+
+    /// A secret typed at `context`, a prompt or the command that reads it: a credential, as
+    /// the emulator's command line reports one. Whether the machine took it is not known.
+    fn secret(&mut self, context: &str, text: &[u8]) {
+        if !self.room() {
+            return;
+        }
+        self.secrets = self.secrets.saturating_add(1);
+        let text = text.get(..self.limits.line_bytes).unwrap_or(text);
+        let secret = match std::str::from_utf8(text) {
+            Ok(password) => CapturedSecret::Plaintext {
+                password: password.to_owned(),
+            },
+            Err(_) => CapturedSecret::PlaintextBytes {
+                password: text.to_vec(),
+            },
+        };
+        // Whose secret it is, only when the prompt says it (`[sudo] password for admin:`).
+        let named = !self.account.is_empty() && context.contains(&self.account);
+        self.notes.push(Note::TwinSecret {
+            channel: self.channel,
+            context: context.to_owned(),
+            credential: Box::new(CapturedCredential {
+                mechanism: "password".to_owned(),
+                username: named.then(|| self.account.clone()),
+                domain: None,
+                workstation: None,
+                secret,
+            }),
+        });
+    }
+
+    fn report(&mut self, report: Report<'_>) {
+        if !self.room() {
             return;
         }
         let Report {
@@ -203,13 +252,13 @@ impl Commands {
 
     /// A line read off the terminal.
     fn terminal_line(&mut self, line: &Line) {
+        if let Some(prompt) = &line.secret {
+            self.secret(prompt, &line.text);
+            return;
+        }
         let mut extra = Map::new();
         let read = if line.from_screen { "screen" } else { "typed" };
         extra.insert("read".into(), json!(read));
-        if !line.echoed {
-            extra.insert("echoed".into(), json!(false));
-            extra.insert("access".into(), json!("credential"));
-        }
         if line.cut {
             extra.insert("line_truncated".into(), json!(true));
         }
@@ -262,6 +311,8 @@ pub(super) struct Origin {
     pub channel: u32,
     pub decoy_id: String,
     pub session_id: String,
+    /// The account on the twin.
+    pub account: String,
 }
 
 impl Evidence {
@@ -272,9 +323,12 @@ impl Evidence {
                 decoy_id: origin.decoy_id,
                 session_id: origin.session_id,
                 seq: 0,
+                secrets: 0,
                 left_out: 0,
                 limits,
                 notes: Vec::new(),
+                account: origin.account,
+                asked: None,
             },
             kind,
         }
@@ -489,11 +543,57 @@ impl Evidence {
     }
 }
 
+/// The command of `line` that reads secrets from the lines that follow, without a terminal
+/// to prompt on, and how many.
+fn reads_secret(line: &[u8]) -> Option<(&'static str, u8)> {
+    let text = String::from_utf8_lossy(line);
+    let mut words = text.split_ascii_whitespace();
+    match words.next()?.rsplit('/').next()? {
+        "su" => Some(("su", 1)),
+        "passwd" => Some(("passwd", 2)),
+        "sudo" => {
+            let mut takes_value = false;
+            for word in words {
+                match word.strip_prefix('-') {
+                    Some(long) if long.starts_with('-') => {
+                        if long == "-stdin" {
+                            return Some(("sudo -S", 1));
+                        }
+                    }
+                    Some(short) => {
+                        if short.contains('S') {
+                            return Some(("sudo -S", 1));
+                        }
+                        takes_value =
+                            matches!(short, "p" | "u" | "g" | "C" | "h" | "r" | "t" | "U");
+                    }
+                    None if takes_value => takes_value = false,
+                    // The command sudo runs: its options are its own.
+                    None => break,
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn report_line(commands: &mut Commands, line: &[u8], cut: bool) {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let asked = commands.asked.take();
+    if let Some((what, more)) = asked {
+        if more > 1 {
+            commands.asked = Some((what, more.saturating_sub(1)));
+        }
+        if !line.is_empty() {
+            commands.secret(what, line);
+        }
+        return;
+    }
     if line.iter().all(u8::is_ascii_whitespace) {
         return;
     }
+    commands.asked = reads_secret(line);
     let mut extra = Map::new();
     extra.insert("read".into(), json!("typed"));
     if cut {
@@ -528,6 +628,7 @@ mod tests {
             channel: 4,
             decoy_id: "dec".into(),
             session_id: "ses".into(),
+            account: "admin".into(),
         }
     }
 
@@ -613,6 +714,82 @@ mod tests {
         assert!(commands(&notes).is_empty());
         assert!(notes.iter().any(|n| matches!(n,
             Note::TwinTyped { data, .. } if data == b"id\rwhoami\r")));
+    }
+
+    fn secrets(notes: &[Note]) -> Vec<(String, Option<String>, String)> {
+        notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::TwinSecret {
+                    context,
+                    credential,
+                    ..
+                } => match &credential.secret {
+                    CapturedSecret::Plaintext { password } => Some((
+                        context.clone(),
+                        credential.username.clone(),
+                        password.clone(),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_a_prompt_hid_is_a_credential_and_no_command() {
+        let limits = EvidenceLimits {
+            line_bytes: 256,
+            output_bytes: 256,
+            ..LIMITS
+        };
+        let mut e = Evidence::terminal(origin(), limits, 80, 24);
+        e.output(b"$ ");
+        e.input(b"sudo id\r");
+        e.output(b"sudo id\r\n[sudo] password for admin: ");
+        e.input(b"hunter2\r");
+        e.output(b"\r\nuid=0\r\n$ ");
+        e.finish(None);
+        let notes = e.take();
+        assert_eq!(
+            secrets(&notes),
+            [(
+                "[sudo] password for admin:".into(),
+                Some("admin".into()),
+                "hunter2".into()
+            )]
+        );
+        let lines: Vec<String> = commands(&notes).into_iter().map(|c| c.0).collect();
+        assert_eq!(lines, ["sudo id"]);
+    }
+
+    #[test]
+    fn a_shell_without_a_terminal_reads_a_password_after_sudo_s() {
+        let limits = EvidenceLimits {
+            line_bytes: 256,
+            commands: 16,
+            ..LIMITS
+        };
+        let mut e = Evidence::lines(origin(), limits);
+        e.input(
+            b"sudo -p '' -S id\nhunter2\nsu -\ntoor\npasswd\nnew1\nnew1\nsudo -u www -s\nwho\n",
+        );
+        e.finish(None);
+        let notes = e.take();
+        let lines: Vec<String> = commands(&notes).into_iter().map(|c| c.0).collect();
+        assert_eq!(
+            lines,
+            [
+                "sudo -p '' -S id",
+                "su -",
+                "passwd",
+                "sudo -u www -s",
+                "who"
+            ]
+        );
+        let read: Vec<String> = secrets(&notes).into_iter().map(|s| s.2).collect();
+        assert_eq!(read, ["hunter2", "toor", "new1", "new1"]);
     }
 
     #[test]

@@ -887,6 +887,24 @@ fn twin_events<'a>(events: &'a [serde_json::Value], state: &str) -> Vec<&'a serd
         .collect()
 }
 
+/// The credential event of a secret typed on the twin, which no command event holds.
+fn secret<'a>(events: &'a [serde_json::Value], typed: &str) -> &'a serde_json::Value {
+    for c in of_dataset(events, "rshoney.command") {
+        for field in ["/process/command_line", "/process/name", "/process/args/0"] {
+            assert_ne!(str_at(c, field), typed, "a secret in a command: {c}");
+        }
+    }
+    let credentials = of_dataset(events, "rshoney.credential");
+    credentials
+        .iter()
+        .find(|c| {
+            c.pointer("/rshoney/credential/twin") == Some(&true.into())
+                && str_at(c, "/rshoney/credential/secret/value/password") == typed
+        })
+        .copied()
+        .unwrap_or_else(|| panic!("no credential for what was typed: {credentials:?}"))
+}
+
 fn command<'a>(events: &'a [serde_json::Value], line: &str) -> &'a serde_json::Value {
     let commands = of_dataset(events, "rshoney.command");
     commands
@@ -1149,12 +1167,9 @@ async fn a_shell_on_a_terminal_is_read_line_by_line() {
         assert_eq!(str_at(c, "/rshoney/command/read"), "screen", "{c}");
         assert!(c.pointer("/process/exit_code").is_none(), "{c}");
     }
-    let secret = command(&events, "hunter2x");
-    assert_eq!(
-        secret.pointer("/rshoney/command/echoed"),
-        Some(&false.into())
-    );
-    assert_eq!(str_at(secret, "/rshoney/command/access"), "credential");
+    // What the prompt hid is a credential with the prompt, and in no command.
+    let secret = secret(&events, "hunter2x");
+    assert_eq!(str_at(secret, "/rshoney/credential/context"), "Password:");
     let whoami = command(&events, "whoami");
     let output = str_at(whoami, "/rshoney/command/output/sha256");
     assert!(
@@ -1922,8 +1937,8 @@ async fn a_real_openssh_server_serves_as_the_twin() {
         );
     }
     assert_eq!(
-        command(&events, "hunter2").pointer("/rshoney/command/echoed"),
-        Some(&false.into())
+        str_at(secret(&events, "hunter2"), "/rshoney/credential/context"),
+        "Secret:"
     );
     let files = of_dataset(&events, "rshoney.file");
     for path in [

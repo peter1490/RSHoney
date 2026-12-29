@@ -216,6 +216,8 @@ pub(crate) struct Attached {
     slot: Arc<TwinSlot>,
     id: String,
     pool: String,
+    /// The account logged in to on it.
+    user: String,
 }
 
 /// Who answers the connection's sessions.
@@ -436,6 +438,7 @@ impl TwinConn {
         );
         Ok(Attached {
             link,
+            user: user.to_string(),
             files: Arc::new(files),
             slot,
             id,
@@ -542,6 +545,7 @@ impl TwinConn {
             channel: request.channel,
             decoy_id: self.ctx.conn.decoy_id.clone(),
             session_id: self.ctx.conn.session_id.clone(),
+            account: attached.user.clone(),
         };
         let bounds = EvidenceLimits {
             output_bytes: self.output_bytes,

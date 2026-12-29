@@ -4,8 +4,9 @@
 //! Enter, the line the shell had is read off the screen model when the cursor leaves it, so
 //! that completion, history and editing are already resolved. What was typed is kept beside
 //! it, and is what is reported when the screen cannot tell: the report says which of the two
-//! it is, and whether the typing was echoed at all. Nothing is reported while the alternate
-//! screen (an editor, a pager) is shown.
+//! it is, and whether the typing was echoed at all. A line that was not echoed, or that
+//! answered a password prompt, is a secret and no command line. Nothing is reported while the
+//! alternate screen (an editor, a pager) is shown.
 //!
 //! How the start of a line is told from the prompt: the cursor's column when the first key
 //! of the line was typed. A key typed before the shell drew its prompt (a paste of several
@@ -53,6 +54,10 @@ pub(super) struct Line {
     pub output: Vec<u8>,
     /// More was shown than is kept.
     pub output_cut: bool,
+    /// `Some`: a secret, not a command: typed and not shown, or typed at a password prompt.
+    /// The prompt, as far as the terminal showed one. It has no output: what follows belongs
+    /// to the command that asked.
+    pub secret: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +208,16 @@ impl Terminal {
             }
             return;
         }
+        // A password asked of a line typed ahead (in one packet with its command): the row
+        // that is left is the prompt, and what was typed for it was not shown.
+        if self.waiting.front().is_some_and(|w| {
+            w.typing.anchor.is_none() && !w.said.is_empty() && !shows(&line.text, &w.said)
+        }) && asks_secret(&line.text)
+            && let Some(w) = self.waiting.pop_front()
+        {
+            self.secret(w.typing, line.text.clone());
+            return;
+        }
         // The first line waiting that this line of the terminal can be.
         self.touch(line.text.len().saturating_mul(COMPARED));
         let waiting = self.waiting.iter().take(COMPARED).enumerate();
@@ -297,7 +312,28 @@ impl Terminal {
         self.finish(typing, text, false, true);
     }
 
+    /// A line that was not shown, or that answered a password prompt: no command line. The
+    /// command that asked for it stays open, as what follows is its output.
+    fn secret(&mut self, typing: Typing, prompt: String) {
+        if typing.plain.is_empty() {
+            return;
+        }
+        self.done.push(Line {
+            text: typing.plain,
+            typed: typing.typed,
+            cut: typing.cut,
+            secret: Some(prompt_end(prompt.trim().to_owned())),
+            ..Line::default()
+        });
+    }
+
     fn finish(&mut self, typing: Typing, mut text: Vec<u8>, from_screen: bool, echoed: bool) {
+        let prompt = typing.anchor.as_ref().map(|a| a.prompt.as_str());
+        if !echoed || prompt.is_some_and(asks_secret) {
+            let prompt = prompt.unwrap_or_default().to_owned();
+            self.secret(typing, prompt);
+            return;
+        }
         self.close();
         let mut cut = typing.cut;
         if text.len() > self.limits.line_bytes {
@@ -385,6 +421,31 @@ impl Terminal {
 
 /// Bracketed paste off, as readline writes it when a line has been entered.
 const RUNS: &[u8] = b"\x1b[?2004l\r";
+
+/// Whether what stands before the cursor asks for a secret: a colon after a word for one. Only
+/// used where the screen cannot tell by itself that nothing was echoed.
+fn asks_secret(prompt: &str) -> bool {
+    const WORDS: [&str; 7] = [
+        "password",
+        "passphrase",
+        "passcode",
+        "verification code",
+        "mot de passe",
+        "passwort",
+        "contrase",
+    ];
+    let Some(before) = prompt.trim_end().strip_suffix(':') else {
+        return false;
+    };
+    let from = (before.char_indices().rev().nth(MAX_PROMPT)).map_or(0, |(at, _)| at);
+    let before = before.get(from..).unwrap_or(before).to_lowercase();
+    WORDS.iter().any(|w| before.contains(w))
+}
+
+/// Whether what stands before the cursor is a program's question.
+fn asks(prompt: &str) -> bool {
+    prompt.trim_end().ends_with([':', '?', ']'])
+}
 
 /// Whether what stands before the cursor looks like a shell's prompt.
 fn shell_prompt(prompt: &str) -> bool {
@@ -671,11 +732,12 @@ impl LineReader {
             });
             if let Some(a) = &anchor {
                 let shell = shell_prompt(&a.prompt);
-                if !loose || shell {
+                if shell || (!loose && !asks_secret(&a.prompt)) {
                     terminal.prompt.clone_from(&a.prompt);
                 }
-                // What the previous line showed ends where the new one is typed.
-                if !terminal.announces || (loose && shell) {
+                // What the previous line showed ends where the new one is typed, unless it
+                // is a program that asks: its command still runs.
+                if (!terminal.announces && !asks(&a.prompt)) || (loose && shell) {
                     terminal.close_at(true);
                 }
             }
@@ -1105,13 +1167,14 @@ mod tests {
             .collect();
         let shown = |t: &str| (t.to_owned(), true, true);
         let hidden = |t: &str| (t.to_owned(), false, false);
+        // A secret comes before the command that asked for it, which goes on.
         assert_eq!(
             got,
             [
-                shown("read -s -p \"Password: \" x; echo; echo ok"),
                 hidden("hunter2"),
-                shown("su root"),
+                shown("read -s -p \"Password: \" x; echo; echo ok"),
                 hidden("toor"),
+                shown("su root"),
                 shown("read -p \"Name: \" n; echo \"[$n]\""),
                 shown("bob"),
                 shown("echo done"),
@@ -1164,9 +1227,53 @@ mod tests {
         let lines = r.flush();
         assert_eq!(
             text(&lines),
-            ["read -s -p 'Secret: ' s; echo ok", "hunter2"]
+            ["hunter2", "read -s -p 'Secret: ' s; echo ok"]
         );
-        assert!(!lines[1].echoed && !lines[1].from_screen, "{lines:?}");
+        assert_eq!(lines[0].secret.as_deref(), Some("Secret:"), "{lines:?}");
+        assert_eq!(lines[1].output, b"Secret: ok\r\n");
+    }
+
+    #[test]
+    fn a_password_typed_ahead_with_its_command_is_a_secret() {
+        let mut r = reader();
+        r.output(b"\x1b[?2004h$ ");
+        // One packet: the command and the answer to the prompt it has not shown yet.
+        r.input(b"sudo id\rhunter2\r");
+        r.output(b"sudo id\r\n\x1b[?2004l\r[sudo] password for admin: ");
+        r.output(b"\r\nuid=0(root)\r\n\x1b[?2004h$ ");
+        let lines = r.flush();
+        assert_eq!(text(&lines), ["hunter2", "sudo id"]);
+        assert_eq!(
+            lines[0].secret.as_deref(),
+            Some("[sudo] password for admin:")
+        );
+        assert!(lines[1].secret.is_none());
+        assert!(String::from_utf8_lossy(&lines[1].output).contains("uid=0(root)"));
+    }
+
+    #[test]
+    fn what_follows_a_password_is_the_output_of_the_command_that_asked() {
+        // A shell that says nothing of when it reads (dash).
+        let mut r = reader();
+        r.output(b"$ ");
+        r.input(b"sudo cat /etc/shadow\r");
+        r.output(b"sudo cat /etc/shadow\r\n[sudo] password for admin: ");
+        r.input(b"hunter2\r");
+        r.output(b"\r\nroot:!:19000\r\n$ ");
+        let lines = r.flush();
+        assert_eq!(text(&lines), ["hunter2", "sudo cat /etc/shadow"]);
+        assert!(lines[0].secret.is_some() && lines[0].output.is_empty());
+        assert!(String::from_utf8_lossy(&lines[1].output).contains("root:!:19000"));
+    }
+
+    #[test]
+    fn a_password_the_terminal_never_answered_is_still_a_secret() {
+        let mut r = reader();
+        r.output(b"Password: ");
+        r.input(b"toor\r");
+        let lines = r.flush();
+        assert_eq!(text(&lines), ["toor"]);
+        assert!(lines[0].secret.is_some(), "{lines:?}");
     }
 
     #[test]

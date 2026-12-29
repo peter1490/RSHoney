@@ -302,9 +302,16 @@ twin image have to agree.
     where the cursor stood when a line's first key came, and the line's text when the cursor
     leaves it; wrapped rows are joined, a pasted multi-line command is one command, and
     nothing typed on the alternate screen (editors, pagers) is a command. Where the screen
-    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. Typing that
-    was not echoed (a password prompt) is reported with `echoed: false` and `access:
-    "credential"`. `output` is what the terminal showed up to the next prompt;
+    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. `output` is
+    what the terminal showed up to the next prompt;
+  - **a secret is no command.** What was typed and not shown, or answered a prompt that asks
+    for a password (also when it came in one packet with its command), is a
+    `rshoney.credential` event as the emulator's prompts give: `context` (the prompt),
+    `in_session`, `channel`, `twin: true`, no `result` (whether the machine took it is not
+    known), the account only when the prompt names it. Nothing of it is in a command event,
+    and what follows stays the output of the command that asked. Without a terminal there
+    is no prompt to see: the line after `su`, `sudo -S`, or the two after `passwd`, are
+    taken for one;
   - a shell without a terminal: each line of its input, without output.
   Lines over `max_commands` are counted in the anomaly `twin_commands_not_reported`.
 - **A terminal that asks too much.** The client and the twin are both hostile: a few bytes can
