@@ -62,6 +62,16 @@ run "plan_core" {
     condition     = module.host["farm-1"].data_volume_device == "/dev/disk/by-id/google-rsh-data"
     error_message = "The farm's data disk has the path role farm expects."
   }
+
+  # The first boot leaves certificates as the only way in: no password, no key
+  # file, no root, and one line for each (sshd keeps the first it reads).
+  assert {
+    condition = [
+      for line in split("\n", templatefile("bootstrap.sh.tftpl", { user = var.ssh_admin_user, principal = var.ssh_principal, ca_public_key = var.ssh_user_ca })) :
+      trimspace(line) if can(regex("^\\s*(?i:PasswordAuthentication|KbdInteractiveAuthentication|AuthorizedKeysFile|PermitRootLogin)\\b", line))
+    ] == ["AuthorizedKeysFile none", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "PermitRootLogin no"]
+    error_message = "The first-boot script allows another way in than a certificate."
+  }
 }
 
 run "address_outside_the_zone_model_is_reported" {
@@ -80,4 +90,20 @@ run "two_lines_are_not_a_ca_key" {
     ssh_user_ca = "ssh-ed25519 AAAA ca\nPermitRootLogin yes"
   }
   expect_failures = [var.ssh_user_ca]
+}
+
+# A zone without a public address gets no external one.
+run "a_zone_without_a_public_address_gets_none" {
+  command = plan
+  variables {
+    hosts = {
+      twin-1 = { zone_id = "z2_twin_host", server_type = "n2-standard-8", private_ip = "10.66.1.20" }
+    }
+  }
+  assert {
+    condition     = module.host["twin-1"].ipv4 == ""
+    error_message = "A host of a zone without a public address was given one."
+  }
+  # The gcp environment has no such host, so no rule names its address.
+  expect_failures = [check.addresses_follow_the_zone_model]
 }

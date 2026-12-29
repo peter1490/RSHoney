@@ -640,6 +640,8 @@ def containment_problems(contain: str, dropins: list[Path]) -> list[str]:
     problems = [f"{path.name}: does not hold its unit back while contained (ConditionPathExists=)"
                 for path in dropins
                 if not path.is_file() or f"ConditionPathExists=!{TWIN_MARKER}" not in path.read_text().splitlines()]
+    if "ExecStart=-/bin/systemctl stop rsh-twin-agent.service" not in contain.splitlines():
+        problems.append("containment leaves the agent, and so the twins, running")
     starts = [line for line in contain.splitlines() if line.startswith("ExecStart=")]
     match = re.fullmatch(r"ExecStart=-/bin/sh -c '(.*)'", starts[0]) if starts else None
     if not match or TWIN_MARKER not in match[1]:
@@ -674,6 +676,21 @@ def containment_problems(contain: str, dropins: list[Path]) -> list[str]:
     if not log.is_file() or "NOT written" not in log.read_text():
         problems.append("containment: a marker that cannot be written is not logged")
     return problems
+
+
+def check_a_failed_check_contains() -> None:
+    """A failed slot check, or egress self-test, contains the twins by itself."""
+    roles = DEPLOY / "ansible/roles"
+    dropin = "/etc/systemd/system/rsh-twin-net-check.service.d/50-rsh-contain.conf"
+    contents = [copy["content"].splitlines()
+                for task in tasks_of(yaml.safe_load((roles / "twin_slots/tasks/containment.yml").read_text()))
+                if (copy := task.get("ansible.builtin.copy") or {}).get("dest") == dropin and "when" not in task]
+    selftest = (roles / "twin_host/templates/rsh-twin-egress-selftest.service.j2").read_text()
+    problems = [f"{what}: a failure does not start rsh-twin-contain.service (OnFailure=)"
+                for what, lines in (("the slot check", contents[0] if contents else []),
+                                    ("the egress self-test", selftest.splitlines()))
+                if "OnFailure=rsh-twin-contain.service" not in lines]
+    report("containment: a failed slot check or self-test starts it", problems)
 
 
 def check_contained_twins_are_not_started() -> None:
@@ -1883,6 +1900,7 @@ def main() -> int:
     check_ansible_twin_slots_on_a_twin_host()
     check_twin_slot_refusals()
     check_contained_twins_are_not_started()
+    check_a_failed_check_contains()
     check_upgrade_restarts_once()
     check_ansible_sensor(
         "ansible sensor: external, with the control plane", "sensor_external",
