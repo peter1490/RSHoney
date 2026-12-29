@@ -15,7 +15,8 @@
 //! Every one of them carries `rshoney.outbound.twin_id` and `attribution`, which says whom
 //! the traffic is named for: `session` (with `rshoney.session.id`), `actor` (several open
 //! sessions of one actor share the twin, listed in `sessions`), `after_session` (no open
-//! session holds it: `last_session_id`), `ambiguous` or `unknown` (nobody is named). The
+//! session holds it: `last_session_id`) or `unattributed` (the connection had no tag when it
+//! was accepted: nobody is named, whoever holds its address since). The
 //! events of outbound traffic have the twin as `source` (`source.address`: no `source.ip`,
 //! which the publishing stage would take for one of the node's own) and the client of the
 //! sessions in `related.ip`.
@@ -247,22 +248,17 @@ impl Outbound {
         }
     }
 
-    /// Session `session_id` of `decoy_id` holds twin `twin_id`, seen under `addresses` or
-    /// relayed by `gateway`, until the attachment is dropped. Every session that shares a
-    /// twin attaches.
-    pub fn attach(
-        self: &Arc<Self>,
-        twin_id: &str,
-        decoy_id: &str,
-        session_id: &str,
-        addresses: &[std::net::IpAddr],
-        gateway: &str,
-    ) -> Attachment {
+    /// Session `session_id` of `decoy_id` holds twin `twin_id` until the attachment is
+    /// dropped. Every session that shares a twin attaches. Traffic is named for the twin
+    /// that the tag of its connection says ([`SessionTag::twin_id`]).
+    ///
+    /// [`SessionTag::twin_id`]: rsh_fakenet::SessionTag::twin_id
+    pub fn attach(self: &Arc<Self>, twin_id: &str, decoy_id: &str, session_id: &str) -> Attachment {
         let known = self
             .shared
             .registry
             .lock()
-            .attach(twin_id, decoy_id, session_id, addresses, gateway);
+            .attach(twin_id, decoy_id, session_id);
         if !known {
             tracing::warn!(twin = %twin_id, "too many twins: its traffic will not be named");
         }
@@ -341,11 +337,7 @@ impl FakeNetObserver for Outbound {
         if self.is_probe(ctx.client) {
             return;
         }
-        let who = self.shared.registry.lock().resolve(
-            ctx.client.ip(),
-            ctx.gateway.as_deref(),
-            ctx.session.as_ref(),
-        );
+        let who = self.shared.registry.lock().resolve(ctx.session.as_ref());
         let scope = who
             .twin_id
             .clone()
@@ -394,7 +386,7 @@ impl ArtifactSink for Outbound {
                 .shared
                 .registry
                 .lock()
-                .resolve_tagged(artifact.client.ip(), artifact.session.as_ref());
+                .resolve(artifact.session.as_ref());
             let weight = u64::try_from(artifact.bytes.len())
                 .unwrap_or(u64::MAX)
                 .saturating_add(512);

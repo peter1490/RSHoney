@@ -396,14 +396,19 @@ impl TwinSlot {
         let Some(latest) = latest.filter(|l| *l != h.tagged) else {
             return;
         };
+        let twin = self.lease.twin_id().to_string();
         let tag = SessionTag {
             decoy_id: self.decoy.clone(),
             session_id: latest.to_owned(),
+            twin_id: Some(twin.clone()),
         };
+        // Only entries still there: a twin that was taken back has none any more.
         for ip in &self.addresses {
-            self.manager.directory.replace(*ip, &h.tagged, tag.clone());
+            self.manager.directory.replace(*ip, &twin, tag.clone());
         }
-        self.manager.directory.add_twin(&self.gateway_tag, tag);
+        self.manager
+            .directory
+            .replace_twin(&self.gateway_tag, &twin, tag);
         // A download an earlier connection started goes on: its grant lasts with the twin.
         if !h.fetching.iter().any(|s| s == latest)
             && self.manager.fetch_session_started(&self.decoy, latest)
@@ -418,13 +423,9 @@ impl TwinSlot {
     }
 
     fn attach(&self, session: &str) -> Attachment {
-        self.manager.outbound.attach(
-            &self.lease.twin_id().to_string(),
-            &self.decoy,
-            session,
-            &self.addresses,
-            &self.gateway_tag,
-        )
+        self.manager
+            .outbound
+            .attach(&self.lease.twin_id().to_string(), &self.decoy, session)
     }
 }
 
@@ -446,11 +447,12 @@ impl Drop for TwinSlot {
             }
         }
         self.manager.release_pool(&self.pool);
+        self.manager.directory.forget(
+            &self.addresses,
+            &self.gateway_tag,
+            &self.lease.twin_id().to_string(),
+        );
         let holding = self.holding.get_mut();
-        for ip in &self.addresses {
-            self.manager.directory.remove(*ip, &holding.tagged);
-        }
-        self.manager.directory.remove_twin(&self.gateway_tag);
         for session in std::mem::take(&mut holding.fetching) {
             self.manager.fetch_session_ended(&session);
         }
@@ -1189,37 +1191,53 @@ impl TwinDirectory {
         }
     }
 
-    /// Takes out one twin's entry: the one of `session`.
-    fn remove(&self, ip: IpAddr, session: &str) {
-        let mut m = self.map.write();
-        if let Some(v) = m.get_mut(&ip) {
-            if let Some(at) = v.iter().position(|t| t.session_id == session) {
-                v.remove(at);
+    /// Takes out the entries of twin `twin`, under its addresses and its gateway's name:
+    /// never another twin's.
+    fn forget(&self, addresses: &[IpAddr], gateway: &str, twin: &str) {
+        let is_its = |t: &SessionTag| t.twin_id.as_deref() == Some(twin);
+        {
+            let mut m = self.map.write();
+            for ip in addresses {
+                if let Some(v) = m.get_mut(ip) {
+                    v.retain(|t| !is_its(t));
+                    if v.is_empty() {
+                        m.remove(ip);
+                    }
+                }
             }
-            if v.is_empty() {
-                m.remove(&ip);
-            }
+        }
+        let mut gateways = self.twins.write();
+        if gateways.get(gateway).is_some_and(is_its) {
+            gateways.remove(gateway);
         }
     }
 
-    /// Gives one twin's entry, that of `session`, another tag; never without one meanwhile.
-    fn replace(&self, ip: IpAddr, session: &str, tag: SessionTag) {
+    /// Gives the entry of twin `twin` another tag; never without one meanwhile.
+    fn replace(&self, ip: IpAddr, twin: &str, tag: SessionTag) {
         if let Some(entry) = self
             .map
             .write()
             .get_mut(&ip)
-            .and_then(|v| v.iter_mut().find(|t| t.session_id == session))
+            .and_then(|v| v.iter_mut().find(|t| t.twin_id.as_deref() == Some(twin)))
         {
             *entry = tag;
         }
     }
 
-    fn add_twin(&self, twin: &str, tag: SessionTag) {
-        self.twins.write().insert(twin.to_owned(), tag);
+    fn add_twin(&self, gateway: &str, tag: SessionTag) {
+        self.twins.write().insert(gateway.to_owned(), tag);
     }
 
-    fn remove_twin(&self, twin: &str) {
-        self.twins.write().remove(twin);
+    /// As [`Self::replace`], for the entry under a gateway's name.
+    fn replace_twin(&self, gateway: &str, twin: &str, tag: SessionTag) {
+        if let Some(entry) = self
+            .twins
+            .write()
+            .get_mut(gateway)
+            .filter(|t| t.twin_id.as_deref() == Some(twin))
+        {
+            *entry = tag;
+        }
     }
 }
 
@@ -2641,14 +2659,27 @@ impl TwinManager {
                 {
                     addresses.insert(0, ip);
                 }
+                let twin = lease.twin_id().to_string();
                 let tag = SessionTag {
                     decoy_id: dt.decoy_id.clone(),
                     session_id: facts.session_id.clone(),
+                    twin_id: Some(twin.clone()),
                 };
                 for ip in &addresses {
                     self.directory.add(*ip, tag.clone());
                 }
                 self.directory.add_twin(&gateway_tag, tag);
+                // The entries go with the lease, not with the slot, which may be dropped
+                // later: another twin may have the address by then.
+                {
+                    let revoked = lease.revoked();
+                    let directory = self.directory.clone();
+                    let (addresses, gateway) = (addresses.clone(), gateway_tag.clone());
+                    tokio::spawn(async move {
+                        revoked.cancelled().await;
+                        directory.forget(&addresses, &gateway, &twin);
+                    });
+                }
                 let fetch = self.fetch_session_started(&dt.decoy_id, &facts.session_id);
                 let slot = TwinSlot {
                     manager: self.clone(),
@@ -2766,6 +2797,32 @@ mod tests {
     use super::*;
     use crate::config::SafetySection;
     use crate::safety::Safety;
+
+    /// An address that another twin has by now is not taken from it.
+    #[test]
+    fn a_twin_takes_out_its_own_entries_only() {
+        let directory = TwinDirectory::default();
+        let ip = IpAddr::from([10, 0, 0, 9]);
+        let tag = |twin: &str, session: &str| SessionTag {
+            decoy_id: "d1".into(),
+            session_id: session.into(),
+            twin_id: Some(twin.into()),
+        };
+        directory.add(ip, tag("twn-old", "s1"));
+        directory.add(ip, tag("twn-new", "s2"));
+        directory.add_twin("gw", tag("twn-new", "s2"));
+        directory.forget(&[ip], "gw", "twn-old");
+        let session = |ip, gateway| {
+            directory
+                .lookup_via(ip, gateway)
+                .map(|t: SessionTag| t.session_id)
+        };
+        assert_eq!(session(ip, None).as_deref(), Some("s2"));
+        assert_eq!(session(ip, Some("gw")).as_deref(), Some("s2"));
+        directory.forget(&[ip], "gw", "twn-new");
+        assert_eq!(session(ip, None), None);
+        assert_eq!(session(ip, Some("gw")), None);
+    }
 
     fn grant() -> FetchProxyPolicy {
         serde_json::from_value(serde_json::json!({

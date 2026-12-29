@@ -819,6 +819,25 @@ mod tests {
         eventually(|| traffic(&twins, &twin).is_none()).await;
     }
 
+    /// What the VM opens after its twin was taken back is nobody's: the entry goes with the
+    /// lease, not up to seconds later with the slot.
+    #[tokio::test]
+    async fn a_twin_taken_back_loses_its_name_before_its_slot_is_released() {
+        let (twins, decoy) = manager(3).await;
+        let held = share(&twins, &decoy, None, "s1", KEEP).await;
+        let held = held.unwrap_or_else(|e| panic!("{e}"));
+        let twin = id(&held);
+        assert_eq!(traffic(&twins, &twin).as_deref(), Some("s1"));
+        twins
+            .pool()
+            .end_session(&held.slot.session, rsh_twin::DestroyReason::Revoked)
+            .await;
+        assert!(held.lease().is_revoked());
+        eventually(|| traffic(&twins, &twin).is_none()).await;
+        drop(held);
+        twins.shutdown().await;
+    }
+
     #[tokio::test]
     async fn the_kill_of_one_session_leaves_the_others_the_actors_twin() {
         let (twins, decoy) = manager(3).await;

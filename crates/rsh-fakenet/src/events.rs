@@ -14,6 +14,10 @@ use crate::util::serde_b64;
 pub struct SessionTag {
     pub decoy_id: String,
     pub session_id: String,
+    /// The twin that had the address when the tag was taken: what tells one twin's traffic
+    /// from that of the next one at the same address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twin_id: Option<String>,
 }
 
 /// Application protocol as classified by the fake internet.

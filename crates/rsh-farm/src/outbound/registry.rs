@@ -1,10 +1,12 @@
 //! Who a twin's traffic is named for.
 //!
-//! The twin manager says which sessions hold which twin, and the addresses (or gateway name)
-//! the fake internet sees it under; the session pipeline says who each session is. A twin's
-//! traffic is named for a session only when exactly one open session holds it, for an actor
-//! when several of one actor on one decoy do, and for the last session, marked as such, when
-//! none does. Anything else is marked as unattributed: nothing is guessed.
+//! The twin manager says which sessions hold which twin; the session pipeline says who each
+//! session is. What names a piece of traffic is the tag its connection was given when the fake
+//! internet accepted it, which says which twin had the address then: never the address,
+//! which the next twin has too. A twin's traffic is named for a session only when exactly one
+//! open session holds it, for an actor when several do (a twin is shared by one actor's
+//! sessions on one decoy), and for the last session, marked as such, when none does. A
+//! connection without a tag is unattributed: nothing is guessed.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -93,14 +95,14 @@ impl Session {
         }
     }
 
-    fn actor(&self) -> Option<&str> {
-        self.identity.as_ref().and_then(|i| i.actor.as_deref())
-    }
-
-    /// Two sessions are the same traffic's owner when they share decoy and actor. A session
-    /// without an actor key is nobody else.
-    fn owner(&self) -> (&str, &str) {
-        (&self.decoy_id, self.actor().unwrap_or(&self.id))
+    /// A session known by its tag alone.
+    fn anonymous(decoy_id: &str, session_id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: session_id.to_owned(),
+            decoy_id: decoy_id.to_owned(),
+            identity: None,
+            kept: Kept::default(),
+        })
     }
 }
 
@@ -113,10 +115,8 @@ pub(crate) enum Naming {
     Actor,
     /// No open session held it: the last one is named as the last one.
     AfterSession,
-    /// The address belongs to twins of different actors or decoys.
-    Ambiguous,
-    /// No twin is known under that address.
-    Unknown,
+    /// The connection had no tag: nobody is named.
+    Unattributed,
 }
 
 impl Naming {
@@ -125,8 +125,7 @@ impl Naming {
             Naming::Session => "session",
             Naming::Actor => "actor",
             Naming::AfterSession => "after_session",
-            Naming::Ambiguous => "ambiguous",
-            Naming::Unknown => "unknown",
+            Naming::Unattributed => "unattributed",
         }
     }
 }
@@ -146,14 +145,10 @@ pub(crate) struct Who {
 }
 
 impl Who {
-    pub(crate) fn unknown() -> Self {
-        Self::unnamed(Naming::Unknown, None)
-    }
-
-    fn unnamed(naming: Naming, twin_id: Option<String>) -> Self {
+    pub(crate) fn unattributed() -> Self {
         Self {
-            naming,
-            twin_id,
+            naming: Naming::Unattributed,
+            twin_id: None,
             session: None,
             sessions: Vec::new(),
             peers: Vec::new(),
@@ -177,19 +172,29 @@ impl Who {
 struct Twin {
     holders: Vec<Arc<Session>>,
     last: Arc<Session>,
-    addresses: Vec<IpAddr>,
-    gateway: String,
 }
 
 /// The sessions and twins of the node.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Registry {
     open: HashMap<String, Arc<Session>>,
     closed: HashMap<String, Arc<Session>>,
     closed_order: VecDeque<String>,
     twins: HashMap<String, Twin>,
-    by_address: HashMap<IpAddr, Vec<String>>,
-    by_gateway: HashMap<String, String>,
+    /// Closed sessions remembered at most.
+    closed_kept: usize,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            open: HashMap::new(),
+            closed: HashMap::new(),
+            closed_order: VecDeque::new(),
+            twins: HashMap::new(),
+            closed_kept: CLOSED_KEPT,
+        }
+    }
 }
 
 impl Registry {
@@ -205,7 +210,7 @@ impl Registry {
         if self.closed.insert(session_id.to_owned(), s).is_none() {
             self.closed_order.push_back(session_id.to_owned());
         }
-        while self.closed_order.len() > CLOSED_KEPT {
+        while self.closed_order.len() > self.closed_kept {
             if let Some(old) = self.closed_order.pop_front() {
                 self.closed.remove(&old);
             }
@@ -216,56 +221,29 @@ impl Registry {
         self.open.contains_key(session_id)
     }
 
-    /// Session `session_id` of `decoy_id` holds twin `twin_id`, seen under `addresses` or the
-    /// gateway name `gateway`. `false` when the node already remembers too many twins.
-    pub(crate) fn attach(
-        &mut self,
-        twin_id: &str,
-        decoy_id: &str,
-        session_id: &str,
-        addresses: &[IpAddr],
-        gateway: &str,
-    ) -> bool {
+    /// Session `session_id` of `decoy_id` holds twin `twin_id`. `false` when the node already
+    /// remembers too many twins.
+    pub(crate) fn attach(&mut self, twin_id: &str, decoy_id: &str, session_id: &str) -> bool {
         if !self.twins.contains_key(twin_id) && self.twins.len() >= MAX_TWINS {
             return false;
         }
-        let holder = self.open.get(session_id).cloned().unwrap_or_else(|| {
-            Arc::new(Session {
-                id: session_id.to_owned(),
-                decoy_id: decoy_id.to_owned(),
-                identity: None,
-                kept: Kept::default(),
-            })
-        });
+        let holder = self
+            .open
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| Session::anonymous(decoy_id, session_id));
         let twin = self
             .twins
             .entry(twin_id.to_owned())
             .or_insert_with(|| Twin {
                 holders: Vec::new(),
                 last: holder.clone(),
-                addresses: Vec::new(),
-                gateway: String::new(),
             });
         twin.holders.retain(|h| h.id != holder.id);
         if twin.holders.len() < MAX_HOLDERS {
             twin.holders.push(holder.clone());
         }
         twin.last = holder;
-        if !gateway.is_empty() {
-            twin.gateway = gateway.to_owned();
-            self.by_gateway
-                .insert(gateway.to_owned(), twin_id.to_owned());
-        }
-        for ip in addresses {
-            let ip = ip.to_canonical();
-            if !twin.addresses.contains(&ip) {
-                twin.addresses.push(ip);
-            }
-            let ids = self.by_address.entry(ip).or_default();
-            if !ids.iter().any(|i| i == twin_id) {
-                ids.push(twin_id.to_owned());
-            }
-        }
         true
     }
 
@@ -284,121 +262,40 @@ impl Registry {
         t.last = t.holders.last().cloned().unwrap_or(left);
     }
 
-    /// The twin is gone: its addresses may be another twin's from now on.
+    /// The twin is gone.
     pub(crate) fn destroyed(&mut self, twin_id: &str) {
-        let Some(t) = self.twins.remove(twin_id) else {
-            return;
-        };
-        for ip in &t.addresses {
-            if let Some(ids) = self.by_address.get_mut(ip) {
-                ids.retain(|i| i != twin_id);
-                if ids.is_empty() {
-                    self.by_address.remove(ip);
-                }
-            }
-        }
-        if self
-            .by_gateway
-            .get(&t.gateway)
-            .is_some_and(|i| i == twin_id)
-        {
-            self.by_gateway.remove(&t.gateway);
-        }
+        self.twins.remove(twin_id);
     }
 
-    /// Whom traffic from `ip` is named for. `gateway` is the name the relaying gateway gave
-    /// (only it is looked at then: the addresses inside twins repeat). `tag` is the session
-    /// the fake internet's directory named when the connection was accepted.
-    pub(crate) fn resolve(
-        &self,
-        ip: IpAddr,
-        gateway: Option<&str>,
-        tag: Option<&SessionTag>,
-    ) -> Who {
-        let ids: Vec<&String> = match gateway {
-            Some(g) => self.by_gateway.get(g).into_iter().collect(),
-            None => self
-                .by_address
-                .get(&ip.to_canonical())
-                .map(|v| v.iter().collect())
-                .unwrap_or_default(),
+    /// Whom the traffic of a connection is named for: `tag` is what the fake internet's
+    /// directory said when it accepted it. The address it came from says nothing.
+    pub(crate) fn resolve(&self, tag: Option<&SessionTag>) -> Who {
+        let Some(tag) = tag else {
+            return Who::unattributed();
         };
-        self.name(&ids, tag)
-    }
-
-    /// Whom the traffic of the twins `session_id` holds or held is named for, for an object
-    /// the fake internet hands over with the session tag only.
-    pub(crate) fn resolve_tagged(&self, ip: IpAddr, tag: Option<&SessionTag>) -> Who {
-        let Some(t) = tag else {
-            return self.resolve(ip, None, None);
-        };
-        let ids: Vec<&String> = self
-            .twins
-            .iter()
-            .filter(|(_, tw)| {
-                tw.holders.iter().any(|h| h.id == t.session_id) || tw.last.id == t.session_id
-            })
-            .map(|(id, _)| id)
-            .collect();
-        if ids.is_empty() {
-            return self.by_tag(Some(t));
-        }
-        self.name(&ids, tag)
-    }
-
-    fn name(&self, ids: &[&String], tag: Option<&SessionTag>) -> Who {
-        let twins: Vec<(&String, &Twin)> = ids
-            .iter()
-            .filter_map(|id| self.twins.get_key_value(*id))
-            .collect();
-        let Some(&(first_id, first)) = twins.first() else {
+        let Some((twin_id, twin)) =
+            (tag.twin_id.as_deref()).and_then(|id| self.twins.get_key_value(id))
+        else {
             return self.by_tag(tag);
         };
-        // A connection the directory named for an owner none of these twins has had was
-        // opened by a twin that is gone, whose address one of these now has.
-        if let Some(then) = tag.and_then(|t| {
-            self.open
-                .get(&t.session_id)
-                .or_else(|| self.closed.get(&t.session_id))
-        }) && twins.iter().all(|(_, t)| {
-            t.last.owner() != then.owner() && t.holders.iter().all(|h| h.owner() != then.owner())
-        }) {
+        let held =
+            twin.last.id == tag.session_id || twin.holders.iter().any(|h| h.id == tag.session_id);
+        if !held && !self.is_open(&tag.session_id) && !self.closed.contains_key(&tag.session_id) {
             return self.by_tag(tag);
         }
-        let twin_id = (twins.len() == 1).then(|| first_id.clone());
-        let holds = |s: &Arc<Session>| s.identity.is_none() || self.is_open(&s.id);
-        let mut open: Vec<&Arc<Session>> = Vec::new();
-        for (_, t) in &twins {
-            for h in t.holders.iter().filter(|h| holds(h)) {
-                if !open.iter().any(|o| o.id == h.id) {
-                    open.push(h);
-                }
-            }
-        }
-        // Everyone the traffic could come from: a twin nobody holds now is still its last
-        // session's.
-        let owner = first.last.owner();
-        if twins.iter().any(|(_, t)| t.last.owner() != owner)
-            || open.iter().any(|s| s.owner() != owner)
-        {
-            return Who::unnamed(Naming::Ambiguous, twin_id);
-        }
+        let open: Vec<&Arc<Session>> = twin
+            .holders
+            .iter()
+            .filter(|h| h.identity.is_none() || self.is_open(&h.id))
+            .collect();
         let peer = |s: &Arc<Session>| s.identity.as_ref().map(|i| i.conn.peer.ip().to_canonical());
         let (naming, session, sessions, peers) = match open.as_slice() {
-            [] => {
-                // The last holder of the twins: they are one owner's.
-                let last = twins
-                    .iter()
-                    .map(|(_, t)| &t.last)
-                    .max_by(|a, b| a.id.cmp(&b.id))
-                    .unwrap_or(&first.last);
-                (
-                    Naming::AfterSession,
-                    Some(last.clone()),
-                    Vec::new(),
-                    peer(last).into_iter().collect(),
-                )
-            }
+            [] => (
+                Naming::AfterSession,
+                Some(twin.last.clone()),
+                Vec::new(),
+                peer(&twin.last).into_iter().collect(),
+            ),
             [one] => (
                 Naming::Session,
                 Some((*one).clone()),
@@ -422,31 +319,23 @@ impl Registry {
         };
         Who {
             naming,
-            twin_id,
+            twin_id: Some(twin_id.clone()),
             session,
             sessions,
             peers,
         }
     }
 
-    /// A connection the directory named for a session whose twin is no longer known here: it
-    /// was accepted while that session held the address.
-    fn by_tag(&self, tag: Option<&SessionTag>) -> Who {
-        let Some(tag) = tag else {
-            return Who::unknown();
-        };
+    /// A connection of a twin that is no longer known here, or opened in a session since
+    /// forgotten: what its own tag says, and nothing of who has the address now.
+    fn by_tag(&self, tag: &SessionTag) -> Who {
         let open = self.open.get(&tag.session_id);
         let (naming, session) = match open.or_else(|| self.closed.get(&tag.session_id)) {
             Some(s) if open.is_some() => (Naming::Session, s.clone()),
             Some(s) => (Naming::AfterSession, s.clone()),
             None => (
                 Naming::AfterSession,
-                Arc::new(Session {
-                    id: tag.session_id.clone(),
-                    decoy_id: tag.decoy_id.clone(),
-                    identity: None,
-                    kept: Kept::default(),
-                }),
+                Session::anonymous(&tag.decoy_id, &tag.session_id),
             ),
         };
         let peers = session
@@ -457,7 +346,7 @@ impl Registry {
             .collect();
         Who {
             naming,
-            twin_id: None,
+            twin_id: tag.twin_id.clone(),
             session: Some(session),
             sessions: Vec::new(),
             peers,
@@ -469,125 +358,126 @@ impl Registry {
 mod tests {
     use super::*;
 
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap_or_else(|e| panic!("{e}"))
+    fn anonymous(id: &str) -> Arc<Session> {
+        Session::anonymous("d1", id)
     }
 
-    fn anonymous(id: &str, decoy: &str) -> Arc<Session> {
-        Arc::new(Session {
-            id: id.into(),
-            decoy_id: decoy.into(),
-            identity: None,
-            kept: Kept::default(),
-        })
-    }
-
-    fn tag(session: &str) -> SessionTag {
+    fn tag(session: &str, twin: &str) -> SessionTag {
         SessionTag {
             decoy_id: "d1".into(),
             session_id: session.into(),
+            twin_id: Some(twin.into()),
         }
     }
 
-    #[test]
-    fn an_unknown_address_names_nobody() {
-        let r = Registry::default();
-        let w = r.resolve(ip("192.0.2.1"), None, None);
-        assert_eq!(w.naming, Naming::Unknown);
-        assert!(w.session.is_none() && w.twin_id.is_none());
+    fn named(who: &Who) -> (Naming, Option<&str>, Option<&str>) {
+        (
+            who.naming,
+            who.session.as_ref().map(|s| s.id.as_str()),
+            who.twin_id.as_deref(),
+        )
+    }
+
+    /// Twin `twin` held by the open session `session`.
+    fn held(r: &mut Registry, twin: &str, session: &str) {
+        r.open(anonymous(session));
+        assert!(r.attach(twin, "d1", session));
+    }
+
+    /// The session ends and its twin is destroyed.
+    fn gone(r: &mut Registry, twin: &str, session: &str) {
+        r.detach(twin, session);
+        r.close(session);
+        r.destroyed(twin);
     }
 
     #[test]
-    fn one_holder_is_named_and_a_second_owner_makes_it_ambiguous() {
+    fn a_connection_without_a_tag_names_nobody_whoever_has_the_address() {
         let mut r = Registry::default();
-        r.open(anonymous("s1", "d1"));
-        r.open(anonymous("s2", "d2"));
-        assert!(r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1"));
-        let w = r.resolve(ip("10.0.0.2"), None, None);
-        assert_eq!(w.naming, Naming::Session);
-        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
-        assert_eq!(w.twin_id.as_deref(), Some("t1"));
-        // The same inside address for another twin of another decoy: nobody.
-        assert!(r.attach("t2", "d2", "s2", &[ip("10.0.0.2")], "g2"));
-        let w = r.resolve(ip("10.0.0.2"), None, None);
-        assert_eq!(w.naming, Naming::Ambiguous);
-        assert!(w.session.is_none());
-        // Its gateway's name still tells which.
-        let w = r.resolve(ip("10.0.0.2"), Some("g2"), None);
-        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s2"));
-        // A gateway nobody knows names nobody, whatever the address.
-        let w = r.resolve(ip("10.0.0.2"), Some("g9"), None);
-        assert_eq!(w.naming, Naming::Unknown);
+        held(&mut r, "t1", "s1");
+        let w = r.resolve(None);
+        assert_eq!(named(&w), (Naming::Unattributed, None, None));
+        assert!(w.peers.is_empty() && w.sessions.is_empty());
     }
 
     #[test]
-    fn an_ipv4_mapped_address_is_the_same_address() {
+    fn the_tags_twin_is_named_for_who_holds_it() {
         let mut r = Registry::default();
-        r.open(anonymous("s1", "d1"));
-        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
-        let w = r.resolve(ip("::ffff:10.0.0.2"), None, None);
-        assert_eq!(w.naming, Naming::Session);
-    }
-
-    #[test]
-    fn a_twin_without_a_holder_is_its_last_sessions_until_it_is_destroyed() {
-        let mut r = Registry::default();
-        r.open(anonymous("s1", "d1"));
-        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
-        r.detach("t1", "s1");
-        r.close("s1");
-        let w = r.resolve(ip("10.0.0.2"), None, None);
-        assert_eq!(w.naming, Naming::AfterSession);
-        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
-        r.destroyed("t1");
+        held(&mut r, "t1", "s1");
+        held(&mut r, "t2", "s9");
+        let t1 = tag("s1", "t1");
         assert_eq!(
-            r.resolve(ip("10.0.0.2"), None, None).naming,
-            Naming::Unknown
+            named(&r.resolve(Some(&t1))),
+            (Naming::Session, Some("s1"), Some("t1"))
         );
-        // A connection accepted while the session held the address keeps its name.
-        let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s1")));
-        assert_eq!(w.naming, Naming::AfterSession);
-    }
-
-    #[test]
-    fn the_last_session_is_the_one_that_held_the_twin_last() {
-        let mut r = Registry::default();
-        r.open(anonymous("s1", "d1"));
-        r.open(anonymous("s2", "d1"));
-        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
-        r.attach("t1", "d1", "s2", &[ip("10.0.0.2")], "g1");
-        // The one that came later leaves first.
+        held(&mut r, "t1", "s2");
+        let w = r.resolve(Some(&t1));
+        assert_eq!(named(&w), (Naming::Actor, Some("s2"), Some("t1")));
+        assert_eq!(w.sessions, ["s1", "s2"]);
+        // The one that came later leaves first: the earlier one held it last.
         r.detach("t1", "s2");
         r.detach("t1", "s1");
-        let w = r.resolve(ip("10.0.0.2"), None, None);
-        assert_eq!(w.naming, Naming::AfterSession);
-        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
+        assert_eq!(
+            named(&r.resolve(Some(&t1))),
+            (Naming::AfterSession, Some("s1"), Some("t1"))
+        );
     }
 
     #[test]
-    fn a_gone_twins_connection_is_not_named_for_who_has_its_address_now() {
+    fn a_tag_stays_its_own_after_its_session_was_forgotten() {
+        let mut r = Registry {
+            closed_kept: 2,
+            ..Registry::default()
+        };
+        held(&mut r, "t1", "x");
+        gone(&mut r, "t1", "x");
+        for other in ["a", "b", "c"] {
+            r.open(anonymous(other));
+            r.close(other);
+        }
+        assert_eq!(r.closed.len(), 2);
+        assert!(!r.closed.contains_key("x"));
+        held(&mut r, "t2", "y");
+        assert_eq!(
+            named(&r.resolve(Some(&tag("x", "t1")))),
+            (Naming::AfterSession, Some("x"), Some("t1"))
+        );
+        // Still known, its twin held by a later session: a forgotten tag is its own too.
+        held(&mut r, "t3", "old");
+        r.detach("t3", "old");
+        held(&mut r, "t3", "new");
+        r.close("old");
+        for other in ["d", "e"] {
+            r.open(anonymous(other));
+            r.close(other);
+        }
+        assert_eq!(
+            named(&r.resolve(Some(&tag("old", "t3")))),
+            (Naming::AfterSession, Some("old"), Some("t3"))
+        );
+    }
+
+    #[test]
+    fn an_actors_second_twin_is_not_given_the_firsts_late_traffic() {
         let mut r = Registry::default();
-        r.open(anonymous("s1", "d1"));
-        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
-        r.detach("t1", "s1");
-        r.close("s1");
-        r.destroyed("t1");
-        r.open(anonymous("s2", "d1"));
-        r.attach("t2", "d1", "s2", &[ip("10.0.0.2")], "g2");
-        let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s1")));
-        assert_eq!(w.naming, Naming::AfterSession);
-        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
-        assert!(w.twin_id.is_none());
-        // What the new twin opens is its own.
-        let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s2")));
-        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s2"));
+        held(&mut r, "t1", "x1");
+        gone(&mut r, "t1", "x1");
+        held(&mut r, "t2", "x2");
+        assert_eq!(
+            named(&r.resolve(Some(&tag("x1", "t1")))),
+            (Naming::AfterSession, Some("x1"), Some("t1"))
+        );
+        assert_eq!(
+            named(&r.resolve(Some(&tag("x2", "t2")))),
+            (Naming::Session, Some("x2"), Some("t2"))
+        );
     }
 
     #[test]
     fn closed_sessions_are_bounded() {
         let mut r = Registry::default();
         for i in 0..CLOSED_KEPT + 50 {
-            r.open(anonymous(&format!("s{i}"), "d1"));
+            r.open(anonymous(&format!("s{i}")));
             r.close(&format!("s{i}"));
         }
         assert_eq!(r.closed.len(), CLOSED_KEPT);
