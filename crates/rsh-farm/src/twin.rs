@@ -2897,6 +2897,159 @@ mod tests {
         assert_eq!(third.qualified_actor("d1", "198.51.100.7"), None);
     }
 
+    /// The memory driver, naming source addresses for its twins as a driver of numbered
+    /// network slots does.
+    #[derive(Default)]
+    struct Slotted {
+        inner: rsh_twin::driver::memory::MemoryDriver,
+        sources: Vec<IpAddr>,
+    }
+
+    impl rsh_twin::TwinDriver for Slotted {
+        fn name(&self) -> &'static str {
+            "memory"
+        }
+        fn capabilities(&self, spec: &rsh_twin::TwinSpec) -> rsh_twin::DriverCapabilities {
+            self.inner.capabilities(spec)
+        }
+        fn prepare<'a>(
+            &'a self,
+            id: &'a rsh_twin::TwinId,
+            spec: &'a rsh_twin::TwinSpec,
+        ) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.prepare(id, spec)
+        }
+        fn start<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.start(id)
+        }
+        fn health<'a>(
+            &'a self,
+            id: &'a rsh_twin::TwinId,
+        ) -> BoxFuture<'a, Result<rsh_twin::TwinHealth, TwinError>> {
+            self.inner.health(id)
+        }
+        fn endpoints<'a>(
+            &'a self,
+            id: &'a rsh_twin::TwinId,
+        ) -> BoxFuture<'a, Result<Vec<rsh_twin::ServiceEndpoint>, TwinError>> {
+            self.inner.endpoints(id)
+        }
+        fn pause<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.pause(id)
+        }
+        fn resume<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.resume(id)
+        }
+        fn destroy<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.destroy(id)
+        }
+        fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
+            self.inner.sweep()
+        }
+        fn network_identity<'a>(
+            &'a self,
+            _id: &'a rsh_twin::TwinId,
+        ) -> BoxFuture<'a, Option<TwinNetworkIdentity>> {
+            Box::pin(async move {
+                Some(TwinNetworkIdentity {
+                    source_addresses: self.sources.clone(),
+                    ..TwinNetworkIdentity::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_twin_with_sources_of_its_own_is_not_known_by_the_address_every_twin_has() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap_or_else(|e| panic!("{e}"));
+        let (own, shared) = (ip("10.99.3.2"), ip("10.99.0.2"));
+        // A driver that names none leaves the kind's address the only one there is.
+        for (sources, known) in [(vec![own], own), (Vec::new(), shared)] {
+            let network = serde_json::json!({
+                "subnet": "10.99.0.0/30", "gateway": "10.99.0.1", "twin_address": "10.99.0.2",
+            });
+            let cfg: TwinsSection = serde_json::from_value(serde_json::json!({
+                "driver": { "kind": "memory", "targets": {} },
+                "pool": {
+                    "kinds": [{
+                        "spec": {
+                            "kind": "gw",
+                            "services": [{ "name": "http", "port": 80 }],
+                            "limits": serde_json::to_value(rsh_twin::ResourceLimits::conservative())
+                                .unwrap_or_else(|e| panic!("{e}")),
+                            "network": network,
+                            "backend": { "driver": "docker", "image": "gw" },
+                        },
+                        "warm": 1, "max_twins": 1,
+                        "session_time_limit_ms": 300_000, "session_idle_limit_ms": 60_000,
+                    }],
+                    "max_total_twins": 1, "probe_max_age_ms": 30_000, "probe_timeout_ms": 1_000,
+                    "allow_without_probes": true, "destroy_attempts": 1,
+                    "timeouts": { "ready_poll_ms": 10 },
+                },
+            }))
+            .unwrap_or_else(|e| panic!("{e}"));
+            let driver = Arc::new(Slotted {
+                sources,
+                ..Slotted::default()
+            });
+            let target = "127.0.0.1:9".parse().unwrap_or_else(|e| panic!("{e}"));
+            driver.inner.set_service_target("http", target);
+            let twins = TwinManager::start(
+                cfg,
+                None,
+                Arc::new(TestEnv::default()),
+                TwinGate::new(),
+                Arc::new(MemorySink::new()),
+                Vec::new(),
+                Some(driver),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+            let decoy = DecoyTwin {
+                decoy_id: "d1".into(),
+                pool: "gw".into(),
+                kind: TwinKind::new("gw").unwrap_or_else(|e| panic!("{e}")),
+                policy: QualificationPolicy {
+                    rules: vec![Rule {
+                        name: "honey".into(),
+                        effect: Decision::Grant,
+                        when: Condition {
+                            honey_credential_used: Some(true),
+                            ..Condition::default()
+                        },
+                    }],
+                },
+                max_concurrent: 1,
+                max_session: Duration::from_secs(60),
+                exposure: "lab".into(),
+                egress: Ok(()),
+                egress_notes: Vec::new(),
+            };
+            let facts = SessionFacts {
+                session_id: "s1".into(),
+                honey_credential_used: true,
+                ..SessionFacts::default()
+            };
+            // The warm twin is made by the pool's maintenance, in its own time.
+            let mut waited = 0;
+            let slot = loop {
+                match twins.acquire(&decoy, &facts).await {
+                    Ok(slot) => break slot,
+                    Err(e) if waited > 200 => panic!("{e}"),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+                waited += 1;
+            };
+            for address in [own, shared] {
+                let tag = twins.directory.lookup(address);
+                assert_eq!(tag.is_some(), address == known, "{address}: {tag:?}");
+            }
+            drop(slot);
+            twins.shutdown().await;
+        }
+    }
+
     fn docker_config() -> TwinDriverConfig {
         TwinDriverConfig::Docker {
             config: rsh_twin::driver::docker::DockerDriverConfig::new("node"),
