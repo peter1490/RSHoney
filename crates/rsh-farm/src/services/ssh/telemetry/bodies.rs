@@ -3,18 +3,19 @@
 //!
 //! An object waits for the store in a queue of its own, bounded in count and bytes, and the
 //! event that names it leaves once it is stored or given up: an event never names an object
-//! that is not there. A store that keeps up is waited for, so that events leave in the order
-//! of what they report; one that lets [`GRACE`] pass is not waited for again until it has
-//! answered something.
+//! that is not there, nor says that one is not which then is. A store that keeps up is waited
+//! for, so that events leave in the order of what they report; one that lets [`GRACE`] pass
+//! is not waited for again until it has answered something. Once the session is cancelled,
+//! the objects have [`CANCELLED_GRACE`] left, so that its events still leave.
 
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rsh_core::event::{Event, ObjectRef};
 use rsh_recorder::{BodyMeta, SessionHandle};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::Emitter;
@@ -23,8 +24,37 @@ use crate::events::Emitter;
 /// names no object, for the events of the objects queued.
 const GRACE: Duration = Duration::from_millis(250);
 
-/// Where one object is, once known: `None` when it was not stored.
-pub(super) type Place = Arc<OnceLock<Option<ObjectRef>>>;
+/// What the objects of a cancelled session still get: a session that is told to stop is
+/// stopped soon after, whether or not its events have left.
+const CANCELLED_GRACE: Duration = Duration::from_secs(1);
+
+/// Where one object is, once known, and the room in the queue kept for the event that names
+/// it.
+#[derive(Default)]
+pub(super) struct Slot {
+    /// `None` inside: it was not stored.
+    at: OnceLock<Option<ObjectRef>>,
+    room: Mutex<Option<mpsc::OwnedPermit<Job>>>,
+}
+
+impl Slot {
+    /// `None`: not known yet; `Some(None)`: not stored.
+    pub(super) fn get(&self) -> Option<&Option<ObjectRef>> {
+        self.at.get()
+    }
+
+    fn room(&self) -> MutexGuard<'_, Option<mpsc::OwnedPermit<Job>>> {
+        self.room.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Says where the object is; the room nothing waits in is given back.
+    pub(super) fn set(&self, at: Option<ObjectRef>) {
+        let _ = self.at.set(at);
+        self.room().take();
+    }
+}
+
+pub(super) type Place = Arc<Slot>;
 
 /// Builds an event once what was queued before it is stored or given up.
 pub(super) type Later = Box<dyn FnOnce() -> Event + Send>;
@@ -73,8 +103,14 @@ fn len_of(data: &[u8]) -> u64 {
 }
 
 impl Bodies {
-    /// Starts the task that stores the objects of the session recorded by `recorder`.
-    pub(super) fn start(recorder: SessionHandle, emitter: Arc<Emitter>, bounds: Bounds) -> Self {
+    /// Starts the task that stores the objects of the session recorded by `recorder`, which
+    /// `cancel` stops.
+    pub(super) fn start(
+        recorder: SessionHandle,
+        emitter: Arc<Emitter>,
+        bounds: Bounds,
+        cancel: CancellationToken,
+    ) -> Self {
         let (jobs, queue) = mpsc::channel(bounds.objects.clamp(1, 1 << 20).saturating_mul(4));
         let progress = Arc::new(watch::Sender::new(Progress::default()));
         let lost = Arc::new(AtomicU64::new(0));
@@ -85,6 +121,8 @@ impl Bodies {
             progress: progress.clone(),
             lost: lost.clone(),
             give_up: give_up.clone(),
+            session: cancel,
+            end: OnceLock::new(),
             timeout: bounds.timeout,
         };
         tokio::spawn(worker.run(queue));
@@ -125,35 +163,21 @@ impl Bodies {
         self.wait(|p| p.jobs == 0).await;
     }
 
-    fn queue(&self, job: Job, len: Option<u64>) -> Result<(), Job> {
-        let count = |p: &mut Progress, up: bool| {
-            let step = |v: usize| {
-                if up {
-                    v.saturating_add(1)
-                } else {
-                    v.saturating_sub(1)
-                }
-            };
-            p.jobs = step(p.jobs);
+    /// Counts a job as queued: before it is sent, as the task counts it down as soon as it
+    /// has it.
+    fn count(&self, len: Option<u64>) {
+        self.progress.send_modify(|p| {
+            p.jobs = p.jobs.saturating_add(1);
             if let Some(len) = len {
-                p.objects = step(p.objects);
-                p.bytes = if up {
-                    p.bytes.saturating_add(len)
-                } else {
-                    p.bytes.saturating_sub(len)
-                };
+                p.objects = p.objects.saturating_add(1);
+                p.bytes = p.bytes.saturating_add(len);
             }
-        };
-        // Counted first: the task counts it down as soon as it has it.
-        self.progress.send_modify(|p| count(p, true));
-        self.jobs.try_send(job).map_err(|refused| {
-            self.progress.send_modify(|p| count(p, false));
-            refused.into_inner()
-        })
+        });
     }
 
-    /// Queues `data` to be stored. The place is filled when the store has it, or has not; it
-    /// is filled with nothing at once when the queue has no room.
+    /// Queues `data` to be stored, with room for the event that will name it. The place is
+    /// filled when the store has it, or has not; it is filled with nothing at once when the
+    /// queue has no room for both.
     pub(super) async fn keep(&self, meta: BodyMeta, data: Vec<u8>) -> Place {
         let place = Place::default();
         let len = len_of(&data);
@@ -163,13 +187,17 @@ impl Bodies {
                 p.objects < objects && (p.objects == 0 || p.bytes.saturating_add(len) <= bytes)
             })
             .await;
-        if !room
-            || self
-                .queue(Job::Store(meta, data, place.clone()), Some(len))
-                .is_err()
-        {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-            let _ = place.set(None);
+        let reserve = || self.jobs.clone().try_reserve_owned().ok();
+        match room.then(|| Some((reserve()?, reserve()?))).flatten() {
+            Some((store, named)) => {
+                *place.room() = Some(named);
+                self.count(Some(len));
+                store.send(Job::Store(meta, data, place.clone()));
+            }
+            None => {
+                self.lost.fetch_add(1, Ordering::Relaxed);
+                place.set(None);
+            }
         }
         place
     }
@@ -177,18 +205,25 @@ impl Bodies {
     /// Emits what `later` builds: once the object at `place` is stored or given up, at once
     /// (after those queued) when that is already known.
     pub(super) async fn emit(&self, place: Option<&Place>, later: Later) {
-        let later = match place {
-            Some(place) if place.get().is_none() => match self.queue(Job::Emit(later), None) {
-                Ok(()) => return,
-                // No room for one more event: it leaves now, and says the object is not there.
-                Err(Job::Emit(later)) => later,
-                Err(Job::Store(..)) => return,
-            },
-            _ => {
-                self.settle().await;
-                later
+        if let Some(place) = place
+            && place.get().is_none()
+        {
+            // The first event of an object has its room; another one of it waits for some.
+            let kept = place.room().take();
+            if let Some(room) = kept {
+                self.count(None);
+                room.send(Job::Emit(later));
+                return;
             }
-        };
+            // An error: the task is gone.
+            if let Ok(room) = self.jobs.reserve().await {
+                self.count(None);
+                room.send(Job::Emit(later));
+                return;
+            }
+        } else {
+            self.settle().await;
+        }
         self.emitter.emit(later()).await;
     }
 
@@ -215,16 +250,48 @@ struct Worker {
     progress: Arc<watch::Sender<Progress>>,
     lost: Arc<AtomicU64>,
     give_up: CancellationToken,
+    /// Cancelled when the session is.
+    session: CancellationToken,
+    /// When the objects of a cancelled session are given up.
+    end: OnceLock<Instant>,
     timeout: Duration,
 }
 
 impl Worker {
+    /// When the objects are given up, counted from the first look at a cancelled session.
+    fn end(&self) -> Instant {
+        *self.end.get_or_init(|| {
+            let now = Instant::now();
+            now.checked_add(CANCELLED_GRACE).unwrap_or(now)
+        })
+    }
+
+    /// Resolves once the session has been cancelled for [`CANCELLED_GRACE`].
+    async fn cancelled_long_ago(&self) {
+        self.session.cancelled().await;
+        tokio::time::sleep_until(self.end()).await;
+    }
+
     async fn run(self, mut queue: mpsc::Receiver<Job>) {
-        while let Some(job) = queue.recv().await {
+        let mut cancelled = false;
+        loop {
+            let job = tokio::select! {
+                biased;
+                () = self.session.cancelled(), if !cancelled => {
+                    // The time runs from now, also with nothing under way.
+                    self.end();
+                    cancelled = true;
+                    continue;
+                }
+                job = queue.recv() => job,
+            };
+            let Some(job) = job else {
+                break;
+            };
             let stored = match job {
                 Job::Store(meta, data, place) => {
                     let len = len_of(&data);
-                    let _ = place.set(self.store(meta, &data).await);
+                    place.set(self.store(meta, &data).await);
                     Some(len)
                 }
                 Job::Emit(later) => {
@@ -247,6 +314,7 @@ impl Worker {
         let stored = tokio::select! {
             biased;
             () = self.give_up.cancelled() => None,
+            () = self.cancelled_long_ago() => None,
             stored = tokio::time::timeout(self.timeout, self.recorder.store_body(meta, data)) => {
                 match stored {
                     Ok(Ok(entry)) => Some(ObjectRef {
@@ -270,5 +338,96 @@ impl Worker {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
         stored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsh_base::{ConnInfo, SystemEnv};
+    use rsh_core::event::{AnomalyDetail, Payload};
+    use rsh_core::ports::memory::MemoryEventSink;
+    use rsh_recorder::{
+        BodyRole, ManifestSigner, MemorySink, NullObserver, ObjectSink, ObjectUpload, Recorder,
+        RecorderConfig, StorageError,
+    };
+
+    use super::*;
+
+    /// A store that takes objects once it is let.
+    struct Held {
+        store: MemorySink,
+        open: watch::Sender<bool>,
+    }
+
+    impl ObjectSink for Held {
+        fn begin<'a>(
+            &'a self,
+            media_type: &'a str,
+        ) -> rsh_base::BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+            Box::pin(async move {
+                let _ = self.open.subscribe().wait_for(|open| *open).await;
+                self.store.begin(media_type).await
+            })
+        }
+    }
+
+    /// An event of the object at `place`, which says whether it was there when it left.
+    fn says(emitter: &Emitter, place: &Place) -> Later {
+        let mut event = emitter.event(Payload::Anomaly(AnomalyDetail::default()));
+        let at = place.clone();
+        Box::new(move || {
+            if let Some(a) = event.rshoney.anomaly.as_mut() {
+                let stored = at.get().is_some_and(Option::is_some);
+                a.code = Some(if stored { "stored" } else { "absent" }.into());
+            }
+            event
+        })
+    }
+
+    /// The event of an object has its room from the moment the object is queued, and no event
+    /// leaves before its object is known, however full the queue is.
+    #[tokio::test]
+    async fn an_event_never_says_that_a_queued_object_is_not_there() {
+        let env = Arc::new(SystemEnv::new());
+        let store = Arc::new(Held {
+            store: MemorySink::new(),
+            open: watch::Sender::new(false),
+        });
+        let recorder = Recorder::new(
+            RecorderConfig::default(),
+            store.clone(),
+            Arc::new(NullObserver),
+            env.clone(),
+            ManifestSigner::generate(env.as_ref(), "test"),
+        );
+        let session = recorder.start_session(ConnInfo::for_test());
+        let events = Arc::new(MemoryEventSink::new(64));
+        let emitter = Arc::new(crate::events::tests::emitter_to(events.clone()));
+        let bounds = Bounds {
+            objects: 2,
+            bytes: 1024,
+            timeout: Duration::from_secs(30),
+        };
+        let cancel = CancellationToken::new();
+        let bodies = Bodies::start(session.handle(), emitter.clone(), bounds, cancel);
+        let keep = |byte: u8| bodies.keep(BodyMeta::new(BodyRole::Other), vec![byte]);
+        let (first, second) = (keep(1).await, keep(2).await);
+        // One object named again and again, as long as there is room.
+        let brief = Duration::from_millis(100);
+        for _ in 0..32 {
+            let named = bodies.emit(Some(&first), says(&emitter, &first));
+            if tokio::time::timeout(brief, named).await.is_err() {
+                break;
+            }
+        }
+        let other = bodies.emit(Some(&second), says(&emitter, &second));
+        assert!(tokio::time::timeout(brief, other).await.is_ok());
+        store.open.send_replace(true);
+        assert_eq!(bodies.finish().await, 0);
+        let codes: Vec<String> = (events.events().into_iter())
+            .filter_map(|e| e.rshoney.anomaly.and_then(|a| a.code))
+            .collect();
+        assert!(codes.len() > 2, "{codes:?}");
+        assert!(codes.iter().all(|c| c == "stored"), "{codes:?}");
     }
 }

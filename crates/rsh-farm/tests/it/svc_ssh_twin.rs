@@ -786,6 +786,8 @@ struct Setup {
     capture: &'static str,
     /// The object store, when not the usual.
     sink: Option<Arc<dyn ObjectSink>>,
+    /// How long a stopping node lets its sessions go on, when not the usual.
+    drain_ms: Option<u64>,
 }
 
 /// What the farm's twins are and which decoy hands sessions to them.
@@ -866,6 +868,9 @@ async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
             shell_catalog(c);
             c.twins = Some(section);
             c.fakenet = net;
+            if let Some(drain) = setup.drain_ms {
+                c.limits.drain_deadline_ms = drain;
+            }
             if setup.no_actor_key {
                 c.state.actor_key = ActorKey::None;
             }
@@ -1643,6 +1648,47 @@ async fn a_store_that_never_answers_holds_up_no_command() {
         .unwrap();
     assert!(count >= 30, "{detail}");
     farm.stop().await;
+}
+
+/// A node that stops while the store hangs: the session's events, the report of what was not
+/// stored and its summary leave within the time the node gives its sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_stop_does_not_wait_for_a_store_that_never_answers() {
+    let twin = engine_twin().await;
+    let sink = Arc::new(MemorySink::new());
+    let setup = Setup {
+        // Far longer than the node waits.
+        capture: "  store_timeout_ms: 60000\n",
+        sink: Some(Arc::new(NoAnswer(sink.clone()))),
+        drain_ms: Some(100),
+        ..Setup::default()
+    };
+    let (mut farm, _dir) = twin_farm(twin.addr, setup).await;
+    farm.sink = sink;
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    let start = Instant::now();
+    assert_eq!(farm.stop().await.cancelled, 1);
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+    // All of it has left once the node has stopped.
+    let events = farm.event_values();
+    let command = events
+        .iter()
+        .find(|e| str_at(e, "/process/command_line") == "id")
+        .unwrap_or_else(|| panic!("no command: {events:?}"));
+    assert_eq!(command["rshoney"]["command"]["stored"], false, "{command}");
+    assert!(
+        events
+            .iter()
+            .any(|e| str_at(e, "/rshoney/anomaly/code") == "bodies_not_stored"),
+        "{events:?}"
+    );
+    assert_eq!(summaries(&events).len(), 1, "{events:?}");
+    drop(ssh);
 }
 
 /// The twins the farm's pool has handed out and not taken back.
