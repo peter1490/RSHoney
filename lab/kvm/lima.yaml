@@ -1,0 +1,22 @@
+# A Linux host with /dev/kvm on an Apple silicon Mac (M3 or later, macOS 15 or later), for
+# working on the Firecracker twins (crates/rsh-twin). Run it with lab/kvm/kvm.sh.
+# Nothing of the Mac is mounted in it: files are copied in and out by the scripts.
+vmType: vz
+nestedVirtualization: true
+arch: aarch64
+cpus: 6
+memory: 6GiB
+disk: 40GiB
+images:
+  - location: "https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-arm64-20261217-2695.qcow2"
+    arch: aarch64
+    digest: "sha512:d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c"
+mounts: []
+containerd: { system: false, user: false }
+ssh: { loadDotSSHPubKeys: false, forwardAgent: false }
+# Nothing that listens in the VM may appear on the Mac, on any address or protocol.
+portForwards:
+  - { guestPortRange: [1, 65535], proto: any, guestIP: "0.0.0.0", guestIPMustBeZero: false, ignore: true }
+  - { guestPortRange: [1, 65535], proto: any, guestIP: "::", ignore: true }
+  - { guestPortRange: [1, 65535], proto: any, guestIP: "127.0.0.1", ignore: true }
+  - { guestPortRange: [1, 65535], proto: any, guestIP: "::1", ignore: true }
