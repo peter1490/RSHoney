@@ -104,15 +104,18 @@ struct Typing {
     anchor: Option<Anchor>,
     /// Started on the alternate screen.
     alternate: bool,
-    /// The prompts the shell had announced when the first key was typed.
+    /// The prompts the shell had announced when the first key was typed, and when Enter was.
     prompts: u64,
+    entered: u64,
     /// The calls to [`LineReader::input`] and [`LineReader::output`] so far, then.
     first_input: u64,
     heard: u64,
-    /// Typed in several pieces at a program's prompt, or at none, and the terminal said
-    /// nothing at all until the line was entered: the echo is off, whatever is drawn there
-    /// later.
+    /// Typed in several pieces at a program's prompt, at none or behind a line not yet read,
+    /// and the terminal said nothing at all until the line was entered: the echo is off,
+    /// whatever is drawn there later.
     mute: bool,
+    /// The line before, not yet read, was entered at a shell's prompt: it is a command.
+    follows_command: bool,
 }
 
 /// Where the typed bytes are inside an escape sequence.
@@ -255,14 +258,11 @@ impl Terminal {
         shell_prompt(prompt) && text.starts_with(prompt)
     }
 
-    /// How `line` shows what was typed for `waiting`; `None`: it does not, and nothing says
-    /// the terminal echoed it. `hidden`: where a line before it was typed and showed nothing.
-    fn seen(
-        &self,
-        waiting: &Waiting,
-        line: &LogicalLine,
-        hidden: Option<Position>,
-    ) -> Option<Seen> {
+    /// How `line` shows what was typed for the line waiting at `at`; `None`: it does not,
+    /// and nothing says the terminal echoed it. `hidden`: where a line before it was typed
+    /// and showed nothing.
+    fn seen(&self, at: usize, line: &LogicalLine, hidden: Option<Position>) -> Option<Seen> {
+        let waiting = self.waiting.get(at)?;
         let typing = &waiting.typing;
         let spot = typing.anchor.as_ref().map(|a| a.at);
         let after = spot.and_then(|at| line.text_from(at.row, at.col));
@@ -270,31 +270,13 @@ impl Terminal {
         let echo = after.as_ref().filter(|_| !typing.mute);
         let fills = line.rows.len() >= self.screen.height();
         if typing.edited {
-            // What was typed says nothing of an edited line: only the screen has it.
-            if let Some(after) = echo
-                && !typing.alternate
-                && !after.is_empty()
-                && !self.next_prompt(after)
-            {
-                return Some(Seen::Here(Some(after.clone())));
-            }
-            // Drawn again after a prompt.
-            let own = typing.anchor.as_ref().map(|a| a.prompt.as_str());
-            let prompt = own
-                .filter(|p| !p.is_empty() && !typing.alternate)
-                .unwrap_or(&self.prompt);
-            if !prompt.is_empty() && (!typing.alternate || shell_prompt(prompt)) {
-                let behind = hidden.and_then(|at| line.text_from(at.row, at.col));
-                let rest = line
-                    .text
-                    .strip_prefix(prompt)
-                    .or_else(|| behind.as_deref()?.strip_prefix(prompt));
-                if let Some(rest) = rest.filter(|r| !r.is_empty()) {
-                    return Some(Seen::Here(Some(rest.to_owned())));
-                }
-            }
-            let tail = after.is_none() && fills && !typing.alternate && !line.text.is_empty();
-            return tail.then_some(Seen::Tail);
+            return self
+                .seen_edited(at, line, hidden, echo.map(String::as_str))
+                .or_else(|| {
+                    let tail =
+                        after.is_none() && fills && !typing.alternate && !line.text.is_empty();
+                    tail.then_some(Seen::Tail)
+                });
         }
         let said = drawn(waiting.said.lines().next().unwrap_or_default());
         if said.is_empty() {
@@ -310,13 +292,15 @@ impl Terminal {
         }
         if let Some(before) = line.text.strip_suffix(said.as_str()) {
             // Before the shell's next prompt, what was typed ahead is echoed wherever the
-            // cursor is. Later only that prompt draws it again.
-            let ahead = spot.is_none() && typing.prompts == self.prompts;
+            // cursor is. Later only that prompt draws it again. With the echo off, what stands
+            // on a row by itself is taken only for a line a program was reading (a paste cut
+            // within a line): nothing waits before it, and no command did when it was typed.
+            let echoed = !typing.mute || (at == 0 && !typing.follows_command);
+            let ahead = spot.is_none() && echoed && typing.prompts == self.prompts;
             let behind = if ahead {
                 before.is_empty() || before.ends_with(['$', '#', '>', ':', '?', ' '])
             } else {
-                shell_prompt(before)
-                    || (!typing.mute && !before.is_empty() && before == self.prompt)
+                shell_prompt(before) || (echoed && !before.is_empty() && before == self.prompt)
             };
             if behind {
                 return Some(Seen::Here(None));
@@ -324,6 +308,85 @@ impl Terminal {
         }
         let tail = after.is_none() && fills && !line.text.is_empty() && said.ends_with(&line.text);
         tail.then_some(Seen::Tail)
+    }
+
+    /// [`Self::seen`] for an edited line: what was typed says nothing of it, only the screen
+    /// has it, where it was typed (`echo`) or behind a prompt.
+    fn seen_edited(
+        &self,
+        at: usize,
+        line: &LogicalLine,
+        hidden: Option<Position>,
+        echo: Option<&str>,
+    ) -> Option<Seen> {
+        let typing = &self.waiting.get(at)?.typing;
+        // A prompt announced since the line was entered, with nothing after it, is not it.
+        let here = |rest: &str| {
+            let next = self.announces && self.prompts > typing.entered && prompt_alone(rest);
+            (!next).then(|| Seen::Here(Some(rest.to_owned())))
+        };
+        if let Some(after) = echo
+            && !typing.alternate
+            && !after.is_empty()
+            && !self.next_prompt(after)
+        {
+            // Where the key was typed before the prompt was whole, the prompt is no part of
+            // the line.
+            let from = line.text.len().saturating_sub(after.len());
+            let drawn_since = from > 0 || !self.announces || self.prompts > typing.prompts;
+            match prompt_length(&line.text).filter(|end| drawn_since && *end > from) {
+                None => return here(after),
+                Some(end) => {
+                    let rest = line.text.get(end..).filter(|r| !r.is_empty());
+                    if let Some(rest) = rest.filter(|r| !self.of_a_later_line(at, r)) {
+                        return here(rest);
+                    }
+                }
+            }
+        }
+        // Drawn again after a prompt: the one before this line, or another one, as a shell's
+        // changes with its directory and its user.
+        let own = typing.anchor.as_ref().map(|a| a.prompt.as_str());
+        let prompt = own
+            .filter(|p| !p.is_empty() && !typing.alternate)
+            .unwrap_or(&self.prompt);
+        let behind = hidden.and_then(|at| line.text_from(at.row, at.col));
+        let known = (!prompt.is_empty() && (!typing.alternate || shell_prompt(prompt)))
+            .then(|| {
+                let whole = line.text.strip_prefix(prompt);
+                whole.or_else(|| behind.as_deref()?.strip_prefix(prompt))
+            })
+            .flatten();
+        // Another one only where the shell reads a line, as far as it says.
+        let another = !typing.alternate && (!self.announces || self.reading);
+        let rest = known.or_else(|| {
+            [Some(line.text.as_str()), behind.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|_| another)
+                .find_map(|text| prompt_length(text).and_then(|end| text.get(end..)))
+        });
+        rest.filter(|r| !r.is_empty() && !self.of_a_later_line(at, r))
+            .and_then(here)
+    }
+
+    /// Whether a prompt drawn since the line at `at` was entered is that of a line waiting
+    /// behind it, `rest` being what stands after that prompt. Such a line is not read there:
+    /// a hidden answer with an editing key in it would take the next command's text.
+    fn of_a_later_line(&self, at: usize, rest: &str) -> bool {
+        let (Some(waiting), Some(newest)) = (self.waiting.get(at), self.waiting.back()) else {
+            return false;
+        };
+        let mut later = (self.waiting.iter().skip(at.saturating_add(1)))
+            .take(COMPARED)
+            .peekable();
+        later.peek().is_some()
+            // Its echo was off.
+            && (waiting.typing.mute
+                // A line was typed once that prompt was there.
+                || newest.typing.prompts > waiting.typing.entered
+                // What stands there is what a later line holds.
+                || later.any(|l| !l.said.is_empty() && rest.starts_with(&l.said)))
     }
 
     fn leave(&mut self, line: &LogicalLine) {
@@ -347,7 +410,7 @@ impl Terminal {
             && w.typing.anchor.is_none()
             && !w.said.is_empty()
             && asks_secret(&line.text)
-            && self.seen(w, line, None).is_none()
+            && self.seen(0, line, None).is_none()
             && let Some(w) = self.waiting.pop_front()
         {
             self.secret(w.typing, line.text.clone());
@@ -375,7 +438,7 @@ impl Terminal {
                         .get(*first)
                         .is_some_and(|f| w.said.len() > f.said.len() && w.said.ends_with(&f.said))
             });
-            if better && let Some(seen) = self.seen(w, line, hidden) {
+            if better && let Some(seen) = self.seen(at, line, hidden) {
                 found = Some((at, seen));
             }
         }
@@ -468,9 +531,10 @@ impl Terminal {
         }
     }
 
-    /// A line that is only counted.
+    /// A line that is only counted. One with editing keys was given to the shell whether or
+    /// not anything of it is known: only an empty line is left out.
     fn withhold(&mut self, typing: &Typing) {
-        if typing.plain.is_empty() {
+        if typing.plain.is_empty() && !typing.edited {
             return;
         }
         self.done.push(Line {
@@ -484,6 +548,7 @@ impl Terminal {
     /// is its output.
     fn secret(&mut self, typing: Typing, prompt: String) {
         if typing.plain.is_empty() {
+            self.withhold(&typing);
             return;
         }
         self.done.push(Line {
@@ -518,6 +583,9 @@ impl Terminal {
             cut = true;
         }
         if text.is_empty() {
+            if typing.edited {
+                self.withhold(&typing);
+            }
             return;
         }
         let line = Line {
@@ -701,6 +769,33 @@ fn asks(prompt: &str) -> bool {
 /// Whether what stands before the cursor looks like a shell's prompt.
 fn shell_prompt(prompt: &str) -> bool {
     prompt.trim_end().ends_with(['$', '#', '>', '%'])
+}
+
+/// Where the shell prompt that starts `text` ends, for the common ways of writing one, each
+/// with a blank after it: `user@host:~$ `, `[user@host dir]# `, `bash-5.2$ `, `> `.
+fn prompt_length(text: &str) -> Option<usize> {
+    // What a tool puts before it: `(venv) `.
+    let from = (text.strip_prefix('('))
+        .and_then(|t| t.find(") "))
+        .map_or(0, |at| at.saturating_add(3));
+    let rest = text.get(from..)?;
+    let end = if rest.starts_with('[') {
+        let marks = ["]$ ", "]# "].into_iter();
+        marks
+            .filter_map(|m| rest.find(m).map(|at| at.saturating_add(m.len())))
+            .min()?
+    } else {
+        let blank = rest.find(' ')?;
+        rest.get(..blank).filter(|word| shell_prompt(word))?;
+        blank.saturating_add(1)
+    };
+    let end = from.saturating_add(end);
+    (end <= MAX_PROMPT).then_some(end)
+}
+
+/// Whether `text`, without the blanks that end it, is a shell prompt and nothing more.
+fn prompt_alone(text: &str) -> bool {
+    shell_prompt(text) && (!text.contains(' ') || text.ends_with("]$") || text.ends_with("]#"))
 }
 
 fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1073,10 +1168,19 @@ impl LineReader {
             }
         };
         let mut typing = typing;
-        typing.mute = typing.heard == self.outputs
-            && typing.first_input != self.inputs
-            && (typing.anchor.as_ref()).is_some_and(|a| a.at.col == 0 || asks(&a.prompt));
         let terminal = &mut self.terminal;
+        let before = terminal.waiting.back().map(|w| &w.typing);
+        let program = (typing.anchor.as_ref()).is_none_or(|a| a.at.col == 0 || asks(&a.prompt));
+        // Sent whole, it tells nothing by itself: the echo is still off when it was for the
+        // line before and nothing has been drawn since.
+        let still =
+            typing.anchor.is_none() && before.is_some_and(|b| b.mute && b.heard == self.outputs);
+        typing.mute =
+            program && typing.heard == self.outputs && (typing.first_input != self.inputs || still);
+        typing.follows_command = before
+            .and_then(|b| b.anchor.as_ref())
+            .is_some_and(|a| a.at.col > 0 && shell_prompt(&a.prompt));
+        typing.entered = terminal.prompts;
         let mut bytes: usize = terminal.waiting.iter().map(|w| held(&w.typing)).sum();
         while terminal.waiting.len() >= MAX_WAITING
             || bytes.saturating_add(held(&typing)) > MAX_WAITING_BYTES
@@ -1143,6 +1247,14 @@ impl LineReader {
                             t.plain.clear();
                             t.typed.push(b);
                             t.typed.truncate(self.terminal.limits.line_bytes);
+                        }
+                    }
+                    // Erase a word: the line editor's line is read off the screen, what a
+                    // program that echoes nothing is given follows the terminal driver.
+                    0x17 => {
+                        self.key(&[b], None, true);
+                        if let Some(t) = &mut self.current {
+                            erase_word(&mut t.plain);
                         }
                     }
                     // End of input on an empty line is not part of one.
@@ -1217,6 +1329,19 @@ impl LineReader {
     pub fn flush(&mut self) -> Vec<Line> {
         self.current = None;
         self.settle()
+    }
+}
+
+/// The terminal driver's word erase: the blanks and marks that end the line, then the word.
+fn erase_word(bytes: &mut Vec<u8>) {
+    let mut in_word = false;
+    while let Some(&b) = bytes.last() {
+        if !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'_' {
+            in_word = true;
+        } else if in_word {
+            break;
+        }
+        pop_char(bytes);
     }
 }
 
@@ -1767,6 +1892,285 @@ mod tests {
         let lines = r.flush();
         assert_eq!(secrets(&lines), []);
         assert_eq!(commands(&lines).len(), 100);
+    }
+
+    /// A bash that announces its lines: its prompt, and what it writes as it runs one.
+    const PROMPT: &str = "\x1b[?2004huser@host:~$ ";
+    const RAN: &str = "\r\n\x1b[?2004l\r";
+
+    /// Each key echoed as it is typed, then Enter and what bash writes as it runs the line.
+    fn entered(r: &mut LineReader, line: &str) {
+        for b in line.bytes() {
+            r.input(&[b]);
+            r.output(&[b]);
+        }
+        r.input(b"\r");
+        r.output(RAN.as_bytes());
+    }
+
+    /// Keys typed one at a time, which the terminal does not answer.
+    fn keyed(r: &mut LineReader, keys: &str) {
+        for b in keys.bytes() {
+            r.input(&[b]);
+        }
+    }
+
+    /// Answers typed behind one another with the echo off, and a program that then writes the
+    /// last of them: none is a command, however many and however the later ones are sent.
+    #[test]
+    fn several_hidden_answers_in_a_row_are_secrets() {
+        for answers in [
+            &["first-one", "hunter2"][..],
+            &["first-one", "second-one", "hunter2"],
+        ] {
+            for last_is_pasted in [false, true] {
+                let reads = "read -s X; ".repeat(answers.len()) + "echo $X";
+                let mut r = reader();
+                r.output(PROMPT.as_bytes());
+                entered(&mut r, &reads);
+                for (n, answer) in answers.iter().enumerate() {
+                    if last_is_pasted && n + 1 == answers.len() {
+                        r.input(format!("{answer}\r").as_bytes());
+                    } else {
+                        keyed(&mut r, answer);
+                        r.input(b"\r");
+                    }
+                }
+                r.output(format!("hunter2\r\n{PROMPT}").as_bytes());
+                entered(&mut r, "id");
+                r.output(PROMPT.as_bytes());
+                let lines = r.flush();
+                let hidden: Vec<(String, String)> = answers
+                    .iter()
+                    .map(|a| ((*a).to_owned(), String::new()))
+                    .collect();
+                assert_eq!(secrets(&lines), hidden, "{last_is_pasted}: {lines:?}");
+                assert_eq!(commands(&lines), [reads.as_str(), "id"], "{lines:?}");
+            }
+        }
+    }
+
+    /// Typed ahead of the shell, with each key echoed or all of them sent before the echo
+    /// came: the shell draws the line again, and it is a command.
+    #[test]
+    fn a_command_typed_ahead_key_by_key_stays_a_command() {
+        for outran in [false, true] {
+            let mut r = reader();
+            r.output(PROMPT.as_bytes());
+            entered(&mut r, "sleep 3");
+            for line in ["ls", "id"] {
+                if outran {
+                    keyed(&mut r, line);
+                    r.input(b"\r");
+                } else {
+                    for b in line.bytes() {
+                        r.input(&[b]);
+                        r.output(&[b]);
+                    }
+                    r.input(b"\r");
+                    r.output(b"\r\n");
+                }
+            }
+            if outran {
+                r.output(b"ls\r\nid\r\n");
+            }
+            r.output(format!("{PROMPT}ls{RAN}file\r\n{PROMPT}id{RAN}uid=0\r\n{PROMPT}").as_bytes());
+            let lines = r.flush();
+            assert_eq!(secrets(&lines), [], "{outran}: {lines:?}");
+            assert_eq!(commands(&lines), ["sleep 3", "ls", "id"], "{lines:?}");
+        }
+        // A paste that a program reads, cut within a line before its echo came.
+        let mut r = reader();
+        r.output(PROMPT.as_bytes());
+        entered(&mut r, "cat > x");
+        r.input(b"first\rsec");
+        r.input(b"ond\r");
+        r.output(b"first\r\nsecond\r\n");
+        let lines = r.flush();
+        assert_eq!(secrets(&lines), [], "{lines:?}");
+        assert_eq!(commands(&lines), ["cat > x", "first", "second"]);
+    }
+
+    /// A recalled or completed line drawn behind a prompt that is not the one before it: it is
+    /// read, and the prompt is no part of it.
+    #[test]
+    fn an_edited_line_behind_a_changed_prompt_is_read_without_it() {
+        let tmp = "\x1b[?2004huser@host:/tmp$ ";
+        // Recalled, typed ahead in one packet with `cd`.
+        let mut r = reader();
+        r.output(PROMPT.as_bytes());
+        r.input(b"cd /tmp\r\x1b[A\x1b[A\r");
+        r.output(format!("cd /tmp{RAN}{tmp}ls -la{RAN}total 0\r\n{tmp}").as_bytes());
+        let lines = r.flush();
+        assert_eq!(commands(&lines), ["cd /tmp", "ls -la"], "{lines:?}");
+        assert_eq!(secrets(&lines), []);
+        // Completed: the typed text is no credential.
+        let mut r = reader();
+        r.output(PROMPT.as_bytes());
+        r.input(b"cd /tmp\rcat /etc/pass\twd\r");
+        r.output(format!("cd /tmp{RAN}{tmp}cat /etc/passwd {RAN}root:x\r\n{tmp}").as_bytes());
+        let lines = r.flush();
+        assert_eq!(
+            commands(&lines),
+            ["cd /tmp", "cat /etc/passwd"],
+            "{lines:?}"
+        );
+        assert_eq!(secrets(&lines), []);
+        // Recalled before the prompt of another user is drawn.
+        let root = "\x1b[?2004hroot@host:~# ";
+        let mut r = reader();
+        r.output(PROMPT.as_bytes());
+        entered(&mut r, "sudo -i");
+        r.input(b"\x1b[A\r");
+        r.output(format!("{root}cat /etc/shadow{RAN}x\r\n{root}").as_bytes());
+        entered(&mut r, "id");
+        r.output(root.as_bytes());
+        let lines = r.flush();
+        assert_eq!(
+            commands(&lines),
+            ["sudo -i", "cat /etc/shadow", "id"],
+            "{lines:?}"
+        );
+    }
+
+    /// An edited line of which nothing is read is counted, whatever became of it.
+    #[test]
+    fn an_edited_line_that_is_never_read_is_counted() {
+        let withheld = |lines: &[Line]| lines.iter().filter(|l| l.withheld).count();
+        // Drawn nowhere: the history held nothing.
+        let mut r = reader();
+        r.output(PROMPT.as_bytes());
+        r.input(b"cd /tmp\r\x1b[A\x1b[A\r");
+        r.output(format!("cd /tmp{RAN}{PROMPT}{RAN}{PROMPT}").as_bytes());
+        let lines = r.flush();
+        assert_eq!(commands(&lines), ["cd /tmp"], "{lines:?}");
+        assert_eq!(withheld(&lines), 1, "{lines:?}");
+        // Given up at an interrupt, and at the end of the session.
+        for interrupt in [true, false] {
+            let mut r = reader();
+            r.output(PROMPT.as_bytes());
+            r.input(b"\x1b[A\r");
+            if interrupt {
+                r.input(b"\x03");
+            }
+            let lines = r.flush();
+            assert_eq!(withheld(&lines), 1, "{interrupt}: {lines:?}");
+        }
+        // Given up because too many wait.
+        let mut r = reader();
+        for _ in 0..MAX_WAITING + 3 {
+            r.input(b"\x1b[A\r");
+        }
+        assert_eq!(withheld(&r.take()), 3);
+        // An empty line is not one.
+        let mut r = reader();
+        r.output(PROMPT.as_bytes());
+        r.input(b"\r");
+        r.output(format!("{RAN}{PROMPT}").as_bytes());
+        assert!(r.flush().is_empty());
+    }
+
+    /// The keys the terminal driver itself takes, in an answer it does not echo: what the
+    /// program was given is the credential, and the lines behind keep their own text.
+    #[test]
+    fn the_drivers_keys_in_a_hidden_answer_move_no_evidence() {
+        for (keys, given) in [
+            ("wrong\x17Zq7-hunter2", "Zq7-hunter2"),
+            ("Zq7-hunter2 wrong_2 \x17", "Zq7-hunter2 "),
+            ("Zq7-hunter2/wrong\x17", "Zq7-hunter2/"),
+            ("wrong\x15Zq7-hunter2", "Zq7-hunter2"),
+            ("Zq7-huntr\x7fer2", "Zq7-hunter2"),
+            ("Zq7-huntr\x08er2", "Zq7-hunter2"),
+            // A key that is the program's to read.
+            ("Zq7-hun\tter2", "Zq7-hunter2"),
+        ] {
+            // Key by key; sent whole; and sent whole with the next command behind it.
+            for way in 0..3 {
+                let mut r = reader();
+                r.output(PROMPT.as_bytes());
+                entered(&mut r, "read -s PW");
+                match way {
+                    0 => {
+                        keyed(&mut r, keys);
+                        r.input(b"\r");
+                    }
+                    1 => r.input(format!("{keys}\r").as_bytes()),
+                    _ => r.input(format!("{keys}\rls\r").as_bytes()),
+                }
+                r.output(PROMPT.as_bytes());
+                if way < 2 {
+                    entered(&mut r, "ls");
+                } else {
+                    r.output(format!("ls{RAN}").as_bytes());
+                }
+                r.output(PROMPT.as_bytes());
+                let lines = r.flush();
+                assert_eq!(
+                    secrets(&lines),
+                    [(given.to_owned(), String::new())],
+                    "{keys:?} {way}: {lines:?}"
+                );
+                assert_eq!(
+                    commands(&lines),
+                    ["read -s PW", "ls"],
+                    "{keys:?} {way}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_corrected_at_its_prompt_is_what_the_program_was_given() {
+        let mut r = reader();
+        r.output(PROMPT.as_bytes());
+        entered(&mut r, "sudo id");
+        r.output(b"[sudo] password for user: ");
+        keyed(&mut r, "wrong\x17hunter2");
+        r.input(b"\r");
+        r.output(format!("\r\nuid=0\r\n{PROMPT}").as_bytes());
+        entered(&mut r, "id");
+        r.output(PROMPT.as_bytes());
+        let lines = r.flush();
+        let asked = "[sudo] password for user:".to_owned();
+        assert_eq!(
+            secrets(&lines),
+            [("hunter2".to_owned(), asked)],
+            "{lines:?}"
+        );
+        assert_eq!(commands(&lines), ["sudo id", "id"], "{lines:?}");
+    }
+
+    /// The shell's next prompt, drawn on the row of a hidden answer with an editing key and
+    /// followed by nothing: it is neither a command nor any part of one.
+    #[test]
+    fn a_prompt_alone_is_not_what_an_edited_line_was() {
+        for next in [
+            PROMPT,
+            "\x1b[?2004huser@host:/tmp$ ",
+            "\x1b[?2004h[user@host tmp]$ ",
+        ] {
+            for whole in [false, true] {
+                let mut r = reader();
+                r.output(PROMPT.as_bytes());
+                entered(&mut r, "read -sp 'PIN: ' PW");
+                r.output(b"PIN: ");
+                if whole {
+                    r.input(b"wrong\x17Zq7-hunter2\r");
+                } else {
+                    keyed(&mut r, "wrong\x17Zq7-hunter2");
+                    r.input(b"\r");
+                }
+                r.output(next.as_bytes());
+                let lines = r.flush();
+                let asked = "PIN:".to_owned();
+                assert_eq!(
+                    secrets(&lines),
+                    [("Zq7-hunter2".to_owned(), asked)],
+                    "{next:?} {whole}: {lines:?}"
+                );
+                assert_eq!(commands(&lines), ["read -sp 'PIN: ' PW"], "{lines:?}");
+            }
+        }
     }
 
     #[test]
