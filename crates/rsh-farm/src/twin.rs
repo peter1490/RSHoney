@@ -27,6 +27,7 @@
 //! of their own: publishing an event never waits for it, and only the places that take a twin
 //! decision wait for a read ([`TwinManager::recall_actor`]), for a bounded time.
 
+mod causes;
 mod keep;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -55,10 +56,18 @@ use crate::config::{FakeNetSection, KindIdentity, TwinDriverConfig, TwinsSection
 use crate::error::FarmError;
 use crate::metrics::Metrics;
 use crate::outbound::{Attachment, Outbound};
+use causes::{Causes, Noting};
 use keep::{Keeper, Shortage};
 use rsh_fakenet::{FetchPolicy, FetchProxy, Selector, SessionDirectory, SessionTag};
 
 pub use keep::TwinShare;
+
+/// How the reason of a gate tripped by the node's kill switch starts.
+pub(crate) const NODE_KILL_SWITCH: &str = "node kill switch";
+/// How long the cause of a take-back is waited for: the pool says it just after it takes a
+/// twin, which a connection may see first.
+const CAUSE_WAIT: Duration = Duration::from_millis(10);
+const CAUSE_ROUNDS: u32 = 10;
 
 /// The node's twin gate: closed when it has [tripped](Self::trip) (an operator re-arms it) or
 /// while a kill switch [disables](Self::set_disabled) the twins.
@@ -122,6 +131,23 @@ impl TwinGate {
             *self.reason.lock() = Some(reason);
         }
         self.changed.notify_waiters();
+    }
+
+    /// Why the gate is closed, in the words of a session's events.
+    fn cause(&self) -> Option<&'static str> {
+        if self.recorder_failed.load(Ordering::Acquire) {
+            return Some("recorder failure");
+        }
+        let switched = self.switched_off.load(Ordering::Acquire)
+            || self
+                .reason
+                .lock()
+                .as_deref()
+                .is_some_and(|r| r.starts_with(NODE_KILL_SWITCH));
+        if switched {
+            return Some("kill switch");
+        }
+        self.tripped().then_some("freeze")
     }
 
     /// Marks a recorder failure and closes the gate.
@@ -500,6 +526,10 @@ pub struct TwinManager {
     killed: Mutex<KilledSessions>,
     /// The twins kept for actors ([`TwinManager::share_for`]).
     keeper: Keeper,
+    /// Why twins were taken back.
+    causes: Arc<Causes>,
+    /// The node is cancelling what is left of its sessions, on its way to stop.
+    draining: AtomicBool,
 }
 
 /// Most stopped sessions remembered. A session outlives its switch by its stop grace only, so
@@ -1797,14 +1827,13 @@ impl TwinManager {
             fetch = Some((proxy, base));
             fakenet_handle = Some(handle);
         }
-        let pool = TwinPool::new(
-            cfg.pool.clone(),
-            driver,
-            env.clone(),
-            outbound.clone(),
-            probes,
-        )
-        .map_err(|e| FarmError::Twin(e.to_string()))?;
+        let causes = Arc::new(Causes::default());
+        let observer = Arc::new(Noting {
+            causes: causes.clone(),
+            then: outbound.clone(),
+        });
+        let pool = TwinPool::new(cfg.pool.clone(), driver, env.clone(), observer, probes)
+            .map_err(|e| FarmError::Twin(e.to_string()))?;
         let pool = Arc::new(pool);
         let cancel = CancellationToken::new();
         let watchlist = cfg.watchlist.iter().cloned().collect();
@@ -1828,6 +1857,8 @@ impl TwinManager {
             fetch_state: Mutex::new(FetchState::default()),
             killed: Mutex::new(KilledSessions::default()),
             keeper: Keeper::default(),
+            causes,
+            draining: AtomicBool::new(false),
         });
         // The first maintenance round is waited for, so that a node usually starts with twins
         // ready, but not for long: a machine takes its time to boot, and no decoy is served
@@ -1929,8 +1960,63 @@ impl TwinManager {
         }
     }
 
+    /// Whether a kill switch stopped `session`.
     fn session_killed(&self, session: &str) -> bool {
         self.killed.lock().set.contains(session)
+    }
+
+    /// The node cancels the sessions that did not end by themselves before it stops.
+    pub(crate) fn node_stopping(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    fn stopping(&self) -> bool {
+        self.draining.load(Ordering::Acquire) || self.cancel.is_cancelled()
+    }
+
+    /// Why session `session` was cancelled, when a kill switch or the node's stop did it.
+    pub(crate) async fn why_stopped(&self, session: &str) -> Option<&'static str> {
+        for _ in 0..CAUSE_ROUNDS {
+            if self.stopping() {
+                return Some("node shutdown");
+            }
+            // A switch cancels a session just before it says so here.
+            if self.session_killed(session) {
+                return Some("kill switch");
+            }
+            tokio::time::sleep(CAUSE_WAIT).await;
+        }
+        None
+    }
+
+    /// Why twin `twin`, whose lease is revoked, was taken back from `session`: the farm's
+    /// own words, nothing of the guest's.
+    pub(crate) async fn why_taken(&self, twin: &str, session: &str) -> &'static str {
+        for _ in 0..CAUSE_ROUNDS {
+            if let Some(cause) = self.cause_of(twin, session) {
+                return cause;
+            }
+            tokio::time::sleep(CAUSE_WAIT).await;
+        }
+        "no cause reported"
+    }
+
+    fn cause_of(&self, twin: &str, session: &str) -> Option<&'static str> {
+        if self.stopping() {
+            return Some("node shutdown");
+        }
+        if self.session_killed(session) {
+            return Some("kill switch");
+        }
+        match self.causes.of(twin) {
+            // What froze the pool says more than that it froze.
+            said @ (None | Some("freeze")) => self
+                .gate
+                .cause()
+                .or(said)
+                .or_else(|| self.causes.frozen().then_some("freeze")),
+            said => said,
+        }
     }
 
     /// The hand-over settings of `decoy`, when its policy enables twins and the pool has a
@@ -2222,7 +2308,9 @@ impl TwinManager {
             q.map.retain(|(d, _), _| with_twin.contains(d));
             drop(q);
             let refused = self.refused.lock().clone();
-            self.end_kept(|decoy, pool| !with_twin.contains(decoy) || refused.contains_key(pool));
+            self.end_kept("withdrawn by the desired state", |decoy, pool| {
+                !with_twin.contains(decoy) || refused.contains_key(pool)
+            });
         }
         for n in &notes {
             tracing::warn!(note = %n, "twin pools");
@@ -2623,9 +2711,11 @@ impl TwinManager {
                     let pool = self.pool.clone();
                     let revoked = lease.revoked();
                     let session = pooled.session_id.clone();
+                    let (causes, twin) = (self.causes.clone(), lease.twin_id().to_string());
                     tokio::spawn(async move {
                         tokio::select! {
                             () = tokio::time::sleep(limit) => {
+                                causes.note(&twin, "time limit");
                                 pool.end_session(&session, DestroyReason::SessionTimeLimit).await;
                             }
                             () = revoked.cancelled() => {}

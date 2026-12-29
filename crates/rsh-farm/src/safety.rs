@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::SafetySection;
 use crate::reconcile::RoutingTable;
-use crate::twin::{TwinGate, TwinManager};
+use crate::twin::{NODE_KILL_SWITCH, TwinGate, TwinManager};
 
 /// Most entries read from the decoy kill directory. More than this engages the node switch:
 /// the entries that were not read could name any decoy.
@@ -460,7 +460,7 @@ impl Safety {
             // Under the lock, so that nobody sees a switch engaged with the twin gate still
             // open.
             if let Some(r) = s.operator_reason() {
-                self.gate.trip(format!("node kill switch: {r}"));
+                self.gate.trip(format!("{NODE_KILL_SWITCH}: {r}"));
             }
             self.gate
                 .set_disabled(s.twins_off().map(|r| format!("kill switch: {r}")));
@@ -490,7 +490,7 @@ impl Safety {
                 .collect()
         };
         if !stopped.is_empty() {
-            twins.end_kept(|decoy, _| stopped.contains(decoy));
+            twins.end_kept("kill switch", |decoy, _| stopped.contains(decoy));
         }
     }
 

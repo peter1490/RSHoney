@@ -775,6 +775,8 @@ struct Setup {
     fakenet: bool,
     /// The pool's session idle limit, when not the usual.
     idle_ms: Option<u64>,
+    /// The pool's longest session, when not the usual.
+    session_ms: Option<u64>,
     /// Ask the twin agent at this socket, in place of the in-memory driver.
     agent: Option<std::path::PathBuf>,
     /// The node remembers no actor: each connection gets a twin of its own.
@@ -793,6 +795,9 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
     let mut section = twins(target);
     if let Some(idle) = setup.idle_ms {
         section.pool.kinds[0].session_idle_limit_ms = idle;
+    }
+    if let Some(longest) = setup.session_ms {
+        section.pool.kinds[0].session_time_limit_ms = longest;
     }
     let net = setup.fakenet.then(|| fakenet(None));
     if net.is_some() {
@@ -1900,7 +1905,7 @@ async fn a_twin_taken_back_drops_the_connection_as_a_machine_that_went_away() {
     );
     assert_eq!(
         str_at(twin_events(&events, "detached")[0], "/rshoney/twin/reason"),
-        "the twin was taken back"
+        "the twin was taken back: kill switch"
     );
     // The actor's next connection gets a fresh one.
     let ssh = login(&farm).await;
@@ -1979,6 +1984,70 @@ async fn what_passes_on_a_twin_session_keeps_it_from_being_idle() {
     assert!(!ssh.is_closed());
     // Left idle, it is taken back.
     until("the idle twin is taken back", || ssh.is_closed()).await;
+    let events = farm
+        .wait_for("the twin left", |v| !twin_events(v, "detached").is_empty())
+        .await;
+    assert_eq!(
+        detached_reason(&events),
+        "the twin was taken back: idle limit"
+    );
+}
+
+fn detached_reason(events: &[serde_json::Value]) -> &str {
+    str_at(twin_events(events, "detached")[0], "/rshoney/twin/reason")
+}
+
+/// A shell on a twin, taken back by `take`: the reason the event gives.
+async fn reason_after(setup: Setup, take: impl FnOnce(&Farm)) -> String {
+    let twin = engine_twin().await;
+    let (farm, _dir) = twin_farm(twin.addr, setup).await;
+    let ssh = login(&farm).await;
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    take(&farm);
+    until("the client is put off", || ssh.is_closed()).await;
+    let events = farm
+        .wait_for("the twin left", |v| !twin_events(v, "detached").is_empty())
+        .await;
+    detached_reason(&events).to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_detached_event_says_why_the_twin_was_taken_back() {
+    let gate = |farm: &Farm| farm.node().twins().unwrap().gate().clone();
+    let frozen = reason_after(Setup::default(), |farm| gate(farm).trip("a probe failed")).await;
+    assert_eq!(frozen, "the twin was taken back: freeze");
+    let recorder = reason_after(Setup::default(), |farm| {
+        gate(farm).recorder_failed("disk full");
+    })
+    .await;
+    assert_eq!(recorder, "the twin was taken back: recorder failure");
+    let switched = reason_after(Setup::default(), |farm| {
+        gate(farm).set_disabled(Some("kill switch: test".into()));
+    })
+    .await;
+    assert_eq!(switched, "the twin was taken back: kill switch");
+    let short = Setup {
+        session_ms: Some(1_500),
+        ..Setup::default()
+    };
+    assert_eq!(
+        reason_after(short, |_| {}).await,
+        "the twin was taken back: time limit"
+    );
+    // The node's kill switch cancels the session: the bridge says so, whether the pool had
+    // already taken the twin or not.
+    let node = reason_after(Setup::default(), |farm| {
+        farm.node().safety().kill_node("test");
+    })
+    .await;
+    assert!(node.ends_with(": kill switch"), "{node}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2006,6 +2075,10 @@ async fn drain_ends_the_channels_on_a_twin() {
     let events = farm.event_values();
     command(&events, "hang");
     assert_eq!(twin_events(&events, "detached").len(), 1, "{events:?}");
+    assert_eq!(
+        detached_reason(&events),
+        "ssh connection ended: node shutdown"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -392,6 +392,14 @@ twin image have to agree.
 - **Events.** `rshoney.twin` `attached` (with `ssh_session`: `service`, `user`, `host_key`),
   `unavailable`, `detached`; the anomaly `twin_channel_refused` when a twin that took the
   login starts no program.
+- **Why a connection left its twin** (`detached`, `reason`). `ssh connection ended`, followed
+  by `: kill switch` or `: node shutdown` when that is what cut it. `the twin was taken back:`
+  and one of `time limit`, `idle limit`, `kill switch`, `freeze`, `recorder failure`,
+  `VM gone`, `node shutdown`, `withdrawn by the desired state`, or `no cause reported` when
+  none reached the node in 100 ms. The words are the farm's: nothing a twin says is in them.
+  A forwarded channel says `ssh direct-tcpip channel closed`, followed by the take-back when
+  there was one. A virtual machine that dies is `VM gone` once the pool's health check has
+  seen it; a connection that loses its link to the twin first has `ssh connection ended`.
 
 ## What one source can make a node hold
 
@@ -461,8 +469,8 @@ Verified in `tests/it/svc_ssh_twin.rs`:
   identification;
 - against an in-process twin (this project's engine) without Docker: the fallbacks, timeouts,
   a twin that stalls, sends garbage or closes early, a wrong host key, drain, the shared twin
-  with forwarding, the memory of the actor, two connections at once, a twin taken back, the
-  idle limit, and whom the fake internet's record names through a kept twin's life. A twin
+  with forwarding, the memory of the actor, two connections at once, a twin taken back and
+  the cause its event gives, the idle limit, and whom the fake internet's record names through a kept twin's life. A twin
   hostile after the login (channels opened towards the farm, extended attributes, a terminal
   that draws what was not typed or asks for too much work) is tested where each is handled.
 

@@ -1981,6 +1981,9 @@ impl NodeHandle {
                 sessions = left,
                 "drain deadline passed; cancelling sessions"
             );
+            if let Some(t) = &inner.twins {
+                t.node_stopping();
+            }
             inner.sessions.cancel();
             let _ = tokio::time::timeout(CANCEL_GRACE, inner.tracker.wait()).await;
             left
