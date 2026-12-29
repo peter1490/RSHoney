@@ -173,7 +173,7 @@ c_tofu_validate_test() {
     -e TF_IN_AUTOMATION=1 -v "$TOFU_CACHE_VOLUME:/cache" -v "$DEPLOY/tofu:/src:ro" "$IMG_TOFU" -c '
       cp -r /src /w && cd /w || exit 1
       rc=0
-      for d in roots/* modules/zone-rules modules/sensor-cloudinit modules/hcloud/* modules/scaleway/*; do
+      for d in roots/* modules/zone-rules modules/sensor-cloudinit modules/hcloud/* modules/scaleway/* modules/google/*; do
         (
           cd "$d" || exit 1
           if ! tofu init -backend=false -input=false -lockfile=readonly >/tmp/init 2>&1 && \
