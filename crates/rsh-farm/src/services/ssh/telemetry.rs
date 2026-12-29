@@ -111,6 +111,16 @@ pub enum Note {
         /// Keys added to the command's detail.
         extra: Box<Map<String, Value>>,
     },
+    /// A secret typed on a twin's channel: at a prompt that showed nothing, or one that asked
+    /// for a password.
+    TwinSecret {
+        /// The channel.
+        channel: u32,
+        /// The prompt, or the command that reads it.
+        context: String,
+        /// What was typed.
+        credential: Box<CapturedCredential>,
+    },
     /// What was typed on a `shell` channel carried to a twin.
     TwinTyped {
         /// The channel.
@@ -555,6 +565,22 @@ impl Pump {
                 if let Some(p) = self.pending.get_mut(&channel) {
                     p.extra.extend(*extra);
                 }
+            }
+            Note::TwinSecret {
+                channel,
+                context,
+                credential,
+            } => {
+                // No decision: whether the machine took it is not known.
+                let mut c = CredentialAttempt::from_captured(self.cfg.protocol, &credential, None);
+                c.credential.honey_account = Some(self.cfg.auth.is_honey_credential(&credential));
+                c.credential
+                    .extra
+                    .insert("context".into(), json!(cut(&context)));
+                c.credential.extra.insert("in_session".into(), json!(true));
+                c.credential.extra.insert("channel".into(), json!(channel));
+                c.credential.extra.insert("twin".into(), json!(true));
+                self.emit_payload(Payload::Credential(c)).await;
             }
             Note::TwinTyped {
                 channel,

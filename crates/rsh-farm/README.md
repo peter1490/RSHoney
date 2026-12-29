@@ -89,6 +89,10 @@ twins.note_actor(decoy, actor, QualifiedActor);  twins.first_byte_facts(decoy, a
 twin::ActorFactsSink::new(Arc<dyn EventSink>, Arc<TwinManager>)  // EventSink: feeds note_actor
 twins.remember_actors_in(Arc<dyn StateStore>);  twins.keeps_actors();
 twins.recall_actor(decoy, actor).await;   // before a twin decision, bounded; never on the event path
+// one twin per (decoy, actor): shared by its connections, kept `keep` after the last
+twins.share_for(&DecoyTwin, actor, &SessionFacts, &Requester, keep).await -> Result<TwinShare, Refusal>;
+share.lease(); share.shown(); share.failed();   // drop: give it up
+twins.actor_has_twin(decoy, actor, session) -> bool;
 twins.refused_pools() -> BTreeMap<pool, reasons>;
 twin::{pool_conflicts(&TwinsSection, &TwinPoolSpec, &KindConfig), desired_conflicts(&TwinsSection, &[TwinPoolSpec])} -> Vec<String>;
 twin::gateway_wiring(&TwinsSection, Option<&FakeNetSection>) -> Result<Vec<String>, String>;
@@ -693,6 +697,11 @@ recording. Nothing has to be configured.
 | `after_session` | no open session holds it | decoy, actor, `outbound.last_session_id`; no session id |
 | `ambiguous` | the address may be two owners' | none: nobody is guessed |
 | `unknown` | no session is known for it | none |
+
+A connection opened by a twin that is gone keeps the session it was opened under, as
+`after_session`, even when another actor's twin has its address by then. A twin shared by an
+actor's connections (`share_for`) is held by those that use it: kept without one, its traffic
+is `after_session` of the one that held it last.
 
 Events of outbound traffic have the twin as `source.address` and `source.port`, with
 `network.direction: outbound` and no `source.ip`. The client of the session is in

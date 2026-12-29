@@ -817,8 +817,8 @@ pub async fn reveal(
 }
 
 /// Removes from an event the text that holds a password nothing cut: the statement, the
-/// command line, and every text of the two details (only counts, flags, `access` and
-/// `outcome` stay).
+/// command line (with its arguments and the name taken from it), and every text of the two
+/// details (only counts, flags, `access` and `outcome` stay).
 pub fn scrub_event(event: &mut rsh_core::Event) {
     fn keep(extra: &mut rsh_core::event::Extra) {
         extra.retain(|k, v| {
@@ -836,6 +836,8 @@ pub fn scrub_event(event: &mut rsh_core::Event) {
     if let Some(p) = event.process.as_mut() {
         p.command_line = None;
         p.args = None;
+        // The first word of the line: all of it, when the line is a password.
+        p.name = None;
     }
     if let Some(x) = event.rshoney.ssh.as_mut().and_then(|s| s.exec.as_mut()) {
         x.command = None;
@@ -998,6 +1000,26 @@ mod tests {
         };
         assert_eq!(statement(true), None);
         assert!(statement(false).is_some());
+    }
+
+    #[test]
+    fn a_marked_command_keeps_no_word_of_its_line() {
+        use serde_json::json;
+        let mut v = serde_json::to_value(rsh_core::Event::new(
+            rsh_core::Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
+            rsh_core::event::Dataset::Command,
+        ))
+        .unwrap();
+        v["rshoney"]["command"] = json!({"access": "credential"});
+        v["process"] = json!({
+            "name": "synthetic-secret",
+            "args": ["synthetic-secret"],
+            "command_line": "synthetic-secret",
+        });
+        let mut e: rsh_core::Event = serde_json::from_value(v).unwrap();
+        without_marked_text(&mut e);
+        let text = serde_json::to_string(&e).unwrap();
+        assert!(!text.contains("synthetic-secret"), "{text}");
     }
 
     #[test]

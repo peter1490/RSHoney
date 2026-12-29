@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::common::*;
+use crate::outbound::{action, dns, fakenet, opened};
 use crate::svc_shell_support::*;
 
 const POOL: &str = "ssh-twin";
@@ -495,6 +496,20 @@ impl SessionBackend for Programs {
                             log.push(format!("after eof {}", String::from_utf8_lossy(&rest)));
                             code(7)
                         }
+                        // The end as a program may say it: its exit before the end of its
+                        // output, or after it.
+                        "exit first" => {
+                            let _ = stdout.write_all(b"out\n").await;
+                            stdout.exit(code(3)).await;
+                            stdout.eof().await;
+                            code(3)
+                        }
+                        "eof first" => {
+                            let _ = stdout.write_all(b"out\n").await;
+                            stdout.eof().await;
+                            stdout.exit(code(3)).await;
+                            code(3)
+                        }
                         "wait" => {
                             let _ = stdout.write_all(b"waiting\n").await;
                             while let Some(signal) = signals.recv().await {
@@ -542,6 +557,8 @@ struct TwinHandler {
     keys: HostKeySet,
     log: Arc<Log>,
     refuse: Arc<AtomicBool>,
+    /// The next login is answered only after this many milliseconds.
+    hold_ms: Arc<AtomicU64>,
     programs: Programs,
     files: Arc<MemFs>,
 }
@@ -558,7 +575,9 @@ impl AuthPolicy for TwinHandler {
             CapturedSecret::Plaintext { password } if password == PASSWORD);
         self.log.push(format!("login {user} right {right}"));
         let accept = right && !self.refuse.load(Ordering::SeqCst);
+        let hold = Duration::from_millis(self.hold_ms.swap(0, Ordering::SeqCst));
         Box::pin(async move {
+            tokio::time::sleep(hold).await;
             if accept {
                 AuthDecision::Accept { principal: user }
             } else {
@@ -606,6 +625,7 @@ struct EngineTwin {
     addr: SocketAddr,
     log: Arc<Log>,
     refuse: Arc<AtomicBool>,
+    hold_ms: Arc<AtomicU64>,
     files: Arc<MemFs>,
     connections: Arc<AtomicU64>,
     key: String,
@@ -616,6 +636,7 @@ async fn engine_twin() -> EngineTwin {
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(Log::default());
     let refuse = Arc::new(AtomicBool::new(false));
+    let hold_ms = Arc::new(AtomicU64::new(0));
     let files = Arc::new(MemFs::new());
     let connections = Arc::new(AtomicU64::new(0));
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
@@ -639,6 +660,7 @@ async fn engine_twin() -> EngineTwin {
         keys,
         log: log.clone(),
         refuse: refuse.clone(),
+        hold_ms: hold_ms.clone(),
         programs: Programs(log.clone()),
         files: files.clone(),
     });
@@ -659,6 +681,7 @@ async fn engine_twin() -> EngineTwin {
         addr,
         log,
         refuse,
+        hold_ms,
         files,
         connections,
         key: public,
@@ -744,6 +767,10 @@ struct Setup {
     more: String,
     /// Public key documents the twin must present.
     host_key: Option<String>,
+    /// The node has a fake internet, which sees the twins at 127.0.0.1.
+    fakenet: bool,
+    /// The pool's session idle limit, when not the usual.
+    idle_ms: Option<u64>,
     /// Ask the twin agent at this socket, in place of the in-memory driver.
     agent: Option<std::path::PathBuf>,
 }
@@ -768,6 +795,17 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
         path
     });
     let mut section = twins(target);
+    if let Some(idle) = setup.idle_ms {
+        section.pool.kinds[0].session_idle_limit_ms = idle;
+    }
+    let net = setup.fakenet.then(|| fakenet(None));
+    if net.is_some() {
+        section.pool.kinds[0].spec.network = serde_json::from_value(serde_json::json!({
+            "subnet": "127.0.0.0/30",
+            "twin_address": "127.0.0.1",
+        }))
+        .unwrap();
+    }
     if let Some(socket) = setup.agent {
         section.driver = serde_json::from_value(serde_json::json!({
             "kind": "agent", "config": { "socket": socket, "driver": "memory" },
@@ -784,6 +822,7 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
         configure: Some(Box::new(move |c: &mut NodeConfig, _| {
             shell_catalog(c);
             c.twins = Some(section);
+            c.fakenet = net;
             let mut put = |kind: &str, name: &str, path: std::path::PathBuf| {
                 c.catalog
                     .descriptors
@@ -901,6 +940,24 @@ fn twin_events<'a>(events: &'a [serde_json::Value], state: &str) -> Vec<&'a serd
         .collect()
 }
 
+/// The credential event of a secret typed on the twin, which no command event holds.
+fn secret<'a>(events: &'a [serde_json::Value], typed: &str) -> &'a serde_json::Value {
+    for c in of_dataset(events, "rshoney.command") {
+        for field in ["/process/command_line", "/process/name", "/process/args/0"] {
+            assert_ne!(str_at(c, field), typed, "a secret in a command: {c}");
+        }
+    }
+    let credentials = of_dataset(events, "rshoney.credential");
+    credentials
+        .iter()
+        .find(|c| {
+            c.pointer("/rshoney/credential/twin") == Some(&true.into())
+                && str_at(c, "/rshoney/credential/secret/value/password") == typed
+        })
+        .copied()
+        .unwrap_or_else(|| panic!("no credential for what was typed: {credentials:?}"))
+}
+
 fn command<'a>(events: &'a [serde_json::Value], line: &str) -> &'a serde_json::Value {
     let commands = of_dataset(events, "rshoney.command");
     commands
@@ -928,6 +985,41 @@ fn assert_password_only_in_credentials(events: &[serde_json::Value]) {
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_command_reaches_the_client_in_the_order_the_twin_said_it() {
+    let twin = engine_twin().await;
+    let (farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            host_key: Some(twin.key.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    for (command, expected) in [
+        ("exit first", ["data", "exit 3", "eof", "close"]),
+        ("eof first", ["data", "eof", "exit 3", "close"]),
+    ] {
+        let mut channel = ssh.channel_open_session().await.unwrap();
+        channel.exec(true, command).await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(WAIT, channel.wait()).await.unwrap() {
+                Some(ChannelMsg::Data { .. }) => seen.push("data".to_owned()),
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    seen.push(format!("exit {exit_status}"));
+                }
+                Some(ChannelMsg::Eof) => seen.push("eof".to_owned()),
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        seen.push("close".to_owned());
+        assert_eq!(seen, expected, "{command}");
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exec_channels_are_carried_to_the_twin_as_the_twin_answers() {
@@ -1163,12 +1255,9 @@ async fn a_shell_on_a_terminal_is_read_line_by_line() {
         assert_eq!(str_at(c, "/rshoney/command/read"), "screen", "{c}");
         assert!(c.pointer("/process/exit_code").is_none(), "{c}");
     }
-    let secret = command(&events, "hunter2x");
-    assert_eq!(
-        secret.pointer("/rshoney/command/echoed"),
-        Some(&false.into())
-    );
-    assert_eq!(str_at(secret, "/rshoney/command/access"), "credential");
+    // What the prompt hid is a credential with the prompt, and in no command.
+    let secret = secret(&events, "hunter2x");
+    assert_eq!(str_at(secret, "/rshoney/credential/context"), "Password:");
     let whoami = command(&events, "whoami");
     let output = str_at(whoami, "/rshoney/command/output/sha256");
     assert!(
@@ -1394,6 +1483,420 @@ async fn an_actor_given_a_twin_does_not_meet_the_emulator_later() {
     farm.wait_summaries(2).await;
     farm.stop().await;
     // Across a restart it is the twin manager's memory, kept in the state store.
+}
+
+/// The twins the farm's pool has handed out and not taken back.
+fn assigned(farm: &Farm) -> usize {
+    let metrics = farm.node().twins().unwrap().metrics();
+    metrics.kinds.values().map(|k| k.assigned).sum()
+}
+
+fn twin_ids(events: &[serde_json::Value]) -> std::collections::BTreeSet<String> {
+    twin_events(events, "attached")
+        .iter()
+        .map(|e| str_at(e, "/rshoney/twin/id").to_owned())
+        .collect()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < WAIT, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const ON_TWIN: &str = "uid=1000(admin) twin\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actors_connections_hold_one_twin() {
+    for (setting, twins) in [("", 1), ("  keep_secs: 0\n", 2)] {
+        let twin = engine_twin().await;
+        let (mut farm, _dir) = twin_farm(
+            twin.addr,
+            Setup {
+                twin_shell: setting.into(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        // One after the other.
+        for n in 1..=2 {
+            let ssh = login(&farm).await;
+            assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+            drop(ssh);
+            farm.wait_summaries(n).await;
+        }
+        let events = farm.event_values();
+        assert_eq!(twin_ids(&events).len(), twins, "{setting:?}: {events:?}");
+        // Two at once.
+        let (a, b) = tokio::join!(login(&farm), login(&farm));
+        let (x, y) = tokio::join!(exec(&a, "id"), exec(&b, "id"));
+        assert_eq!((x.out(), y.out()), (ON_TWIN.into(), ON_TWIN.into()));
+        drop((a, b));
+        let events = farm.wait_summaries(4).await;
+        // Each session says when it took the twin and when it left, and logged in by itself.
+        assert_eq!(twin_events(&events, "attached").len(), 4, "{events:?}");
+        assert_eq!(twin_events(&events, "detached").len(), 4, "{events:?}");
+        let logins = twin.log.lines();
+        let logins = logins.iter().filter(|l| l.starts_with("login ")).count();
+        assert_eq!(logins, 4);
+        if twins == 1 {
+            assert_eq!(twin_ids(&events).len(), 1, "{events:?}");
+            assert_eq!(assigned(&farm), 1, "kept without a connection");
+        } else {
+            until("the twins are released", || assigned(&farm) == 0).await;
+        }
+        farm.stop().await;
+    }
+}
+
+/// A name asked as the twin would, again until the event says `attribution`: a connection
+/// that just came or went is told to the record a moment later.
+async fn named_as(farm: &mut Farm, server: SocketAddr, attribution: &str) -> serde_json::Value {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let start = Instant::now();
+    loop {
+        let n = ASKED.fetch_add(1, Ordering::SeqCst);
+        let name = format!("q{n}.attribution.example");
+        dns(server, &name).await;
+        let asked = |e: &serde_json::Value| {
+            e.pointer("/dns/question/name").and_then(|v| v.as_str()) == Some(name.as_str())
+        };
+        let events = farm
+            .wait_for("the query", |v| {
+                action(v, "twin-dns").into_iter().any(asked)
+            })
+            .await;
+        let event = action(&events, "twin-dns")
+            .into_iter()
+            .find(|e| asked(e))
+            .unwrap()
+            .clone();
+        if str_at(&event, "/rshoney/outbound/attribution") == attribution {
+            return event;
+        }
+        assert!(start.elapsed() < WAIT, "never {attribution}: {event}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_twins_traffic_is_named_for_whoever_holds_it() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            fakenet: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let manager = farm.node().twins().cloned().unwrap();
+    let bound = manager.fakenet_addrs().await.unwrap();
+    let (udp, tcp) = (bound.dns_udp[0], bound.tcp[0]);
+
+    // Two connections of one actor on one twin.
+    let first = login(&farm).await;
+    assert_eq!(exec(&first, "id").await.out(), ON_TWIN);
+    let second = login(&farm).await;
+    assert_eq!(exec(&second, "id").await.out(), ON_TWIN);
+    let shared = named_as(&mut farm, udp, "actor").await;
+    let ids = opened(&farm.event_values());
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_eq!(
+        shared.pointer("/rshoney/outbound/sessions"),
+        Some(&serde_json::json!(ids))
+    );
+    assert!(shared.pointer("/rshoney/session").is_none(), "{shared}");
+    let twin_id = str_at(&shared, "/rshoney/outbound/twin_id").to_owned();
+
+    drop(first);
+    farm.wait_summaries(1).await;
+    let one = named_as(&mut farm, udp, "session").await;
+    assert_eq!(session_of(&one), ids[1]);
+
+    // Kept with no connection: the last one's, and marked.
+    drop(second);
+    farm.wait_summaries(2).await;
+    let kept = named_as(&mut farm, udp, "after_session").await;
+    assert_eq!(str_at(&kept, "/rshoney/outbound/last_session_id"), ids[1]);
+    assert!(kept.pointer("/rshoney/session").is_none(), "{kept}");
+    assert_eq!(str_at(&kept, "/rshoney/outbound/twin_id"), twin_id);
+
+    let third = login(&farm).await;
+    assert_eq!(exec(&third, "id").await.out(), ON_TWIN);
+    let back = named_as(&mut farm, udp, "session").await;
+    let ids = opened(&farm.event_values());
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert_eq!(session_of(&back), ids[2]);
+    assert_eq!(str_at(&back, "/rshoney/outbound/twin_id"), twin_id);
+
+    // A connection the twin opens now and keeps.
+    let mut beacon = tokio::net::TcpStream::connect(tcp).await.unwrap();
+    beacon.write_all(b"\x00\x02old-beacon-").await.unwrap();
+    // Past the fake internet's sniffing: the connection is accepted and named.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    drop(third);
+    farm.wait_summaries(3).await;
+    named_as(&mut farm, udp, "after_session").await;
+
+    // Another actor needs the place: the kept twin is given up for theirs, at the same
+    // address.
+    let mut decoy = twin_decoy(&farm.fleet);
+    decoy.twin_policy.max_concurrent = 1;
+    let dt = manager.decoy_twin(&decoy).unwrap();
+    let (actor, other) = ("198.51.100.9", "ses_01mb0wag9nfwzthyeg5g5bf7pw");
+    let from = actor.parse().unwrap();
+    let facts = manager.first_byte_facts(
+        &dt.decoy_id,
+        Some(actor),
+        from,
+        other,
+        Some(dt.exposure.clone()),
+    );
+    let requester = rsh_farm::twin::TwinManager::requester(Some(actor), from);
+    let theirs = manager
+        .share_for(
+            &dt,
+            Some(actor),
+            &facts,
+            &requester,
+            Duration::from_secs(900),
+        )
+        .await
+        .unwrap();
+    let new = named_as(&mut farm, udp, "session").await;
+    assert_eq!(session_of(&new), other);
+    assert_ne!(str_at(&new, "/rshoney/outbound/twin_id"), twin_id);
+    for old in &ids {
+        assert!(!new.to_string().contains(old.as_str()), "{new}");
+    }
+
+    // What the old twin had open ends only now: still not the new actor's. It is the only
+    // connection of this test that is not a name query.
+    beacon.write_all(b"and-ends-later").await.unwrap();
+    drop(beacon);
+    let ended = ["twin-banner", "twin-generic", "twin-file"];
+    let events = farm
+        .wait_for("the old connection's end", |v| {
+            ended.iter().all(|name| !action(v, name).is_empty())
+        })
+        .await;
+    for late in ended.iter().flat_map(|name| action(&events, name)) {
+        assert_eq!(
+            str_at(late, "/rshoney/outbound/attribution"),
+            "after_session",
+            "{late}"
+        );
+        assert_eq!(str_at(late, "/rshoney/outbound/last_session_id"), ids[2]);
+        assert!(!late.to_string().contains(other), "{late}");
+    }
+    drop(theirs);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actor_answered_by_the_emulator_keeps_it_for_a_while() {
+    for (setting, wait_ms, twin_later) in [
+        ("", 0, false),
+        ("  fallback_after_emulator: twin\n", 0, true),
+        ("  emulator_memory_secs: 1\n", 2100, true),
+    ] {
+        let twin = engine_twin().await;
+        let (mut farm, _dir) = twin_farm(
+            twin.addr,
+            Setup {
+                twin_shell: setting.into(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        twin.refuse.store(true, Ordering::SeqCst);
+        let ssh = login(&farm).await;
+        let run = exec(&ssh, "id").await;
+        assert!(!run.refused && !run.out().contains("twin"), "{run:?}");
+        drop(ssh);
+        farm.wait_summaries(1).await;
+        // A twin can be had again.
+        twin.refuse.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        let ssh = login(&farm).await;
+        let run = exec(&ssh, "id").await;
+        assert_eq!(run.out() == ON_TWIN, twin_later, "{setting:?}: {run:?}");
+        drop(ssh);
+        let events = farm.wait_summaries(2).await;
+        let attached = twin_events(&events, "attached").len();
+        assert_eq!(attached, usize::from(twin_later), "{setting:?}");
+        farm.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_without_a_twin_asks_again_whether_its_actor_has_one() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let first = login(&farm).await;
+    let second = login(&farm).await;
+    // The first connection is still logging in to the twin when the second is turned away.
+    twin.hold_ms.store(2000, Ordering::SeqCst);
+    let first = tokio::spawn(async move { (exec(&first, "id").await, first) });
+    twin.log.wait_for("login ").await;
+    twin.refuse.store(true, Ordering::SeqCst);
+    let run = exec(&second, "id").await;
+    assert!(
+        run.refused && run.stdout.is_empty(),
+        "another machine: {run:?}"
+    );
+    let (run, first) = first.await.unwrap();
+    assert_eq!(run.out(), ON_TWIN, "{run:?}");
+    drop((first, second));
+    farm.wait_summaries(2).await;
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_decoy_takes_the_kept_twin_with_it() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    drop(ssh);
+    farm.wait_summaries(1).await;
+    assert_eq!(assigned(&farm), 1);
+    let decoy = farm.fleet.decoy.to_string();
+    farm.node().safety().kill_decoy(decoy.clone(), "test");
+    until("the twin is released", || assigned(&farm) == 0).await;
+    farm.node().safety().release_decoy(&decoy);
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    drop(ssh);
+    let events = farm.wait_summaries(2).await;
+    assert_eq!(twin_ids(&events).len(), 2, "{events:?}");
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_twin_taken_back_drops_the_connection_as_a_machine_that_went_away() {
+    let twin = engine_twin().await;
+    let (farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    let events = farm
+        .wait_for("the session", |v| !twin_events(v, "attached").is_empty())
+        .await;
+    let (session, taken) = (opened(&events)[0].clone(), twin_ids(&events));
+
+    farm.node().twins().unwrap().kill_session(&session);
+    // The channel is not ended and no status is given: the connection is just gone.
+    while let Some(message) = tokio::time::timeout(WAIT, channel.wait())
+        .await
+        .expect("the connection stays open")
+    {
+        assert!(
+            !matches!(
+                message,
+                ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. }
+            ),
+            "{message:?}"
+        );
+    }
+    until("the client sees it", || ssh.is_closed()).await;
+    let events = farm.wait_summaries(1).await;
+    assert_eq!(
+        str_at(summaries(&events)[0], "/rshoney/connection/close_reason"),
+        "twin_gone",
+        "{}",
+        summaries(&events)[0]
+    );
+    assert_eq!(
+        str_at(twin_events(&events, "detached")[0], "/rshoney/twin/reason"),
+        "the twin was taken back"
+    );
+    // The actor's next connection gets a fresh one.
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    let events = farm
+        .wait_for("the next twin", |v| twin_events(v, "attached").len() == 2)
+        .await;
+    assert_eq!(twin_ids(&events).len(), 2, "{taken:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_channel_ends_with_the_twin_it_leads_to() {
+    let twin = engine_twin().await;
+    let forwarding = "forwarding:\n  direct_tcpip:\n    rules:\n      - { ports: [2222], action: !twin { service: ssh } }\n";
+    let (farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            more: forwarding.into(),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    let mut forwarded = ssh
+        .channel_open_direct_tcpip("127.0.0.1", 2222, "127.0.0.1", 40000)
+        .await
+        .unwrap();
+    let mut run = Run::default();
+    read_until(&mut forwarded, &mut run, "SSH-2.0-OpenSSH").await;
+    let events = farm
+        .wait_for("the relay", |v| !twin_events(v, "attached").is_empty())
+        .await;
+    let session = opened(&events)[0].clone();
+    farm.node().twins().unwrap().kill_session(&session);
+    // The twin here still runs: the output ends because it was taken back.
+    loop {
+        let message = tokio::time::timeout(WAIT, forwarded.wait())
+            .await
+            .expect("the channel stays as it was");
+        match message {
+            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    // The server the client logged in to was not that twin: it is still there.
+    assert!(!ssh.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_passes_on_a_twin_session_keeps_it_from_being_idle() {
+    let twin = engine_twin().await;
+    let (farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            idle_ms: Some(1_000),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let ssh = login(&farm).await;
+    let mut channel = ssh.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2_500) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        run.stdout.clear();
+        channel.data_bytes(&b"whoami\r"[..]).await.unwrap();
+        read_until(&mut channel, &mut run, "$ ").await;
+    }
+    assert!(!ssh.is_closed());
+    // Left idle, it is taken back.
+    until("the idle twin is taken back", || ssh.is_closed()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1923,6 +2426,17 @@ async fn a_real_openssh_server_serves_as_the_twin() {
         Some("kept".into())
     );
 
+    // What one connection leaves, the next one finds: an actor has one machine.
+    std::fs::write(local.join("stage.sh"), "#!/bin/sh\necho ran-$((6*7))\n").unwrap();
+    let target = "admin@127.0.0.1:stage.sh";
+    let out = tool(&ssh, "scp", port, &["stage.sh", target])
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let started = "chmod 700 stage.sh && ./stage.sh";
+    let ran = ssh.exec(port, USER, PASSWORD, false, started).await;
+    assert_eq!(ran.stdout, "ran-42\n", "{ran:?}");
+
     // To the server, the client of a Debian machine and nothing else of the farm.
     let log = docker(&["logs", &twin.name]).await.expect("docker logs");
     assert!(
@@ -1931,11 +2445,12 @@ async fn a_real_openssh_server_serves_as_the_twin() {
     );
     assert!(log.contains("Accepted password for admin"), "{log}");
 
-    let events = farm.wait_summaries(11).await;
+    let events = farm.wait_summaries(13).await;
     assert_events_valid(&events);
+    assert_eq!(twin_ids(&events).len(), 1, "one actor, one twin");
     assert_password_only_in_credentials(&events);
     assert!(twin_events(&events, "unavailable").is_empty(), "{events:?}");
-    assert_eq!(twin_events(&events, "attached").len(), 11);
+    assert_eq!(twin_events(&events, "attached").len(), 13);
     assert_eq!(
         command(&events, remote).pointer("/process/exit_code"),
         Some(&7.into())
@@ -1962,8 +2477,8 @@ async fn a_real_openssh_server_serves_as_the_twin() {
         );
     }
     assert_eq!(
-        command(&events, "hunter2").pointer("/rshoney/command/echoed"),
-        Some(&false.into())
+        str_at(secret(&events, "hunter2"), "/rshoney/credential/context"),
+        "Secret:"
     );
     let files = of_dataset(&events, "rshoney.file");
     for path in [

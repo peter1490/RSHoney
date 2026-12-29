@@ -470,7 +470,28 @@ impl Safety {
             (out, s.enforce())
         };
         self.end_twins(&stopped);
+        self.end_kept_twins();
         out
+    }
+
+    /// A twin kept for an actor has no session to stop: a stopped decoy's go by name.
+    fn end_kept_twins(&self) {
+        let Some(twins) = self.twins.get() else {
+            return;
+        };
+        let kept = twins.kept_decoys();
+        if kept.is_empty() {
+            return;
+        }
+        let stopped: BTreeSet<String> = {
+            let s = self.state.lock();
+            kept.into_iter()
+                .filter(|d| s.decoy_reason(d).is_some())
+                .collect()
+        };
+        if !stopped.is_empty() {
+            twins.end_kept(|decoy, _| stopped.contains(decoy));
+        }
     }
 
     fn end_twins(&self, sessions: &[String]) {

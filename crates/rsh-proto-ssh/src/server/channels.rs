@@ -398,6 +398,12 @@ pub(crate) struct Channel {
     /// The close sequence drawn when it did.
     pub sequence: Option<Vec<CloseStep>>,
     pub eof_sent: bool,
+    /// How the program ended, said before it returned (`ChannelWriter::exit`).
+    pub early_exit: Option<ExitStatus>,
+    /// It was said before the program's output ended: it is sent before EOF.
+    pub exit_before_eof: bool,
+    /// The client was told how the program ended.
+    pub exit_sent: bool,
     pub close_sent: bool,
     pub close_received: bool,
     /// The client sent CHANNEL_EOF.
@@ -487,6 +493,9 @@ impl Channel {
             reported: false,
             sequence: None,
             eof_sent: false,
+            early_exit: None,
+            exit_before_eof: false,
+            exit_sent: false,
             close_sent: false,
             close_received: false,
             client_eof: false,
@@ -1326,6 +1335,9 @@ impl Session {
                 reported: false,
                 sequence: None,
                 eof_sent: false,
+                early_exit: None,
+                exit_before_eof: false,
+                exit_sent: false,
                 close_sent: false,
                 close_received: false,
                 client_eof: false,
@@ -2512,9 +2524,16 @@ impl Session {
                 FarEnd::Ended => ch.far_ended = true,
                 // What the client still sends has nobody to take it.
                 FarEnd::Refuses => ch.unwanted = true,
+                FarEnd::Exited(status) => {
+                    if ch.kind == ChannelKind::Session && ch.early_exit.is_none() {
+                        ch.early_exit = Some(status);
+                        ch.exit_before_eof = !ch.far_ended;
+                    }
+                }
             }
-            // A session's program said it has no more output (`ChannelWriter::eof`).
-            if ch.kind == ChannelKind::Session && ch.far_ended {
+            // A session's program said it has no more output (`ChannelWriter::eof`), or how
+            // it ended.
+            if ch.kind == ChannelKind::Session && (ch.far_ended || ch.early_exit.is_some()) {
                 return self.pump(id);
             }
             return self.try_finish(id);
@@ -2584,19 +2603,23 @@ impl Session {
                 w.string(&head);
                 messages.push(w.into_vec());
             }
-            // The EOF a session's program asked for follows the last of its output.
+            // The EOF and the exit a session's program asked for follow the last of its
+            // output, in the order it asked.
             if ch.kind == ChannelKind::Session
-                && ch.far_ended
                 && ch.pending.is_empty()
-                && !ch.eof_sent
                 && !ch.close_sent
                 && !ch.close_received
-                && !ch.stdout_refused
             {
-                ch.eof_sent = true;
-                let mut w = Writer::message(msg::CHANNEL_EOF);
-                w.u32(ch.peer);
-                messages.push(w.into_vec());
+                if ch.exit_before_eof {
+                    say_exit(ch, &mut messages);
+                }
+                if ch.far_ended && !ch.eof_sent && !ch.stdout_refused {
+                    ch.eof_sent = true;
+                    let mut w = Writer::message(msg::CHANNEL_EOF);
+                    w.u32(ch.peer);
+                    messages.push(w.into_vec());
+                }
+                say_exit(ch, &mut messages);
             }
         }
         for m in messages {
@@ -2719,6 +2742,11 @@ impl Session {
             return Ok(());
         };
         let mut status = status.unwrap_or(ExitStatus::None);
+        if status == ExitStatus::None
+            && let Some(said) = &ch.early_exit
+        {
+            status = said.clone();
+        }
         let broke = |name| ExitStatus::Signal {
             name,
             core_dumped: false,
@@ -2739,7 +2767,11 @@ impl Session {
             }
             ch.close_sent = true;
             let peer = ch.peer;
-            self.send_end(peer, &status)?;
+            let untold = match ch.exit_sent {
+                true => ExitStatus::None,
+                false => status.clone(),
+            };
+            self.send_end(peer, &untold)?;
             self.channels.remove(&tag.number);
             self.emit(SshEvent::SessionEnded {
                 channel: tag.number,
@@ -2868,7 +2900,7 @@ impl Session {
         let mut messages = Vec::new();
         for step in sequence {
             match step {
-                CloseStep::ExitStatus if !reported => {
+                CloseStep::ExitStatus if !reported && !ch.exit_sent => {
                     messages.extend(exit_message(peer, &status));
                 }
                 // EOF and CLOSE follow the output still held.
@@ -2908,6 +2940,16 @@ impl Session {
             self.send(m)?;
         }
         Ok(())
+    }
+}
+
+/// Sends the end a program said before it returned, once.
+fn say_exit(ch: &mut Channel, messages: &mut Vec<Vec<u8>>) {
+    if !ch.exit_sent
+        && let Some(status) = &ch.early_exit
+    {
+        ch.exit_sent = true;
+        messages.extend(exit_message(ch.peer, status));
     }
 }
 

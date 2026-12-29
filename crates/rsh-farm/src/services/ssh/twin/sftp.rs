@@ -55,8 +55,6 @@ pub(super) mod open_flags {
 
 /// Bytes asked for or given in one READ or WRITE.
 pub(super) const CHUNK: usize = 32 * 1024;
-/// Most extended attribute pairs kept of one file.
-const MAX_EXTENDED: u32 = 32;
 /// Most extensions remembered from VERSION.
 const MAX_EXTENSIONS: usize = 64;
 
@@ -67,7 +65,7 @@ pub(super) struct SftpLimits {
     pub packet: usize,
     /// Most names of one directory.
     pub names: usize,
-    /// Most bytes of one directory's names.
+    /// Most bytes held for one directory's listing.
     pub listing_bytes: usize,
     /// Time one request may take.
     pub request: Duration,
@@ -207,14 +205,11 @@ impl<'a> Reader<'a> {
             a.mtime = Some(self.u32()?);
         }
         if flags & ATTR_EXTENDED != 0 {
-            let n = self.u32()?;
-            if n > MAX_EXTENDED {
-                return Err(SftpError::Broken);
-            }
-            for _ in 0..n {
-                let kind = String::from_utf8_lossy(self.string()?).into_owned();
-                let data = self.string()?.to_vec();
-                a.extended.push((kind, data));
+            // Read past and dropped: nothing here shows them, and a server can send as much
+            // of them as its packets hold. The packet bounds the loop.
+            for _ in 0..self.u32()? {
+                self.string()?;
+                self.string()?;
             }
         }
         Ok(a)
@@ -393,7 +388,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Sftp<S> {
             let name = r.string()?.to_vec();
             let long = r.string()?.to_vec();
             let attributes = r.attributes()?;
-            *bytes = bytes.saturating_add(name.len()).saturating_add(long.len());
+            // All that is held of the name: its bytes and the entry itself.
+            *bytes = bytes
+                .saturating_add(name.len())
+                .saturating_add(long.len())
+                .saturating_add(size_of::<Name>());
             if out.len() >= self.limits.names || *bytes > self.limits.listing_bytes {
                 self.broken = true;
                 return Err(SftpError::Broken);
@@ -740,6 +739,32 @@ mod tests {
         // A server that answers with empty batches is given up.
         let mut c = client(vec![handle, names(0), status(0)]).await;
         assert!(c.read_dir(b"/").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_listing_keeps_no_extended_attributes_and_counts_all_it_holds() {
+        let handle = (HANDLE, Writer::new().string(b"h").0);
+        // Ten names with 4 KiB of extended attributes each: within the bound, as they are
+        // not kept.
+        let names = |n: u32, extended: usize| {
+            let mut w = Writer::new().u32(n);
+            for _ in 0..n {
+                w = w.string(b"f").string(b"").u32(ATTR_EXTENDED).u32(1);
+                w = w.string(b"x@y").string(&vec![b'v'; extended]);
+            }
+            (NAME, w.0)
+        };
+        let answers = vec![handle.clone(), names(10, 4096), status(1), status(0)];
+        let mut c = client(answers).await;
+        let listed = c.read_dir(b"/").await.unwrap();
+        assert_eq!(listed.len(), 10);
+        assert!(listed.iter().all(|n| n.attributes.extended.is_empty()));
+
+        // Names of one byte are held in far more than one byte each.
+        let entries = u32::try_from(LIMITS.listing_bytes / size_of::<Name>() + 1).unwrap();
+        assert!(usize::try_from(entries).unwrap() < LIMITS.names);
+        let mut c = client(vec![handle, names(entries, 0), status(1), status(0)]).await;
+        assert_eq!(c.read_dir(b"/").await.map(|_| ()), Err(SftpError::Broken));
     }
 
     #[tokio::test(start_paused = true)]

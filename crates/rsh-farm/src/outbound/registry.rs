@@ -272,9 +272,16 @@ impl Registry {
     /// Session `session_id` no longer holds twin `twin_id`; the twin stays known until it is
     /// destroyed.
     pub(crate) fn detach(&mut self, twin_id: &str, session_id: &str) {
-        if let Some(t) = self.twins.get_mut(twin_id) {
-            t.holders.retain(|h| h.id != session_id);
-        }
+        let Some(t) = self.twins.get_mut(twin_id) else {
+            return;
+        };
+        let Some(at) = t.holders.iter().position(|h| h.id == session_id) else {
+            return;
+        };
+        let left = t.holders.remove(at);
+        // The last session is the one that held the twin last: the latest of those that stay,
+        // else the one that leaves it with nobody.
+        t.last = t.holders.last().cloned().unwrap_or(left);
     }
 
     /// The twin is gone: its addresses may be another twin's from now on.
@@ -347,6 +354,17 @@ impl Registry {
         let Some(&(first_id, first)) = twins.first() else {
             return self.by_tag(tag);
         };
+        // A connection the directory named for an owner none of these twins has had was
+        // opened by a twin that is gone, whose address one of these now has.
+        if let Some(then) = tag.and_then(|t| {
+            self.open
+                .get(&t.session_id)
+                .or_else(|| self.closed.get(&t.session_id))
+        }) && twins.iter().all(|(_, t)| {
+            t.last.owner() != then.owner() && t.holders.iter().all(|h| h.owner() != then.owner())
+        }) {
+            return self.by_tag(tag);
+        }
         let twin_id = (twins.len() == 1).then(|| first_id.clone());
         let holds = |s: &Arc<Session>| s.identity.is_none() || self.is_open(&s.id);
         let mut open: Vec<&Arc<Session>> = Vec::new();
@@ -529,6 +547,40 @@ mod tests {
         // A connection accepted while the session held the address keeps its name.
         let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s1")));
         assert_eq!(w.naming, Naming::AfterSession);
+    }
+
+    #[test]
+    fn the_last_session_is_the_one_that_held_the_twin_last() {
+        let mut r = Registry::default();
+        r.open(anonymous("s1", "d1"));
+        r.open(anonymous("s2", "d1"));
+        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
+        r.attach("t1", "d1", "s2", &[ip("10.0.0.2")], "g1");
+        // The one that came later leaves first.
+        r.detach("t1", "s2");
+        r.detach("t1", "s1");
+        let w = r.resolve(ip("10.0.0.2"), None, None);
+        assert_eq!(w.naming, Naming::AfterSession);
+        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
+    }
+
+    #[test]
+    fn a_gone_twins_connection_is_not_named_for_who_has_its_address_now() {
+        let mut r = Registry::default();
+        r.open(anonymous("s1", "d1"));
+        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
+        r.detach("t1", "s1");
+        r.close("s1");
+        r.destroyed("t1");
+        r.open(anonymous("s2", "d1"));
+        r.attach("t2", "d1", "s2", &[ip("10.0.0.2")], "g2");
+        let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s1")));
+        assert_eq!(w.naming, Naming::AfterSession);
+        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
+        assert!(w.twin_id.is_none());
+        // What the new twin opens is its own.
+        let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s2")));
+        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s2"));
     }
 
     #[test]

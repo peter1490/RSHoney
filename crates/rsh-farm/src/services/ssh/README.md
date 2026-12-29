@@ -145,6 +145,11 @@ twin_shell:
   service: ssh                     # the twin kind's service that speaks SSH
   fallback: emulator               # emulator | refuse: when no twin can be had
   fallback_after_twin: refuse      # the same, for an actor this decoy gave a twin before
+  fallback_after_emulator: emulator  # emulator | twin: what an actor the emulator answered
+                                   # gets afterwards: the emulator again, or a twin as anybody
+  emulator_memory_secs: 3600       # how long that holds after the emulator last answered
+  keep_secs: 900                   # how long an actor's twin is kept without a connection;
+                                   # 0: it goes with the last one
   host_keys: [twin-ed25519]        # ssh-hostkey/<name> public key lines the twin may present;
                                    # absent: the key is recorded, not checked
   connect_timeout_ms: 5000
@@ -157,10 +162,13 @@ twin_shell:
     line_quiet_ms: 3000            # silence after which a command's output is taken as complete
     max_line_bytes: 8192
     max_commands: 4096             # reported per channel
+    max_alternate_lines: 512       # and those entered on the alternate screen
     max_typed_bytes: 1048576       # of one shell channel, the last ones
+    reader_work: 8388608           # screen cells and bytes reading one terminal may take at once
+    reader_work_per_byte: 512      # what each byte typed or drawn earns it
     sftp_max_packet_bytes: 262144
     sftp_max_names: 20000          # in one directory
-    sftp_max_listing_bytes: 4194304
+    sftp_max_listing_bytes: 8388608  # held for one listing; extended attributes are dropped
     flush_timeout_ms: 5000         # for uploads to finish when the connection ends
 ```
 
@@ -259,29 +267,63 @@ twin image have to agree.
 
 ## Sessions on the twin
 
-- **When.** At the first session channel after a login the honey table accepted. One twin a
-  connection, shared by its channels and by forwarded channels (`forwarding`), acquired once
-  (the pool's usual qualification; the session's honey login is among its facts). It is given
-  back, with a `detached` event, when the connection ends.
+- **When.** At the first session channel after a login the honey table accepted (the pool's
+  usual qualification; the session's honey login is among its facts).
+- **One actor, one machine.** A twin is held per decoy and actor key, not per connection: the
+  actor's connections share it, at once or one after the other (forwarded channels too,
+  `forwarding`), and it is kept for `keep_secs` after the last of them, so that `scp payload`
+  and then `ssh ./payload` find the same disk and what was left running is still there. Each
+  connection logs in to it by itself, with its own account and password; connections that come
+  together wait for one acquisition. The pool's limits hold: its session and idle limits and
+  the decoy's `max_session_seconds` end a kept twin too, it counts against the decoy's
+  `max_concurrent` and the pool's size, and when there is no place the kept twin without a
+  connection that was left longest ago is given up for another actor. A twin no connection was
+  served by is not kept. Without an actor key (`state.actor_key: none`) a twin is one
+  connection's. The key is what the node's configuration makes it (the source address by
+  default): intruders who share it share the machine. Held by the twin manager
+  (`TwinManager::share_for`), for other stream services to use.
+- **Switches.** Stopping one session ends its connection; the twin goes when that was the only
+  one that held it (or, kept without one, the last). A stopped decoy, a pool freeze, the node
+  or twin-farm switch and a desired state that takes the decoy's twins away end its kept twins.
+- **Fake internet.** What the twin does on the network is named by who holds it (`outbound/`):
+  one connection (`session`), several of the actor's at once (`actor`, listing them), or, kept
+  without one, the last that held it (`after_session`, `last_session_id`). A connection the twin
+  opened before it was given up is never named for the actor who has its address afterwards.
+  The fake internet's session directory, which only places fetch grants and recordings, names
+  the latest connection, or the last; fetch grants last as long as the twin.
 - **Fallback.** No twin policy, a refusal of the pool, a twin that does not answer, presents
   another host key or refuses the login: `fallback` (`emulator`, or `refuse`: the channel is
   refused), with a `rshoney.twin` `unavailable` event and its reason. A login that is not a
   honey one gets the emulator. A login without a password the farm can use (a public key)
-  gets the fallback. An actor this decoy gave a twin before is answered by
-  `fallback_after_twin` whenever it gets no twin, across connections, and across restarts when
-  the node's state store survives them (`state.kind: bus_kv`).
+  gets the fallback. An actor this decoy gave a twin before, or is giving one in another
+  connection (asked again when this connection got none), is answered by
+  `fallback_after_twin`, across connections, and across restarts when the node's state store
+  survives them (`state.kind: bus_kv`). An actor the emulator answered keeps it for
+  `emulator_memory_secs` (`fallback_after_emulator`), so that it does not meet a second machine
+  once a twin is free.
 - **Login to the twin.** As the account the intruder used (a `DOMAIN\` part dropped), with the
   password they used. The password is in the credential event and nowhere else. The farm
   greets the twin with a captured OpenSSH client's identification and algorithms, asks for no
   agent, and sends only the environment variables the persona accepted from the client.
+- **What the twin opens.** The farm asked for no agent, no X11 and no forwarding: every channel
+  the twin opens towards it is refused (`open failed`), with the anomaly `twin_opened_channel`,
+  and after a few the link is ended. Global requests are refused by russh (a keepalive is
+  answered); they are not counted.
 - **Channels.** Shell and exec, the pty with its size and modes, window changes, signals, end
   of input, stdout and stderr apart, exit status and exit signal as the twin gives them,
-  back-pressure both ways. A client that closes its channel or goes away closes the twin's
+  back-pressure both ways. The end of the output and the exit reach the client **in the order
+  the twin says them** (`ChannelWriter::eof` and `::exit` of the engine), not in the order of
+  the decoy persona's close sequence. A client that closes its channel or goes away closes the twin's
   channel, and what runs there fares as the twin's own server has it. Login texts and prompts
   are the twin's; the farm adds nothing. Break requests are not passed on. Subsystems other
   than the engine's own SFTP are refused.
-- **Ends.** A kill switch, a revoked lease (time limit, pool freeze) or a drain ends the
-  channels without an exit status, as a machine that goes away.
+- **Ends.** A kill switch or a drain ends the channels without an exit status. A twin taken
+  back under an open connection (its time or idle limit, a pool freeze, a switch that leaves the
+  session) drops the connection as a machine that went away does: no end of channel, no status,
+  no disconnect message; the summary's close reason is `twin_gone`, and the actor's next
+  connection gets a fresh twin. A connection that only forwards a port to the twin keeps the
+  decoy's server, and the forwarded channel ends. What passes on a session, its files and its
+  forwarded channels counts as activity for the pool's idle limit.
 - **Files.** SFTP and SCP are the engine's own services over the twin's SFTP subsystem, so
   attributes, owners, permissions and errors are the twin's, and uploads are written to it as
   they arrive, then given their mode and times. They are captured as without a twin
@@ -294,16 +336,47 @@ twin image have to agree.
   - a shell on a terminal: one event a line, **as the shell had it at Enter** (`read:
     "screen"`): completion, history and editing are resolved. The farm follows the terminal:
     where the cursor stood when a line's first key came, and the line's text when the cursor
-    leaves it; wrapped rows are joined, a pasted multi-line command is one command, and
-    nothing typed on the alternate screen (editors, pagers) is a command. Where the screen
-    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. Typing that
-    was not echoed (a password prompt) is reported with `echoed: false` and `access:
-    "credential"`. `output` is what the terminal showed up to the next prompt;
+    leaves it; wrapped rows are joined, and a pasted multi-line command is one command. A line
+    recalled from history that is longer than the screen has lost its start: what is still
+    shown is reported, with `line_start_missing: true`.
+    An `exec` with a pty (`ssh -t host bash`) is read the same way, and its command is
+    reported too. **On the alternate screen** (`tmux`, `screen`, an editor, a pager, or a
+    prompt that switches it on) there is no line to follow: what is entered there is reported
+    as typed, editor keys left out, with `alternate_screen: true`, up to
+    `max_alternate_lines` a channel. So **text typed into an editor appears as command
+    events** so marked. A password there is taken for one by the prompt on the screen, or
+    when it came in one packet with `su` or `sudo -S`. Where the screen
+    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. When no
+    editing or completion key was used and the terminal has another line there than the one
+    typed (the twin's owner draws it), the typed line is the command, with what was shown
+    in `shown` and `disagrees: true`. `output` is what the terminal showed up to the next
+    prompt;
+  - **a secret is no command.** What was typed and not shown, or answered a prompt that asks
+    for a password (also when it came in one packet with its command), is a
+    `rshoney.credential` event as the emulator's prompts give: `context` (the prompt),
+    `in_session`, `channel`, `twin: true`, no `result` (whether the machine took it is not
+    known), the account only when the prompt names it. Nothing of it is in a command event,
+    and what follows stays the output of the command that asked. Without a terminal there
+    is no prompt to see: the line after `su`, `sudo -S`, or the two after `passwd`, are
+    taken for one;
   - a shell without a terminal: each line of its input, without output.
   Lines over `max_commands` are counted in the anomaly `twin_commands_not_reported`.
+- **A terminal that asks too much.** The client and the twin are both hostile: a few bytes can
+  redraw a whole screen, and thousands of lines can be typed ahead. At most 32 lines and 64 KiB
+  wait to be read (past that the oldest is reported as typed, without output), a line of the
+  terminal is compared with the 4 oldest, and a terminal's reader may do only the work its bytes
+  earn (`reader_work`, `reader_work_per_byte`; counted in cells and bytes touched). Beyond it
+  the reader stops, once, with the anomaly `twin_line_reader_stopped`: that channel's commands
+  are no longer reported, what was typed is still kept and the recording is whole.
 - **What was typed** on a shell channel is also one `rshoney.ssh` event: `typed_bytes`,
   `typed_truncated` and the raw bytes as the object `typed_data` (`access: credential`: a
   password typed at a prompt is in it).
+- **A client that reads slowly.** All of a connection's channels on the twin share one SSH
+  connection to it, and the farm's client takes the twin's messages one at a time: a channel
+  whose client does not read (a stopped `ssh`, a paused `scp`) fills its buffer and then
+  holds up the other channels of that connection, SFTP included, until it reads again or
+  closes. A real `sshd` keeps the others going. Other connections, of the same actor too, are
+  not affected.
 - **Recording.** The clear text of every channel is a stream of its own
   (`ssh-twin-channel:<number>`), a child of the recorded wire stream, within the recorder's
   limits.
@@ -331,7 +404,8 @@ With the defaults, one connection holds at most:
 
 With `twin_shell`, a connection also holds one SSH connection to its twin, per shell channel the
 typed bytes (`max_typed_bytes`) and a bounded screen model, and uploads in the engine's upload
-budget until they are stored. The twins themselves are bounded by the pool and its quotas.
+budget until they are stored. The twins themselves, kept ones included, are bounded by the
+pool and its quotas.
 
 A source may have `limits.max_sessions_per_source` (64) connections, each with budgets of its
 own: 4 GiB of upload budget alone, if it fills them all. There is no budget over the node.
@@ -378,7 +452,10 @@ Verified in `tests/it/svc_ssh_twin.rs`:
   identification;
 - against an in-process twin (this project's engine) without Docker: the fallbacks, timeouts,
   a twin that stalls, sends garbage or closes early, a wrong host key, drain, the shared twin
-  with forwarding, the memory of the actor.
+  with forwarding, the memory of the actor, two connections at once, a twin taken back, the
+  idle limit, and whom the fake internet's record names through a kept twin's life. A twin
+  hostile after the login (channels opened towards the farm, extended attributes, a terminal
+  that draws what was not typed or asks for too much work) is tested where each is handled.
 
 The line reader is tested on sessions recorded from OpenSSH with `bash` 5.2 and `dash` 0.5
 (`tests/fixtures/twin/sessions/`, `PROVENANCE.md`): completion, history, Ctrl-R, editing,
@@ -394,17 +471,20 @@ Not verified: a Firecracker twin end to end, and an image other than the lab's.
   its logs).
 - Password logins only: a public key login gets the fallback. A password that is not UTF-8
   cannot be used.
-- A twin lives as long as the connection: its disk, and processes left in the background, are
-  gone when the intruder returns.
+- A kept twin goes after `keep_secs`, or at the pool's limits: an intruder who returns later
+  finds a fresh disk.
+- Forwarding by itself (a decoy with `forwarding` and no `twin_shell`) shares a twin between
+  the actor's channels and does not keep it.
 - Port forwarding is not done by the twin's `sshd`; `forwarding` rules decide, and a
   forwarded channel alone does not count as the actor having seen the twin.
 - The decoy's host keys are not the twin's (`cat /etc/ssh/*.pub` in the twin shows others):
   the image has to be given the decoy's keys.
-- An actor answered by the emulator earlier may later get a twin. Without an actor key
-  (`state.actor_key: none`) nothing is remembered across connections.
+- Without an actor key (`state.actor_key: none`) nothing is remembered across connections.
+  Forwarded channels do not ask whether the actor met the emulator.
 - russh does not offer the `umac` MACs of the captured client, and sends no break.
-- A channel the client reads slowly can hold up the others of its connection (one SSH
-  connection to the twin, flow control per channel as russh has it).
+- A channel the client reads slowly holds up the others of its connection ("A client that
+  reads slowly", above): an intruder can tell this from a real `sshd`. It takes russh's client
+  to hand each channel its data without waiting for the slowest.
 - A honeytoken read inside the twin is not seen as such; only the output shows it.
 - On a terminal, what a command shows is told apart from the next prompt by what the shell
   announces (bracketed paste) or by the prompt's text; keys typed ahead of a slow command

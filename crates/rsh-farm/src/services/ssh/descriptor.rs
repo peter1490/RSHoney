@@ -107,6 +107,17 @@ pub struct ServiceDescriptor {
     pub tls: Option<crate::shared::tls::TlsRef>,
 }
 
+/// What a connection of an actor the emulator answered before gets (`twin_shell`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterEmulator {
+    /// The emulator: who met it keeps it for a while.
+    #[default]
+    Emulator,
+    /// A twin, when one can be had.
+    Twin,
+}
+
 /// What answers a session that gets no twin.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +152,17 @@ pub struct TwinShellSpec {
     /// The same for an actor this decoy gave a twin before, who would meet another machine.
     #[serde(default = "refuse")]
     pub fallback_after_twin: TwinFallback,
+    /// What an actor the emulator answered gets afterwards: the emulator again, or a twin like
+    /// anybody.
+    #[serde(default)]
+    pub fallback_after_emulator: AfterEmulator,
+    /// How long after the emulator last answered an actor that holds. Zero: not at all.
+    #[serde(default = "default_emulator_memory")]
+    pub emulator_memory_secs: u64,
+    /// How long an actor's twin is kept after its last connection, for its next one; within
+    /// the pool's session and idle limits. Zero: it goes with the last connection.
+    #[serde(default = "default_keep")]
+    pub keep_secs: u64,
     /// Names of `ssh-hostkey` documents (public key lines): the keys the twin may present.
     /// Empty: whatever it presents is recorded and not checked.
     #[serde(default)]
@@ -175,13 +197,21 @@ pub struct TwinShellLimits {
     pub max_line_bytes: usize,
     /// Most command lines reported for one channel.
     pub max_commands: usize,
+    /// Most lines reported for one channel that were entered on the alternate screen.
+    pub max_alternate_lines: usize,
     /// Most bytes of what was typed on one shell channel that are kept: the last ones.
     pub max_typed_bytes: usize,
+    /// Work reading one terminal's command lines may take at once, in screen cells and bytes
+    /// touched; also what the reader starts with. Past what its bytes earn it stops.
+    pub reader_work: u64,
+    /// What each byte typed or drawn earns it.
+    pub reader_work_per_byte: u64,
     /// Largest SFTP packet taken from the twin.
     pub sftp_max_packet_bytes: usize,
     /// Most names of one directory of the twin.
     pub sftp_max_names: usize,
-    /// Most bytes of one directory's names.
+    /// Most bytes held for one directory's listing: the names, their `ls -l` lines and the
+    /// entries.
     pub sftp_max_listing_bytes: usize,
     /// Time uploads have to be completed on the twin when the connection ends.
     pub flush_timeout_ms: u64,
@@ -195,10 +225,13 @@ impl Default for TwinShellLimits {
             line_quiet_ms: 3_000,
             max_line_bytes: 8 * 1024,
             max_commands: 4_096,
+            max_alternate_lines: 512,
             max_typed_bytes: 1024 * 1024,
+            reader_work: 8 * 1024 * 1024,
+            reader_work_per_byte: 512,
             sftp_max_packet_bytes: 256 * 1024,
             sftp_max_names: 20_000,
-            sftp_max_listing_bytes: 4 * 1024 * 1024,
+            sftp_max_listing_bytes: 8 * 1024 * 1024,
             flush_timeout_ms: 5_000,
         }
     }
@@ -206,6 +239,14 @@ impl Default for TwinShellLimits {
 
 fn refuse() -> TwinFallback {
     TwinFallback::Refuse
+}
+
+fn default_emulator_memory() -> u64 {
+    3600
+}
+
+fn default_keep() -> u64 {
+    900
 }
 
 fn default_twin_connect() -> u64 {
