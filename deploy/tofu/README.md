@@ -24,9 +24,10 @@ Hetzner's object storage is not managed by its provider) and `kubernetes`
 (Kapsule, nodes without public IPs, API server ACL to the bastion, OIDC).
 
 Rules: firewall rules come only from `zone-rules` (generated JSON); servers get
-no SSH key (certificates only); data volumes are labelled `encryption=luks`
-(no role sets LUKS up yet: a gap, `runbooks/gcp.md` says what protects the
-disk on Google Cloud); names of sensors are validated as neutral.
+no SSH key (certificates only); Hetzner and Scaleway data volumes are
+labelled `encryption=luks` (no role sets LUKS up yet: a gap), a Google data
+disk `encryption=google-managed` (Compute Engine encrypts it at rest; no
+LUKS); names of sensors are validated as neutral.
 
 ## Google Cloud
 

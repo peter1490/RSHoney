@@ -457,8 +457,8 @@ your mirror; reboots are yours to plan.
 ## Known gaps
 
 - Twins and farm share a VM (above).
-- No LUKS: the data disk is labelled for it, no role sets it up. Compute Engine encrypts
-  disks at rest with its own keys. The recordings on it hold what intruders typed, passwords
+- No LUKS: no role sets it up. Compute Engine encrypts disks at rest with its own keys, and
+  the data disk is labelled `encryption=google-managed`. The recordings on it hold what intruders typed, passwords
   included: decide with your DPO whether that is enough.
 - A farm with twins has no fetch egress host: `farm_fetch_proxy` is refused.
 - Not tried: x86_64, Secure Boot with nested virtualisation, the sensor image on Compute

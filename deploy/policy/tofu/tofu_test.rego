@@ -127,7 +127,17 @@ test_google_twins_without_a_precondition_denied if {
 	contains(m, "precondition")
 }
 
-test_google_disk_without_luks_denied if {
+test_google_disk_without_stated_encryption_denied if {
 	some m in tofu.deny with input as {"resource": {"google_compute_disk": {"d": [{"name": "d"}]}}}
-	contains(m, "LUKS")
+	contains(m, "no LUKS is set up here")
+}
+
+# A label that claims LUKS where nothing opens the disk with it does not pass.
+test_google_disk_claiming_luks_denied if {
+	some m in tofu.deny with input as {"resource": {"google_compute_disk": {"d": [{"name": "d", "labels": "${merge(var.labels, { encryption = \"luks\" })}"}]}}}
+	contains(m, "google-managed")
+}
+
+test_google_disk_with_provider_encryption_allowed if {
+	count(tofu.deny) == 0 with input as {"resource": {"google_compute_disk": {"d": [{"name": "d", "labels": "${merge(var.labels, { encryption = \"google-managed\" })}"}]}}}
 }

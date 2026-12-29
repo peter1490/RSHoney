@@ -87,7 +87,7 @@ variable "boot_volume_gb" {
 }
 
 variable "data_volume_gb" {
-  description = "Size of the data disk (0: none). Role farm opens it with LUKS."
+  description = "Size of the data disk (0: none). Compute Engine encrypts it at rest; no LUKS (no role sets it up)."
   type        = number
   default     = 0
 }
@@ -147,8 +147,9 @@ resource "google_compute_disk" "data" {
   size  = var.data_volume_gb
   type  = var.disk_type
   labels = merge(var.labels, {
-    zone       = var.zone_id
-    encryption = "luks"
+    zone = var.zone_id
+    # How it is encrypted at rest: by Compute Engine. There is no LUKS on it.
+    encryption = "google-managed"
   })
 }
 

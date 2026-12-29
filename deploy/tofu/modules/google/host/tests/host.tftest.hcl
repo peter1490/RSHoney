@@ -46,8 +46,8 @@ run "a_locked_down_instance" {
   }
 
   assert {
-    condition     = google_compute_disk.data[0].labels["encryption"] == "luks"
-    error_message = "The data disk is opened with LUKS by role farm."
+    condition     = google_compute_disk.data[0].labels["encryption"] == "google-managed"
+    error_message = "The data disk says who encrypts it: Compute Engine, no LUKS."
   }
 }
 
