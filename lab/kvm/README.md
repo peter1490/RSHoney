@@ -13,6 +13,8 @@ lab/kvm/kvm.sh stop
 
 Lima, Firecracker and the Debian image are pinned by digest. All of it lives in `lab/out/kvm`.
 No port of the VM is forwarded to the Mac. There is one VM per machine: git worktrees share it.
+launchd runs it (job `rshoney.kvm`, not installed: gone after `stop` or a restart of the Mac), so it does
+not end with the terminal that started it.
 
 To run a crate's Linux tests in it, build them on the Mac and copy the test binary:
 

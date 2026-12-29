@@ -22,6 +22,7 @@ main=$(cd "$here" && cd "$(git rev-parse --git-common-dir)/.." && pwd)
 out=${RSH_KVM_DIR:-$main/lab/out/kvm}
 export LIMA_HOME=$out/home
 limactl=$out/lima/bin/limactl
+job=gui/$(id -u)/rshoney.kvm
 
 die() { echo "kvm.sh: $*" >&2; exit 1; }
 
@@ -41,11 +42,8 @@ up() {
   fetch "https://github.com/firecracker-microvm/firecracker/releases/download/v$FC_VERSION/firecracker-v$FC_VERSION-aarch64.tgz" \
     "$FC_SHA256" "$out/dl/firecracker-v$FC_VERSION-aarch64.tgz"
   [ -x "$limactl" ] || tar -xzf "$out/dl/lima-$LIMA_VERSION-Darwin-arm64.tar.gz" -C "$out/lima"
-  if [ -d "$LIMA_HOME/kvm" ]; then
-    [ "$("$limactl" list --format '{{.Status}}' kvm)" = Running ] || "$limactl" start --tty=false kvm
-  else
-    "$limactl" start --tty=false --name kvm "$here/lima.yaml"
-  fi
+  [ -d "$LIMA_HOME/kvm" ] || "$limactl" create --tty=false --name kvm "$here/lima.yaml"
+  [ "$(vm_status)" = Running ] || start_vm
   if ! in_vm sh -c "firecracker --version 2>/dev/null | grep -q v$FC_VERSION && command -v mmdebstrap nft jq sshpass >/dev/null"; then
     "$limactl" copy "$out/dl/firecracker-v$FC_VERSION-aarch64.tgz" kvm:/tmp/fc.tgz
     in_vm sudo sh -ec "
@@ -59,6 +57,39 @@ up() {
   in_vm sh -c 'test -e /dev/kvm && firecracker --version | head -1' || die "no /dev/kvm in the VM: nested virtualisation needs an M3 or later and macOS 15 or later"
 }
 
+vm_status() { "$limactl" list --format '{{.Status}}' kvm; }
+
+# launchd runs the VM, so that it does not end with the terminal or agent that started it.
+# The job is not installed: it is gone after `stop`, a log-out or a restart of the Mac.
+start_vm() {
+  local i
+  launchctl bootout "$job" 2>/dev/null || true
+  cat >"$out/job.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${job##*/}</string>
+  <key>ProgramArguments</key><array>
+    <string>$limactl</string><string>start</string><string>--tty=false</string><string>--foreground</string><string>kvm</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>LIMA_HOME</key><string>$LIMA_HOME</string>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$out/job.log</string>
+  <key>StandardErrorPath</key><string>$out/job.log</string>
+</dict></plist>
+PLIST
+  launchctl bootstrap "${job%/*}" "$out/job.plist"
+  for ((i = 0; i < 120; i++)); do
+    if [ "$(vm_status)" = Running ] && in_vm true 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  tail -5 "$out/job.log" >&2
+  die "the VM did not start (log: $out/job.log)"
+}
+
 in_vm() { "$limactl" shell --workdir / kvm "$@"; }
 need() { [ -x "$limactl" ] || die "run '$0 up' first"; }
 
@@ -69,6 +100,6 @@ case "$cmd" in
   put) need; [ $# -ge 2 ] || die "put FILE... DIR"; dir=${*: -1}; "$limactl" copy -r "${@:1:$#-1}" "kvm:$dir" ;;
   get) need; [ $# -ge 2 ] || die "get FILE... DIR"; dir=${*: -1}; files=("${@:1:$#-1}"); "$limactl" copy -r "${files[@]/#/kvm:}" "$dir" ;;
   status) need; "$limactl" list ;;
-  stop) need; "$limactl" stop kvm ;;
+  stop) need; "$limactl" stop kvm; launchctl bootout "$job" 2>/dev/null || true ;;
   *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
