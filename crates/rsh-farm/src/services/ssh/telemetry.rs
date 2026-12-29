@@ -116,8 +116,11 @@ pub enum Note {
     TwinSecret {
         /// The channel.
         channel: u32,
-        /// The prompt, or the command that reads it.
+        /// The prompt, or the command that reads it; empty when nothing stood before the
+        /// cursor.
         context: String,
+        /// The command line that was running, as far as known.
+        command: Option<String>,
         /// What was typed.
         credential: Box<CapturedCredential>,
     },
@@ -569,6 +572,7 @@ impl Pump {
             Note::TwinSecret {
                 channel,
                 context,
+                command,
                 credential,
             } => {
                 // No decision: whether the machine took it is not known.
@@ -577,6 +581,11 @@ impl Pump {
                 c.credential
                     .extra
                     .insert("context".into(), json!(cut(&context)));
+                if let Some(command) = command {
+                    c.credential
+                        .extra
+                        .insert("command".into(), json!(cut(&command)));
+                }
                 c.credential.extra.insert("in_session".into(), json!(true));
                 c.credential.extra.insert("channel".into(), json!(channel));
                 c.credential.extra.insert("twin".into(), json!(true));

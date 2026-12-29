@@ -40,3 +40,25 @@ docker rm -f rsh-farm-capture
 Each file holds what was typed (`i`) and what the client wrote to its terminal (`o`), in the
 order the client saw them. `su root` takes some seconds to fail: the line
 typed behind its password was typed ahead of the shell.
+
+## Hidden input (`sessions/bash-*-input.json`), for the line reader
+
+Recorded on 2026-12-29 by `capture-hidden-input.py`: `docker exec -it` of the recording
+machine on an 80x24 pseudo-terminal with `TERM=xterm-256color`, running `bash -i` with
+Debian's stock start-up files in a container of the lab's image `rshoney/rsh-tools:local`
+(Debian 13, `bash` 5.2.37-2+b10), with `python3` 3.13.5-1, `screen` 4.9.1-3 and `vim-tiny`
+2:9.1.1230-2+deb13u2 added, and a made-up account `admin`. Every secret is made up and holds
+`Zq7`.
+
+```sh
+docker run -d --name rsh-farm-capture -h twin-host --entrypoint sh rshoney/rsh-tools:local \
+  -c 'sleep 900'
+docker exec -u root rsh-farm-capture sh -c 'apt-get update &&
+  apt-get install -y --no-install-recommends python3 screen vim-tiny &&
+  useradd -m -s /bin/bash admin && echo "startup_message off" > /home/admin/.screenrc'
+python3 -I capture-hidden-input.py rsh-farm-capture sessions
+docker rm -f rsh-farm-capture
+```
+
+`read -s` turns the echo off and drops what is already waiting, so an answer pasted with its
+command is lost, and the next thing typed is what `read` takes: the recording shows it.

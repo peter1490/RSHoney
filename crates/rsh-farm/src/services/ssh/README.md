@@ -340,31 +340,40 @@ twin image have to agree.
     recalled from history that is longer than the screen has lost its start: what is still
     shown is reported, with `line_start_missing: true`.
     An `exec` with a pty (`ssh -t host bash`) is read the same way, and its command is
-    reported too. **On the alternate screen** (`tmux`, `screen`, an editor, a pager, or a
-    prompt that switches it on) there is no line to follow: what is entered there is reported
-    as typed, editor keys left out, with `alternate_screen: true`, up to
-    `max_alternate_lines` a channel. So **text typed into an editor appears as command
-    events** so marked. A password there is taken for one by the prompt on the screen, or
-    when it came in one packet with `su` or `sudo -S`. Where the screen
-    cannot tell, the typed bytes are reported (`read: "typed"`), never a guess. When no
-    editing or completion key was used and the terminal has another line there than the one
-    typed (the twin's owner draws it), the typed line is the command, with what was shown
-    in `shown` and `disagrees: true`. `output` is what the terminal showed up to the next
-    prompt;
-  - **a secret is no command.** What was typed and not shown, or answered a prompt that asks
-    for a password (also when it came in one packet with its command), is a
-    `rshoney.credential` event as the emulator's prompts give: `context` (the prompt),
-    `in_session`, `channel`, `twin: true`, no `result` (whether the machine took it is not
-    known), the account only when the prompt names it. Nothing of it is in a command event,
-    and what follows stays the output of the command that asked. Without a terminal there
-    is no prompt to see: the line after `su`, `sudo -S`, or the two after `passwd`, are
-    taken for one;
+    reported too. `output` is what the terminal showed up to the next prompt;
+  - **the echo decides what is a command.** A line is one only if the terminal showed what
+    was typed: where it was typed, or behind the shell's prompt that drew it again (typed
+    ahead of a slow command, or of the shell). A line typed with a key that edits, recalls or
+    completes is only ever what the screen shows. A program that writes something else there
+    after the echo leaves the command, with what stood there in `shown` and
+    `disagrees: true`.
+  - **hidden input is no command.** Anything else was never echoed, whatever the words around
+    it (`read -s`, `stty -echo`, `getpass`, `sudo`, a masked `****`, a twin that draws what
+    was not typed): a `rshoney.credential` event as the emulator's prompts give. `context` is
+    what stood before the cursor when it was typed, empty when nothing did; `command` is the
+    command line that was running, when known. `in_session`, `channel`, `twin: true`, no
+    `result` (whether the machine took it is not known), the account only when the context
+    names it. Nothing of it is in a command event, an argument or an anomaly, and what follows
+    stays the output of the command that asked. A prompt that asks for a password is a second
+    reason to take an echoed line for a secret. A secret typed where nothing stood before the
+    cursor is told when the next line is, or when the channel ends;
+  - **on the alternate screen** (`tmux`, `screen`, an editor, a pager) the same holds on its
+    grid: what it echoed is reported as typed, with `alternate_screen: true`, up to
+    `max_alternate_lines` a channel; hidden input behind some text is a credential, and hidden
+    input with nothing before the cursor (the keys of an editor) is counted and its text
+    withheld. So **text typed into an editor appears as command events** so marked, and keys
+    typed to a pager behind its prompt as credential events;
+  - lines given up unread (more than 512 waiting, an interrupt, a program that takes the
+    screen over, when no later prompt says they had their chance to show) are counted and
+    their text withheld: the anomaly `twin_input_withheld` gives the number. What was typed is
+    still in `typed_data` and in the recording. Without a terminal there is no echo to see:
+    the line after `su`, `sudo -S`, or the two after `passwd`, are taken for secrets;
   - a shell without a terminal: each line of its input, without output.
   Lines over `max_commands` are counted in the anomaly `twin_commands_not_reported`.
 - **A terminal that asks too much.** The client and the twin are both hostile: a few bytes can
-  redraw a whole screen, and thousands of lines can be typed ahead. At most 32 lines and 64 KiB
-  wait to be read (past that the oldest is reported as typed, without output), a line of the
-  terminal is compared with the 4 oldest, and a terminal's reader may do only the work its bytes
+  redraw a whole screen, and thousands of lines can be typed ahead. At most 512 lines and
+  64 KiB wait to be read (past that the oldest is counted, its text withheld), a line of the
+  terminal is compared with the 4 oldest (and, behind the shell's prompt, the newest), and a terminal's reader may do only the work its bytes
   earn (`reader_work`, `reader_work_per_byte`; counted in cells and bytes touched). Beyond it
   the reader stops, once, with the anomaly `twin_line_reader_stopped`: that channel's commands
   are no longer reported, what was typed is still kept and the recording is whole.
@@ -459,9 +468,11 @@ Verified in `tests/it/svc_ssh_twin.rs`:
 
 The line reader is tested on sessions recorded from OpenSSH with `bash` 5.2 and `dash` 0.5
 (`tests/fixtures/twin/sessions/`, `PROVENANCE.md`): completion, history, Ctrl-R, editing,
-wrapped lines, pastes, `less` and `vi`, password prompts. Other shells (`zsh`, `fish`, a
-Windows `cmd` over SSH), customised prompts and `set -o vi` are not: their lines are read the
-same way and fall back to the typed bytes where the screen does not tell.
+wrapped lines, pastes, `less` and `vi`, password prompts. Hidden input is tested on
+`bash` 5.2 in a container, with `python3`'s `getpass`, `screen` and `vim`
+(`capture-hidden-input.py`). Other shells (`zsh`, `fish`, a Windows `cmd` over SSH),
+customised prompts and `set -o vi` are not: a line their screen does not show as typed is
+taken for hidden input.
 
 Not verified: a Firecracker twin end to end, and an image other than the lab's.
 
@@ -489,6 +500,11 @@ Not verified: a Firecracker twin end to end, and an image other than the lab's.
 - On a terminal, what a command shows is told apart from the next prompt by what the shell
   announces (bracketed paste) or by the prompt's text; keys typed ahead of a slow command
   may have their output attributed to the line before or after.
+- What is taken for an echo is what the screen shows. Three cases are read wrong: a command
+  interrupted by the output of a background job may be taken for hidden input (a credential
+  event); a hidden answer pasted with its command, that a program then writes by itself on a
+  line before the next prompt, is taken for echoed; and an intruder who turns the echo off has
+  the lines that follow reported as hidden input, not as commands.
 - SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
   persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb
