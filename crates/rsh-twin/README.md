@@ -171,9 +171,14 @@ kind it does not have, or whose spec is not equal to its own (the error names th
 differ; limits may be lower, never higher), or that counts on another instance; a second twin
 of a live id; more twins than `max_twins`. Ids are `TwinId`s, so
 nothing a caller sends becomes a path or an argument. Connections, operations at once, watches,
-the time to send a request and each operation's time are bounded. A destroy waits for no turn
-but that of another destroy of the same id; until the last has ended, a `prepare` of the id is
-refused.
+the time to send a request and each operation's time are bounded: every call into the driver
+takes one of the `max_requests` turns but those that free resources. A destroy waits for no
+turn but that of another destroy of the same id; until the last has ended, a `prepare` of the id
+is refused. A sweep waits for no turn but that of another sweep.
+
+A twin has no maximum age in the agent, on purpose: warm twins live long. A farm that has been
+taken over can keep its twins for as long as it asks something now and then; it holds no more
+of them than there are slots (`max_twins`).
 
 **What it undoes.** Operations run in tasks of their own, so a caller that leaves cancels
 nothing half-way; a twin made for a caller that left is destroyed, as is one destroyed while

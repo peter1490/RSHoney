@@ -47,6 +47,10 @@ struct TestDriver {
     destroy_gate: Mutex<Option<Arc<Semaphore>>>,
     /// The `destroy`s that reached the driver.
     destroys: AtomicUsize,
+    /// While set, a `sweep` waits for a permit.
+    sweep_gate: Mutex<Option<Arc<Semaphore>>>,
+    /// The `sweep`s that reached the driver.
+    sweeps: AtomicUsize,
     identity: Mutex<Option<TwinNetworkIdentity>>,
     /// The spec of the last `prepare`.
     given: Mutex<Option<TwinSpec>>,
@@ -148,7 +152,15 @@ impl TwinDriver for TestDriver {
                 })
             });
         }
-        self.memory.sweep()
+        let gate = self.sweep_gate.lock().clone();
+        match gate {
+            Some(gate) => Box::pin(async move {
+                self.sweeps.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.expect("gate").forget();
+                self.memory.sweep().await
+            }),
+            None => self.memory.sweep(),
+        }
     }
 
     fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
@@ -1402,4 +1414,72 @@ async fn a_real_agent() {
         "sweep" => println!("sweep: {:?}", client.sweep().await),
         other => panic!("unknown step {other}"),
     }
+}
+
+#[tokio::test]
+async fn reads_wait_for_a_turn_and_a_destroy_never_does() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let mut options = options(&socket);
+    options.limits.max_requests = 1;
+    options.limits.request_timeout_ms = 200;
+    let _agent = Agent::start(options, driver.clone());
+    // A driver call that does not return holds the only turn.
+    let gate = driver.hold_prepares();
+    let request = prepare_of(&socket, 1).await;
+    let held = tokio::spawn({
+        let socket = socket.clone();
+        async move { ask(&socket, &request).await }
+    });
+    until("the driver prepares", || {
+        driver.preparing.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    for request in [
+        Request::Endpoints { id: id(2) },
+        Request::NetworkIdentity { id: id(2) },
+        Request::OwnedTwins,
+    ] {
+        let (kind, why) = refused(ask(&socket, &request).await);
+        assert_eq!(kind, ErrorKind::Busy, "{request:?}: {why}");
+    }
+    let reply = ask(&socket, &Request::Destroy { id: id(3) }).await;
+    assert!(matches!(reply, Reply::Done), "{reply:?}");
+
+    gate.add_permits(1);
+    assert!(matches!(held.await.expect("task"), Reply::Done));
+    let reply = ask(&socket, &Request::Endpoints { id: id(1) }).await;
+    assert!(matches!(reply, Reply::Endpoints(_)), "{reply:?}");
+}
+
+#[tokio::test]
+async fn one_sweep_runs_at_a_time() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let gate = Arc::new(Semaphore::new(0));
+    *driver.sweep_gate.lock() = Some(gate.clone());
+    let agent = Agent::start(options(&socket), driver.clone());
+    let sweep = || {
+        let socket = socket.clone();
+        tokio::spawn(async move { ask(&socket, &Request::Sweep).await })
+    };
+    let reached = || driver.sweeps.load(Ordering::SeqCst);
+
+    let first = sweep();
+    until("the driver sweeps", || reached() == 1).await;
+    let second = sweep();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(reached(), 1, "the second waits for the first");
+
+    // One for each of the two, and one for the agent's own as it stops.
+    gate.add_permits(3);
+    for reply in [first, second] {
+        let reply = reply.await.expect("task");
+        assert!(matches!(reply, Reply::Count(_)), "{reply:?}");
+    }
+    assert_eq!(reached(), 2);
+    drop(agent);
 }

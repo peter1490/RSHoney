@@ -88,6 +88,8 @@ struct Inner {
     twins: Mutex<HashMap<TwinId, Twin>>,
     /// The ids whose destroy is under way. Locked after `twins`.
     ending: Mutex<HashMap<TwinId, Turns>>,
+    /// Held by the sweep that runs.
+    sweeping: tokio::sync::Mutex<()>,
     connections: Arc<Semaphore>,
     requests: Semaphore,
     watches: Semaphore,
@@ -184,6 +186,7 @@ impl Server {
                 slots,
                 twins: Mutex::new(HashMap::new()),
                 ending: Mutex::new(HashMap::new()),
+                sweeping: tokio::sync::Mutex::new(()),
                 activity: Mutex::new(Activity {
                     last: Instant::now(),
                     busy: 0,
@@ -560,6 +563,7 @@ impl Server {
                 Reply::Health(bounded("health", t.health_ms, driver.health(&id)).await?)
             }
             Request::Endpoints { id } => {
+                let _turn = self.turn().await?;
                 Reply::Endpoints(bounded("endpoints", t.health_ms, driver.endpoints(&id)).await?)
             }
             Request::Pause { id } => {
@@ -579,6 +583,7 @@ impl Server {
             }
             Request::Sweep => Reply::Count(self.destroy_all().await?),
             Request::OwnedTwins => {
+                let _turn = self.turn().await?;
                 Reply::Twins(bounded("owned_twins", t.destroy_ms, driver.owned_twins()).await?)
             }
             Request::SweepUnattributed => {
@@ -586,12 +591,11 @@ impl Server {
                 let n = bounded("sweep", t.destroy_ms, driver.sweep_unattributed()).await?;
                 Reply::Count(u64::try_from(n).unwrap_or(u64::MAX))
             }
-            Request::NetworkIdentity { id } => Reply::Identity(
-                bounded("network_identity", t.health_ms, async {
-                    Ok(driver.network_identity(&id).await)
-                })
-                .await?,
-            ),
+            Request::NetworkIdentity { id } => {
+                let _turn = self.turn().await?;
+                let asked = async { Ok(driver.network_identity(&id).await) };
+                Reply::Identity(bounded("network_identity", t.health_ms, asked).await?)
+            }
             // Answered by `watch`.
             Request::Watch { .. } => return Err(Failure::Busy("not an operation")),
         })
@@ -744,7 +748,11 @@ impl Server {
     }
 
     /// Destroys every twin of the driver. Returns how many objects the driver says it removed.
+    ///
+    /// Sweeps take turns among themselves and for none of the other operations': like a
+    /// destroy, a sweep is what frees resources.
     async fn destroy_all(&self) -> Result<u64, TwinError> {
+        let _one = self.inner.sweeping.lock().await;
         let ids: Vec<TwinId> = {
             let mut twins = self.inner.twins.lock();
             twins.values_mut().for_each(|t| t.doomed = true);
