@@ -937,6 +937,31 @@ async fn a_prepare_that_never_arrived_needs_no_destroy() {
 }
 
 #[tokio::test]
+async fn an_id_whose_prepare_did_arrive_is_destroyed_for_real() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let client = client(&socket);
+    let spec = docker_spec("web");
+    assert!(client.prepare(&id(1), &spec).await.is_err());
+    let driver = Arc::new(TestDriver::default());
+    let agent = Agent::start(options(&socket), driver.clone());
+    // The same id again, and this time it arrives: there is a twin now.
+    client.prepare(&id(1), &spec).await.expect("prepare");
+    client.destroy(&id(1)).await.expect("destroyed");
+    assert!(driver.memory.live_twins().is_empty());
+
+    // The other way round: one that does not arrive does not undo one that did.
+    client.prepare(&id(2), &spec).await.expect("prepare");
+    drop(agent);
+    until("the socket is dead", || {
+        std::os::unix::net::UnixStream::connect(&socket).is_err()
+    })
+    .await;
+    assert!(client.prepare(&id(2), &spec).await.is_err());
+    assert!(client.destroy(&id(2)).await.is_err(), "it may be running");
+}
+
+#[tokio::test]
 async fn an_agent_of_another_driver_is_not_used() {
     let d = dir();
     let socket = d.path().join("a.sock");

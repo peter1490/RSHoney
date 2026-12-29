@@ -212,6 +212,8 @@ struct State {
     described: Option<(Description, Instant)>,
     /// `prepare`s that never reached the agent.
     never_sent: Ids,
+    /// Ids of which some `prepare` may have reached it: never to be counted among those.
+    asked: Ids,
     /// Destroys that found no agent: asked once more, not waited for again.
     given_up: Ids,
     /// Twins made here and not destroyed, each with the instance of the agent that made it.
@@ -457,19 +459,33 @@ impl AgentDriver {
 
     async fn prepare_inner(&self, id: &TwinId, spec: &TwinSpec) -> Result<(), TwinError> {
         let shared = &self.shared;
+        let asked_before = {
+            let mut st = shared.state.lock();
+            // Whatever was known of the id is not once a request is on its way.
+            st.never_sent.remove(id);
+            st.asked.contains(id)
+        };
+        // This attempt made nothing: with none before it, there is nothing to destroy.
+        let made_nothing = || {
+            if !asked_before {
+                let mut st = shared.state.lock();
+                st.asked.remove(id);
+                st.never_sent.insert(id);
+            }
+        };
         let not_sent = |e: CallError| {
             if matches!(e, CallError::NotSent(_)) {
-                shared.state.lock().never_sent.insert(id);
+                made_nothing();
             }
             shared.error("prepare", e)
         };
         let description = shared.described().await.map_err(|e| {
             // Nothing was asked for yet, however the question failed.
-            shared.state.lock().never_sent.insert(id);
+            made_nothing();
             shared.error("prepare", e)
         })?;
         if description.driver != shared.name() {
-            shared.state.lock().never_sent.insert(id);
+            made_nothing();
             return Err(TwinError::Config(format!(
                 "the twin agent runs the {} driver, this farm expects {}",
                 description.driver,
@@ -482,7 +498,7 @@ impl AgentDriver {
         let mut again = true;
         let reply = loop {
             if shared.state.lock().live.values().any(|of| *of != instance) {
-                shared.state.lock().never_sent.insert(id);
+                made_nothing();
                 return Err(TwinError::driver(
                     shared.name(),
                     "prepare",
@@ -494,6 +510,8 @@ impl AgentDriver {
                 spec: Box::new(spec.clone()),
                 instance: instance.clone(),
             };
+            // From here on, also if this call is dropped, the agent may have it.
+            shared.state.lock().asked.insert(id);
             match shared.call(&request, Some(wait)).await {
                 Err(CallError::Wire(w)) if w.kind == ErrorKind::Restarted => {
                     shared.state.lock().described = None;
@@ -501,7 +519,7 @@ impl AgentDriver {
                     match shared.describe().await {
                         Ok(now) if again => (again, instance) = (false, now.instance),
                         _ => {
-                            shared.state.lock().never_sent.insert(id);
+                            made_nothing();
                             return Err(shared.error("prepare", CallError::Wire(w)));
                         }
                     }
@@ -553,6 +571,7 @@ impl AgentDriver {
         match &result {
             Ok(()) => {
                 st.live.remove(id);
+                st.asked.remove(id);
                 st.given_up.remove(id);
             }
             Err(_) => st.given_up.insert(id),
