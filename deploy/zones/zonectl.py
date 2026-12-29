@@ -1369,8 +1369,11 @@ def check_nft(model: Model, env: Env, host: str, text: str, label: str) -> list[
                 out.append(f"{label}: chain {cname}: missing {guard} ({drop})")
                 continue
             early = {r for r in INFRA[cname] if _infra_name(r) in ("loopback", "invalid", "stateful")}
+            # What the slots themselves send: a twin can put any address in a packet, so a
+            # rule of the slot links that does not name its own addresses is not one of these.
+            own = f'iifname "{iface}" ip saddr @{_set_name(z, "local", 4)} '
             for n, rule in enumerate(rules[:rules.index(drop)]):
-                if rule not in early and not rule.startswith(f'iifname "{iface}" '):
+                if rule not in early and not rule.startswith(own):
                     out.append(f"{label}: chain {cname} rule {n + 1}: comes before {guard}, so a twin may reach it")
     # Required guards.
     if "z1_decoys" in hosted and "guard:decoy-leak" not in text:
