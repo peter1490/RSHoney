@@ -11,6 +11,9 @@ ansible_ssh_common_args: >-
   -o StrictHostKeyChecking=yes
   -o UserKnownHostsFile=~/.ssh/known_hosts.rsh
 
+# The SSH user CA: the same line as ssh_user_ca of the OpenTofu root core-gcp,
+# which the first boot trusts. Required (role base refuses the placeholder):
+# base_ssh_user_ca_public_key: "ssh-ed25519 AAAA… rsh-ssh-user-ca"
 base_ssh_principals: ["rsh-admin"]
 # The Kubernetes machine, where the intake listens.
 base_log_target_host: "203.0.113.100"
