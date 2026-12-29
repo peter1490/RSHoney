@@ -1,0 +1,22 @@
+# The network slots of the Firecracker twins (README.md in deploy/twinhost).
+# Active means `twin-net.sh check` passed when the slots were made; the timer keeps checking.
+[Unit]
+Description=Network slots of the Firecracker twins
+Wants=network-online.target
+After=network-online.target nftables.service
+# A restarted or reloaded host firewall takes its `flush ruleset` with it: follow it.
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/twin-net.sh up
+ExecStartPost=/usr/local/sbin/twin-net.sh check
+# `reload` checks what it loaded. When it fails it has taken the slots down: stop the unit too.
+ExecReload=/bin/sh -c '/usr/local/sbin/twin-net.sh reload || { systemctl stop --no-block rsh-twin-net.service; exit 1; }'
+# Stopped, or failed to start: nothing of the slots stays.
+ExecStopPost=/usr/local/sbin/twin-net.sh down
+
+[Install]
+WantedBy=multi-user.target
