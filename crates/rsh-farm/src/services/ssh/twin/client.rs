@@ -18,7 +18,7 @@ use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelOpenFailure, Preferred, SshId, cipher, compression, kex, mac};
 use serde::Deserialize;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// The client's first words and offers, as a document: the descriptor's `twin_shell.client`,
 /// and the captured default.
@@ -365,9 +365,9 @@ const MAX_ROUNDS: usize = 4;
 
 impl Link {
     /// Speaks SSH over `stream` and logs in as `user` with `password`, within `within`.
-    pub async fn open(
+    pub async fn open<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         profile: &Profile,
-        stream: TcpStream,
+        stream: S,
         expected: Arc<Vec<PublicKey>>,
         user: &str,
         password: &str,
@@ -527,8 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_channel_the_twin_opens_is_refused_and_a_few_end_the_link() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let (stream, twins_end) = tokio::io::duplex(64 * 1024);
         let (outcomes, mut opened) = mpsc::unbounded_channel();
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let config = Arc::new(server::Config {
@@ -536,14 +535,12 @@ mod tests {
             ..server::Config::default()
         });
         let twin = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let running = server::run_stream(config, stream, Hostile { outcomes }).await;
+            let running = server::run_stream(config, twins_end, Hostile { outcomes }).await;
             running.unwrap().await
         });
 
         let (said, mut told) = mpsc::unbounded_channel();
         let profile = Profile::new(&ClientProfile::captured().unwrap()).unwrap();
-        let stream = TcpStream::connect(address).await.unwrap();
         let link = Link::open(
             &profile,
             stream,
