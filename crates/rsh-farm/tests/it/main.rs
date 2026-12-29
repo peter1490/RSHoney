@@ -26,6 +26,7 @@ mod e2e_http;
 mod ends_table;
 mod kill_switches;
 mod mysql_marks;
+mod outbound;
 mod proptests;
 mod raw_requests;
 mod reconcile;
