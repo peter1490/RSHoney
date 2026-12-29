@@ -550,6 +550,40 @@ mod tests {
     }
 
     #[test]
+    fn the_last_session_is_the_one_that_held_the_twin_last() {
+        let mut r = Registry::default();
+        r.open(anonymous("s1", "d1"));
+        r.open(anonymous("s2", "d1"));
+        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
+        r.attach("t1", "d1", "s2", &[ip("10.0.0.2")], "g1");
+        // The one that came later leaves first.
+        r.detach("t1", "s2");
+        r.detach("t1", "s1");
+        let w = r.resolve(ip("10.0.0.2"), None, None);
+        assert_eq!(w.naming, Naming::AfterSession);
+        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
+    }
+
+    #[test]
+    fn a_gone_twins_connection_is_not_named_for_who_has_its_address_now() {
+        let mut r = Registry::default();
+        r.open(anonymous("s1", "d1"));
+        r.attach("t1", "d1", "s1", &[ip("10.0.0.2")], "g1");
+        r.detach("t1", "s1");
+        r.close("s1");
+        r.destroyed("t1");
+        r.open(anonymous("s2", "d1"));
+        r.attach("t2", "d1", "s2", &[ip("10.0.0.2")], "g2");
+        let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s1")));
+        assert_eq!(w.naming, Naming::AfterSession);
+        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s1"));
+        assert!(w.twin_id.is_none());
+        // What the new twin opens is its own.
+        let w = r.resolve(ip("10.0.0.2"), None, Some(&tag("s2")));
+        assert_eq!(w.session.as_ref().map(|s| s.id.as_str()), Some("s2"));
+    }
+
+    #[test]
     fn closed_sessions_are_bounded() {
         let mut r = Registry::default();
         for i in 0..CLOSED_KEPT + 50 {

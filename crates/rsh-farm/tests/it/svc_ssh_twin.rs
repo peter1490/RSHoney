@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::common::*;
+use crate::outbound::{action, dns, fakenet, opened};
 use crate::svc_shell_support::*;
 
 const POOL: &str = "ssh-twin";
@@ -766,6 +767,8 @@ struct Setup {
     more: String,
     /// Public key documents the twin must present.
     host_key: Option<String>,
+    /// The node has a fake internet, which sees the twins at 127.0.0.1.
+    fakenet: bool,
 }
 
 async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir) {
@@ -787,11 +790,20 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
         std::fs::write(&path, k).unwrap();
         path
     });
-    let section = twins(target);
+    let mut section = twins(target);
+    let net = setup.fakenet.then(|| fakenet(None));
+    if net.is_some() {
+        section.pool.kinds[0].spec.network = serde_json::from_value(serde_json::json!({
+            "subnet": "127.0.0.0/30",
+            "twin_address": "127.0.0.1",
+        }))
+        .unwrap();
+    }
     let farm = Farm::start(FarmOpts {
         configure: Some(Box::new(move |c: &mut NodeConfig, _| {
             shell_catalog(c);
             c.twins = Some(section);
+            c.fakenet = net;
             let mut put = |kind: &str, name: &str, path: std::path::PathBuf| {
                 c.catalog
                     .descriptors
@@ -1492,6 +1504,151 @@ async fn an_actors_connections_hold_one_twin() {
         }
         farm.stop().await;
     }
+}
+
+/// A name asked as the twin would, again until the event says `attribution`: a connection
+/// that just came or went is told to the record a moment later.
+async fn named_as(farm: &mut Farm, server: SocketAddr, attribution: &str) -> serde_json::Value {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let start = Instant::now();
+    loop {
+        let n = ASKED.fetch_add(1, Ordering::SeqCst);
+        let name = format!("q{n}.attribution.example");
+        dns(server, &name).await;
+        let asked = |e: &serde_json::Value| {
+            e.pointer("/dns/question/name").and_then(|v| v.as_str()) == Some(name.as_str())
+        };
+        let events = farm
+            .wait_for("the query", |v| {
+                action(v, "twin-dns").into_iter().any(asked)
+            })
+            .await;
+        let event = action(&events, "twin-dns")
+            .into_iter()
+            .find(|e| asked(e))
+            .unwrap()
+            .clone();
+        if str_at(&event, "/rshoney/outbound/attribution") == attribution {
+            return event;
+        }
+        assert!(start.elapsed() < WAIT, "never {attribution}: {event}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_twins_traffic_is_named_for_whoever_holds_it() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(
+        twin.addr,
+        Setup {
+            fakenet: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let manager = farm.node().twins().cloned().unwrap();
+    let bound = manager.fakenet_addrs().await.unwrap();
+    let (udp, tcp) = (bound.dns_udp[0], bound.tcp[0]);
+
+    // Two connections of one actor on one twin.
+    let first = login(&farm).await;
+    assert_eq!(exec(&first, "id").await.out(), ON_TWIN);
+    let second = login(&farm).await;
+    assert_eq!(exec(&second, "id").await.out(), ON_TWIN);
+    let shared = named_as(&mut farm, udp, "actor").await;
+    let ids = opened(&farm.event_values());
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_eq!(
+        shared.pointer("/rshoney/outbound/sessions"),
+        Some(&serde_json::json!(ids))
+    );
+    assert!(shared.pointer("/rshoney/session").is_none(), "{shared}");
+    let twin_id = str_at(&shared, "/rshoney/outbound/twin_id").to_owned();
+
+    drop(first);
+    farm.wait_summaries(1).await;
+    let one = named_as(&mut farm, udp, "session").await;
+    assert_eq!(session_of(&one), ids[1]);
+
+    // Kept with no connection: the last one's, and marked.
+    drop(second);
+    farm.wait_summaries(2).await;
+    let kept = named_as(&mut farm, udp, "after_session").await;
+    assert_eq!(str_at(&kept, "/rshoney/outbound/last_session_id"), ids[1]);
+    assert!(kept.pointer("/rshoney/session").is_none(), "{kept}");
+    assert_eq!(str_at(&kept, "/rshoney/outbound/twin_id"), twin_id);
+
+    let third = login(&farm).await;
+    assert_eq!(exec(&third, "id").await.out(), ON_TWIN);
+    let back = named_as(&mut farm, udp, "session").await;
+    let ids = opened(&farm.event_values());
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert_eq!(session_of(&back), ids[2]);
+    assert_eq!(str_at(&back, "/rshoney/outbound/twin_id"), twin_id);
+
+    // A connection the twin opens now and keeps.
+    let mut beacon = tokio::net::TcpStream::connect(tcp).await.unwrap();
+    beacon.write_all(b"\x00\x02old-beacon-").await.unwrap();
+    // Past the fake internet's sniffing: the connection is accepted and named.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    drop(third);
+    farm.wait_summaries(3).await;
+    named_as(&mut farm, udp, "after_session").await;
+
+    // Another actor needs the place: the kept twin is given up for theirs, at the same
+    // address.
+    let mut decoy = twin_decoy(&farm.fleet);
+    decoy.twin_policy.max_concurrent = 1;
+    let dt = manager.decoy_twin(&decoy).unwrap();
+    let (actor, other) = ("198.51.100.9", "ses_01mb0wag9nfwzthyeg5g5bf7pw");
+    let from = actor.parse().unwrap();
+    let facts = manager.first_byte_facts(
+        &dt.decoy_id,
+        Some(actor),
+        from,
+        other,
+        Some(dt.exposure.clone()),
+    );
+    let requester = rsh_farm::twin::TwinManager::requester(Some(actor), from);
+    let theirs = manager
+        .share_for(
+            &dt,
+            Some(actor),
+            &facts,
+            &requester,
+            Duration::from_secs(900),
+        )
+        .await
+        .unwrap();
+    let new = named_as(&mut farm, udp, "session").await;
+    assert_eq!(session_of(&new), other);
+    assert_ne!(str_at(&new, "/rshoney/outbound/twin_id"), twin_id);
+    for old in &ids {
+        assert!(!new.to_string().contains(old.as_str()), "{new}");
+    }
+
+    // What the old twin had open ends only now: still not the new actor's. It is the only
+    // connection of this test that is not a name query.
+    beacon.write_all(b"and-ends-later").await.unwrap();
+    drop(beacon);
+    let ended = ["twin-banner", "twin-generic", "twin-file"];
+    let events = farm
+        .wait_for("the old connection's end", |v| {
+            ended.iter().all(|name| !action(v, name).is_empty())
+        })
+        .await;
+    for late in ended.iter().flat_map(|name| action(&events, name)) {
+        assert_eq!(
+            str_at(late, "/rshoney/outbound/attribution"),
+            "after_session",
+            "{late}"
+        );
+        assert_eq!(str_at(late, "/rshoney/outbound/last_session_id"), ids[2]);
+        assert!(!late.to_string().contains(other), "{late}");
+    }
+    drop(theirs);
+    farm.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

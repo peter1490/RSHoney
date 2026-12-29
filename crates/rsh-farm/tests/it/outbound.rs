@@ -167,7 +167,7 @@ async fn read_head(s: &mut TcpStream) -> Vec<u8> {
     buf
 }
 
-fn fakenet(proxy: Option<SocketAddr>) -> FakeNetSection {
+pub(crate) fn fakenet(proxy: Option<SocketAddr>) -> FakeNetSection {
     let proxy = proxy.map(|p| {
         serde_json::json!({ "mode": "connect_proxy", "address": p.to_string(), "resolve": "proxy" })
     });
@@ -300,7 +300,7 @@ async fn session(rig: &Rig) -> TcpStream {
 }
 
 /// A DNS A query for `name`; the answer's bytes.
-async fn dns(server: SocketAddr, name: &str) -> Vec<u8> {
+pub(crate) async fn dns(server: SocketAddr, name: &str) -> Vec<u8> {
     let socket = UdpSocket::bind(SocketAddr::new(server.ip(), 0))
         .await
         .unwrap_or_else(|e| panic!("{e}"));
@@ -359,7 +359,7 @@ fn traffic(events: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-fn action<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+pub(crate) fn action<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
     events
         .iter()
         .filter(|e| str_at(e, "/event/action") == Some(name))
@@ -367,7 +367,7 @@ fn action<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
 }
 
 /// The session ids of the open events, in order.
-fn opened(events: &[Value]) -> Vec<String> {
+pub(crate) fn opened(events: &[Value]) -> Vec<String> {
     events
         .iter()
         .filter(|e| {
