@@ -1374,6 +1374,9 @@ async fn a_real_agent() {
     let var = |name: &str| std::env::var(name).ok();
     let (Some(socket), Some(step)) = (var("RSH_TWIN_AGENT_SOCKET"), var("RSH_TWIN_AGENT_STEP"))
     else {
+        eprintln!(
+            "SKIPPED a_real_agent: RSH_TWIN_AGENT_SOCKET and RSH_TWIN_AGENT_STEP are not set"
+        );
         return;
     };
     let client = AgentDriver::new(AgentDriverConfig::new(socket)).expect("client");

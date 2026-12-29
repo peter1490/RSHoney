@@ -27,3 +27,4 @@ test	needs Docker with the (nginx|httpd) \S+ and (relay|gateway) images|the http
 test	RSH_LAB_E2E_MEASURE	opt-in: a score and drift run of minutes against a lab reference
 test	strace cannot run here	strace may be missing on the hosted runner
 test	owner check of a secret file needs root	the hosted runner is not root, and only root can create a file of another user
+test	RSH_TWIN_AGENT_SOCKET	drives a real agent on a twin host, which CI has none of
