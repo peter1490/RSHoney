@@ -315,11 +315,26 @@ Check: `sudo ls /var/lib/rsh-twin/debian` on the farm VM shows `manifest.json`, 
 
 ### 10. Secrets and settings
 
-In the secret store, create the paths role `farm` reads (`farm/<host>/hub-key`,
-`node-token`, `nats-publish-creds`, `s3-access-key-id`, `s3-secret-access-key`,
-`recorder-key`, `log-relay-cert`, `log-relay-key`; `pki/control-ca-cert`,
-`pki/bus-ca-cert`, `pki/sensor-ca-cert`), as in [bootstrap.md](bootstrap.md) step 2 and
-[rotate-keys.md](rotate-keys.md). `<host>` is the inventory name.
+In the secret store, create every path below, as in [bootstrap.md](bootstrap.md) step 2 and
+[rotate-keys.md](rotate-keys.md). `<host>` is the inventory name. A missing one stops the
+play that reads it.
+
+| Path | For | What |
+|---|---|---|
+| `pki/log-ca-cert` | both hosts | CA of the log intake |
+| `hosts/<host>/log-client-cert` | both hosts: the farm and the bastion | client certificate of off-host logging |
+| `hosts/<host>/log-client-key` | both hosts: the farm and the bastion | its key |
+| `farm/<host>/hub-key` | the farm | tunnel key of the hub (`rsh-edge genkey`) |
+| `farm/<host>/node-token` | the farm | token of the node at the control plane |
+| `farm/<host>/nats-publish-creds` | the farm | bus credentials |
+| `farm/<host>/s3-access-key-id` | the farm | object store key |
+| `farm/<host>/s3-secret-access-key` | the farm | its secret |
+| `farm/<host>/recorder-key` | the farm | recording signing seed, 64 hex digits |
+| `farm/<host>/log-relay-cert` | the farm | certificate of the sensors' log relay |
+| `farm/<host>/log-relay-key` | the farm | its key |
+| `pki/control-ca-cert` | the farm | CA of the control plane |
+| `pki/bus-ca-cert` | the farm | CA of the bus |
+| `pki/sensor-ca-cert` | the farm | CA of the sensors' log certificates |
 
 In `deploy/ansible/inventories/gcp`:
 
