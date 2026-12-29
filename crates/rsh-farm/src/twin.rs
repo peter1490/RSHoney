@@ -1314,6 +1314,10 @@ const MAX_READS: usize = 256;
 const MAX_WRITES: u32 = 64;
 /// Longest a node that stops waits for the writes in flight.
 const WRITE_FLUSH: Duration = Duration::from_secs(5);
+/// How long the start of the node, and so every decoy, waits for the first twins.
+const FIRST_ROUND: Duration = Duration::from_secs(5);
+/// How long the end of the node waits for its twins to be destroyed.
+const DESTROY_GRACE: Duration = Duration::from_secs(15);
 /// Writes of one memory tried against concurrent ones.
 const SAVE_ATTEMPTS: usize = 4;
 
@@ -1807,12 +1811,21 @@ impl TwinManager {
             killed: Mutex::new(KilledSessions::default()),
             keeper: Keeper::default(),
         });
-        // First maintenance round now, so that tests and fast starts have a ready pool.
-        let _ = pool.maintain().await;
+        // The first maintenance round is waited for, so that a node usually starts with twins
+        // ready, but not for long: a machine takes its time to boot, and no decoy is served
+        // meanwhile.
         let interval = Duration::from_millis(me.cfg.maintain_interval_ms);
         let p = pool.clone();
         let c = cancel.clone();
-        tokio::spawn(async move { p.run(interval, c).await });
+        let (first, done) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            p.maintain().await;
+            let _ = first.send(());
+            p.run(interval, c).await;
+        });
+        if tokio::time::timeout(FIRST_ROUND, done).await.is_err() {
+            tracing::info!("no twin is ready yet: the decoys start without");
+        }
         let p = pool.clone();
         let g = gate.clone();
         let c = cancel.clone();
@@ -2720,12 +2733,17 @@ impl TwinManager {
         &self.env
     }
 
-    /// Stops maintenance, freezes the pool, stops the fake internet and lets the twin-first
-    /// memory reach the state store.
+    /// Stops maintenance, destroys every twin, also those a freeze had paused, stops the fake
+    /// internet and lets the twin-first memory reach the state store.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
         self.forget_kept();
-        self.pool.freeze("node shutdown").await;
+        if tokio::time::timeout(DESTROY_GRACE, self.pool.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("twins are left to the sweep of the next start");
+        }
         if let Some(f) = self.fakenet.lock().await.take() {
             f.shutdown().await;
         }

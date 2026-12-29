@@ -258,6 +258,10 @@ except for lower limits (a desired pool lowers the kind's).
 The fake-internet listeners are checked as for `kind: firecracker`, and a twin whose
 identity names no slot the agent describes is refused.
 
+A node waits 5 s at most for its first twins when it starts: a machine that boots longer
+joins later, and its decoys are served meanwhile. A node that stops destroys every twin (15 s
+at most; what is left is swept by the next start, or by the agent).
+
 The farm starts without its agent, and `--check` does not need it. Until the agent answers
 the pool cannot list leftovers, so it makes no twin: misses degrade and SSH sessions stay
 with the emulated shell, as with any empty pool, each refusal in the events and

@@ -574,8 +574,8 @@ mod tests {
 
     const KEEP: Duration = Duration::from_secs(60);
 
-    /// A node whose pool has room for three twins, and a decoy that takes `decoy_cap` of them.
-    async fn manager(decoy_cap: usize) -> (Arc<TwinManager>, DecoyTwin) {
+    /// A node whose pool has room for three twins.
+    async fn node(driver: Arc<MemoryDriver>) -> Arc<TwinManager> {
         let cfg: TwinsSection = serde_json::from_value(serde_json::json!({
             "driver": { "kind": "memory", "targets": {} },
             "maintain_interval_ms": 20,
@@ -599,22 +599,26 @@ mod tests {
             },
         }))
         .unwrap_or_else(|e| panic!("{e}"));
-        let driver = MemoryDriver::new();
         driver.set_service_target(
             "ssh",
             "127.0.0.1:9".parse().unwrap_or_else(|e| panic!("{e}")),
         );
-        let twins = TwinManager::start(
+        TwinManager::start(
             cfg,
             None,
             Arc::new(TestEnv::default()),
             TwinGate::new(),
             Arc::new(MemorySink::new()),
             Vec::new(),
-            Some(Arc::new(driver)),
+            Some(driver),
         )
         .await
-        .unwrap_or_else(|e| panic!("{e}"));
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A [`node`], and a decoy that takes `decoy_cap` of its twins.
+    async fn manager(decoy_cap: usize) -> (Arc<TwinManager>, DecoyTwin) {
+        let twins = node(Arc::new(MemoryDriver::new())).await;
         let decoy = DecoyTwin {
             decoy_id: "d1".into(),
             pool: "ssh".into(),
@@ -723,6 +727,50 @@ mod tests {
         drop(e);
         eventually(|| assigned(&twins) == 2).await;
         twins.shutdown().await;
+    }
+
+    /// Every decoy of a node waits for its start.
+    #[tokio::test(start_paused = true)]
+    async fn a_twin_that_takes_its_time_keeps_no_decoy_waiting() {
+        let driver = Arc::new(MemoryDriver::new());
+        driver.set_all_unhealthy(true);
+        let begun = tokio::time::Instant::now();
+        let twins = node(driver.clone()).await;
+        let took = begun.elapsed();
+        assert!(took <= Duration::from_secs(6), "{took:?}");
+        assert!(twins.metrics().kinds.values().all(|k| k.warm == 0));
+        // It joins when it is there.
+        driver.set_all_unhealthy(false);
+        eventually(|| twins.metrics().kinds.values().any(|k| k.warm > 0)).await;
+        twins.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_twin_outlives_the_node() {
+        let (twins, decoy) = manager(3).await;
+        let held = served(&twins, &decoy, "alice", "s1").await;
+        let kept = served(&twins, &decoy, "bob", "s2").await;
+        drop(kept);
+        assert_eq!(assigned(&twins), 2);
+        twins.shutdown().await;
+        let left = |twins: &TwinManager| {
+            let kinds = twins.metrics().kinds;
+            kinds
+                .values()
+                .map(|k| k.preparing + k.warm + k.assigned + k.paused + k.destroying + k.zombie)
+                .sum::<usize>()
+        };
+        assert_eq!(left(&twins), 0, "{:?}", twins.metrics());
+        assert!(held.lease().is_revoked());
+
+        // Those a switch had paused go as well.
+        let (twins, decoy) = manager(3).await;
+        let held = served(&twins, &decoy, "alice", "s1").await;
+        twins.pool().freeze("a switch").await;
+        assert!(left(&twins) > 0);
+        twins.shutdown().await;
+        assert_eq!(left(&twins), 0, "{:?}", twins.metrics());
+        drop(held);
     }
 
     #[tokio::test]

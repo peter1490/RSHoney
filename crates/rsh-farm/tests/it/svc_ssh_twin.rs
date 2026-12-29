@@ -13,7 +13,7 @@ use rsh_base::{
     SystemEnv,
 };
 use rsh_core::fleet::{Decoy, TwinPoolSpec};
-use rsh_farm::config::{NodeConfig, TwinsSection};
+use rsh_farm::config::{FakeNetSection, NodeConfig, TwinsSection};
 use rsh_proto_ssh::files::IdNames;
 use rsh_proto_ssh::{
     BackendRefusal, DirEntry, ExitStatus, FileAttributes, FileContext, FsError, HostKey,
@@ -29,6 +29,10 @@ use tokio::net::TcpListener;
 use crate::common::*;
 use crate::outbound::{action, dns, fakenet, opened};
 use crate::svc_shell_support::*;
+
+/// The same on a real machine.
+#[path = "svc_ssh_firecracker.rs"]
+mod firecracker;
 
 const POOL: &str = "ssh-twin";
 const WAIT: Duration = Duration::from_secs(30);
@@ -775,7 +779,50 @@ struct Setup {
     agent: Option<std::path::PathBuf>,
 }
 
+/// What the farm's twins are and which decoy hands sessions to them.
+struct Parts {
+    section: TwinsSection,
+    fakenet: Option<FakeNetSection>,
+    pool: TwinPoolSpec,
+    decoy: Box<dyn Fn(&Fleet) -> Decoy + Send>,
+}
+
 async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir) {
+    let mut section = twins(target);
+    if let Some(idle) = setup.idle_ms {
+        section.pool.kinds[0].session_idle_limit_ms = idle;
+    }
+    let net = setup.fakenet.then(|| fakenet(None));
+    if net.is_some() {
+        section.pool.kinds[0].spec.network = serde_json::from_value(serde_json::json!({
+            "subnet": "127.0.0.0/30",
+            "twin_address": "127.0.0.1",
+        }))
+        .unwrap();
+    }
+    if let Some(socket) = &setup.agent {
+        section.driver = serde_json::from_value(serde_json::json!({
+            "kind": "agent", "config": { "socket": socket, "driver": "memory" },
+        }))
+        .unwrap();
+        // Behind an agent the desired pool is checked against the kind, here a container
+        // standing in for the pool's virtual machine.
+        section.identities.insert(
+            POOL.into(),
+            serde_json::from_value(serde_json::json!({ "stands_in_for": "firecracker" })).unwrap(),
+        );
+    }
+    let parts = Parts {
+        section,
+        fakenet: net,
+        pool: pool_spec(),
+        decoy: Box::new(twin_decoy),
+    };
+    farm_of(parts, setup).await
+}
+
+/// A farm with `parts`; of `setup`, only the descriptor and the host key.
+async fn farm_of(parts: Parts, setup: Setup) -> (Farm, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let text = std::fs::read_to_string(fixtures().join("illustrative-ssh.yaml")).unwrap();
     let descriptor = dir.path().join("ssh.yaml");
@@ -794,30 +841,12 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
         std::fs::write(&path, k).unwrap();
         path
     });
-    let mut section = twins(target);
-    if let Some(idle) = setup.idle_ms {
-        section.pool.kinds[0].session_idle_limit_ms = idle;
-    }
-    let net = setup.fakenet.then(|| fakenet(None));
-    if net.is_some() {
-        section.pool.kinds[0].spec.network = serde_json::from_value(serde_json::json!({
-            "subnet": "127.0.0.0/30",
-            "twin_address": "127.0.0.1",
-        }))
-        .unwrap();
-    }
-    if let Some(socket) = setup.agent {
-        section.driver = serde_json::from_value(serde_json::json!({
-            "kind": "agent", "config": { "socket": socket, "driver": "memory" },
-        }))
-        .unwrap();
-        // Behind an agent the desired pool is checked against the kind, here a container
-        // standing in for the pool's virtual machine.
-        section.identities.insert(
-            POOL.into(),
-            serde_json::from_value(serde_json::json!({ "stands_in_for": "firecracker" })).unwrap(),
-        );
-    }
+    let Parts {
+        section,
+        fakenet: net,
+        pool,
+        decoy,
+    } = parts;
     let farm = Farm::start(FarmOpts {
         configure: Some(Box::new(move |c: &mut NodeConfig, _| {
             shell_catalog(c);
@@ -836,8 +865,8 @@ async fn twin_farm(target: SocketAddr, setup: Setup) -> (Farm, tempfile::TempDir
                 put("ssh-hostkey", "twin-key", key);
             }
         })),
-        twin_pools: vec![pool_spec()],
-        decoys_from: Some(Box::new(|f: &Fleet| vec![twin_decoy(f)])),
+        twin_pools: vec![pool],
+        decoys_from: Some(Box::new(move |f: &Fleet| vec![decoy(f)])),
         ..FarmOpts::default()
     })
     .await;
@@ -1498,10 +1527,14 @@ fn twin_ids(events: &[serde_json::Value]) -> std::collections::BTreeSet<String> 
         .collect()
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
+async fn until(what: &str, done: impl FnMut() -> bool) {
+    until_within(what, WAIT, done).await;
+}
+
+async fn until_within(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < WAIT, "not in time: {what}");
+        assert!(start.elapsed() < within, "not in time: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
