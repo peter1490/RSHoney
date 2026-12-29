@@ -561,9 +561,18 @@ impl Server {
             return Err(TwinError::UnknownKind(spec.kind.to_string()).into());
         };
         if own != spec {
+            // Which part, so that the operator knows where to look.
+            let parts = [
+                ("services", own.services != spec.services),
+                ("limits", own.limits != spec.limits),
+                ("network", own.network != spec.network),
+                ("backend", own.backend != spec.backend),
+            ];
+            let differing: Vec<&str> = parts.iter().filter(|p| p.1).map(|p| p.0).collect();
             return Err(TwinError::Config(format!(
-                "the spec of kind {} differs from the twin agent's",
-                spec.kind
+                "the spec of kind {} differs from the twin agent's ({})",
+                spec.kind,
+                differing.join(", ")
             ))
             .into());
         }

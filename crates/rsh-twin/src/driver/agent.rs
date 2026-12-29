@@ -67,10 +67,9 @@ fn d_max_frame() -> usize {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentBackend {
+    /// The only driver `rsh-twin-agent` runs.
     #[default]
     Firecracker,
-    Docker,
-    Qemu,
     /// Tests only.
     Memory,
 }
@@ -80,8 +79,6 @@ impl AgentBackend {
     pub fn name(self) -> &'static str {
         match self {
             Self::Firecracker => "firecracker",
-            Self::Docker => "docker",
-            Self::Qemu => "qemu",
             Self::Memory => "memory",
         }
     }

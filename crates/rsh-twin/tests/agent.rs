@@ -430,7 +430,7 @@ async fn only_the_agents_own_twins_are_made() {
     more.limits.memory_mib += 1;
     let e = client.prepare(&id(10), &more).await.expect_err("refused");
     assert!(
-        matches!(&e, TwinError::Config(why) if why.contains("differs")),
+        matches!(&e, TwinError::Config(why) if why.contains("differs") && why.contains("(limits)")),
         "{e}"
     );
     let mut other = docker_spec("mail");
