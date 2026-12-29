@@ -145,6 +145,11 @@ twin_shell:
   service: ssh                     # the twin kind's service that speaks SSH
   fallback: emulator               # emulator | refuse: when no twin can be had
   fallback_after_twin: refuse      # the same, for an actor this decoy gave a twin before
+  fallback_after_emulator: emulator  # emulator | twin: what an actor the emulator answered
+                                   # gets afterwards: the emulator again, or a twin as anybody
+  emulator_memory_secs: 3600       # how long that holds after the emulator last answered
+  keep_secs: 900                   # how long an actor's twin is kept without a connection;
+                                   # 0: it goes with the last one
   host_keys: [twin-ed25519]        # ssh-hostkey/<name> public key lines the twin may present;
                                    # absent: the key is recorded, not checked
   connect_timeout_ms: 5000
@@ -262,17 +267,37 @@ twin image have to agree.
 
 ## Sessions on the twin
 
-- **When.** At the first session channel after a login the honey table accepted. One twin a
-  connection, shared by its channels and by forwarded channels (`forwarding`), acquired once
-  (the pool's usual qualification; the session's honey login is among its facts). It is given
-  back, with a `detached` event, when the connection ends.
+- **When.** At the first session channel after a login the honey table accepted (the pool's
+  usual qualification; the session's honey login is among its facts).
+- **One actor, one machine.** A twin is held per decoy and actor key, not per connection: the
+  actor's connections share it, at once or one after the other (forwarded channels too,
+  `forwarding`), and it is kept for `keep_secs` after the last of them, so that `scp payload`
+  and then `ssh ./payload` find the same disk and what was left running is still there. Each
+  connection logs in to it by itself, with its own account and password; connections that come
+  together wait for one acquisition. The pool's limits hold: its session and idle limits and
+  the decoy's `max_session_seconds` end a kept twin too, it counts against the decoy's
+  `max_concurrent` and the pool's size, and when there is no place the kept twin without a
+  connection that was left longest ago is given up for another actor. A twin no connection was
+  served by is not kept. Without an actor key (`state.actor_key: none`) a twin is one
+  connection's. The key is what the node's configuration makes it (the source address by
+  default): intruders who share it share the machine. Held by the twin manager
+  (`TwinManager::share_for`), for other stream services to use.
+- **Switches.** Stopping one session ends its connection; the twin goes when that was the only
+  one that held it (or, kept without one, the last). A stopped decoy, a pool freeze, the node
+  or twin-farm switch and a desired state that takes the decoy's twins away end its kept twins.
+- **Fake internet.** The session directory gives one session for a twin's address: the latest
+  connection that holds it, and the last one while none does (it cannot mark that it is gone).
+  Fetch grants last as long as the twin.
 - **Fallback.** No twin policy, a refusal of the pool, a twin that does not answer, presents
   another host key or refuses the login: `fallback` (`emulator`, or `refuse`: the channel is
   refused), with a `rshoney.twin` `unavailable` event and its reason. A login that is not a
   honey one gets the emulator. A login without a password the farm can use (a public key)
-  gets the fallback. An actor this decoy gave a twin before is answered by
-  `fallback_after_twin` whenever it gets no twin, across connections, and across restarts when
-  the node's state store survives them (`state.kind: bus_kv`).
+  gets the fallback. An actor this decoy gave a twin before, or is giving one in another
+  connection (asked again when this connection got none), is answered by
+  `fallback_after_twin`, across connections, and across restarts when the node's state store
+  survives them (`state.kind: bus_kv`). An actor the emulator answered keeps it for
+  `emulator_memory_secs` (`fallback_after_emulator`), so that it does not meet a second machine
+  once a twin is free.
 - **Login to the twin.** As the account the intruder used (a `DOMAIN\` part dropped), with the
   password they used. The password is in the credential event and nowhere else. The farm
   greets the twin with a captured OpenSSH client's identification and algorithms, asks for no
@@ -363,7 +388,8 @@ With the defaults, one connection holds at most:
 
 With `twin_shell`, a connection also holds one SSH connection to its twin, per shell channel the
 typed bytes (`max_typed_bytes`) and a bounded screen model, and uploads in the engine's upload
-budget until they are stored. The twins themselves are bounded by the pool and its quotas.
+budget until they are stored. The twins themselves, kept ones included, are bounded by the
+pool and its quotas.
 
 A source may have `limits.max_sessions_per_source` (64) connections, each with budgets of its
 own: 4 GiB of upload budget alone, if it fills them all. There is no budget over the node.
@@ -426,14 +452,16 @@ Not verified: a Firecracker twin end to end, and an image other than the lab's.
   its logs).
 - Password logins only: a public key login gets the fallback. A password that is not UTF-8
   cannot be used.
-- A twin lives as long as the connection: its disk, and processes left in the background, are
-  gone when the intruder returns.
+- A kept twin goes after `keep_secs`, or at the pool's limits: an intruder who returns later
+  finds a fresh disk.
+- Forwarding by itself (a decoy with `forwarding` and no `twin_shell`) shares a twin between
+  the actor's channels and does not keep it.
 - Port forwarding is not done by the twin's `sshd`; `forwarding` rules decide, and a
   forwarded channel alone does not count as the actor having seen the twin.
 - The decoy's host keys are not the twin's (`cat /etc/ssh/*.pub` in the twin shows others):
   the image has to be given the decoy's keys.
-- An actor answered by the emulator earlier may later get a twin. Without an actor key
-  (`state.actor_key: none`) nothing is remembered across connections.
+- Without an actor key (`state.actor_key: none`) nothing is remembered across connections.
+  Forwarded channels do not ask whether the actor met the emulator.
 - russh does not offer the `umac` MACs of the captured client, and sends no break.
 - A channel the client reads slowly can hold up the others of its connection (one SSH
   connection to the twin, flow control per channel as russh has it).

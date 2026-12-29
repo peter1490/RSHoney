@@ -107,6 +107,17 @@ pub struct ServiceDescriptor {
     pub tls: Option<crate::shared::tls::TlsRef>,
 }
 
+/// What a connection of an actor the emulator answered before gets (`twin_shell`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterEmulator {
+    /// The emulator: who met it keeps it for a while.
+    #[default]
+    Emulator,
+    /// A twin, when one can be had.
+    Twin,
+}
+
 /// What answers a session that gets no twin.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +152,17 @@ pub struct TwinShellSpec {
     /// The same for an actor this decoy gave a twin before, who would meet another machine.
     #[serde(default = "refuse")]
     pub fallback_after_twin: TwinFallback,
+    /// What an actor the emulator answered gets afterwards: the emulator again, or a twin like
+    /// anybody.
+    #[serde(default)]
+    pub fallback_after_emulator: AfterEmulator,
+    /// How long after the emulator last answered an actor that holds. Zero: not at all.
+    #[serde(default = "default_emulator_memory")]
+    pub emulator_memory_secs: u64,
+    /// How long an actor's twin is kept after its last connection, for its next one; within
+    /// the pool's session and idle limits. Zero: it goes with the last connection.
+    #[serde(default = "default_keep")]
+    pub keep_secs: u64,
     /// Names of `ssh-hostkey` documents (public key lines): the keys the twin may present.
     /// Empty: whatever it presents is recorded and not checked.
     #[serde(default)]
@@ -217,6 +239,14 @@ impl Default for TwinShellLimits {
 
 fn refuse() -> TwinFallback {
     TwinFallback::Refuse
+}
+
+fn default_emulator_memory() -> u64 {
+    3600
+}
+
+fn default_keep() -> u64 {
+    900
 }
 
 fn default_twin_connect() -> u64 {

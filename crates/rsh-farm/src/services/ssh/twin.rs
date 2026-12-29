@@ -4,12 +4,13 @@
 //! twin and logs in to its SSH server as the same account with the same password; from then on
 //! shells and commands are carried there ([`channel`]) and SFTP and SCP work on its files
 //! ([`files`]). The engine goes on serving the client: identification, algorithms, host keys
-//! and authentication are the persona's. One twin is held per connection, shared with the
-//! channels forwarding hands to it, and released when the connection ends.
+//! and authentication are the persona's. The connections of one actor hold one twin, shared
+//! with the channels forwarding hands to it and kept for a while after the last
+//! ([`TwinManager::share_for`]); each logs in to it by itself.
 //!
 //! When no twin can be had, the descriptor says whether the emulator answers or the session
 //! is refused, separately for an actor this decoy gave a twin before, who knows what that
-//! machine looks like.
+//! machine looks like. Who was answered by the emulator keeps it for a while.
 
 mod channel;
 mod client;
@@ -42,12 +43,12 @@ use self::evidence::{Evidence, EvidenceLimits, Origin};
 use self::files::TwinFs;
 use self::record::Tape;
 use self::sftp::SftpLimits;
-use super::descriptor::{TwinFallback, TwinShellLimits, TwinShellSpec};
+use super::descriptor::{AfterEmulator, TwinFallback, TwinShellLimits, TwinShellSpec};
 use super::shell::ActiveGuard;
 use super::telemetry::{Note, Telemetry};
 use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::auth::HoneyAuth;
-use crate::twin::{DecoyTwin, QualifiedActor, Refusal, TwinManager, TwinSlot};
+use crate::twin::{DecoyTwin, QualifiedActor, Refusal, TwinManager, TwinShare};
 
 /// Descriptor kind of an SSH host key, private or public.
 const KIND_HOST_KEY: &str = "ssh-hostkey";
@@ -58,7 +59,7 @@ const MAX_TAPES: usize = 64;
 /// second one would end the first when either is released.
 #[derive(Default)]
 pub(crate) struct SharedSlot {
-    slot: tokio::sync::Mutex<Option<Arc<TwinSlot>>>,
+    slot: tokio::sync::Mutex<Option<Arc<TwinShare>>>,
 }
 
 impl SharedSlot {
@@ -67,8 +68,8 @@ impl SharedSlot {
     /// time.
     pub async fn acquire(
         &self,
-        acquire: impl Future<Output = Result<TwinSlot, Refusal>>,
-    ) -> Result<Arc<TwinSlot>, Refusal> {
+        acquire: impl Future<Output = Result<TwinShare, Refusal>>,
+    ) -> Result<Arc<TwinShare>, Refusal> {
         let mut slot = self.slot.lock().await;
         if let Some(held) = slot.as_ref() {
             return Ok(held.clone());
@@ -94,6 +95,10 @@ pub(crate) struct TwinShell {
     service: String,
     fallback: TwinFallback,
     fallback_after_twin: TwinFallback,
+    after_emulator: AfterEmulator,
+    emulator_memory_secs: u64,
+    /// How long an actor's twin is kept without a connection.
+    keep: Duration,
     /// The keys the twin may present; any when empty.
     expected: Arc<Vec<PublicKey>>,
     profile: Profile,
@@ -164,6 +169,9 @@ impl TwinShell {
             service: spec.service.clone(),
             fallback: spec.fallback,
             fallback_after_twin: spec.fallback_after_twin,
+            after_emulator: spec.fallback_after_emulator,
+            emulator_memory_secs: spec.emulator_memory_secs,
+            keep: Duration::from_secs(spec.keep_secs),
             expected: Arc::new(expected),
             profile,
             connect_timeout: Duration::from_millis(spec.connect_timeout_ms),
@@ -212,8 +220,8 @@ pub(crate) struct Attached {
     link: Arc<Link>,
     /// Its files, for SFTP and SCP.
     pub files: Arc<TwinFs>,
-    /// The connection's twin.
-    slot: Arc<TwinSlot>,
+    /// The connection's hold of its twin.
+    slot: Arc<TwinShare>,
     id: String,
     pool: String,
     /// The account logged in to on it.
@@ -283,34 +291,44 @@ impl TwinConn {
     async fn choose(&self) -> Outcome {
         let decoy = &self.ctx.conn.decoy_id;
         let actor = self.ctx.actor.as_deref();
-        let had_twin = match (&self.shared.path, actor) {
+        let known = match (&self.shared.path, actor) {
             (Some(path), Some(actor)) => {
                 path.manager.recall_actor(decoy, actor).await;
-                path.manager
-                    .qualified_actor(decoy, actor)
-                    .is_some_and(|q| q.had_twin)
+                path.manager.qualified_actor(decoy, actor)
             }
-            _ => false,
+            _ => None,
         };
-        let fallback = if had_twin {
-            self.shared.fallback_after_twin
-        } else {
-            self.shared.fallback
-        };
-        let given = |f| match f {
-            TwinFallback::Emulator => Outcome::Emulator,
-            TwinFallback::Refuse => Outcome::Refused,
+        let had_twin = known.as_ref().is_some_and(|q| q.had_twin);
+        let fallback = |had_twin| {
+            if had_twin {
+                self.shared.fallback_after_twin
+            } else {
+                self.shared.fallback
+            }
         };
         let Some(path) = &self.shared.path else {
-            return given(fallback);
+            return match fallback(had_twin) {
+                TwinFallback::Emulator => Outcome::Emulator,
+                TwinFallback::Refuse => Outcome::Refused,
+            };
         };
+        let met_emulator = !had_twin
+            && self.shared.after_emulator == AfterEmulator::Emulator
+            && known.as_ref().is_some_and(|q| {
+                q.met_emulator_at != 0
+                    && rsh_base::unix_seconds(path.manager.env().as_ref())
+                        .saturating_sub(q.met_emulator_at)
+                        < self.shared.emulator_memory_secs
+            });
+        if met_emulator {
+            return self.emulator(path);
+        }
         let login = self.login.lock().clone();
         let Some(login) = login.filter(|l| l.honey) else {
             // Not a login a twin is for.
-            return if had_twin {
-                given(fallback)
-            } else {
-                Outcome::Emulator
+            return match (had_twin, fallback(had_twin)) {
+                (true, TwinFallback::Refuse) => Outcome::Refused,
+                _ => self.emulator(path),
             };
         };
         match self.attach(path, &login).await {
@@ -336,9 +354,32 @@ impl TwinConn {
                     ..TwinDetail::default()
                 })
                 .await;
-                given(fallback)
+                // Asked again: another connection of the actor may have met the twin
+                // meanwhile.
+                let session = &self.ctx.conn.session_id;
+                let had_twin = had_twin
+                    || actor.is_some_and(|a| path.manager.actor_has_twin(decoy, a, session));
+                match fallback(had_twin) {
+                    TwinFallback::Emulator => self.emulator(path),
+                    TwinFallback::Refuse => Outcome::Refused,
+                }
             }
         }
+    }
+
+    /// The emulator answers, and the actor is remembered as one it did.
+    fn emulator(&self, path: &TwinPath) -> Outcome {
+        if let Some(actor) = self.ctx.actor.as_deref() {
+            path.manager.qualify_actor(
+                &self.ctx.conn.decoy_id,
+                actor,
+                QualifiedActor {
+                    met_emulator_at: rsh_base::unix_seconds(path.manager.env().as_ref()),
+                    ..QualifiedActor::default()
+                },
+            );
+        }
+        Outcome::Emulator
     }
 
     /// A twin, logged in to; or the twin it got as far as, and why not.
@@ -366,7 +407,9 @@ impl TwinConn {
         facts.honey_credential_used = true;
         let requester = TwinManager::requester(actor, conn.peer.ip());
         let within = Duration::from_millis(shared.limits.acquire_timeout_ms);
-        let acquire = path.manager.acquire_for(&path.decoy, &facts, &requester);
+        let acquire = path
+            .manager
+            .share_for(&path.decoy, actor, &facts, &requester, shared.keep);
         // Dropping the wait leaves the acquisition to finish and give its twin back.
         let slot = tokio::select! {
             slot = tokio::time::timeout(within, self.slot.acquire(acquire)) => slot
@@ -374,8 +417,11 @@ impl TwinConn {
                 .map_err(|refusal| (None, refusal.to_string()))?,
             () = self.ctx.cancel.cancelled() => return Err((None, "the session ended".into())),
         };
-        let id = slot.lease.twin_id().to_string();
-        let failed = |why: String| (Some(id.clone()), why);
+        let id = slot.lease().twin_id().to_string();
+        let failed = |why: String| {
+            slot.failed();
+            (Some(id.clone()), why)
+        };
         let user = super::account(&login.principal, &login.username);
         let telemetry = self.telemetry.clone();
         let misbehaved: Misbehaved = Arc::new(move |detail| {
@@ -387,7 +433,7 @@ impl TwinConn {
         });
         let login = async {
             let stream = rsh_twin::relay::connect_service(
-                &slot.lease,
+                slot.lease(),
                 &shared.service,
                 shared.connect_timeout,
             )
@@ -405,13 +451,14 @@ impl TwinConn {
             .await
             .map_err(|e| failed(e.to_string()))
         };
-        let revoked = slot.lease.revoked();
+        let revoked = slot.lease().revoked();
         let link = tokio::select! {
             link = login => link?,
             () = revoked.cancelled() => return Err(failed("the twin was taken back".into())),
             () = self.ctx.cancel.cancelled() => return Err(failed("the session ended".into())),
         };
         let link = Arc::new(link);
+        slot.shown();
         let mut detail = TwinDetail {
             id: Some(id.clone()),
             pool: Some(path.decoy.pool.clone()),
@@ -434,7 +481,7 @@ impl TwinConn {
                 request: Duration::from_millis(limits.request_timeout_ms),
             },
             shared.symlink_target_first,
-            slot.lease.revoked(),
+            slot.lease().revoked(),
         );
         Ok(Attached {
             link,
@@ -523,7 +570,7 @@ impl TwinConn {
         let limits = &self.shared.limits;
         let within = Duration::from_millis(limits.request_timeout_ms);
         let stops = Stops {
-            revoked: attached.slot.lease.revoked(),
+            revoked: attached.slot.lease().revoked(),
             cancel: self.ctx.cancel.clone(),
         };
         let opened = tokio::select! {
@@ -590,7 +637,7 @@ impl TwinConn {
                 .files
                 .flush(Duration::from_millis(self.shared.limits.flush_timeout_ms))
                 .await;
-            let reason = if attached.slot.lease.is_revoked() {
+            let reason = if attached.slot.lease().is_revoked() {
                 "the twin was taken back"
             } else {
                 "ssh connection ended"

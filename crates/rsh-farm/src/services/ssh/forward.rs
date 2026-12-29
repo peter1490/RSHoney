@@ -30,7 +30,7 @@ use super::twin::SharedSlot;
 use crate::events::Emitter;
 use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::auth::HoneyAuth;
-use crate::twin::{DecoyTwin, TwinManager, TwinSlot};
+use crate::twin::{DecoyTwin, TwinManager, TwinShare};
 
 /// Longest host name matched against the rules' patterns (longer ones match only `*`).
 const MAX_MATCHED_HOST: usize = 1024;
@@ -46,6 +46,8 @@ pub struct Forwarding {
     spec: ForwardingSpec,
     twin: Option<TwinPath>,
     auth: Arc<HoneyAuth>,
+    /// How long an actor's twin is kept without a connection (`twin_shell.keep_secs`).
+    keep: Duration,
 }
 
 impl std::fmt::Debug for Forwarding {
@@ -61,6 +63,7 @@ impl Forwarding {
     /// policy is handed to the engine then, as before).
     pub fn build(
         spec: &ForwardingSpec,
+        keep: Duration,
         ctx: &DecoyContext<'_>,
         warnings: &mut Vec<String>,
     ) -> Option<Arc<Self>> {
@@ -88,6 +91,7 @@ impl Forwarding {
             spec: spec.clone(),
             twin,
             auth: Arc::new(ctx.auth.clone()),
+            keep,
         }))
     }
 
@@ -215,8 +219,11 @@ impl ConnForward {
             return None;
         }
         // Counted by the pool's quotas against the actor key and the source address.
-        let requester = TwinManager::requester(self.ctx.actor.as_deref(), self.ctx.conn.peer.ip());
-        let acquiring = twin.manager.acquire_for(&twin.decoy, &facts, &requester);
+        let actor = self.ctx.actor.as_deref();
+        let requester = TwinManager::requester(actor, self.ctx.conn.peer.ip());
+        let acquiring =
+            twin.manager
+                .share_for(&twin.decoy, actor, &facts, &requester, self.shared.keep);
         let acquired = match &self.slot {
             Some(shared) => shared.acquire(acquiring).await,
             None => acquiring.await.map(Arc::new),
@@ -235,8 +242,8 @@ impl ConnForward {
             }
         };
         let timeout = Duration::from_millis(self.shared.spec.direct_tcpip.twin_connect_timeout_ms);
-        let id = slot.lease.twin_id().to_string();
-        let stream = match rsh_twin::relay::connect_service(&slot.lease, service, timeout).await {
+        let id = slot.lease().twin_id().to_string();
+        let stream = match rsh_twin::relay::connect_service(slot.lease(), service, timeout).await {
             Ok(s) => s,
             Err(e) => {
                 let event = self.twin_event(
@@ -246,9 +253,11 @@ impl ConnForward {
                     Some(format!("direct-tcpip to twin service {service}: {e}")),
                 );
                 self.ctx.emitter.emit(event).await;
+                slot.failed();
                 return None;
             }
         };
+        slot.shown();
         let mut detail = TwinDetail {
             id: Some(id.clone()),
             pool: Some(twin.decoy.pool.clone()),
@@ -307,7 +316,7 @@ impl ForwardPolicy for ConnForward {
 /// engine drops the stream.
 struct TwinChannel {
     stream: TcpStream,
-    slot: Option<Arc<TwinSlot>>,
+    slot: Option<Arc<TwinShare>>,
     emitter: Arc<Emitter>,
     pool: String,
     id: String,

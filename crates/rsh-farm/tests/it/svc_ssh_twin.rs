@@ -556,6 +556,8 @@ struct TwinHandler {
     keys: HostKeySet,
     log: Arc<Log>,
     refuse: Arc<AtomicBool>,
+    /// The next login is answered only after this many milliseconds.
+    hold_ms: Arc<AtomicU64>,
     programs: Programs,
     files: Arc<MemFs>,
 }
@@ -572,7 +574,9 @@ impl AuthPolicy for TwinHandler {
             CapturedSecret::Plaintext { password } if password == PASSWORD);
         self.log.push(format!("login {user} right {right}"));
         let accept = right && !self.refuse.load(Ordering::SeqCst);
+        let hold = Duration::from_millis(self.hold_ms.swap(0, Ordering::SeqCst));
         Box::pin(async move {
+            tokio::time::sleep(hold).await;
             if accept {
                 AuthDecision::Accept { principal: user }
             } else {
@@ -620,6 +624,7 @@ struct EngineTwin {
     addr: SocketAddr,
     log: Arc<Log>,
     refuse: Arc<AtomicBool>,
+    hold_ms: Arc<AtomicU64>,
     files: Arc<MemFs>,
     connections: Arc<AtomicU64>,
     key: String,
@@ -630,6 +635,7 @@ async fn engine_twin() -> EngineTwin {
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(Log::default());
     let refuse = Arc::new(AtomicBool::new(false));
+    let hold_ms = Arc::new(AtomicU64::new(0));
     let files = Arc::new(MemFs::new());
     let connections = Arc::new(AtomicU64::new(0));
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
@@ -653,6 +659,7 @@ async fn engine_twin() -> EngineTwin {
         keys,
         log: log.clone(),
         refuse: refuse.clone(),
+        hold_ms: hold_ms.clone(),
         programs: Programs(log.clone()),
         files: files.clone(),
     });
@@ -673,6 +680,7 @@ async fn engine_twin() -> EngineTwin {
         addr,
         log,
         refuse,
+        hold_ms,
         files,
         connections,
         key: public,
@@ -1418,6 +1426,152 @@ async fn an_actor_given_a_twin_does_not_meet_the_emulator_later() {
     farm.wait_summaries(2).await;
     farm.stop().await;
     // Across a restart it is the twin manager's memory, kept in the state store.
+}
+
+/// The twins the farm's pool has handed out and not taken back.
+fn assigned(farm: &Farm) -> usize {
+    let metrics = farm.node().twins().unwrap().metrics();
+    metrics.kinds.values().map(|k| k.assigned).sum()
+}
+
+fn twin_ids(events: &[serde_json::Value]) -> std::collections::BTreeSet<String> {
+    twin_events(events, "attached")
+        .iter()
+        .map(|e| str_at(e, "/rshoney/twin/id").to_owned())
+        .collect()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < WAIT, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const ON_TWIN: &str = "uid=1000(admin) twin\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actors_connections_hold_one_twin() {
+    for (setting, twins) in [("", 1), ("  keep_secs: 0\n", 2)] {
+        let twin = engine_twin().await;
+        let (mut farm, _dir) = twin_farm(
+            twin.addr,
+            Setup {
+                twin_shell: setting.into(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        // One after the other.
+        for n in 1..=2 {
+            let ssh = login(&farm).await;
+            assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+            drop(ssh);
+            farm.wait_summaries(n).await;
+        }
+        let events = farm.event_values();
+        assert_eq!(twin_ids(&events).len(), twins, "{setting:?}: {events:?}");
+        // Two at once.
+        let (a, b) = tokio::join!(login(&farm), login(&farm));
+        let (x, y) = tokio::join!(exec(&a, "id"), exec(&b, "id"));
+        assert_eq!((x.out(), y.out()), (ON_TWIN.into(), ON_TWIN.into()));
+        drop((a, b));
+        let events = farm.wait_summaries(4).await;
+        // Each session says when it took the twin and when it left, and logged in by itself.
+        assert_eq!(twin_events(&events, "attached").len(), 4, "{events:?}");
+        assert_eq!(twin_events(&events, "detached").len(), 4, "{events:?}");
+        let logins = twin.log.lines();
+        let logins = logins.iter().filter(|l| l.starts_with("login ")).count();
+        assert_eq!(logins, 4);
+        if twins == 1 {
+            assert_eq!(twin_ids(&events).len(), 1, "{events:?}");
+            assert_eq!(assigned(&farm), 1, "kept without a connection");
+        } else {
+            until("the twins are released", || assigned(&farm) == 0).await;
+        }
+        farm.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actor_answered_by_the_emulator_keeps_it_for_a_while() {
+    for (setting, wait_ms, twin_later) in [
+        ("", 0, false),
+        ("  fallback_after_emulator: twin\n", 0, true),
+        ("  emulator_memory_secs: 1\n", 2100, true),
+    ] {
+        let twin = engine_twin().await;
+        let (mut farm, _dir) = twin_farm(
+            twin.addr,
+            Setup {
+                twin_shell: setting.into(),
+                ..Setup::default()
+            },
+        )
+        .await;
+        twin.refuse.store(true, Ordering::SeqCst);
+        let ssh = login(&farm).await;
+        let run = exec(&ssh, "id").await;
+        assert!(!run.refused && !run.out().contains("twin"), "{run:?}");
+        drop(ssh);
+        farm.wait_summaries(1).await;
+        // A twin can be had again.
+        twin.refuse.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        let ssh = login(&farm).await;
+        let run = exec(&ssh, "id").await;
+        assert_eq!(run.out() == ON_TWIN, twin_later, "{setting:?}: {run:?}");
+        drop(ssh);
+        let events = farm.wait_summaries(2).await;
+        let attached = twin_events(&events, "attached").len();
+        assert_eq!(attached, usize::from(twin_later), "{setting:?}");
+        farm.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_without_a_twin_asks_again_whether_its_actor_has_one() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let first = login(&farm).await;
+    let second = login(&farm).await;
+    // The first connection is still logging in to the twin when the second is turned away.
+    twin.hold_ms.store(2000, Ordering::SeqCst);
+    let first = tokio::spawn(async move { (exec(&first, "id").await, first) });
+    twin.log.wait_for("login ").await;
+    twin.refuse.store(true, Ordering::SeqCst);
+    let run = exec(&second, "id").await;
+    assert!(
+        run.refused && run.stdout.is_empty(),
+        "another machine: {run:?}"
+    );
+    let (run, first) = first.await.unwrap();
+    assert_eq!(run.out(), ON_TWIN, "{run:?}");
+    drop((first, second));
+    farm.wait_summaries(2).await;
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_decoy_takes_the_kept_twin_with_it() {
+    let twin = engine_twin().await;
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    drop(ssh);
+    farm.wait_summaries(1).await;
+    assert_eq!(assigned(&farm), 1);
+    let decoy = farm.fleet.decoy.to_string();
+    farm.node().safety().kill_decoy(decoy.clone(), "test");
+    until("the twin is released", || assigned(&farm) == 0).await;
+    farm.node().safety().release_decoy(&decoy);
+    let ssh = login(&farm).await;
+    assert_eq!(exec(&ssh, "id").await.out(), ON_TWIN);
+    drop(ssh);
+    let events = farm.wait_summaries(2).await;
+    assert_eq!(twin_ids(&events).len(), 2, "{events:?}");
+    farm.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

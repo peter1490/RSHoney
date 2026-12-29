@@ -178,7 +178,11 @@ impl SshInstance {
         if desc.tls.is_some() {
             warnings.push("tls is ignored by the ssh service".into());
         }
-        let forwarding = Forwarding::build(&desc.forwarding, ctx, &mut warnings);
+        let keep = desc
+            .twin_shell
+            .as_ref()
+            .map_or(Duration::ZERO, |t| Duration::from_secs(t.keep_secs));
+        let forwarding = Forwarding::build(&desc.forwarding, keep, ctx, &mut warnings);
         let twin_shell = desc
             .twin_shell
             .as_ref()
