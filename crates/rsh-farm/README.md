@@ -223,7 +223,12 @@ session and idle limits and per-twin limits (`vcpus` × 1000 millicores, memory,
 bandwidth) the smaller of node and desired; at every apply, `max_size` caps the pool's
 sessions in use (0 refuses), `max_session_seconds` ends a twin session (watchdog) and caps
 relays, `idle_timeout_seconds` caps relay idle time; `min_warm` is applied live. Decoy egress
-modes are mapped onto twin networks (`SERVICES.md`, stream hand-over).
+modes are mapped onto twin networks (`SERVICES.md`, stream hand-over). One limit is not always
+lowered: `disk_mib` stays the kind's where a twin's disks do not take their size from it (a
+private copy of an image, the drives a snapshot was taken with, a container's `tmpfs` mounts),
+since a smaller limit would refuse every twin of the kind. The start logs a `twin pool sizing`
+note with the two values and the reason. To give such twins a smaller disk, build a smaller
+image.
 
 A pool's `hypervisor`, `image`, `image_sha256`, `profile` and `dressed` are applied or the
 pool is refused: it then gives no twin (sessions stay with the engine), the node logs an

@@ -119,6 +119,30 @@ pub struct FirecrackerSpec {
     pub jail_files: Vec<JailFile>,
 }
 
+impl FirecrackerSpec {
+    /// What gives a disk of this kind its size, when `limits.disk_mib` does not.
+    pub(crate) fn fixed_disk(&self) -> Option<&'static str> {
+        match &self.source {
+            FirecrackerSource::Boot {
+                rootfs: DiskMode::PrivateCopy,
+                ..
+            } => Some("its root disk is a private copy, as large as its image"),
+            FirecrackerSource::Snapshot { .. }
+                if self
+                    .jail_files
+                    .iter()
+                    .any(|f| f.mode == DiskMode::PrivateCopy) =>
+            {
+                Some("its snapshot's disks are private copies, as large as their images")
+            }
+            FirecrackerSource::Snapshot { .. } if self.scratch_drive_id.is_some() => {
+                Some("its scratch drive has the size its snapshot was taken with")
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A host file made visible inside the jail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

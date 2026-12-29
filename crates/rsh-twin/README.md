@@ -338,7 +338,8 @@ taken with. The disks a snapshot names are `jail_files`; one that the guest writ
 - **A private copy** (`private_copy`) is made inside the jail or the runtime directory, owned by
   the jail uid. It shares blocks when the file system can (`FICLONE`: XFS, btrfs) and otherwise
   keeps the image's holes. The image is only read. The image must be no larger than
-  `limits.disk_mib`. Before copying, the driver checks that the file system can hold this disk,
+  `limits.disk_mib`: the image sets the disk's size, not the limit, so a farm does not lower
+  `disk_mib` of such a kind to a pool's (`TwinSpec::disk_held_above`). Before copying, the driver checks that the file system can hold this disk,
   every disk that other twins may still fill, and `disk_reserve_mib`; a shared copy counts in
   full, because every write to it can take new space. Without reflink, allow `prepare_ms` for
   the copy of the image's data.

@@ -688,7 +688,8 @@ pub fn desired_conflicts(cfg: &TwinsSection, pools: &[TwinPoolSpec]) -> Vec<Stri
 /// Sizes the pool's kinds from the desired state's `twin_pools` before the pool is built
 /// (the node's configuration stays the upper bound): warm twins `min(min_warm, max_twins)`,
 /// twins of the kind `min(max_twins, max_size)`, session and idle limits and per-twin
-/// resource limits the smaller of the two. A container kind's unpinned image is pinned to
+/// resource limits the smaller of the two (but a `disk_mib` the kind's disks do not take
+/// their size from is kept, [`rsh_twin::TwinSpec::disk_held_above`]). A container kind's unpinned image is pinned to
 /// its pool's digest; a pool the kind cannot honour ([`pool_conflicts`]) sizes nothing, and
 /// a kind whose every pool is refused keeps no warm twin. Returns what could not be applied.
 pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<String> {
@@ -754,6 +755,16 @@ pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<
             k.session_idle_limit_ms = k.session_idle_limit_ms.min(ms(d)).max(1);
         }
         let l = &spec.limits;
+        // A limit under a disk the kind does not size from it would refuse every twin.
+        let held = Some(l.disk_mib)
+            .filter(|d| *d > 0)
+            .and_then(|d| k.spec.disk_held_above(d));
+        if let Some(why) = &held {
+            notes.push(format!(
+                "twin pool {}: disk_mib stays {}, not the pool's {}: {why}",
+                spec.name, k.spec.limits.disk_mib, l.disk_mib
+            ));
+        }
         let r = &mut k.spec.limits;
         if l.vcpus > 0 {
             r.cpu_millis = r.cpu_millis.min(l.vcpus.saturating_mul(1000));
@@ -761,7 +772,7 @@ pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<
         if l.memory_mib > 0 {
             r.memory_mib = r.memory_mib.min(l.memory_mib);
         }
-        if l.disk_mib > 0 {
+        if l.disk_mib > 0 && held.is_none() {
             r.disk_mib = r.disk_mib.min(l.disk_mib);
         }
         if l.bandwidth_kbps > 0 {
@@ -3443,6 +3454,49 @@ mod tests {
             ),
             ["twin pool gw: dressed: the pool wants true, kind gw declares false"]
         );
+    }
+
+    #[test]
+    fn a_disk_its_image_sizes_is_not_lowered_to_the_pools() {
+        // The pool asks for 512 MiB; the kind has `own` and the backend given.
+        let sized = |own: u32, backend: serde_json::Value| {
+            let identity = serde_json::json!({ "image": "registry:5000/gw-twin",
+                "image_sha256": "a".repeat(64), "stands_in_for": "firecracker" });
+            let mut cfg = section("registry:5000/gw-twin", identity);
+            let spec = &mut cfg.pool.kinds[0].spec;
+            spec.limits.disk_mib = own;
+            (spec.limits.cpu_millis, spec.limits.memory_mib) = (4000, 4096);
+            spec.backend = serde_json::from_value(backend).unwrap_or_else(|e| panic!("{e}"));
+            let notes = apply_pool_sizing(&mut cfg, &[desired_pool(serde_json::json!({}))]);
+            (cfg.pool.kinds[0].spec.limits, notes)
+        };
+        let boot = |rootfs: &str| {
+            serde_json::json!({ "driver": "firecracker", "source": { "from": "boot",
+                "kernel_path": "/k", "rootfs_path": "/r", "rootfs": rootfs,
+                "network_setup": "guest", "base_boot_args": "root=/dev/vda1" } })
+        };
+        let (limits, notes) = sized(8192, boot("private_copy"));
+        assert_eq!(limits.disk_mib, 8192);
+        // The other limits are the pool's.
+        assert_eq!((limits.cpu_millis, limits.memory_mib), (1000, 256));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("twin pool gw: disk_mib stays 8192, not the pool's 512: "),
+            "{notes:?}"
+        );
+        // Nothing to lower, nothing to say.
+        assert_eq!(sized(256, boot("private_copy")).1, Vec::<String>::new());
+        // A disk the image does not size is lowered.
+        let (limits, notes) = sized(8192, boot("read_only"));
+        assert_eq!((limits.disk_mib, notes), (512, Vec::new()));
+        let tmpfs = |mib: u32| {
+            serde_json::json!({ "driver": "docker", "image": "registry:5000/gw-twin",
+                "tmpfs": [{ "path": "/tmp", "size_mib": mib }] })
+        };
+        let (limits, notes) = sized(2048, tmpfs(1024));
+        assert_eq!((limits.disk_mib, notes.len()), (2048, 1), "{notes:?}");
+        let (limits, notes) = sized(2048, tmpfs(64));
+        assert_eq!((limits.disk_mib, notes), (512, Vec::new()));
     }
 
     #[test]
