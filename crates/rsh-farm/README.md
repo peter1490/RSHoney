@@ -675,6 +675,11 @@ recording. Nothing has to be configured.
 | `ambiguous` | the address may be two owners' | none: nobody is guessed |
 | `unknown` | no session is known for it | none |
 
+A connection opened by a twin that is gone keeps the session it was opened under, as
+`after_session`, even when another actor's twin has its address by then. A twin shared by an
+actor's connections (`share_for`) is held by those that use it: kept without one, its traffic
+is `after_session` of the one that held it last.
+
 Events of outbound traffic have the twin as `source.address` and `source.port`, with
 `network.direction: outbound` and no `source.ip`. The client of the session is in
 `related.ip`. `destination.ip` is set only for a public address that is not one of the
