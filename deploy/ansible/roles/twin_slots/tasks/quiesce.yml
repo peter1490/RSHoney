@@ -25,7 +25,8 @@
   check_mode: true
   register: twin_slots_conf_next
 
-- name: Look whether the slots are up
+# `systemctl is-active`: the systemd module reads no state without setting one.
+- name: Look whether the slots are up  # noqa: command-instead-of-module
   ansible.builtin.command: systemctl is-active rsh-twin-net.service
   register: twin_slots_net_state
   changed_when: false
@@ -39,7 +40,7 @@
   block:
     # Not stopped with the rest: what it is finding has to be acted on. The unit
     # fails after 3 minutes (TimeoutStartSec=), before these retries end.
-    - name: Let a check that is running finish
+    - name: Let a check that is running finish  # noqa: command-instead-of-module
       ansible.builtin.command: systemctl is-active rsh-twin-net-check.service
       register: twin_slots_check_state
       until: twin_slots_check_state.stdout not in ['activating', 'deactivating']

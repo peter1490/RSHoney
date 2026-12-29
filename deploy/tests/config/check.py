@@ -785,7 +785,8 @@ def check_contained_twins_are_not_started() -> None:
             service = task.get("ansible.builtin.systemd_service") or {}
             command = str(task.get("ansible.builtin.command", ""))
             units = [service.get("name"), *(task.get("loop") or [] if service else [])]
-            starts = service.get("state") and any("rsh-twin" in str(unit) for unit in units)
+            # Stopping is allowed: it is what a contained host already is.
+            starts = service.get("state") not in (None, "stopped") and any("rsh-twin" in str(unit) for unit in units)
             if starts or "twin-net.sh check" in command:
                 seen += 1
                 if "twin_slots_contained" not in f"{service.get('state')} {task.get('when')}":
