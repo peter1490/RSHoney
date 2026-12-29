@@ -20,6 +20,7 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -190,6 +191,12 @@ fn slot_address(i: u8) -> Ipv4Addr {
     Ipv4Addr::new(10, 97, i, 2)
 }
 
+/// The user of slot `i`, numbered as the slot script of a farm numbers them. It replaces
+/// the jailer's, `UID`; the group, which is also `UID`, is every slot's.
+fn slot_uid(i: u8) -> u32 {
+    UID + 1 + u32::from(i)
+}
+
 /// The two slots, as the slot script of a farm makes them: each twin's namespace holds its
 /// tap, forwards port 22 to the guest and hides the guest behind its own address. Removed
 /// when dropped, with any VM of the test still running.
@@ -225,7 +232,8 @@ impl Slots {
             run(&format!("ip netns add {ns}"));
             run(&format!("ip -n {ns} link set lo up"));
             run(&format!(
-                "ip -n {ns} tuntap add tap0 mode tap user {UID} group {UID}"
+                "ip -n {ns} tuntap add tap0 mode tap user {} group {UID}",
+                slot_uid(i)
             ));
             run(&format!("ip -n {ns} addr add {}/24 dev tap0", s.gateway));
             run(&format!("ip -n {ns} link set tap0 up"));
@@ -304,6 +312,8 @@ fn driver_config(s: &Setup) -> FirecrackerDriverConfig {
             netns: format!("/run/netns/{PREFIX}{i}").into(),
             tap: "tap0".into(),
             address: slot_address(i),
+            uid: Some(slot_uid(i)),
+            gid: None,
         })
         .collect();
     let mut jailer: JailerConfig =
@@ -496,7 +506,7 @@ fn read(path: impl AsRef<Path>) -> String {
 }
 
 /// What the host enforces on a twin's VMM, read back from the kernel.
-fn check_confinement(id: &TwinId, netns: &str) {
+fn check_confinement(id: &TwinId, netns: &str, uid: u32) {
     let pid = vmm_of(id).expect("a VMM");
     for fd in 0..3 {
         let to = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).expect("fd");
@@ -504,7 +514,8 @@ fn check_confinement(id: &TwinId, netns: &str) {
         assert_eq!(to, Path::new("/dev/null"), "fd {fd}");
     }
     let status = read(format!("/proc/{pid}/status"));
-    assert!(status.contains(&format!("Uid:\t{UID}\t{UID}")), "{status}");
+    assert!(status.contains(&format!("Uid:\t{uid}\t{uid}")), "{status}");
+    assert!(status.contains(&format!("Gid:\t{UID}\t{UID}")), "{status}");
     let namespace = std::fs::metadata(format!("/proc/{pid}/ns/net")).expect("ns");
     let slot = std::fs::metadata(format!("/run/netns/{netns}")).expect("netns");
     assert_eq!(namespace.ino(), slot.ino(), "the VMM is in {netns}");
@@ -518,6 +529,137 @@ fn check_confinement(id: &TwinId, netns: &str) {
     assert_eq!(read(cgroup.join("memory.max")), memory.to_string());
     assert_eq!(read(cgroup.join("memory.swap.max")), "0");
     assert_eq!(read(cgroup.join("pids.max")), "64");
+}
+
+/// Whether `script` succeeds as the user of slot `slot`, with no other right: what a VMM of
+/// that slot could do if a guest took it over.
+fn as_slot_user(slot: u8, script: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", script])
+        .uid(slot_uid(slot))
+        .gid(UID)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("sh")
+        .success()
+}
+
+fn jail_of(s: &Setup, id: &TwinId) -> PathBuf {
+    s.work
+        .join("jail/firecracker")
+        .join(id.as_str())
+        .join("root")
+}
+
+/// The jail is root's around a running VMM: it writes its private disk and nothing else, so
+/// it cannot fill the host's disk with files of its own.
+fn check_jail(s: &Setup, id: &TwinId, slot: u8) {
+    let jail = jail_of(s, id);
+    let disk = jail.join("rootfs");
+    // Both show that the slot's user reaches into the jail: the refusals below mean something.
+    assert!(as_slot_user(slot, &format!(": >> '{}'", disk.display())));
+    assert_eq!(
+        std::fs::metadata(&disk).expect("disk").uid(),
+        slot_uid(slot)
+    );
+    let mut dirs = vec![jail];
+    while let Some(dir) = dirs.pop() {
+        let meta = std::fs::symlink_metadata(&dir).expect("directory");
+        assert_eq!(
+            (meta.uid(), meta.mode() & 0o7777),
+            (0, 0o755),
+            "{}",
+            dir.display()
+        );
+        assert!(
+            !as_slot_user(slot, &format!(": > '{}/new'", dir.display())),
+            "a new file in {}",
+            dir.display()
+        );
+        for entry in std::fs::read_dir(&dir).expect("jail") {
+            let path = entry.expect("entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("entry");
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if meta.is_file() && path != disk {
+                assert_eq!(meta.uid(), 0, "{}", path.display());
+                assert!(
+                    !as_slot_user(slot, &format!(": >> '{}'", path.display())),
+                    "writable: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// The user of one twin's VMM can neither signal the other's nor open its disk.
+fn check_apart(s: &Setup, twins: [(&TwinId, u8); 2]) {
+    let [a, b] = twins;
+    for ((mine, slot), (theirs, _)) in [(a, b), (b, a)] {
+        let signal = |id| format!("kill -0 {}", vmm_of(id).expect("a VMM"));
+        let open = |id| format!("head -c1 '{}'", jail_of(s, id).join("rootfs").display());
+        assert!(as_slot_user(slot, &signal(mine)), "its own VMM");
+        assert!(!as_slot_user(slot, &signal(theirs)), "the other VMM");
+        assert!(as_slot_user(slot, &open(mine)), "its own disk");
+        assert!(!as_slot_user(slot, &open(theirs)), "the other disk");
+    }
+}
+
+/// Bytes of `path` in the page cache, as `mincore` tells it.
+fn resident(path: &Path) -> u64 {
+    const SCRIPT: &str = "
+import ctypes, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+fd = os.open(sys.argv[1], os.O_RDONLY)
+size = os.fstat(fd).st_size
+at = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+assert at != ctypes.c_void_p(-1).value, ctypes.get_errno()
+vector = ctypes.create_string_buffer((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE)
+assert libc.mincore(at, size, vector) == 0, ctypes.get_errno()
+print(sum(b & 1 for b in vector.raw) * mmap.PAGESIZE)
+";
+    let out = Command::new("python3")
+        .args(["-I", "-c", SCRIPT])
+        .arg(path)
+        .output()
+        .expect("python3");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("bytes")
+}
+
+/// Whether a private copy of an image in `from`, made in `to`, can share its blocks, which
+/// reads nothing of it.
+fn shares_blocks(from: &Path, to: &Path) -> bool {
+    std::fs::create_dir_all(to).expect("work directory");
+    let probe = to.join("probe");
+    let shared = Command::new("cp")
+        .arg("--reflink=always")
+        .arg(from)
+        .arg(&probe)
+        .stderr(Stdio::null())
+        .status()
+        .expect("cp")
+        .success();
+    let _ = std::fs::remove_file(probe);
+    shared
+}
+
+/// Who owns a file and who may write it.
+fn ownership(path: &Path) -> (u32, u32, u32) {
+    let meta = std::fs::metadata(path).expect("an original");
+    (meta.uid(), meta.gid(), meta.mode())
 }
 
 /// Nothing of a destroyed twin is left on the host.
@@ -615,6 +757,10 @@ async fn debian_twins_on_real_firecracker() {
     let slots = Slots::up(&s);
     let original = digest(&s.disk);
     let written = std::fs::metadata(&s.disk).expect("disk").mtime_nsec();
+    let images = [&s.kernel, &s.initrd, &s.disk];
+    let owners = images.map(|p| ownership(p));
+    let cached = resident(&s.disk);
+    assert!(cached > 64 * MIB, "the digest read the image: {cached}");
     step("slots made, image digested");
 
     let driver = Arc::new(FirecrackerDriver::new(driver_config(&s)).expect("driver"));
@@ -624,6 +770,16 @@ async fn debian_twins_on_real_firecracker() {
     let report = pool.maintain().await;
     assert_eq!(report.created, 2, "{report:?} {:#?}", events.events());
     step("two warm twins");
+    // The image was read to make the copies, and none of it may stay in the page cache: a
+    // full cache leaves no huge pages for guest memory, and the guests then boot slowly.
+    if !shares_blocks(&s.kernel, &s.work) {
+        let left = resident(&s.disk);
+        assert!(
+            left < 16 * MIB,
+            "{left} bytes of the image in the page cache"
+        );
+        step("the copies left nothing of the image in the page cache");
+    }
 
     let kind = spec.kind.clone();
     let a = pool.acquire(&kind, "a").await.expect("a");
@@ -637,6 +793,12 @@ async fn debian_twins_on_real_firecracker() {
         both,
         [IpAddr::V4(slot_address(0)), IpAddr::V4(slot_address(1))]
     );
+    let slot_of = |at: SocketAddr| {
+        let IpAddr::V4(v4) = at.ip() else {
+            panic!("IPv4");
+        };
+        v4.octets()[2]
+    };
     for (lease, at) in [(&a, at_a), (&b, at_b)] {
         assert_eq!(banner(at).await, "SSH-2.0-", "{at}");
         let identity = driver
@@ -645,12 +807,15 @@ async fn debian_twins_on_real_firecracker() {
             .expect("identity");
         assert_eq!(identity.twin_address, Some(at.ip()));
         assert_eq!(identity.source_addresses, [at.ip()]);
-        let IpAddr::V4(v4) = at.ip() else {
-            panic!("IPv4");
-        };
-        check_confinement(lease.twin_id(), &format!("{PREFIX}{}", v4.octets()[2]));
+        let slot = slot_of(at);
+        check_confinement(lease.twin_id(), &format!("{PREFIX}{slot}"), slot_uid(slot));
+        check_jail(&s, lease.twin_id(), slot);
     }
-    step("banners on their own addresses, limits in force");
+    check_apart(
+        &s,
+        [(a.twin_id(), slot_of(at_a)), (b.twin_id(), slot_of(at_b))],
+    );
+    step("banners on their own addresses, limits in force, each jail its own user's");
 
     let sudo = format!("echo '{}' | sudo -S -p ''", s.password);
     let said = guest(
@@ -761,9 +926,18 @@ async fn debian_twins_on_real_firecracker() {
         std::fs::metadata(&s.disk).expect("disk").mtime_nsec(),
         written
     );
+    assert_eq!(images.map(|p| ownership(p)), owners, "the images' owners");
     step("pool shut down, image unchanged");
 
-    // A farm that is killed leaves its VMMs running; the next driver ends them.
+    // A farm that is killed leaves its VMMs running; the next driver ends them. One driver
+    // at a time holds the directories, so this one goes first.
+    drop(pool);
+    let released = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&driver) > 1 {
+        assert!(Instant::now() < released, "the pool lets the driver go");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(driver);
     let killed =
         FirecrackerDriver::with_launcher(driver_config(&s), Arc::new(Detached)).expect("driver");
     let env = SystemEnv::default();

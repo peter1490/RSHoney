@@ -215,15 +215,16 @@ api_timeout_ms: 10000             # default
 health_hold_ms: 300               # default
 # Exactly one of `slots` and `tap_devices`.
 slots:                            # one network namespace per twin; needs the jailer
-  - { netns: /run/netns/rshtw0, tap: tap0, address: 10.99.0.2 }
+  - { netns: /run/netns/rshtw0, tap: tap0, address: 10.99.0.2, uid: 65011 }  # uid, gid: optional
 # tap_devices: [rshtap0]          # pre-made taps in the driver's own network namespace
 jailer:
   jailer_binary: /usr/local/bin/jailer
   chroot_base_dir: /srv/rsh-jail
-  uid: 65010
+  uid: 65010                      # for the slots and taps that name none
   gid: 65010
-  # cgroup_version 2, cgroup_root /sys/fs/cgroup, parent_cgroup (the VMM's file name),
-  # netns (not with slots), memory_overhead_mib 64, cpu_period_us 100000, max_open_files 1024
+  # cgroup_version 2, cgroup_root /sys/fs/cgroup, parent_cgroup (one per driver instance;
+  # default: "fc-" and a hash of chroot_base_dir), netns (not with slots),
+  # memory_overhead_mib 64, cpu_period_us 100000, max_open_files 1024
 ---
 # A kind's `backend`.
 driver: firecracker
@@ -241,8 +242,8 @@ scratch_drive_id: null          # not with private_copy
 jail_files: []                  # { host_path, jail_name, mode: read_only | private_copy }
 ```
 
-`from: snapshot` takes `snapshot_path`, `mem_path` and the `network` it was taken with. The
-disks a snapshot names are `jail_files`; one that the guest writes is `mode: private_copy`.
+`from: snapshot` takes `snapshot_path`, `mem_path` and `baked_network`, the network it was
+taken with. The disks a snapshot names are `jail_files`; one that the guest writes is `mode: private_copy`.
 
 - **Slots.** Slot `i` is a namespace with one tap that holds the gateway address and forwards the
   kind's ports to the guest address; something outside the driver makes it, as root, before the
@@ -250,6 +251,10 @@ disks a snapshot names are `jail_files`; one that the guest writes is `mode: pri
   is confirmed gone. The twin's endpoints and its `network_identity` (`twin_address` and
   `source_addresses`) are the slot's `address`, so twins of one kind can run side by side. The
   guest's own address is the kind's `network.twin_address`, the same in every slot.
+- **A user per slot.** A slot may name `uid` and `gid`; otherwise it takes the jailer's. The
+  jail, the private disks, the VMM and the tap are that user's, so the tap must be made for it.
+  With a `uid` of its own for each slot, a VMM that a guest has taken over can neither signal
+  another VMM nor open its files. Two slots may share a uid only when neither names one.
 - **Taps** share the driver's network namespace, so two twins of one kind would claim one
   address: the driver refuses the second and says to use `slots`.
 - **A private copy** (`private_copy`) is made inside the jail or the runtime directory, owned by
@@ -259,6 +264,16 @@ disks a snapshot names are `jail_files`; one that the guest writes is `mode: pri
   every disk that other twins may still fill, and `disk_reserve_mib`; a shared copy counts in
   full, because every write to it can take new space. Without reflink, allow `prepare_ms` for
   the copy of the image's data.
+- **The page cache.** After a copy that read the image (no reflink), the driver writes the copy
+  out and drops image and copy from the cache. A host whose memory is full of file pages has no
+  huge pages left for guest memory, and guests then boot several times slower (the review of
+  this driver saw up to 67 s instead of 8 to 9 s for the lab's Debian image). For the same
+  reason a host with little free memory boots twins slowly, whatever filled it: size the
+  farm's memory for that.
+- **One driver per directories.** A driver locks `.lock` in `runtime_dir` and in
+  `chroot_base_dir` for as long as it lives, and a second one is refused: it would take the
+  first one's twins for leftovers. `parent_cgroup` must be one per instance too; the default
+  is.
 - **A root device** named in `base_boot_args` (`root=`) is not declared to Firecracker, which
   would otherwise append its own `root=/dev/vda`.
 
@@ -368,6 +383,11 @@ instance whose twin label is missing or invalid are removed by `sweep_unattribut
   (`memory_mib` plus `memory_overhead_mib`), no swap and `pids.max`, and with `RLIMIT_FSIZE` /
   `RLIMIT_NOFILE`. Kernel, initrd and read-only images are hard-linked into the jail when the
   jail uid can read them and cannot write them, and copied otherwise;
+- once the VMM is configured and before the guest runs, the jail is closed to its user: every
+  directory in it becomes root's (0755), and every file except the private disks becomes
+  root's, readable by the jail's group. A compromised VMM can then make no file. The device
+  nodes and the API socket stay as the jailer made them: Firecracker opens `/dev/kvm` only
+  when the guest starts;
 - writable disks are the twin's own: a private copy of the image, or a sparse scratch drive of
   `disk_mib`. They go with the twin;
 - the guest is told nothing about the platform: its command line is `base_boot_args` (plus
@@ -483,10 +503,14 @@ v2), Debian 13 guests (`tests/firecracker_real.rs`, through `TwinPool`):
 
 - two twins of one kind at once, each in its own slot, answer `SSH-2.0-` on their own
   addresses, with `network_setup: kernel_argument` and with `guest`;
-- the VMM runs as the jail uid in its slot's namespace and cgroup, with `cpu.max`,
+- the VMM runs as its slot's uid in its slot's namespace and cgroup, with `cpu.max`,
   `memory.max`, `memory.swap.max` and `pids.max` as read back from the kernel, and with its
   standard streams on `/dev/null`; a guest that wrote 300 MiB to memory and 300 MiB to disk
   stayed within its memory limit;
+- around each running twin, every directory of the jail is root's (0755), and the slot's user
+  can make no file in it and can write none but its disk. It can neither signal the other
+  twin's VMM nor open its disk. The images keep their owners and modes;
+- after the copies (ext4), less than 16 MiB of the image is in the page cache;
 - a file written in one twin is not in the other, nor in a later twin of the same slot; the
   image's SHA-256 and modification time do not change;
 - from inside a guest, the other slot, the host's addresses and services of its own namespace
@@ -542,7 +566,12 @@ Not verified against a real system:
 - **Firecracker:** without the jailer there is no CPU quota or pids limit, and no slots; a
   snapshot with a scratch drive needs the jailer (the drive path is recorded in the snapshot);
   linked images are not chowned, so their permissions must allow the jail uid or gid.
-  Disks have no I/O rate limit. Every jail has the same uid and gid. The free-space check counts
+  Disks have no I/O rate limit. Slots that name no `uid`, and all taps, share the jailer's, so
+  one compromised VMM could signal the others and open their disks. A compromised VMM can
+  still grow each of its own private disks up to `RLIMIT_FSIZE` (`disk_mib` + `memory_mib` +
+  64 MiB), more than the free-space check set aside. The disk serial that the guest reads
+  (`/sys/block/vda/serial`) is made by Firecracker from the host's device and inode numbers of
+  the disk file, so a guest learns those two numbers. The free-space check counts
   this driver's own disks only: anything else on the file system can still fill it, and after a
   restart the disks of an earlier run's twins are not counted until the sweep has removed them.
   A guest can see that it is a virtual machine, and a careful one that it is Firecracker (on

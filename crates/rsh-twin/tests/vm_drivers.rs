@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use rsh_base::{BoxFuture, TestEnv};
 use rsh_twin::driver::firecracker::{
     DiskMode, FirecrackerDriver, FirecrackerDriverConfig, FirecrackerSource, FirecrackerSpec,
-    JailerConfig, NetworkSetup, NetworkSlot,
+    JailFile, JailerConfig, NetworkSetup, NetworkSlot,
 };
 use rsh_twin::driver::qemu::{
     DiskFormat, QemuAccel, QemuDriver, QemuDriverConfig, QemuNetworkMode, QemuRestore, QemuSpec,
@@ -566,10 +566,12 @@ async fn firecracker_sweep_goes_on_past_an_unkillable_vm() {
 #[tokio::test]
 async fn jailed_firecracker_life_cycle() {
     let (_d, dir) = root();
-    let Some(j) = jailer(&dir) else {
+    let Some(mut j) = jailer(&dir) else {
         eprintln!("skipped: the jailer needs a uid and gid other than 0");
         return;
     };
+    // Named: what the driver names by itself is not for a test to guess.
+    j.parent_cgroup = Some("firecracker".into());
     let jails = j.chroot_base_dir.join("firecracker");
     let cgroups = j.cgroup_root.join("firecracker");
     let control = Control::default();
@@ -826,13 +828,8 @@ async fn the_pool_ends_vms_of_an_earlier_run() {
 // Firecracker: slots, private disks and the boot configuration
 // ---------------------------------------------------------------------------------------------
 
-/// A jailed driver over `n` slots whose namespaces are stand-in files.
-fn slot_driver(
-    dir: &Path,
-    n: u8,
-    control: &Control,
-    change: impl FnOnce(&mut FirecrackerDriverConfig),
-) -> Option<Arc<FirecrackerDriver>> {
+/// The configuration of a jailed driver over `n` slots whose namespaces are stand-in files.
+fn slot_config(dir: &Path, n: u8) -> Option<FirecrackerDriverConfig> {
     let Some(j) = jailer(dir) else {
         eprintln!("skipped: the jailer needs a uid and gid other than 0");
         return None;
@@ -845,10 +842,12 @@ fn slot_driver(
                 netns,
                 tap: "tap0".into(),
                 address: std::net::Ipv4Addr::new(10, 98, i, 2),
+                uid: None,
+                gid: None,
             }
         })
         .collect();
-    let mut config = FirecrackerDriverConfig {
+    Some(FirecrackerDriverConfig {
         firecracker_binary: "/usr/bin/firecracker".into(),
         runtime_dir: dir.join("run"),
         tap_devices: Vec::new(),
@@ -858,7 +857,16 @@ fn slot_driver(
         api_timeout_ms: 400,
         health_hold_ms: 100,
         jailer: Some(j),
-    };
+    })
+}
+
+fn slot_driver(
+    dir: &Path,
+    n: u8,
+    control: &Control,
+    change: impl FnOnce(&mut FirecrackerDriverConfig),
+) -> Option<Arc<FirecrackerDriver>> {
+    let mut config = slot_config(dir, n)?;
     change(&mut config);
     Some(Arc::new(
         FirecrackerDriver::with_launcher(config, Arc::new(control.clone())).expect("driver"),
@@ -1062,6 +1070,7 @@ async fn a_disk_over_the_limit_or_without_room_is_refused() {
     driver.sweep().await.expect("sweep");
 
     // A reserve no disk has.
+    drop(driver);
     let driver = slot_driver(&dir, 1, &control, |c| c.disk_reserve_mib = 1 << 40).expect("driver");
     let launched = control.procs.lock().len();
     for _ in 0..2 {
@@ -1075,6 +1084,65 @@ async fn a_disk_over_the_limit_or_without_room_is_refused() {
     assert_eq!(left(), 0);
 }
 
+/// A pipe in place of an image: its copy waits until a writer opens it, which `Drop` does at
+/// the latest, so that a failed test does not wait for ever.
+struct Pipe(PathBuf);
+
+impl Pipe {
+    fn new(path: PathBuf) -> Self {
+        let _ = std::fs::remove_file(&path);
+        let status = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+        assert!(status.success());
+        Self(path)
+    }
+
+    /// Lets whoever waits to read it go on.
+    fn release(&self) -> std::io::Result<std::fs::File> {
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            std::fs::OpenOptions::new().write(true),
+            i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).expect("flag"),
+        )
+        .open(&self.0)
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+async fn appears(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} never came", path.display());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn jail_of(dir: &Path, id: &TwinId) -> PathBuf {
+    dir.join("jails/firecracker").join(id.as_str()).join("root")
+}
+
+fn preparing(
+    driver: &Arc<FirecrackerDriver>,
+    id: &TwinId,
+    spec: &TwinSpec,
+) -> tokio::task::JoinHandle<Result<(), rsh_twin::TwinError>> {
+    let (driver, id, spec) = (driver.clone(), id.clone(), spec.clone());
+    tokio::spawn(async move { driver.prepare(&id, &spec).await })
+}
+
+fn destroying(
+    driver: &Arc<FirecrackerDriver>,
+    id: &TwinId,
+) -> tokio::task::JoinHandle<Result<(), rsh_twin::TwinError>> {
+    let (driver, id) = (driver.clone(), id.clone());
+    tokio::spawn(async move { driver.destroy(&id).await })
+}
+
+/// The twin stays held while its files are made, also when its preparation is dropped: a
+/// `destroy` that did not wait would remove a jail that is then filled again.
 #[tokio::test]
 async fn a_preparation_dropped_while_the_disk_is_copied_leaves_nothing() {
     let (_d, dir) = root();
@@ -1083,25 +1151,484 @@ async fn a_preparation_dropped_while_the_disk_is_copied_leaves_nothing() {
         return;
     };
     let spec = debian_spec(&dir);
-    // Data enough for the copy to outlast the caller's patience.
-    std::fs::write(dir.join("disk.img"), vec![7u8; 8 << 20]).expect("disk");
+    let disk = Pipe::new(dir.join("disk.img"));
     let id = twin_id();
-    let _ = tokio::time::timeout(Duration::from_millis(1), driver.prepare(&id, &spec)).await;
-    driver.destroy(&id).await.expect("destroy");
+    let prepare = preparing(&driver, &id, &spec);
+    // The initrd is made just before the disk.
+    appears(&jail_of(&dir, &id).join("initrd")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    prepare.abort();
+    assert!(prepare.await.is_err_and(|e| e.is_cancelled()));
+
+    let destroy = destroying(&driver, &id);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !destroy.is_finished(),
+        "destroyed while its files were being made"
+    );
+    let _writer = disk.release().expect("the copy waits for the pipe");
+    destroy.await.expect("task").expect("destroy");
     assert!(!dir.join("jails/firecracker").join(id.as_str()).exists());
     assert!(!dir.join("run").join(id.as_str()).exists());
-    assert!(
-        control
-            .procs
-            .lock()
-            .iter()
-            .all(|p| !p.alive.load(Ordering::SeqCst))
-    );
+    assert!(control.procs.lock().is_empty(), "nothing was launched");
+    let spec = debian_spec_with_new_disk(&dir);
     driver
         .prepare(&second_id(), &spec)
         .await
         .expect("the slot is free");
     driver.sweep().await.expect("sweep");
+}
+
+fn debian_spec_with_new_disk(dir: &Path) -> TwinSpec {
+    std::fs::remove_file(dir.join("disk.img")).expect("pipe");
+    debian_spec(dir)
+}
+
+/// A runtime whose one blocking thread the test can hold, to see what waits for it.
+fn one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime")
+}
+
+/// Occupies the blocking thread, in its turn, until the returned sender is dropped.
+fn hold_the_blocking_thread() -> std::sync::mpsc::Sender<()> {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _ = wait.recv();
+    });
+    release
+}
+
+/// `destroy` does not wait for the whole copy of a disk that it is about to remove.
+#[test]
+fn a_destroy_abandons_the_copy_under_way() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    one_blocking_thread().block_on(async {
+        let Some(driver) = slot_driver(&dir, 1, &control, |_| {}) else {
+            return;
+        };
+        let spec = debian_spec(&dir);
+        let id = twin_id();
+        // In the pool's queue: this hold, the making of the files, the second hold.
+        let first = hold_the_blocking_thread();
+        let prepare = preparing(&driver, &id, &spec);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let second = hold_the_blocking_thread();
+        let destroy = destroying(&driver, &id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(10), prepare)
+            .await
+            .expect("prepare ends")
+            .expect("task")
+            .expect_err("destroyed");
+        // The removal waits behind the second hold: the jail is as the copy left it.
+        let copy = jail_of(&dir, &id).join("rootfs");
+        assert!(!copy.exists(), "the disk was copied after destroy");
+        drop(second);
+        destroy.await.expect("task").expect("destroy");
+        assert!(!jail_of(&dir, &id).exists());
+    });
+}
+
+#[test]
+fn a_sweep_removes_jails_off_the_runtime() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    one_blocking_thread().block_on(async {
+        let Some(driver) = slot_driver(&dir, 1, &control, |_| {}) else {
+            return;
+        };
+        let orphan = jail_of(&dir, &second_id());
+        std::fs::create_dir_all(&orphan).expect("jail");
+        std::fs::write(orphan.join("rootfs"), "left behind").expect("disk");
+        let hold = hold_the_blocking_thread();
+        let mut sweep = driver.sweep();
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut sweep).await;
+        assert!(early.is_err(), "removed on the runtime: {early:?}");
+        assert!(orphan.exists());
+        drop(hold);
+        sweep.await.expect("sweep");
+        assert!(!orphan.exists());
+    });
+}
+
+#[tokio::test]
+async fn a_sweep_leaves_the_files_and_processes_of_a_twin_it_could_not_end() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let Some(driver) = slot_driver(&dir, 1, &control, |_| {}) else {
+        return;
+    };
+    let id = twin_id();
+    driver
+        .prepare(&id, &debian_spec(&dir))
+        .await
+        .expect("prepare");
+    control.proc(0).stubborn.store(true, Ordering::SeqCst);
+    // A process that the sweep would take for this twin's, were the twin not on record.
+    let base = dir.join("jails").display().to_string();
+    let mut process = Stand::new(
+        "firecracker",
+        &[
+            "--id".into(),
+            id.to_string(),
+            "--chroot-base-dir".into(),
+            base,
+        ],
+    );
+    assert!(driver.sweep().await.is_err());
+    assert!(jail_of(&dir, &id).join("rootfs").exists(), "its disk");
+    assert!(dir.join("run").join(id.as_str()).exists(), "its directory");
+    assert!(process.running(), "its process");
+    control.proc(0).stubborn.store(false, Ordering::SeqCst);
+    driver.sweep().await.expect("sweep");
+    process.assert_killed();
+    assert!(!jail_of(&dir, &id).exists());
+}
+
+// The two tests that set the reserve from the free space do not run at once.
+static FREE_SPACE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn free_mib(dir: &Path) -> u64 {
+    let v = rustix::fs::statvfs(dir).expect("statvfs");
+    (v.f_bavail * v.f_frsize) >> 20
+}
+
+/// `debian_spec` with a root disk of `mib` MiB, the first `data` of them written.
+fn large_disk_spec(dir: &Path, mib: u32, data: u32) -> TwinSpec {
+    let mut spec = debian_spec(dir);
+    let mut disk = std::fs::File::create(dir.join("disk.img")).expect("disk");
+    for _ in 0..data {
+        std::io::Write::write_all(&mut disk, &vec![7u8; 1 << 20]).expect("data");
+    }
+    disk.set_len(u64::from(mib) << 20).expect("size");
+    disk.sync_all().expect("sync");
+    spec.limits.disk_mib = mib;
+    spec
+}
+
+#[tokio::test]
+async fn the_space_of_a_twin_that_is_gone_is_free_again() {
+    let _alone = FREE_SPACE.lock().await;
+    let (_d, dir) = root();
+    let control = Control::default();
+    // A hole: the disk may come to hold 1 GiB and takes nothing yet.
+    let spec = large_disk_spec(&dir, 1024, 0);
+    let free = free_mib(&dir);
+    if free < 2048 {
+        eprintln!("skipped: {free} MiB free");
+        return;
+    }
+    // Room for one such disk, not for two.
+    let Some(driver) = slot_driver(&dir, 2, &control, |c| c.disk_reserve_mib = free - 1536) else {
+        return;
+    };
+    let (a, b) = (twin_id(), second_id());
+    driver.prepare(&a, &spec).await.expect("one fits");
+    let e = driver.prepare(&b, &spec).await.expect_err("not two");
+    assert!(e.to_string().contains("not enough free space"), "{e}");
+    driver.destroy(&a).await.expect("destroy");
+    driver.prepare(&b, &spec).await.expect("free again");
+    driver.sweep().await.expect("sweep");
+}
+
+/// A copy that has its own blocks takes no more than it holds already.
+#[tokio::test]
+async fn a_full_copy_is_not_counted_as_one_that_may_grow_again() {
+    let _alone = FREE_SPACE.lock().await;
+    let (_d, dir) = root();
+    let control = Control::default();
+    let spec = large_disk_spec(&dir, 128, 128);
+    let free = free_mib(&dir);
+    if free < 1024 {
+        eprintln!("skipped: {free} MiB free");
+        return;
+    }
+    // After the first copy, a second fits by 64 MiB; it would not if the first still counted.
+    let Some(driver) = slot_driver(&dir, 2, &control, |c| c.disk_reserve_mib = free - 320) else {
+        return;
+    };
+    driver.prepare(&twin_id(), &spec).await.expect("first");
+    driver.prepare(&second_id(), &spec).await.expect("second");
+    driver.sweep().await.expect("sweep");
+}
+
+#[tokio::test]
+async fn the_writable_disks_of_a_twin_share_one_limit() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let Some(driver) = slot_driver(&dir, 1, &control, |_| {}) else {
+        return;
+    };
+    let file = |name: &str, len: u64| {
+        let path = dir.join(name);
+        std::fs::File::create(&path)
+            .expect("file")
+            .set_len(len)
+            .expect("size");
+        path
+    };
+    let private = |name: &str| JailFile {
+        host_path: file(name, 8 << 20),
+        jail_name: name.to_owned(),
+        mode: DiskMode::PrivateCopy,
+    };
+    let mut spec = twin_spec(BackendSpec::Firecracker(FirecrackerSpec {
+        source: FirecrackerSource::Snapshot {
+            snapshot_path: file("state", 16),
+            mem_path: file("memory", 16),
+            baked_network: network(),
+        },
+        iface_id: "eth0".into(),
+        guest_mac: None,
+        scratch_drive_id: None,
+        jail_files: vec![private("one.img"), private("two.img")],
+    }));
+    // Each fits in 12 MiB, the two do not.
+    spec.limits.disk_mib = 12;
+    let e = driver
+        .prepare(&twin_id(), &spec)
+        .await
+        .expect_err("16 MiB of disks");
+    assert!(e.to_string().contains("disk_mib = 12"), "{e}");
+    spec.limits.disk_mib = 16;
+    let id = twin_id();
+    driver.prepare(&id, &spec).await.expect("they fit");
+    for name in ["one.img", "two.img"] {
+        assert!(jail_of(&dir, &id).join(name).exists(), "{name}");
+    }
+    driver.destroy(&id).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn a_twin_whose_files_or_cgroup_stay_keeps_its_slot() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, dir) = root();
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: permissions do not stop root");
+        return;
+    }
+    let control = Control::default();
+    let Some(driver) = slot_driver(&dir, 1, &control, |c| {
+        if let Some(j) = &mut c.jailer {
+            j.parent_cgroup = Some("own".into());
+        }
+    }) else {
+        return;
+    };
+    let spec = debian_spec(&dir);
+    let (a, b) = (twin_id(), second_id());
+    let taken = |e: rsh_twin::TwinError| {
+        assert!(e.to_string().contains("no free network slot"), "{e}");
+    };
+
+    // The jail cannot be removed from a directory that cannot be written.
+    driver.prepare(&a, &spec).await.expect("prepare");
+    let jails = dir.join("jails/firecracker");
+    let mode = |m| std::fs::set_permissions(&jails, std::fs::Permissions::from_mode(m));
+    mode(0o500).expect("read only");
+    let destroyed = driver.destroy(&a).await;
+    let second = driver.prepare(&b, &spec).await;
+    mode(0o755).expect("writable");
+    assert!(destroyed.is_err(), "the jail is still there");
+    taken(second.expect_err("the slot is not free"));
+    driver.destroy(&a).await.expect("destroy");
+
+    // A cgroup that is not empty cannot be removed either.
+    driver.prepare(&b, &spec).await.expect("the slot is free");
+    let cgroup = dir.join("cgroup/own").join(b.as_str());
+    std::fs::create_dir_all(&cgroup).expect("cgroup");
+    std::fs::write(cgroup.join("busy"), "").expect("file");
+    assert!(driver.destroy(&b).await.is_err());
+    taken(driver.prepare(&a, &spec).await.expect_err("not free"));
+    std::fs::remove_file(cgroup.join("busy")).expect("remove");
+    driver.destroy(&b).await.expect("destroy");
+    driver.prepare(&a, &spec).await.expect("the slot is free");
+    driver.destroy(&a).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn one_driver_holds_its_directories() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let Some(config) = slot_config(&dir, 1) else {
+        return;
+    };
+    let new = |config: &FirecrackerDriverConfig| {
+        FirecrackerDriver::with_launcher(config.clone(), Arc::new(control.clone()))
+    };
+    let first = new(&config).expect("first");
+    // The same directories, either of them alone.
+    let mut own_runtime = config.clone();
+    own_runtime.runtime_dir = dir.join("run2");
+    let mut own_jails = config.clone();
+    if let Some(j) = &mut own_jails.jailer {
+        j.chroot_base_dir = dir.join("jails2");
+    }
+    for c in [&config, &own_runtime, &own_jails] {
+        let e = new(c).expect_err("held").to_string();
+        assert!(e.contains("held by another Firecracker driver"), "{e}");
+    }
+    drop(first);
+    new(&config).expect("free once the first is gone");
+    // One directory for both is one driver's, not two holders of it.
+    let mut one = config.clone();
+    if let Some(j) = &mut one.jailer {
+        j.chroot_base_dir = one.runtime_dir.clone();
+    }
+    new(&one).expect("one directory");
+}
+
+#[tokio::test]
+async fn each_instance_has_cgroups_of_its_own() {
+    let (_d, dir) = root();
+    let (one, two) = (dir.join("one"), dir.join("two"));
+    std::fs::create_dir_all(&one).expect("dir");
+    std::fs::create_dir_all(&two).expect("dir");
+    let cgroup_root = dir.join("cgroup");
+    let control = Control::default();
+    let shared_root = |c: &mut FirecrackerDriverConfig| {
+        if let Some(j) = &mut c.jailer {
+            j.cgroup_root = cgroup_root.clone();
+        }
+    };
+    let (Some(a), Some(b)) = (
+        slot_driver(&one, 1, &control, shared_root),
+        slot_driver(&two, 1, &control, shared_root),
+    ) else {
+        return;
+    };
+    let (id_a, id_b) = (twin_id(), second_id());
+    a.prepare(&id_a, &debian_spec(&one)).await.expect("prepare");
+    b.prepare(&id_b, &debian_spec(&two)).await.expect("prepare");
+    let parent = |i: usize| arg_after(&control.launches.lock()[i], "--parent-cgroup");
+    let (of_a, of_b) = (parent(0).expect("named"), parent(1).expect("named"));
+    assert_ne!(of_a, of_b);
+    // What the jailer makes for the first instance's twin is no orphan of the second's.
+    let cgroup = cgroup_root.join(of_a).join(id_a.as_str());
+    std::fs::create_dir_all(&cgroup).expect("cgroup");
+    let owned = b.owned_twins().await.expect("list").expect("supported");
+    assert_eq!(owned, std::slice::from_ref(&id_b));
+    b.sweep().await.expect("sweep");
+    assert!(cgroup.exists());
+    a.sweep().await.expect("sweep");
+    assert!(!cgroup.exists());
+}
+
+#[tokio::test]
+async fn the_jail_gets_a_copy_of_what_its_user_owns() {
+    use std::os::unix::fs::MetadataExt;
+    let (_d, dir) = root();
+    let Some(j) = jailer(&dir) else {
+        eprintln!("skipped: the jailer needs a uid and gid other than 0");
+        return;
+    };
+    // The jail's user is this test's, which owns the images and could write them.
+    let driver = fc_driver(&dir.join("run"), 1, Some(j), &Control::default());
+    let id = twin_id();
+    driver.prepare(&id, &fc_spec(&dir)).await.expect("prepare");
+    let ino = |p: PathBuf| std::fs::metadata(p).expect("file").ino();
+    for (inside, outside) in [("kernel", "vmlinux"), ("rootfs", "rootfs.ext4")] {
+        assert_ne!(
+            ino(jail_of(&dir, &id).join(inside)),
+            ino(dir.join(outside)),
+            "{inside} is the original itself"
+        );
+    }
+    driver.destroy(&id).await.expect("destroy");
+}
+
+/// Needs root, to make files of several owners.
+#[tokio::test]
+async fn an_image_is_linked_only_when_the_jail_cannot_write_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    const JAIL: u32 = 65010;
+    let (_d, dir) = root();
+    let mut j: JailerConfig =
+        serde_json::from_value(serde_json::json!({ "uid": JAIL, "gid": JAIL })).expect("jailer");
+    j.chroot_base_dir = dir.join("jails");
+    j.cgroup_root = dir.join("cgroup");
+    let driver = fc_driver(&dir.join("run"), 1, Some(j), &Control::default());
+    // (owner, group, mode, linked)
+    for (owner, group, mode, linked) in [
+        (0, 0, 0o644, true),
+        (0, JAIL, 0o640, true),
+        (0, 0, 0o666, false),
+        (0, JAIL, 0o660, false),
+        (JAIL, 0, 0o444, false),
+        (0, 0, 0o600, false),
+    ] {
+        let spec = fc_spec(&dir);
+        let image = dir.join("vmlinux");
+        chown(&image, Some(owner), Some(group)).expect("chown");
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(mode)).expect("mode");
+        let id = twin_id();
+        driver.prepare(&id, &spec).await.expect("prepare");
+        let jailed = std::fs::metadata(jail_of(&dir, &id).join("kernel")).expect("kernel");
+        let original = std::fs::metadata(&image).expect("image");
+        assert_eq!(
+            jailed.ino() == original.ino(),
+            linked,
+            "{owner}:{group} {mode:o}"
+        );
+        // Closing the jail leaves the original as it was.
+        assert_eq!(
+            (original.uid(), original.gid(), original.mode() & 0o777),
+            (owner, group, mode)
+        );
+        driver.destroy(&id).await.expect("destroy");
+        std::fs::remove_file(image).expect("remove");
+    }
+}
+
+#[tokio::test]
+async fn a_slot_with_a_user_of_its_own_runs_as_it() {
+    let (_d, dir) = root();
+    let control = Control::default();
+    let mut me = (0, 0);
+    // The jailer's user is another. Without root only the test's own can be given files, so
+    // the slot names that one.
+    let Some(driver) = slot_driver(&dir, 1, &control, |c| {
+        if let Some(j) = &mut c.jailer {
+            me = (j.uid, j.gid);
+            j.uid += 1;
+            j.gid += 1;
+        }
+        c.slots[0].uid = Some(me.0);
+        c.slots[0].gid = Some(me.1);
+    }) else {
+        return;
+    };
+    let id = twin_id();
+    driver
+        .prepare(&id, &debian_spec(&dir))
+        .await
+        .expect("prepare");
+    let args = control.launches.lock()[0].clone();
+    assert_eq!(arg_after(&args, "--uid"), Some(me.0.to_string()));
+    assert_eq!(arg_after(&args, "--gid"), Some(me.1.to_string()));
+    driver.destroy(&id).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn a_guest_that_configures_itself_has_the_kinds_route() {
+    let (_d, dir) = root();
+    let driver = fc_driver(&dir.join("run"), 1, None, &Control::default());
+    let mut spec = debian_spec(&dir);
+    let bare = driver.capabilities(&spec);
+    assert!(!bare.default_route && !bare.dns);
+    spec.network = network();
+    let routed = driver.capabilities(&spec);
+    assert!(routed.default_route && routed.dns, "{routed:?}");
 }
 
 #[tokio::test]

@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions, Permissions};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, chown, fchown};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown, fchown, lchown};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +83,8 @@ struct VmPaths {
     snapshot: String,
     mem: String,
     scratch: Option<String>,
+    /// The host paths of the disks in the jail that the VMM writes: all it keeps there.
+    disks: Vec<PathBuf>,
 }
 
 /// The jail of one twin, as its files are made.
@@ -109,6 +113,8 @@ struct Stage {
     /// Bytes to keep free on the disks' file system.
     reserve: u64,
     ledger: Arc<Ledger>,
+    /// Files are still made for a driver that was dropped: no other takes its place meanwhile.
+    _held: Arc<Vec<File>>,
 }
 
 impl Stage {
@@ -202,6 +208,12 @@ impl Stage {
         }
     }
 
+    fn disk_in_jail(&self, name: &str, disks: &mut Vec<PathBuf>) {
+        if let Some(jail) = &self.jail {
+            disks.push(jail.root.join(name));
+        }
+    }
+
     /// An empty sparse disk of `limits.disk_mib`.
     fn scratch(&self) -> Result<String, TwinError> {
         let path = match &self.jail {
@@ -259,6 +271,7 @@ impl Stage {
                 paths.rootfs = match rootfs {
                     DiskMode::ReadOnly => self.fixed(rootfs_path, "rootfs", doomed)?,
                     DiskMode::PrivateCopy => {
+                        self.disk_in_jail("rootfs", &mut paths.disks);
                         self.writable(rootfs_path, "rootfs", &mut writable, doomed)?
                     }
                 };
@@ -281,11 +294,13 @@ impl Stage {
             match f.mode {
                 DiskMode::ReadOnly => self.fixed(&f.host_path, &f.jail_name, doomed)?,
                 DiskMode::PrivateCopy => {
+                    self.disk_in_jail(&f.jail_name, &mut paths.disks);
                     self.writable(&f.host_path, &f.jail_name, &mut writable, doomed)?
                 }
             };
         }
         if self.spec.scratch_drive_id.is_some() {
+            self.disk_in_jail("scratch.img", &mut paths.disks);
             paths.scratch = Some(self.scratch()?);
         }
         Ok(paths)
@@ -299,6 +314,96 @@ fn local_mac(id: &TwinId) -> String {
     id.as_str().hash(&mut h);
     let [_, _, _, a, b, c, d, e] = h.finish().to_be_bytes();
     format!("02:{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}")
+}
+
+const LOCK_FILE: &str = ".lock";
+
+/// Locks the runtime directory and the chroot base for the life of one driver: a second
+/// instance would take the first one's twins for leftovers, and remove them while they run.
+fn hold_directories(config: &FirecrackerDriverConfig) -> Result<Vec<File>, TwinError> {
+    let mut held = Vec::new();
+    let mut seen = Vec::new();
+    let base = config.jailer.as_ref().map(|j| &j.chroot_base_dir);
+    for dir in std::iter::once(&config.runtime_dir).chain(base) {
+        let fail = |e: std::io::Error| TwinError::config(format!("{}: {e}", dir.display()));
+        std::fs::create_dir_all(dir).map_err(fail)?;
+        let meta = std::fs::metadata(dir).map_err(fail)?;
+        // The two may be one directory, which is locked once.
+        if seen.contains(&(meta.dev(), meta.ino())) {
+            continue;
+        }
+        seen.push((meta.dev(), meta.ino()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(LOCK_FILE))
+            .map_err(fail)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |e| {
+                if e == rustix::io::Errno::WOULDBLOCK {
+                    TwinError::config(format!(
+                        "{} is held by another Firecracker driver: each instance needs its own \
+                         runtime_dir and jailer chroot_base_dir",
+                        dir.display()
+                    ))
+                } else {
+                    fail(e.into())
+                }
+            },
+        )?;
+        held.push(file);
+    }
+    Ok(held)
+}
+
+/// The parent cgroup of an instance that names none: one per chroot base, so that the sweep
+/// finds its own cgroups and no other instance's. FNV-1a, the same from one build to the next.
+fn parent_cgroup_of(chroot_base: &Path) -> String {
+    let hash = chroot_base
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("fc-{hash:016x}")
+}
+
+/// The user and group of a twin's VMM, jail and disks.
+fn user_of(jailer: &JailerConfig, link: &Link) -> (u32, u32) {
+    match link {
+        Link::Slot(s) => (s.uid.unwrap_or(jailer.uid), s.gid.unwrap_or(jailer.gid)),
+        Link::Tap(_) => (jailer.uid, jailer.gid),
+    }
+}
+
+/// Takes from the jail's user all of its jail but the twin's `disks`. The jailer gives it the
+/// jail's root, where a compromised VMM could make any number of files, none of them counted
+/// by the ledger. Run once the VMM is configured, before the guest runs.
+fn close_jail(dir: &Path, gid: u32, disks: &[PathBuf]) -> std::io::Result<()> {
+    // Root's, where the jailer can be used at all.
+    let owner = rustix::process::geteuid().as_raw();
+    let group = rustix::process::getegid().as_raw();
+    lchown(dir, Some(owner), Some(group))?;
+    std::fs::set_permissions(dir, Permissions::from_mode(0o755))?;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            close_jail(&path, gid, disks)?;
+        } else if meta.is_file() && meta.nlink() == 1 && !disks.contains(&path) {
+            // A file with another name is an original, linked here because the jail's user
+            // cannot write it: it is left as it is.
+            lchown(&path, Some(owner), Some(gid))?;
+            let mode = (meta.mode() & 0o777 | 0o040) & !0o022;
+            std::fs::set_permissions(&path, Permissions::from_mode(mode))?;
+        }
+        // Device nodes and the API socket stay the jail user's: Firecracker opens /dev/kvm
+        // only when the guest starts, and none of them holds data.
+    }
+    Ok(())
 }
 
 /// Removes a cgroup, waiting a moment for a process that is still on its way out of it.
@@ -326,6 +431,8 @@ pub struct FirecrackerDriver {
     ledger: Arc<Ledger>,
     /// Never locked across an `await`.
     twins: parking_lot::Mutex<HashMap<TwinId, Record>>,
+    /// The locks on the runtime directory and the chroot base.
+    held: Arc<Vec<File>>,
 }
 
 impl std::fmt::Debug for FirecrackerDriver {
@@ -342,12 +449,23 @@ impl FirecrackerDriver {
         Self::with_launcher(config, Arc::new(ProcessLauncher))
     }
 
-    /// A driver with a custom process launcher (tests).
+    /// A driver with a custom process launcher (tests). Creates the runtime directory and the
+    /// chroot base and holds them: a second driver of either is refused.
     pub fn with_launcher(
-        config: FirecrackerDriverConfig,
+        mut config: FirecrackerDriverConfig,
         launcher: SharedLauncher,
     ) -> Result<Self, TwinError> {
         config.validate()?;
+        let held = hold_directories(&config)?;
+        if let Some(j) = &mut config.jailer
+            && j.parent_cgroup.is_none()
+        {
+            let base = j
+                .chroot_base_dir
+                .canonicalize()
+                .map_err(|e| TwinError::config(format!("{}: {e}", j.chroot_base_dir.display())))?;
+            j.parent_cgroup = Some(parent_cgroup_of(&base));
+        }
         let links: Vec<Link> = if config.slots.is_empty() {
             let taps: BTreeSet<&String> = config.tap_devices.iter().collect();
             taps.into_iter().map(|t| Link::Tap(t.clone())).collect()
@@ -365,6 +483,7 @@ impl FirecrackerDriver {
             reserved: parking_lot::Mutex::new(reserved),
             ledger: Arc::new(Ledger::default()),
             twins: parking_lot::Mutex::new(HashMap::new()),
+            held: Arc::new(held),
         })
     }
 
@@ -458,6 +577,7 @@ impl FirecrackerDriver {
             }
             Some(j) => {
                 let mut jailer = j.clone();
+                (jailer.uid, jailer.gid) = user_of(j, link);
                 if let Link::Slot(s) = link {
                     jailer.netns = Some(s.netns.clone());
                 }
@@ -754,19 +874,24 @@ impl FirecrackerDriver {
             Some(j) => j.cgroup_parent_dir(&self.config.firecracker_binary),
             None => Vec::new(),
         };
-        for (id, root, dir) in directories {
-            if tracked.contains(&id) {
-                continue;
-            }
-            if cgroups.contains(&root) {
-                // A cgroup is removed, never walked.
-                remove_cgroup(&dir)
-                    .await
-                    .map_err(|e| failed("sweep", format!("cgroup of {id}: {e}")))?;
-            } else {
-                remove_runtime_dir(&root, &dir)?;
-            }
-            n += 1;
+        let (groups, files): (Vec<_>, Vec<_>) = directories
+            .into_iter()
+            .filter(|(id, _, _)| !tracked.contains(id))
+            .partition(|(_, root, _)| cgroups.contains(root));
+        n += files.len() + groups.len();
+        // Jails and their disks are large: they go off the runtime.
+        tokio::task::spawn_blocking(move || {
+            files
+                .iter()
+                .try_for_each(|(_, root, dir)| remove_runtime_dir(root, dir))
+        })
+        .await
+        .map_err(|e| failed("sweep", e))??;
+        for (id, _, dir) in groups {
+            // A cgroup is removed, never walked.
+            remove_cgroup(&dir)
+                .await
+                .map_err(|e| failed("sweep", format!("cgroup of {id}: {e}")))?;
         }
         Ok(n)
     }
@@ -778,20 +903,26 @@ impl TwinDriver for FirecrackerDriver {
     }
 
     fn capabilities(&self, spec: &TwinSpec) -> DriverCapabilities {
-        let (snapshot, addressed) = match &spec.backend {
+        // A guest that configures itself has what the kind says its image has.
+        let (snapshot, route, dns) = match &spec.backend {
             BackendSpec::Firecracker(fc) => match &fc.source {
-                FirecrackerSource::Snapshot { .. } => (true, true),
-                FirecrackerSource::Boot { network_setup, .. } => {
-                    (false, *network_setup == NetworkSetup::KernelArgument)
-                }
+                FirecrackerSource::Snapshot { .. } => (true, true, true),
+                FirecrackerSource::Boot { network_setup, .. } => match network_setup {
+                    NetworkSetup::KernelArgument => (false, true, true),
+                    NetworkSetup::Guest => (
+                        false,
+                        spec.network.gateway.is_some(),
+                        !spec.network.dns_servers.is_empty(),
+                    ),
+                },
             },
-            _ => (false, false),
+            _ => (false, false, false),
         };
         DriverCapabilities {
             pause: true,
             snapshot_restore: snapshot,
-            default_route: addressed,
-            dns: addressed,
+            default_route: route,
+            dns,
             enforced: EnforcedLimits {
                 // A cgroup CPU quota with the jailer; otherwise only the vCPU count.
                 cpu: self.config.jailer.is_some(),
@@ -835,13 +966,17 @@ impl TwinDriver for FirecrackerDriver {
                 ));
             }
             let dir = self.config.runtime_dir.join(id.as_str());
-            let jail = self.config.jailer.as_ref().map(|j| Jail {
-                root: j
-                    .jail_dir(&self.config.firecracker_binary, id.as_str())
-                    .join("root"),
-                uid: j.uid,
-                gid: j.gid,
+            let jail = self.config.jailer.as_ref().map(|j| {
+                let (uid, gid) = user_of(j, &link);
+                Jail {
+                    root: j
+                        .jail_dir(&self.config.firecracker_binary, id.as_str())
+                        .join("root"),
+                    uid,
+                    gid,
+                }
             });
+            let closing = jail.as_ref().map(|j| (j.root.clone(), j.gid));
             let socket = match &jail {
                 Some(jail) => jail.root.join("run").join("firecracker.socket"),
                 None => dir.join("api.sock"),
@@ -893,6 +1028,7 @@ impl TwinDriver for FirecrackerDriver {
                 jail,
                 reserve: self.config.disk_reserve_mib.saturating_mul(MIB),
                 ledger: self.ledger.clone(),
+                _held: self.held.clone(),
             };
             let doomed = record.doomed.clone();
             // Copies are made off the runtime; the twin goes with them, so it stays held
@@ -921,7 +1057,24 @@ impl TwinDriver for FirecrackerDriver {
             };
             let configured = async {
                 self.wait_ready(&connector, &state).await?;
-                self.configure(&api, id, spec, fc, link.tap(), &paths).await
+                let snapshot = self
+                    .configure(&api, id, spec, fc, link.tap(), &paths)
+                    .await?;
+                if let Some((root, gid)) = closing {
+                    let t = state.clone().lock_owned().await;
+                    if t.link.is_none() {
+                        return Err(TwinError::UnknownTwin(id.to_string()));
+                    }
+                    let disks = paths.disks;
+                    let (_t, closed) = tokio::task::spawn_blocking(move || {
+                        let closed = close_jail(&root, gid, &disks);
+                        (t, closed)
+                    })
+                    .await
+                    .map_err(|e| failed("prepare", e))?;
+                    closed.map_err(|e| failed("prepare", format!("closing the jail: {e}")))?;
+                }
+                Ok(snapshot)
             }
             .await;
             match configured {
