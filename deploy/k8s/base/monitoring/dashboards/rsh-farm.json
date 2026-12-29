@@ -685,7 +685,7 @@
     {
       "id": 13,
       "type": "timeseries",
-      "title": "Desired state",
+      "title": "Evidence of the twins' traffic",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -694,6 +694,83 @@
         "h": 8,
         "w": 12,
         "x": 0,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_twin_events[5m])",
+          "legendFormat": "{{instance}} twin_events"
+        },
+        {
+          "refId": "AB",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_twin_events_summarised[5m])",
+          "legendFormat": "{{instance}} twin_events_summarised"
+        },
+        {
+          "refId": "AC",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_twin_events_lost[5m])",
+          "legendFormat": "{{instance}} twin_events_lost"
+        },
+        {
+          "refId": "AD",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_twin_objects_stored[5m])",
+          "legendFormat": "{{instance}} twin_objects_stored"
+        },
+        {
+          "refId": "AE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(rsh_farm_twin_objects_lost[5m])",
+          "legendFormat": "{{instance}} twin_objects_lost"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Desired state",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
         "y": 48
       },
       "fieldConfig": {
@@ -742,7 +819,7 @@
       ]
     },
     {
-      "id": 14,
+      "id": 15,
       "type": "timeseries",
       "title": "Time of the last desired state",
       "datasource": {
@@ -752,8 +829,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 48
+        "x": 0,
+        "y": 56
       },
       "fieldConfig": {
         "defaults": {
@@ -783,7 +860,7 @@
       ]
     },
     {
-      "id": 15,
+      "id": 16,
       "type": "timeseries",
       "title": "Pulls and reconciliations",
       "datasource": {
@@ -793,7 +870,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 56
       },
       "fieldConfig": {
@@ -869,7 +946,7 @@
       ]
     },
     {
-      "id": 16,
+      "id": 17,
       "type": "timeseries",
       "title": "Kill switches",
       "datasource": {
@@ -879,8 +956,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 56
+        "x": 0,
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {
@@ -946,7 +1023,7 @@
       ]
     },
     {
-      "id": 17,
+      "id": 18,
       "type": "timeseries",
       "title": "Kill list",
       "datasource": {
@@ -956,7 +1033,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 64
       },
       "fieldConfig": {
@@ -1023,7 +1100,7 @@
       ]
     },
     {
-      "id": 18,
+      "id": 19,
       "type": "timeseries",
       "title": "Age of the kill list",
       "datasource": {
@@ -1033,8 +1110,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 64
+        "x": 0,
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1064,7 +1141,7 @@
       ]
     },
     {
-      "id": 19,
+      "id": 20,
       "type": "timeseries",
       "title": "Last kill list received",
       "datasource": {
@@ -1074,7 +1151,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 72
       },
       "fieldConfig": {
@@ -1105,7 +1182,7 @@
       ]
     },
     {
-      "id": 20,
+      "id": 21,
       "type": "timeseries",
       "title": "Events",
       "datasource": {
@@ -1115,8 +1192,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 72
+        "x": 0,
+        "y": 80
       },
       "fieldConfig": {
         "defaults": {
@@ -1209,7 +1286,7 @@
       ]
     },
     {
-      "id": 21,
+      "id": 22,
       "type": "timeseries",
       "title": "Bus connection",
       "datasource": {
@@ -1219,7 +1296,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 80
       },
       "fieldConfig": {
@@ -1259,7 +1336,7 @@
       ]
     },
     {
-      "id": 22,
+      "id": 23,
       "type": "timeseries",
       "title": "Event queue and spool",
       "datasource": {
@@ -1269,8 +1346,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 80
+        "x": 0,
+        "y": 88
       },
       "fieldConfig": {
         "defaults": {
@@ -1309,50 +1386,9 @@
       ]
     },
     {
-      "id": 23,
-      "type": "timeseries",
-      "title": "Event spool bytes",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 88
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "refId": "AA",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rsh_farm_spool_bytes",
-          "legendFormat": "{{instance}} spool_bytes"
-        }
-      ]
-    },
-    {
       "id": 24,
       "type": "timeseries",
-      "title": "Recorder",
+      "title": "Event spool bytes",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1385,13 +1421,54 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
+          "expr": "rsh_farm_spool_bytes",
+          "legendFormat": "{{instance}} spool_bytes"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Recorder",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 96
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "AA",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "expr": "rsh_farm_recorder_bytes_in_use",
           "legendFormat": "{{instance}} recorder_bytes_in_use"
         }
       ]
     },
     {
-      "id": 25,
+      "id": 26,
       "type": "timeseries",
       "title": "Recordings and objects",
       "datasource": {
@@ -1401,7 +1478,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 96
       },
       "fieldConfig": {
@@ -1477,7 +1554,7 @@
       ]
     },
     {
-      "id": 26,
+      "id": 27,
       "type": "timeseries",
       "title": "Datagrams",
       "datasource": {
@@ -1487,8 +1564,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 96
+        "x": 0,
+        "y": 104
       },
       "fieldConfig": {
         "defaults": {
@@ -1554,7 +1631,7 @@
       ]
     },
     {
-      "id": 27,
+      "id": 28,
       "type": "timeseries",
       "title": "Datagrams refused",
       "datasource": {
@@ -1564,7 +1641,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 104
       },
       "fieldConfig": {
@@ -1622,7 +1699,7 @@
       ]
     },
     {
-      "id": 28,
+      "id": 29,
       "type": "timeseries",
       "title": "Service timers",
       "datasource": {
@@ -1632,8 +1709,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 104
+        "x": 0,
+        "y": 112
       },
       "fieldConfig": {
         "defaults": {
@@ -1708,7 +1785,7 @@
       ]
     },
     {
-      "id": 29,
+      "id": 30,
       "type": "timeseries",
       "title": "Data listeners",
       "datasource": {
@@ -1718,7 +1795,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 112
       },
       "fieldConfig": {
