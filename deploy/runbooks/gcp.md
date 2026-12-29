@@ -142,10 +142,11 @@ Placeholders: `PROJECT`, `BILLING`, `BUCKET`. Region `europe-west1`, zone `europ
 Not run: needs an account.
 
 ```sh
+gcloud auth login                        # for the gcloud commands of this guide
 gcloud projects create PROJECT
 gcloud billing projects link PROJECT --billing-account=BILLING
 gcloud services enable compute.googleapis.com orgpolicy.googleapis.com --project=PROJECT
-gcloud auth application-default login
+gcloud auth application-default login    # for OpenTofu: a separate login
 ```
 
 Check: `gcloud services list --enabled --project=PROJECT` shows both.
@@ -191,6 +192,10 @@ ssh-keygen -s ssh-user-ca -I you -n rsh-admin -V +12h ~/.ssh/id_ed25519.pub
 The second command writes `id_ed25519-cert.pub` next to your key, where `ssh` finds it.
 
 Check: `ssh-keygen -L -f ~/.ssh/id_ed25519-cert.pub` shows the principal `rsh-admin`.
+
+The certificate lasts 12 hours; `ssh` and Ansible are then refused. To renew it, run the second
+command again wherever the CA key is kept, and copy the new `id_ed25519-cert.pub` back if that
+is another machine. Nothing renews it by itself.
 
 ### 5. The environment file
 

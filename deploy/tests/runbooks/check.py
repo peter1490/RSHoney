@@ -419,6 +419,15 @@ class Checker:
             if f"`{path}`" not in text:
                 self.fail(book, path, "a role of this deployment reads this secret and the guide does not name it")
 
+    def gcloud_login(self, book: str, text: str) -> None:
+        """A guide logs gcloud in before its first other gcloud command."""
+        blocks = "\n".join(re.findall(r"^```sh\n(.*?)^```", text, re.M | re.S))
+        used = re.search(r"^gcloud (?!auth )", blocks, re.M)
+        login = re.search(r"^gcloud auth login\b", blocks, re.M)
+        self.seen += 1
+        if used and not (login and login.start() < used.start()):
+            self.fail(book, "gcloud auth login", "gcloud commands come before gcloud is logged in")
+
     def run(self) -> int:
         books = sorted(self.books.glob("*.md"))
         for book in books:
@@ -435,6 +444,7 @@ class Checker:
                 self.command(book.name, snippet)
             if book.name in GUIDE_ROLES:
                 self.secrets(book.name, text, GUIDE_ROLES[book.name])
+                self.gcloud_login(book.name, text)
             prose = re.sub(r"^```.*?^```|`[^`]*`|\]\([^)]*\)", " ", text, flags=re.M | re.S)
             for path in re.findall(r"(?<![\w/.-])(?:deploy|crates|schemas)/[\w./-]*[\w/]", prose):
                 self.seen += 1
