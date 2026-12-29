@@ -50,6 +50,10 @@
           kinds: "{{ twin_slots_kinds }}"
           # One twin per slot, unless farm_twins says less or more.
           max_total_twins: "{{ (farm_twins.pool | default({})).max_total_twins | default(twin_slots_count | int) }}"
+          # One intruder cannot hold every slot; farm_twins' own quotas win.
+          quotas: >-
+            {{ {'max_twins_per_source': twin_slots_quota | int, 'max_twins_per_actor': twin_slots_quota | int}
+               | combine((farm_twins.pool | default({})).quotas | default({}, true)) }}
           timeouts:
             ready_ms: "{{ twin_slots_ready_ms | int }}"
           state_file: "{{ farm_state_dir }}/twin-pool.json"

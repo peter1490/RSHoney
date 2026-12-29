@@ -10,6 +10,10 @@ twin_slots_twinhost_dir: "{{ role_path }}/../../../twinhost"
 # Must equal twin_slots of deploy/zones/environments/<env>.yaml: the ruleset of
 # the host is checked for every slot.
 twin_slots_count: 4
+# Twins one source address may hold at once, and one actor (with the settings role
+# farm writes, the actor is the source address): half of the slots, so that one
+# intruder cannot take them all. farm_twins.pool.quotas wins where it names a limit.
+twin_slots_quota: "{{ [(twin_slots_count | int) // 2, 1] | max }}"
 twin_slots_range: 10.99.0.0/16
 twin_slots_zone: "{{ rsh_zone | default('z1_farm') }}"
 

@@ -403,6 +403,9 @@ for i in 0 1 2 3; do ssh-keyscan -T 3 -t ed25519 10.99.$i.2; done
 A note from `check` that nothing listens on tcp/19000 means the farm is not running: the
 fake internet is part of it.
 
+One source address holds at most half of the slots at once (`twin_slots_quota`, so two here):
+past that, a decoy it logs into shows the emulator, not a machine.
+
 ### 13. Sensors, a decoy, and a login that ends in a VM
 
 Not run: needs an account.

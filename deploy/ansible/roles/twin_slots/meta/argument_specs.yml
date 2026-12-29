@@ -10,6 +10,7 @@ argument_specs:
     options:
       twin_slots_twinhost_dir: {type: path, description: deploy/twinhost of this checkout.}
       twin_slots_count: {type: int, default: 4, description: "Slots (twins at once), 1 to 64; as twin_slots.count of the environment file."}
+      twin_slots_quota: {type: int, description: "Twins one source address, and one actor, may hold at once; default half of the slots, at least 1."}
       twin_slots_range: {type: str, default: 10.99.0.0/16, description: "A /16 for the slot links; as twin_slots.range."}
       twin_slots_zone: {type: str, description: Zone of this host; its generated ruleset is checked.}
       twin_slots_uid: {type: int, default: 65010, description: User of slot 0; slot i has this plus i.}

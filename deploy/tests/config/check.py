@@ -586,6 +586,8 @@ def check_twin_farm_config(host: str, manifest: dict, private: dict, seed: str) 
         problems.append("twins.pool.kinds is not the image's kind.yaml")
     if twins.get("pool", {}).get("max_total_twins") != 4:
         problems.append("twins.pool.max_total_twins is not the number of slots")
+    if twins.get("pool", {}).get("quotas") != {"max_twins_per_source": 2, "max_twins_per_actor": 2}:
+        problems.append(f"twins.pool.quotas is {twins.get('pool', {}).get('quotas')}, not half of the 4 slots")
     identity = twins.get("identities", {}).get(manifest["kind"], {})
     if identity != {"image": manifest["kind"], "image_sha256": manifest["files"]["disk.img"]["sha256"]}:
         problems.append(f"twins.identities is {identity}")
@@ -800,6 +802,39 @@ def slot_host_inventory() -> Path:
     write(inventory / "hosts.yml",
           "all: {children: {twin_host: {hosts: {twin-1.rsh.internal.example: {rsh_zone: z2_twin_host}}}}}\n", 0o644)
     return inventory / "hosts.yml"
+
+
+def check_twin_quotas() -> None:
+    """One intruder cannot hold every slot: half of them, at least one, unless the
+    role's variable or farm_twins says otherwise."""
+    host = "farm-1.rsh.internal.example"
+    made = farm_secrets("twin-quotas", host)
+    if made is None:
+        return
+    secrets, seed, _ = made
+
+    def both(n):
+        return {"max_twins_per_source": n, "max_twins_per_actor": n}
+
+    problems = []
+    for label, variables, wanted in (
+        ("one slot", {"twin_slots_count": 1}, both(1)),
+        ("three slots", {"twin_slots_count": 3}, both(1)),
+        ("the role's variable", {"twin_slots_quota": 3}, both(3)),
+        ("farm_twins", {"farm_twins": {"pool": {"quotas": {"max_twins_per_source": 1, "max_grants_per_source": 5}}}},
+         {**both(2), "max_twins_per_source": 1, "max_grants_per_source": 5}),
+    ):
+        twin_image()
+        firewall_of_role_base()
+        shutil.rmtree("/etc/rsh", ignore_errors=True)
+        errors = ansible_render("farm", host, {**twin_variables(seed), **variables}, secrets, inventory="gcp")
+        if errors:
+            problems.append(f"{label}: {errors[-1][-600:] or errors[-2][-600:]}")
+            continue
+        got = yaml.safe_load(Path("/etc/rsh/farm/farm.yaml").read_text())["twins"]["pool"].get("quotas")
+        if got != wanted:
+            problems.append(f"{label}: quotas are {got}, not {wanted}")
+    report("ansible farm with twin slots: one intruder cannot hold every slot", problems)
 
 
 def check_twin_agent_follows_the_image() -> None:
@@ -1900,6 +1935,7 @@ def main() -> int:
     check_copy_checksums()
     check_farm_refusals()
     check_ansible_twin_slots()
+    check_twin_quotas()
     check_twin_agent_follows_the_image()
     check_ansible_twin_slots_on_a_twin_host()
     check_twin_slot_refusals()
