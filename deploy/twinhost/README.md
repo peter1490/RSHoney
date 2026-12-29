@@ -167,6 +167,15 @@ stopping or failing it runs `down`. A failed reload stops it. `rsh-twin-net-chec
 `check` every 30 s while the service is active; a failed check stops the service, which
 removes the slots. The service follows a reload or restart of `nftables.service`.
 
+The check unit fails when `check` finds something, or runs for more than 3 minutes
+(`TimeoutStartSec=`; role `twin_slots` then contains the twins). It does not fail when it is
+stopped while it runs (`SuccessExitStatus=SIGTERM`, which systemd does not assume for a
+oneshot), nor when it is started often (`StartLimitIntervalSec=0`).
+
+**Stop the slots before you change them.** The next check takes slots down, as a failure,
+when `twin-net.conf` or `twin-net.sh` is not what made them: `systemctl stop
+rsh-twin-net.service`, edit, start it again. The role does this itself.
+
 `down` does not stop the Firecracker processes. They go on, cut off, until the driver destroys
 them.
 
@@ -289,6 +298,7 @@ host whose ruleset has no slots.
 
 ```sh
 sudo python3 deploy/twinhost/tests/test_twin_net.py -v     # 27 tests, a little over 2 minutes
+sudo python3 deploy/twinhost/tests/test_check_unit.py -v   # 4 tests, real systemd, no slot touched
 ```
 
 The test makes its own namespaces: a host where `twin-net.sh` runs, an "internet" and a farm

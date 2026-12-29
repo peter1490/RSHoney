@@ -695,6 +695,86 @@ def check_a_failed_check_contains() -> None:
     report("containment: a failed slot check or self-test starts it", problems)
 
 
+def check_slot_files_change_with_the_slots_down() -> None:
+    """The timer's check contains the twins for good when the slot script or its
+    configuration is not what made the slots: before either is replaced, a running check
+    is let finish and the slots are stopped, and only then. A `systemctl` that records
+    what it is asked stands in for systemd."""
+    name = "ansible twin_slots: the slots are down before their script or configuration changes"
+    host = "farm-1.rsh.internal.example"
+    network = yaml.safe_load((DEPLOY / "ansible/roles/twin_slots/tasks/network.yml").read_text())
+    order = [task.get("ansible.builtin.import_tasks")
+             or (task.get("ansible.builtin.copy") or task.get("ansible.builtin.template") or {}).get("dest")
+             for task in network]
+    writes = ("/usr/local/sbin/twin-net.sh", "/etc/rsh/twin-net.conf")
+    if "quiesce.yml" not in order or any(order.index(w) < order.index("quiesce.yml") for w in writes):
+        return report(name, [f"network.yml does not stop the slots before it writes {writes}"])
+
+    base = Path("/tmp/render/quiesce")
+    shutil.rmtree(base, ignore_errors=True)
+    calls, fake = base / "calls", Path("/usr/local/sbin/systemctl")
+    write(base / "placeholder", "")
+    # `is-active`: the slots answer what the file says, the check is running as many
+    # times as the count says.
+    write(fake, f"""#!/bin/sh
+echo "$*" >>{calls}
+case "$*" in
+    "is-active rsh-twin-net.service") cat {base}/net ;;
+    "is-active rsh-twin-net-check.service")
+        n=$(cat {base}/checking)
+        if [ "$n" -gt 0 ]; then echo $((n - 1)) >{base}/checking; echo activating; else echo inactive; fi ;;
+    show*) printf 'LoadState=loaded\\nActiveState=active\\nSubState=exited\\nUnitFileState=enabled\\n' ;;
+esac
+""", 0o755)
+    script = DEPLOY / "twinhost/twin-net.sh"
+    variables = {"rsh_tasks_from": "quiesce", "twin_slots_count": 4,
+                 "twin_slots_guest": {"GUEST_ADDRESS": "10.20.4.12", "GUEST_PREFIX": "24",
+                                      "GATEWAY": "10.20.4.1", "SERVICE_PORTS": "22"}}
+
+    def quiesce(net="active", checking=0, count=4) -> list[str]:
+        """What systemctl was asked, the play's failure first if it failed."""
+        calls.unlink(missing_ok=True)
+        (base / "net").write_text(f"{net}\n")
+        (base / "checking").write_text(f"{checking}\n")
+        errors = ansible_render("twin_slots", host, {**variables, "twin_slots_count": count},
+                                Path("/tmp/secrets/quiesce"), inventory="gcp")
+        return [e[-600:] for e in errors] + (calls.read_text().splitlines() if calls.is_file() else [])
+
+    try:
+        # The files as the role writes them (without its services).
+        Path("/etc/systemd/system").mkdir(parents=True, exist_ok=True)
+        errors = ansible_render("twin_slots", host,
+                                {**variables, "rsh_tasks_from": "network", "twin_slots_container_test": True},
+                                Path("/tmp/secrets/quiesce"), inventory="gcp")
+        if errors:
+            return report(name, [e[-600:] for e in errors])
+        conf, installed = Path("/etc/rsh/twin-net.conf"), Path("/usr/local/sbin/twin-net.sh")
+        written = conf.read_text()
+        stop, look = "stop rsh-twin-net.service", "is-active rsh-twin-net-check.service"
+        problems = []
+
+        asked = quiesce()
+        if stop in asked or look in asked:
+            problems.append(f"nothing changes and the slots are stopped: {asked}")
+        # One of the two files differs at a time.
+        for label, earlier, kwargs, looks in (
+            ("another script", "#!/bin/sh\n# earlier\n", {}, 1),
+            ("another slot count, during a check", None, {"count": 3, "checking": 2}, 3),
+        ):
+            write(installed, earlier or script.read_text(), 0o755)
+            asked = quiesce(**kwargs)
+            if stop not in asked or asked[:asked.index(stop)].count(look) != looks:
+                problems.append(f"{label}: not stopped after {looks} look(s) at the check: {asked}")
+        if conf.read_text() != written:
+            problems.append("the guard writes the configuration itself")
+        asked = quiesce(net="inactive", count=3)
+        if stop in asked:
+            problems.append(f"slots that are not up are stopped: {asked}")
+    finally:
+        fake.unlink(missing_ok=True)
+    report(name, problems)
+
+
 def check_contained_twins_are_not_started() -> None:
     """No task of role twin_slots starts, restarts or checks the slots or the
     agent of a contained host."""
@@ -1939,6 +2019,7 @@ def main() -> int:
     check_twin_agent_follows_the_image()
     check_ansible_twin_slots_on_a_twin_host()
     check_twin_slot_refusals()
+    check_slot_files_change_with_the_slots_down()
     check_contained_twins_are_not_started()
     check_a_failed_check_contains()
     check_upgrade_restarts_once()

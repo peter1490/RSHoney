@@ -1,0 +1,58 @@
+---
+# The timer's check takes the slots down, which contains them until an operator
+# looks, when the script or its configuration is not what made them. So before
+# either is replaced, a check that is running is let finish and the slots are
+# stopped, which stops the timer in the same step. A play cut off anywhere leaves
+# the slots down or still checked, never up and unchecked. The handler and the
+# tasks after it start them again.
+- name: See whether the slot script would change
+  ansible.builtin.copy:
+    src: "{{ twin_slots_twinhost_dir }}/twin-net.sh"
+    dest: /usr/local/sbin/twin-net.sh
+    owner: root
+    group: root
+    mode: "0755"
+  check_mode: true
+  register: twin_slots_script_next
+
+- name: See whether the slot configuration would change
+  ansible.builtin.template:
+    src: twin-net.conf.j2
+    dest: /etc/rsh/twin-net.conf
+    owner: root
+    group: root
+    mode: "0644"
+  check_mode: true
+  register: twin_slots_conf_next
+
+- name: Look whether the slots are up
+  ansible.builtin.command: systemctl is-active rsh-twin-net.service
+  register: twin_slots_net_state
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Take the slots down before their files change
+  when:
+    - twin_slots_script_next is changed or twin_slots_conf_next is changed
+    - twin_slots_net_state.stdout in ['active', 'activating', 'reloading']
+  block:
+    # Not stopped with the rest: what it is finding has to be acted on. The unit
+    # fails after 3 minutes (TimeoutStartSec=), before these retries end.
+    - name: Let a check that is running finish
+      ansible.builtin.command: systemctl is-active rsh-twin-net-check.service
+      register: twin_slots_check_state
+      until: twin_slots_check_state.stdout not in ['activating', 'deactivating']
+      retries: 100
+      delay: 2
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Stop the slots, their timer and their twins
+      ansible.builtin.systemd_service:
+        name: rsh-twin-net.service
+        state: stopped
+
+    - name: Look again, the check waited for may have contained the twins
+      ansible.builtin.import_tasks: contained.yml

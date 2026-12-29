@@ -156,6 +156,14 @@ slots nor the twin agent start: not with a restart of rsh-farm or of the host fi
 with a converge (the `twin_slots` role says so and leaves them), not after a reboot. So a
 failed check is looked at before twins run again.
 
+A failed slot check is one that found the slots not as made, or ran for more than 3 minutes. A
+check stopped while it runs, by a restart of the slots or of the host firewall or by a
+shutdown, is not one. A converge that changes the slot script or its configuration lets a
+running check finish and stops the slots before it writes: if it is cut off there, the slots
+stay down until the next converge or a start of `rsh-twin-net.service`. By hand, do the same:
+`systemctl stop rsh-twin-net.service` before editing `/etc/rsh/twin-net.conf` or replacing
+`/usr/local/sbin/twin-net.sh`, or the next check contains the host.
+
 Read why, on the host, then lift it with `kill_clear_twins=true` above, or by hand:
 
 ```sh
