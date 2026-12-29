@@ -1584,3 +1584,340 @@ async fn openssh_sftp_and_scp_work_on_the_twins_files() {
     );
     farm.stop().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// A real OpenSSH server as the twin
+// ---------------------------------------------------------------------------------------------
+
+/// The lab's OpenSSH reference (`lab/refs/openssh-10.0p1`), used only where it is built.
+const OPENSSH_IMAGE: &str = "rshlab/openssh:10.0p1-7-deb13u4";
+
+/// That server in a container, removed when dropped.
+struct RealTwin {
+    name: String,
+    addr: SocketAddr,
+}
+
+impl Drop for RealTwin {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", &self.name])
+            .output();
+    }
+}
+
+async fn docker(args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new("docker")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(WAIT, out).await.ok()?.ok()?;
+    let text = [out.stdout, out.stderr].concat();
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Starts the server with the account the honey table accepts; `None` (test skipped)
+/// without Docker or the image.
+async fn real_twin() -> Option<RealTwin> {
+    if find_tool("docker").is_none() || docker(&["image", "inspect", OPENSSH_IMAGE]).await.is_none()
+    {
+        eprintln!("skipped: no local OpenSSH image {OPENSSH_IMAGE}");
+        return None;
+    }
+    let name = format!("rsh-farm-ssh-twin-{}", std::process::id());
+    let mut twin = RealTwin {
+        name: name.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let start = format!(
+        "ssh-keygen -A && useradd -m -s /bin/bash {USER} && echo {USER}:{PASSWORD} | chpasswd \
+         && mkdir -p /run/sshd && exec /usr/sbin/sshd -D -e -o PerSourcePenalties=no \
+         -o LogLevel=DEBUG1"
+    );
+    docker(&[
+        "run",
+        "-d",
+        "--name",
+        &name,
+        "--hostname",
+        "twin-host",
+        "--memory",
+        "256m",
+        "-p",
+        "127.0.0.1::22",
+        "--entrypoint",
+        "sh",
+        OPENSSH_IMAGE,
+        "-c",
+        &start,
+    ])
+    .await
+    .expect("docker run");
+    let published = docker(&["port", &name, "22"]).await.expect("docker port");
+    twin.addr = published.lines().next().unwrap().trim().parse().unwrap();
+    for _ in 0..150 {
+        let banner = async {
+            let mut stream = tokio::net::TcpStream::connect(twin.addr).await.ok()?;
+            let mut head = [0u8; 4];
+            stream.read_exact(&mut head).await.ok()?;
+            (&head == b"SSH-").then_some(())
+        };
+        if tokio::time::timeout(Duration::from_secs(1), banner)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Some(twin);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the server in the container does not answer");
+}
+
+/// Reads what the client writes until `needle` shows after what was waited for before.
+async fn expect(
+    out: &mut tokio::process::ChildStdout,
+    seen: &mut Vec<u8>,
+    at: &mut usize,
+    needle: &str,
+) {
+    let found = tokio::time::timeout(WAIT, async {
+        let mut buf = [0u8; 4096];
+        loop {
+            let rest = seen.get(*at..).unwrap_or_default();
+            if let Some(i) = rest
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes())
+            {
+                *at += i + needle.len();
+                return true;
+            }
+            match out.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await;
+    assert!(
+        found.unwrap_or(false),
+        "no {needle:?} in {:?}",
+        String::from_utf8_lossy(seen)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_openssh_server_serves_as_the_twin() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    if find_tool("sftp").is_none() || find_tool("scp").is_none() {
+        eprintln!("skipped: no sftp or scp on PATH");
+        return;
+    }
+    let Some(twin) = real_twin().await else {
+        return;
+    };
+    let (mut farm, _dir) = twin_farm(twin.addr, Setup::default()).await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+
+    // A command: its input, both outputs and the exit status; then a signal.
+    let remote = "read x; echo got:$x; echo oops >&2; exit 7";
+    let mut c = ssh.command(port, USER, PASSWORD, false, &[]);
+    c.arg(remote).stdin(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"payload\n").await.unwrap();
+    drop(input);
+    let out = tokio::time::timeout(WAIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.stdout, b"got:payload\n");
+    assert_eq!(out.stderr, b"oops\n", "{out:?}");
+    let killed = ssh.exec(port, USER, PASSWORD, false, "kill -TERM $$").await;
+    assert_eq!(killed.status, Some(255), "{killed:?}");
+
+    // An interactive shell: what the twin says at login, completion, a silent password.
+    let mut c = ssh.command(port, USER, PASSWORD, false, &["-tt"]);
+    c.stdin(std::process::Stdio::piped()).env("TERM", "xterm");
+    let mut child = c.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let (mut seen, mut at) = (Vec::new(), 0);
+    expect(&mut output, &mut seen, &mut at, "$ ").await;
+    let greeting = String::from_utf8_lossy(&seen).into_owned();
+    assert!(
+        greeting.contains("Linux twin-host") && greeting.contains("Debian GNU/Linux"),
+        "{greeting:?}"
+    );
+    for (typed, answers) in [
+        ("cat /etc/hostn\t\r", &["twin-host\r\n", "$ "][..]),
+        ("read -s -p 'Secret: ' s; echo ok\r", &["Secret: "][..]),
+        ("hunter2\r", &["ok\r\n", "$ "][..]),
+        ("echo done-$((40+2))\r", &["done-42\r\n", "$ "][..]),
+    ] {
+        input.write_all(typed.as_bytes()).await.unwrap();
+        for answer in answers {
+            expect(&mut output, &mut seen, &mut at, answer).await;
+        }
+    }
+    input.write_all(b"exit 5\r").await.unwrap();
+    let status = tokio::time::timeout(WAIT, child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(5));
+    assert!(!String::from_utf8_lossy(&seen).contains("hunter2"));
+
+    // A new window size reaches the twin's terminal.
+    let handle = login(&farm).await;
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .unwrap();
+    channel.request_shell(true).await.unwrap();
+    let mut run = Run::default();
+    read_until(&mut channel, &mut run, "$ ").await;
+    channel.data_bytes(&b"stty size\r"[..]).await.unwrap();
+    read_until(&mut channel, &mut run, "24 80").await;
+    channel.window_change(100, 40, 0, 0).await.unwrap();
+    channel.data_bytes(&b"stty size\r"[..]).await.unwrap();
+    read_until(&mut channel, &mut run, "40 100").await;
+    channel.data_bytes(&b"exit\r"[..]).await.unwrap();
+    let run = finish(channel, run).await;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    drop(handle);
+
+    // Files, by SFTP and by both protocols of scp.
+    let local = ssh.dir.path();
+    let payload: Vec<u8> = (0..300_000usize).map(|i| (i % 251) as u8).collect();
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&payload));
+    std::fs::write(local.join("payload.bin"), &payload).unwrap();
+    std::fs::write(
+        local.join("batch"),
+        "put payload.bin up.bin\nchmod 750 up.bin\nls -l\nget up.bin down.bin\n\
+         get /etc/os-release os.txt\n-get /etc/shadow shadow.txt\n",
+    )
+    .unwrap();
+    let out = tool(&ssh, "sftp", port, &["-b", "batch", "admin@127.0.0.1"])
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("-rwxr-x---") && stdout.contains("admin"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("Permission denied"), "{stderr}");
+    assert_eq!(std::fs::read(local.join("down.bin")).unwrap(), payload);
+    assert!(
+        std::fs::read_to_string(local.join("os.txt"))
+            .unwrap()
+            .contains("Debian GNU/Linux 13")
+    );
+    for (flag, name) in [("-O", "legacy.bin"), ("-s", "sftp.bin")] {
+        let target = format!("admin@127.0.0.1:{name}");
+        let out = tool(&ssh, "scp", port, &[flag, "-p", "payload.bin", &target])
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{flag}: {out:?}");
+        let out = tool(&ssh, "scp", port, &[flag, &target, "again.bin"])
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{flag}: {out:?}");
+        assert_eq!(std::fs::read(local.join("again.bin")).unwrap(), payload);
+    }
+    // In the twin itself: the content, the owner, the mode and the time.
+    let mtime = std::fs::metadata(local.join("payload.bin"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let inside = docker(&[
+        "exec",
+        &twin.name,
+        "sh",
+        "-c",
+        "cd /home/admin && sha256sum up.bin legacy.bin sftp.bin && \
+         stat -c '%n %U %a %Y' up.bin legacy.bin sftp.bin",
+    ])
+    .await
+    .expect("docker exec");
+    assert_eq!(inside.matches(&digest).count(), 3, "{inside}");
+    assert!(inside.contains("up.bin admin 750 "), "{inside}");
+    for name in ["legacy.bin", "sftp.bin"] {
+        let line = inside
+            .lines()
+            .find(|l| l.starts_with(&format!("{name} admin ")))
+            .unwrap_or_else(|| panic!("{inside}"));
+        assert!(line.ends_with(&format!(" {mtime}")), "{line} / {mtime}");
+    }
+    // To the server, the client of a Debian machine and nothing else of the farm.
+    let log = docker(&["logs", &twin.name]).await.expect("docker logs");
+    assert!(
+        log.contains("remote software version OpenSSH_10.0p2 Debian-7+deb13u4"),
+        "{log}"
+    );
+    assert!(log.contains("Accepted password for admin"), "{log}");
+
+    let events = farm.wait_summaries(9).await;
+    assert_events_valid(&events);
+    assert_password_only_in_credentials(&events);
+    assert!(twin_events(&events, "unavailable").is_empty(), "{events:?}");
+    assert_eq!(twin_events(&events, "attached").len(), 9);
+    assert_eq!(
+        command(&events, remote).pointer("/process/exit_code"),
+        Some(&7.into())
+    );
+    assert_eq!(
+        str_at(
+            command(&events, "kill -TERM $$"),
+            "/rshoney/command/exit_signal"
+        ),
+        "TERM"
+    );
+    // Bash completed the name; the line is as it had it.
+    for line in [
+        "cat /etc/hostname",
+        "read -s -p 'Secret: ' s; echo ok",
+        "echo done-$((40+2))",
+        "exit 5",
+        "stty size",
+    ] {
+        assert_eq!(
+            str_at(command(&events, line), "/rshoney/command/read"),
+            "screen",
+            "{line}"
+        );
+    }
+    assert_eq!(
+        command(&events, "hunter2").pointer("/rshoney/command/echoed"),
+        Some(&false.into())
+    );
+    let files = of_dataset(&events, "rshoney.file");
+    for path in [
+        "/home/admin/up.bin",
+        "/home/admin/legacy.bin",
+        "/home/admin/sftp.bin",
+    ] {
+        assert!(
+            files.iter().any(
+                |f| str_at(f, "/file/path") == path && str_at(f, "/file/hash/sha256") == digest
+            ),
+            "{path}: {files:?}"
+        );
+    }
+    assert_eq!(farm.object(&digest).as_deref(), Some(payload.as_slice()));
+    farm.stop().await;
+}

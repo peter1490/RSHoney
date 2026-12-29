@@ -217,9 +217,9 @@ impl Terminal {
         } else if simple && shows(&whole.text, &plain) {
             (typing.plain.clone(), true, true)
         } else if simple && loose {
-            // Where a program ran, what stands on the line may be the program's: only
-            // that nothing shows tells something.
-            let echoed = !shown.is_some_and(|s| s.is_empty());
+            // Where a program ran, what stands on the line may be the program's; but what
+            // was typed and echoed stands first, after the prompt.
+            let echoed = shown.is_none_or(|s| s.starts_with(plain.trim_end()));
             (typing.plain.clone(), false, echoed)
         } else {
             match shown {
@@ -470,8 +470,16 @@ impl Perform for Terminal {
     }
 }
 
+/// The size a line editor takes a terminal to have. One that says it has none (`ssh -tt`
+/// without a terminal of its own asks for 0x0) is taken for 80 by 24.
+fn size(cols: u16, rows: u16) -> (u16, u16) {
+    let or = |n: u16, default| if n == 0 { default } else { n };
+    (or(cols, 80), or(rows, 24))
+}
+
 impl LineReader {
     pub fn new(cols: u16, rows: u16, limits: LineLimits) -> Self {
+        let (cols, rows) = size(cols, rows);
         Self {
             parser: Parser::new(),
             terminal: Terminal {
@@ -492,6 +500,7 @@ impl LineReader {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = size(cols, rows);
         self.terminal.screen.resize(cols, rows);
     }
 
@@ -969,6 +978,35 @@ mod tests {
         );
         assert_eq!(output_of(&lines, "echo hi"), "hi\r\n");
         assert_eq!(output_of(&lines, "cd /tmp && pwd"), "/tmp\r\n");
+    }
+
+    #[test]
+    fn a_terminal_without_a_size_is_taken_for_80_by_24() {
+        let mut r = LineReader::new(0, 0, LIMITS);
+        r.output(b"admin@host:~$ ");
+        for keys in [&b"cat /etc/hostn"[..], b"\t", b"\r"] {
+            r.input(keys);
+        }
+        r.output(b"cat /etc/hostname \r\nhost\r\n");
+        let lines = r.flush();
+        assert_eq!(text(&lines), ["cat /etc/hostname"]);
+        assert!(lines[0].from_screen);
+    }
+
+    #[test]
+    fn a_silent_read_followed_by_output_on_its_line_is_not_echoed() {
+        let mut r = reader();
+        r.output(b"\x1b[?2004h$ ");
+        r.input(b"read -s -p 'Secret: ' s; echo ok\r");
+        r.output(b"read -s -p 'Secret: ' s; echo ok\r\n\x1b[?2004l\rSecret: ");
+        r.input(b"hunter2\r");
+        r.output(b"ok\r\n\x1b[?2004h$ ");
+        let lines = r.flush();
+        assert_eq!(
+            text(&lines),
+            ["read -s -p 'Secret: ' s; echo ok", "hunter2"]
+        );
+        assert!(!lines[1].echoed && !lines[1].from_screen, "{lines:?}");
     }
 
     #[test]
