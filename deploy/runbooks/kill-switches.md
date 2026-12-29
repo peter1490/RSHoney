@@ -114,9 +114,10 @@ Run from the bastion, in `deploy/ansible/` (`ansible.cfg` forks 10; `strategy: f
 |---|---|---|
 | Decoy | `ansible-playbook playbooks/kill-switch.yml -e '{"kill_scope":"decoy","kill_decoys":["dcy_…"]}'` | a kill file per decoy on every farm node; rsh-farm reads the directory every second |
 | Sensor / group | `ansible-playbook playbooks/kill-switch.yml -e '{"kill_scope":"sensor","kill_addresses":["<public addresses of the sensors>"]}'` | farm nodes drop the sensors' tunnels: their decoys go dark |
-| Decoy plane | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=zone` | farm: hub port dropped and node kill file; twin hosts and farms with their own twins: agent stopped, bridges down or slots removed (`rsh-twin-contain`) |
+| Decoy plane | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=zone` | farm: hub port dropped and node kill file; twin hosts and farms with their own twins: twins **contained**: a marker written, agent stopped, bridges down or slots removed (`rsh-twin-contain`) |
 | Global | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=all`, then power off the sensors (provider API per account) | everything above; sensors dark even if a hub were bypassed |
-| Lift | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=clear` (two people, after review) | removes every rule and every kill file, including ones made by hand; restarts rsh-farm after a node kill, which re-arms the twins |
+| Lift | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=clear` (two people, after review) | removes every rule and every kill file, including ones made by hand; restarts rsh-farm after a node kill, which re-arms the twin gate. Contained twins **stay contained** |
+| Lift the twins too | `ansible-playbook playbooks/kill-switch.yml -e kill_scope=clear -e kill_clear_twins=true` (two people, after review) | all of the above, then removes the containment marker and starts the slots and the agent again (bridge host: brings its bridges up) |
 
 **Read the end of the run.** Every measure is tried whatever the others did, the drop rules
 first. A host where anything was not done fails with `NOT EVERYTHING WAS DONE ON THIS HOST`
@@ -141,13 +142,33 @@ The playbook ends by checking this and fails a decoy kill on a node that would i
 name them.
 
 A switch lifted here does not release an application switch, and the other way round.
-Lifting does not bring twins back: on a host with slots, `systemctl start
-rsh-twin-net.service rsh-twin-agent.service` (the second only on a farm); on a bridge host,
-reboot it or bring its bridges up and start the agent.
 
 Automatic: a failed twin egress self-test, or a failed slot check, triggers
 `rsh-twin-contain`; a recorder or containment failure on a farm node closes its twin gate
 (Replica continues).
+
+## Contained twins stay contained until an operator lifts it
+
+`rsh-twin-contain` (the playbook's `zone` and `all`, a failed slot check or egress self-test,
+or `systemctl start rsh-twin-contain.service` by hand) first writes
+`/var/lib/rsh-twin-contained`: one line, when and why. While that file is there, neither the
+slots nor the twin agent start: not with a restart of rsh-farm or of the host firewall, not
+with a converge (the `twin_slots` role says so and leaves them), not after a reboot. So a
+failed check is looked at before twins run again.
+
+Read why, on the host, then lift it with `kill_clear_twins=true` above, or by hand:
+
+```sh
+cat /var/lib/rsh-twin-contained
+rm /var/lib/rsh-twin-contained
+systemctl reset-failed
+systemctl start rsh-twin-net.service rsh-twin-agent.service
+```
+
+On a separate slot host there is no agent: start `rsh-twin-net.service` alone. On a bridge
+host, after removing the file, reboot it, or bring its bridges up and start the agent. A
+`journalctl -t rsh-twin-contain` line saying the marker is **not written** means the next
+reboot brings the twins back: keep the host down or free its disk first.
 
 ## Without Ansible (bastion down)
 
@@ -161,7 +182,8 @@ On each farm node, as root:
 | A sensor's tunnel | `nft add element inet rsh_kill addr4 '{ 203.0.113.5/32 }'` (`addr6` for IPv6) |
 | Every tunnel | `nft add rule inet rsh_kill input udp dport 51820 drop` |
 
-On twin hosts: `systemctl start rsh-twin-contain`. Last resort: provider console power-off.
+The twins only, on a twin host or a farm node with its own: `systemctl start rsh-twin-contain`
+(it lasts, see above). Last resort: provider console power-off.
 
 **The `nft` commands change only the running kernel: a reboot loses them.** The next run of
 the playbook (any scope but `clear`) reads the live table, keeps them and records them in
@@ -276,8 +298,9 @@ rsh approvals execute <approval id>   # the requester
 - **Verify**: `rsh_farm_twin_gate_open` is 0 on every node; the replica keeps serving.
 - **Lift**: the two-person release, after the containment self-test passes
   (`ansible-playbook playbooks/twin-egress-selftest.yml`).
-- **If it does not arrive**: on the twin hosts `systemctl start rsh-twin-contain`
-  (see "Without Ansible").
+- **If it does not arrive**: on the hosts that run the twins
+  `systemctl start rsh-twin-contain` (see "Without Ansible"). That contains them until it is
+  lifted on each host.
 
 ### Global
 
@@ -297,7 +320,8 @@ rsh approvals execute <approval id>   # the requester
 - **Verify**: the end of the run lists what was not done; on each node
   `curl -s http://127.0.0.1:9101/readyz` says why it is not ready.
 - **clear** (two people, after review) removes every rule and kill file,
-  including ones made by hand. It does not release a console switch.
+  including ones made by hand. It does not release a console switch, and leaves contained
+  twins contained: add `kill_clear_twins=true` to bring them back.
 
 ## Monthly drill (docs/07 §7.9)
 
@@ -308,7 +332,9 @@ rsh approvals execute <approval id>   # the requester
 3. Repeat with the playbook (`kill_scope=decoy`), then `clear`.
 4. Same for one sensor, then `zone` on a non-production window; verify the twin bridges are
    down and the self-test status file reports `fail`.
-5. Clear; verify decoys answer again and `rsh-twin-egress-selftest` passes.
+5. Clear; verify decoys answer again and the twins are still contained. Clear with
+   `kill_clear_twins=true`; verify `rsh-twin-egress-selftest` (slot host: `twin-net.sh check`)
+   passes.
 6. Record the times and anything that needed a manual step.
 
 ## What has been tried
@@ -316,8 +342,10 @@ rsh approvals execute <approval id>   # the requester
 Not on real hosts: none exist, and no times were measured. The playbook runs against one
 machine in a container with its own network namespace
 (`deploy/ansible/tests/kill-switch-test.sh`): files and permissions, the nftables table,
-full file systems, hand-made drops, a bad value, a wrong inventory. The service restart and
-`rsh-twin-contain` steps are skipped there. The commands under "Without Ansible" have only
+full file systems, hand-made drops, a bad value, a wrong inventory, the containment marker
+under `clear`. The service restart and `rsh-twin-contain` steps are skipped there; containment,
+what must not undo it and both ways of lifting it were tried on 29 December 2026 on a
+systemd-nspawn machine with role `farm` and twin slots. The commands under "Without Ansible" have only
 been tried as far as that test uses them. The restore procedure is covered by API tests, not
 tried with a real backup of a running platform; what `rsh-backup.sh restore` does with the
 farm's volume is tested with a stand-in farm (`deploy/tests/backup/run.sh`).

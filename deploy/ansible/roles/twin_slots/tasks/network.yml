@@ -48,3 +48,21 @@
   notify:
     - Reload systemd for the slots
     - Restart the twin slots
+
+# Installed before anything restarts or starts the slots.
+- name: Directory of the slots' drop-in
+  ansible.builtin.file:
+    path: /etc/systemd/system/rsh-twin-net.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Contained slots are not made again
+  ansible.builtin.template:
+    src: rsh-twin-net-contain.conf.j2
+    dest: /etc/systemd/system/rsh-twin-net.service.d/50-rsh-contain.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for the slots

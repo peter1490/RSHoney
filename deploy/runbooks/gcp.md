@@ -418,8 +418,9 @@ Not run: needs an account.
 - Start: `gcloud compute instances start` with the same flags. Slots, agent and farm start at
   boot.
 - Stop the twins only, keep the farm answering with the emulator:
-  `sudo systemctl start rsh-twin-contain.service` on the farm VM. It does not outlast a
-  reboot; lifting it is in [kill-switches.md](kill-switches.md).
+  `sudo systemctl start rsh-twin-contain.service` on the farm VM. It lasts: a restart of the
+  farm, a converge and a reboot leave the twins down until an operator lifts it
+  ([kill-switches.md](kill-switches.md)). A failed slot check does the same by itself.
 - Remove: export what you must keep ([evidence-export.md](evidence-export.md)), then turn off
   deletion protection on both VMs and destroy:
 

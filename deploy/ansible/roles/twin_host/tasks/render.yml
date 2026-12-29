@@ -10,3 +10,4 @@
     - rsh-twin-egress-selftest.service
     - rsh-twin-egress-selftest.timer
     - rsh-twin-contain.service
+    - rsh-twin-agent-containment.conf

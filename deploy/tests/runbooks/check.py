@@ -32,7 +32,7 @@ BINARIES = ("rsh", "rsh-farm", "rsh-edge", "rsh-api", "rsh-workers")
 EXTERNAL = {
     "ansible", "ansible-playbook", "cargo", "curl", "docker", "grep", "install", "ip",
     "journalctl", "kubectl", "kustomize", "nats", "nc", "nft", "openssl", "python3",
-    "sh", "ss", "systemctl", "tar", "tofu", "touch", "wg",
+    "cat", "rm", "sh", "ss", "systemctl", "tar", "tofu", "touch", "wg",
     # The operator's own machine and a cloud's (runbooks/gcp.md).
     "apt-get", "cd", "export", "for", "gcloud", "ls", "sha256sum", "ssh", "ssh-keygen", "ssh-keyscan",
 }

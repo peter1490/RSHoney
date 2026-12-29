@@ -35,7 +35,7 @@
   ansible.builtin.systemd_service:
     name: "{{ item }}"
     enabled: true
-    state: "{{ twin_slots_container_test | ternary(omit, 'started') }}"
+    state: "{{ (twin_slots_container_test or twin_slots_contained) | ternary(omit, 'started') }}"
     daemon_reload: true
   loop:
     - rsh-twin-net.service
@@ -46,4 +46,4 @@
   ansible.builtin.command:
     cmd: /usr/local/sbin/twin-net.sh check
   changed_when: false
-  when: not twin_slots_container_test
+  when: not (twin_slots_container_test or twin_slots_contained)

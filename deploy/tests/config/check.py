@@ -26,6 +26,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -550,9 +551,76 @@ def check_twin_unit(host: str, plain_unit: str) -> list[str]:
     directives = lambda text: {line for line in text.splitlines() if "=" in line and not line.startswith("#")}
     problems = [f"the unit loses {line}" for line in sorted(directives(plain_unit) - directives(unit))]
     added = directives(unit) - directives(plain_unit)
-    if added != {"After=rsh-twin-net.service rsh-twin-agent.service", "Wants=rsh-twin-agent.service"}:
+    # Order only. Wants= would start contained twins again with every start of the farm.
+    if added != {"After=rsh-twin-net.service rsh-twin-agent.service"}:
         problems.append(f"the unit gains {sorted(added)}")
     return problems
+
+
+TWIN_MARKER = "/var/lib/rsh-twin-contained"
+
+
+def containment_problems(contain: str, dropins: list[Path]) -> list[str]:
+    """Containment lasts: rsh-twin-contain writes the marker before it does
+    anything else, and the units that bring twins back do not start while it is
+    there. The command that writes it is run here, its unit escapes undone."""
+    problems = [f"{path.name}: does not hold its unit back while contained (ConditionPathExists=)"
+                for path in dropins
+                if not path.is_file() or f"ConditionPathExists=!{TWIN_MARKER}" not in path.read_text().splitlines()]
+    starts = [line for line in contain.splitlines() if line.startswith("ExecStart=")]
+    match = re.fullmatch(r"ExecStart=-/bin/sh -c '(.*)'", starts[0]) if starts else None
+    if not match or TWIN_MARKER not in match[1]:
+        return [*problems, f"containment: the first step does not write {TWIN_MARKER}: {starts[:1]}"]
+    work = Path(tempfile.mkdtemp())
+    marker, log = work / "contained", work / "log"
+    write(work / "logger", f'#!/bin/sh\necho "$@" >>{log}\n', 0o755)
+    command = match[1].replace("$$", "$").replace("%%", "%")
+
+    def mark(path: Path, **env) -> tuple[int, str, str]:
+        return run(["/bin/sh", "-c", command.replace(TWIN_MARKER, str(path))],
+                   env={"PATH": f"{work}:/usr/bin:/bin", **env})
+
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ contained: "
+    for env, why in (
+        ({"MONITOR_UNIT": "rsh-twin-net-check.service", "MONITOR_SERVICE_RESULT": "exit-code"},
+         "rsh-twin-net-check.service failed (exit-code)"),
+        ({}, "by hand or by the kill switch"),
+        # What systemd 257 gives a unit started by hand that is some unit's OnFailure=.
+        ({"MONITOR_UNIT": "rsh-twin-net-check.service", "MONITOR_SERVICE_RESULT": "success"},
+         "by hand or by the kill switch"),
+    ):
+        marker.unlink(missing_ok=True)
+        status, _, err = mark(marker, **env)
+        text = marker.read_text() if marker.is_file() else ""
+        if status != 0 or not re.fullmatch(stamp + re.escape(why) + "\n", text) or marker.stat().st_mode & 0o777 != 0o644:
+            problems.append(f"containment: the marker is {text!r} (status {status}: {err[-300:]}), not '... {why}'")
+    mark(marker, MONITOR_UNIT="later.service")
+    if "later.service" in marker.read_text():
+        problems.append("containment: a second run replaces the first reason")
+    mark(work / "no-such-directory/contained")
+    if not log.is_file() or "NOT written" not in log.read_text():
+        problems.append("containment: a marker that cannot be written is not logged")
+    return problems
+
+
+def check_contained_twins_are_not_started() -> None:
+    """No task of role twin_slots starts, restarts or checks the slots or the
+    agent of a contained host."""
+    problems, seen = [], 0
+    role = DEPLOY / "ansible/roles/twin_slots"
+    for path in sorted([*role.glob("tasks/*.yml"), *role.glob("handlers/*.yml")]):
+        for task in tasks_of(yaml.safe_load(path.read_text())):
+            service = task.get("ansible.builtin.systemd_service") or {}
+            command = str(task.get("ansible.builtin.command", ""))
+            units = [service.get("name"), *(task.get("loop") or [] if service else [])]
+            starts = service.get("state") and any("rsh-twin" in str(unit) for unit in units)
+            if starts or "twin-net.sh check" in command:
+                seen += 1
+                if "twin_slots_contained" not in f"{service.get('state')} {task.get('when')}":
+                    problems.append(f"{path.name}: {task.get('name')!r} runs on a contained host")
+    if seen < 5:
+        problems.append(f"only {seen} tasks start the twins: the check lost sight of them")
+    report(f"ansible twin_slots: a contained host is not started again ({seen} tasks)", problems)
 
 
 def check_twin_host_files(host: str) -> list[str]:
@@ -578,6 +646,10 @@ def check_twin_host_files(host: str) -> list[str]:
     if status != 0:
         problems += [f"rsh-twin-agent --check: status {status}", err[-1500:]]
     contain = (out / "rsh-twin-contain.service").read_text()
+    dropins = [out / "rsh-twin-net.service.conf"]
+    if (out / "twin-agent.yaml").exists():
+        dropins.append(out / "rsh-twin-agent.service.conf")
+    problems += containment_problems(contain, dropins)
     for line in contain.splitlines():
         if re.match(r"ExecStart=(?!-)", line) and "logger" not in line:
             problems.append(f"containment: a failure of this step skips the rest: {line}")
@@ -657,6 +729,8 @@ def check_ansible_twin_slots_on_a_twin_host() -> None:
             problems = [f"twin-net.sh slots: status {status}", err[-1500:]]
         if (out / "twin-agent.yaml").exists():
             problems.append("a twin host got an agent configuration")
+        problems += containment_problems((out / "rsh-twin-contain.service").read_text(),
+                                         [out / "rsh-twin-net.service.conf"])
     report("ansible twin_slots: a separate slot host", problems)
 
 
@@ -1604,6 +1678,12 @@ def check_units() -> None:
             problems.append(f"rsh-twin-contain.service: a failure of this step skips the rest: {line}")
     report("containment unit: every step is tried", problems)
 
+    out = Path("/tmp/render/twin-1.rsh.internal.example")
+    report("containment unit of a bridge host: it lasts",
+           containment_problems((out / "rsh-twin-contain.service").read_text(),
+                                [out / "rsh-twin-agent-containment.conf"])
+           if (out / "rsh-twin-contain.service").is_file() else ["not rendered"])
+
     problems = []
     for unit in ("rsh-farm.service", "rsh-edge.service", "rsh-edge-keygen.service", "rsh-node-relay.service"):
         found = list(Path("/tmp/render").glob(f"*/{unit}"))
@@ -1681,6 +1761,7 @@ def main() -> int:
     check_ansible_twin_slots()
     check_ansible_twin_slots_on_a_twin_host()
     check_twin_slot_refusals()
+    check_contained_twins_are_not_started()
     check_upgrade_restarts_once()
     check_ansible_sensor(
         "ansible sensor: external, with the control plane", "sensor_external",

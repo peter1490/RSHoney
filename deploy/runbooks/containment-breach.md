@@ -50,7 +50,9 @@ Use both; they are independent ([kill-switches.md](kill-switches.md)).
 3. `/usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf` must
    pass on every twin host.
 4. Lift, after review by a second person:
-   `ansible-playbook playbooks/kill-switch.yml -e kill_scope=clear`, then
+   `ansible-playbook playbooks/kill-switch.yml -e kill_scope=clear`. Contained
+   twins stay contained: add `-e kill_clear_twins=true` once the hosts that run
+   twins are new or cleared ([kill-switches.md](kill-switches.md)). Then
    release the console switch: `rsh approvals request --kind killswitch.release --object <switch id> --reason "…"`,
    the second person `rsh approvals approve <approval id>`, you
    `rsh approvals execute <approval id>`.
