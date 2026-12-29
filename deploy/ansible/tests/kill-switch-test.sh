@@ -176,6 +176,18 @@ pb fail no-load -e kill_scope=all -e farm_hub_port=notaport
 check no-load-node-file test -f "$STATE/KILL"
 check no-load-says says no-load "drop rules NOT loaded"
 
+echo "## a lookup that fails is said, not taken for 'no twins here'"
+reset
+[ ! -e /etc/systemd ] || mv /etc/systemd /etc/systemd.aside
+: >/etc/systemd # the unit's path then fails with "not a directory"
+pb fail no-unit-lookup -e kill_scope=zone
+check no-unit-lookup-says says no-unit-lookup "could not look for rsh-twin-contain.service"
+check no-unit-lookup-cut in_table "udp dport 51820"
+mv /etc/systemd /tmp/systemd.spent
+[ ! -e /etc/systemd.aside ] || mv /etc/systemd.aside /etc/systemd
+pb fail no-marker-lookup -e kill_scope=clear -e kill_twin_marker=/etc/rsh/farm/farm.yaml/marker
+check no-marker-lookup-says says no-marker-lookup "could not look whether the twins are contained"
+
 echo "## an inventory without farm nodes"
 printf 'all:\n  hosts:\n    other: {ansible_connection: local}\n' >/tmp/other.yml
 INVENTORY=/tmp/other.yml pb fail empty-inventory -e kill_scope=all

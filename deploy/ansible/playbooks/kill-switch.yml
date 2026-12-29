@@ -278,11 +278,18 @@
     # A farm node may run its own twins (farm_twin_slots_enabled): the unit is
     # there, whatever this inventory says.
     - name: Look for twins to contain on this host
-      ansible.builtin.stat:
-        path: /etc/systemd/system/rsh-twin-contain.service
-      register: kill_contain_unit
-      failed_when: false
       when: kill_scope in ['zone', 'all']
+      block:
+        - name: Look for the containment unit
+          ansible.builtin.stat:
+            path: /etc/systemd/system/rsh-twin-contain.service
+          register: kill_contain_unit
+      rescue:
+        - name: Note that this host's twins may not be contained
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['could not look for rsh-twin-contain.service, twins here are NOT contained: '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
 
     - name: Contain the twins as well (agent stopped, slots or bridges down)
       when: >-
@@ -346,11 +353,18 @@
                  ~ kill_farm_yaml_path ~ ')'] }}
 
     - name: Look whether this host's twins are contained
-      ansible.builtin.stat:
-        path: "{{ kill_twin_marker }}"
-      register: kill_twin_contained
-      failed_when: false
       when: kill_scope == 'clear'
+      block:
+        - name: Look for the containment marker
+          ansible.builtin.stat:
+            path: "{{ kill_twin_marker }}"
+          register: kill_twin_contained
+      rescue:
+        - name: Note that nobody knows whether the twins are contained
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['could not look whether the twins are contained (' ~ kill_twin_marker ~ '): '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
 
     - name: Say that the twins stay contained
       ansible.builtin.debug:
