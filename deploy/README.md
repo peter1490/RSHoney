@@ -11,8 +11,8 @@ address and name is a documentation placeholder (RFC 5737, RFC 3849,
 | Path | What | Owner of the content |
 |---|---|---|
 | [`zones/`](zones/README.md) | **Zone model** (`zones.yaml`), per-environment addresses, generator and independent checker (`zonectl.py`), negative fixtures | this directory |
-| [`ansible/`](ansible/README.md) | Roles `base`, `sensor`, `farm`, `twin_host`, `fetch_proxy`, `bastion`; inventories; playbooks (site, sensor image, kill switch, rolling upgrade, twin self-test); container tests | this directory |
-| [`tofu/`](tofu/README.md) | Provider-neutral module contract, Hetzner Cloud and Scaleway implementations, roots per trust boundary, lock files, `tofu test` with mocked providers | this directory |
+| [`ansible/`](ansible/README.md) | Roles `base`, `sensor`, `farm`, `twin_slots`, `twin_host`, `fetch_proxy`, `bastion`; inventories; playbooks (site, sensor image, kill switch, rolling upgrade, twin self-test); container tests | this directory |
+| [`tofu/`](tofu/README.md) | Provider-neutral module contract, Hetzner Cloud, Scaleway and Google Cloud implementations, roots per trust boundary, lock files, `tofu test` with mocked providers | this directory |
 | [`k8s/`](k8s/README.md) | Kustomize base and `dev`/`prod` overlays for Z3 (API, console, SSO, workers, intake, data-store connection points), vendored schemas | this directory |
 | [`policy/`](policy/README.md) | conftest (Rego) project rules over Kubernetes, OpenTofu, Ansible and generated firewall rules, with unit tests | this directory |
 | [`runbooks/`](runbooks/) | Bootstrap, sensors, keys, one section per alert rule and per kill switch, backup/restore, DR, upgrades and rollback, pre-exposure checklist, and one per incident of docs/07 §7 | this directory |
@@ -95,6 +95,11 @@ Nothing in this directory runs `apply` by itself.
 | Control plane (Z3) | own project | `tofu/roots/control-plane` | Kubernetes, evidence and backup buckets, administration DNS |
 | Internal sensor (T3) | none (corporate hypervisor) | `tofu/roots/t3-internal-sensor` | first-boot document + corporate firewall request |
 
+On Google Cloud ([runbooks/gcp.md](runbooks/gcp.md)) the boundaries are
+`tofu/roots/t1-sensors-gcp` and `tofu/roots/core-gcp` (one VM that is the farm
+node with its Firecracker twins, and the bastion); the control plane is then a
+Kubernetes machine of the owner's, which no root here builds.
+
 - Each root has its own remote state (S3-compatible bucket of its own account,
   `backend.hcl.example`) with **client-side state and plan encryption enforced**
   (`encryption` block, PBKDF2 + AES-GCM, passphrase from the secret store via
@@ -168,7 +173,9 @@ acknowledgement; other buckets, stream management and other subjects refused).
 ## Verified and assumed
 
 Verified here: everything in the table above, the NATS permissions and the
-Ansible roles on stand-in containers, on one Docker Desktop machine the whole
+Ansible roles on stand-in containers; role `farm` with twin slots applied to a
+systemd-nspawn machine with `/dev/kvm` on arm64 (slots, agent, containment,
+reboot; a stand-in image, no control plane, no twin started); on one Docker Desktop machine the whole
 compose stack (capture, a kill switch end to end, signed profiles and the
 farm's egress block), and on one Linux host the parts of it that need no
 RSHoney image ([compose/README](compose/README.md#verified)). Not verified
@@ -188,10 +195,12 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
   for honeypots have **not** been reviewed. Sensors use both (ASN diversity);
   core and control plane use Scaleway because its VPC connector may join
   projects (to verify) and its object storage has object lock in the provider.
-- **Twin hosts need KVM.** Cloud VMs of both providers offer no nested
-  virtualisation, so the modules' twin hosts only support rsh-twin's Docker
-  driver. QEMU/Firecracker twins need bare metal (Scaleway Elastic Metal,
-  Hetzner dedicated): not modelled.
+- **Twin hosts need KVM.** Cloud VMs of Hetzner and Scaleway offer no nested
+  virtualisation, so their modules' twin hosts only support rsh-twin's Docker
+  driver; QEMU/Firecracker twins need bare metal there (Scaleway Elastic Metal,
+  Hetzner dedicated): not modelled. Compute Engine offers it on some machine
+  types: `core-gcp` runs Firecracker twins on the farm VM, which departs from
+  docs/07 §2.3 ([runbooks/gcp.md](runbooks/gcp.md)).
 - **Addresses.** Documentation ranges everywhere; `10.66.0.0/16` core,
   `10.77.0.0/22` twin networks (prod); `10.96/10.97` dev. Real values come from
   OpenTofu outputs into `zones/environments/<env>.yaml`.
@@ -209,6 +218,14 @@ farm (`rsh-api` and `rsh-workers` were scraped once, with in-memory stores).
   from a zero-trust gateway's egress addresses (`admin_clients`).
 
 ## Gaps and follow-ups
+
+- **Twins share the farm's VM** in the Google Cloud form: a separate slot host
+  needs a driver the farm can reach over the network (the agent listens on a
+  local socket), and on Compute Engine also routes and rules the modules do not
+  make. A farm with slots has no flow to the fetch egress host.
+- **No role sets up LUKS** on the data volumes the modules label for it.
+- **No NetworkPolicy is generated for the `gcp` environment**: the control
+  plane's firewall is set by hand ([runbooks/gcp.md](runbooks/gcp.md)).
 
 - **A restored control plane releases what its backup does not hold** once it has
   numbered its kill list past a node's: rsh-api signs past a node that reports a
