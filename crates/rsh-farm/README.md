@@ -752,7 +752,8 @@ What is left out is counted, in the events and in the counters. A failed store i
 
 - What happens inside the twin (processes, files).
 - What the twin network drops before it reaches the fake internet.
-- The node's own probe connections to the fake internet.
+- The node's own probe connections to the fake internet (known by their TCP address and port;
+  a datagram from the same port is a twin's).
 - Events over the bounds: only their counts, bytes and destinations.
 - Objects over the limits of a recording: the first time is said (`artifact_limit`).
 

@@ -270,7 +270,7 @@ impl Outbound {
     }
 
     /// Leaves out what comes from `addr`: a connection the node made itself to probe the fake
-    /// internet.
+    /// internet, over TCP. A datagram from the same address and port is a twin's.
     pub(crate) fn ignore(&self, addr: SocketAddr) {
         let mut probes = self.probes.lock();
         while probes.len() >= PROBES {
@@ -279,7 +279,10 @@ impl Outbound {
         probes.push_back((addr, self.env.monotonic()));
     }
 
-    fn is_probe(&self, client: SocketAddr) -> bool {
+    fn is_probe(&self, client: SocketAddr, transport: Transport) -> bool {
+        if transport != Transport::Tcp {
+            return false;
+        }
         let now = self.env.monotonic();
         self.probes.lock().iter().any(|(a, at)| {
             a.port() == client.port()
@@ -334,7 +337,7 @@ impl Outbound {
 impl FakeNetObserver for Outbound {
     fn on_event(&self, event: FakeNetEvent) {
         let ctx = event.ctx();
-        if self.is_probe(ctx.client) {
+        if self.is_probe(ctx.client, ctx.transport) {
             return;
         }
         let who = self.shared.registry.lock().resolve(ctx.session.as_ref());
@@ -379,7 +382,8 @@ impl FakeNetObserver for Outbound {
 
 impl ArtifactSink for Outbound {
     fn store(&self, artifact: Artifact) -> BoxFuture<'_, Result<(), ArtifactError>> {
-        let result = if self.is_probe(artifact.client) {
+        // A probe says nothing and so leaves no object; this is for a stray one.
+        let result = if self.is_probe(artifact.client, Transport::Tcp) {
             Ok(())
         } else {
             let who = self
@@ -956,5 +960,22 @@ impl Bound {
         event.destination = None;
         self.mark(&mut event, &s.who, None, Map::new());
         self.publish(&emitter, event, &s.who).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsh_base::TestEnv;
+
+    use super::*;
+
+    #[test]
+    fn only_the_probes_own_connection_is_left_out() {
+        let outbound = Outbound::new(Arc::new(TestEnv::new(1_772_366_400, 1)));
+        let probe: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        outbound.ignore(probe);
+        assert!(outbound.is_probe(probe, Transport::Tcp));
+        // A twin's datagram from the same port, which TCP and UDP number apart.
+        assert!(!outbound.is_probe(probe, Transport::Udp));
     }
 }
