@@ -8,7 +8,8 @@ default denies, and every failure closes the pool rather than opening it.
 
 | Module | Contents |
 |---|---|
-| `driver` | `TwinDriver` trait; `DockerDriver`, `FirecrackerDriver` (Linux only), `QemuDriver` (Unix), `MemoryDriver` (tests); `FirecrackerApi` and `QmpClient` control clients |
+| `driver` | `TwinDriver` trait; `DockerDriver`, `FirecrackerDriver` (Linux only), `QemuDriver` (Unix), `MemoryDriver` (tests); `AgentDriver`, the client of the twin agent (Unix); `FirecrackerApi` and `QmpClient` control clients |
+| `agent` | the twin agent: a driver behind a Unix socket, run as root for a farm with no privilege (program `rsh-twin-agent`) |
 | `pool` | `TwinPool`: warm pool per kind, pinning, time and idle limits, destroy-and-replace, health, capacity, metrics, fail-closed freeze |
 | `policy` | `QualificationPolicy`: who gets a twin. Default deny |
 | `probe` | `ContainmentProbe`: the containment and recorder checks the pool depends on |
@@ -67,6 +68,18 @@ udp_relay::linux::run(listen: SocketAddrV4, upstream: SocketAddr, limits).await;
 udp_relay::{encode_frame, parse_frame, MAGIC};       // same framing as rsh-fakenet's `datagram`
 ```
 
+```rust
+// The twin agent (below)
+let loaded = agent::AgentConfig::load(path)?;          // LoadedConfig { options, driver, kinds, slots }
+let server = agent::Server::new(options, driver: Arc<dyn TwinDriver>, kinds: Vec<TwinSpec>, slots)?;
+server.sweep_leftovers().await?;                       // what an earlier run left
+server.serve(server.bind()?, shutdown: CancellationToken).await?;  // Err: a twin is left
+
+// Its client, a `TwinDriver`
+let driver = driver::agent::AgentDriver::new(AgentDriverConfig::new("/run/rsh-twin-agent/agent.sock"))?;
+driver.describe().await -> Result<agent::protocol::Description, TwinError>;
+```
+
 `QualificationPolicy::evaluate(&facts, Some(&kind)) -> Qualification { decision, rule, reason }`
 is pure; `TwinPool::qualify_and_acquire` evaluates, emits `QualificationDecided`, then acquires.
 
@@ -112,6 +125,61 @@ is pure; `TwinPool::qualify_and_acquire` evaluates, emits `QualificationDecided`
   The memory lasts as long as the pool: a restarted farm relies on its own kill list.
 - **Capacity**: `max_twins` per kind and `max_total_twins` overall. Every twin the pool
   tracks counts, including twins being created, paused, being destroyed, or zombie.
+
+## The twin agent
+
+The farm reads hostile bytes and keeps no privilege; making a Firecracker twin needs root.
+`rsh-twin-agent` is that root process and nothing more: one Unix socket, the drivers'
+operations, and only the twins its own configuration describes. Its unit and each privilege
+it has are in [`deploy/twinhost`](../../deploy/twinhost/README.md).
+
+```text
+rsh-twin-agent --config /etc/rsh/twin-agent.yaml [--check]
+```
+
+```yaml
+socket: { path: /run/rsh-twin-agent/agent.sock, group: 65533, mode: "0660", allow_uids: [65533] }
+driver: { kind: firecracker, config: { … with slots and jailer: the descriptor below … } }
+kinds_files: [/var/lib/rsh-twin/debian/kind.yaml]   # lists as in twins.pool.kinds; their `spec` counts
+abandon_after_secs: 120        # default: no request for that long destroys every twin
+# limits: { max_frame_bytes: 262144, max_connections: 256, max_requests: 32,
+#           request_timeout_ms: 10000, max_twins: <one per slot> }
+# timeouts: { prepare_ms, start_ms, health_ms, pause_ms, destroy_ms, … }   # as the pool's
+```
+
+`--check` reads this file and the kinds files, validates them and exits; it does not look for
+the binaries or `/dev/kvm`. Unknown keys are refused, and so is a socket mode that lets
+others in.
+
+**Protocol.** One connection carries one request and one reply, each a 4-byte big-endian
+length and a JSON object `{"v":1,"request":…}` / `{"v":1,"reply":…}`. The requests are the
+`TwinDriver` operations and `describe` (driver, capabilities per kind, slot addresses,
+`abandon_after_ms`); `watch` answers when the twin ends. Errors keep the `TwinError` kind,
+with host paths removed (the agent's log has the whole text).
+
+**What the agent refuses.** A connection from a user id not in `allow_uids` (`SO_PEERCRED`);
+a frame that is too large, truncated, of another version or not a request; a `prepare` of a
+kind it does not have, or whose spec is not equal to its own (the error names the parts that
+differ); a second twin of a live id; more twins than `max_twins`. Ids are `TwinId`s, so
+nothing a caller sends becomes a path or an argument. Connections, operations at once, watches,
+the time to send a request and each operation's time are bounded. A destroy waits for no turn.
+
+**What it undoes.** Operations run in tasks of their own, so a caller that leaves cancels
+nothing half-way; a twin made for a caller that left is destroyed, as is one destroyed while
+it was being made. It sweeps at start what an earlier run left, and does not start if that
+fails. With no request for `abandon_after_secs` it destroys every twin. On SIGTERM or SIGINT
+it destroys every twin, goes on answering until the callers have heard of it (10 s at most),
+removes the socket and exits non-zero if a twin is left.
+
+**The client** holds the last `describe`; `name` and `capabilities` are synchronous, so
+before the first one it claims only what the kind says of its image. It connects anew for each
+call, so there is nothing to reconnect. What it tells the pool is what is true: a `prepare`
+that never reached the agent made nothing, so the `destroy` that follows succeeds (else a
+missing agent would leave a twin that cannot be destroyed, and a frozen pool); any other
+`destroy` is retried for `retry_ms` and then fails; a `watch` outlives the agent and ends
+when a new one says it has no such twin. An identity that names no slot of the agent is
+withheld. While it holds twins it describes the agent every third of `abandon_after`, so that a
+farm that has frozen its pool, and asks nothing of its paused twins, is not taken for gone.
 
 ## Descriptor reference
 
@@ -529,9 +597,14 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 sudo RSH_TWIN_FC_DIR=/var/tmp/spike ./firecracker_real-* --nocapture
 ```
 
+**The twin agent**: `tests/agent.rs` runs the server over the in-memory driver and the
+client and pool through it (refusals, garbage, stalled and vanished callers, abandonment,
+stop, restart under a running client). See `deploy/twinhost/README.md` for the unit and what
+was run against real Firecracker.
+
 Not verified against a real system:
-- **Firecracker:** x86_64 and the production hosts; snapshot restore, pause and resume (mock
-  API only); XFS; cgroup v1; taps without slots; the farm's use of slots. The life cycle, the
+- **Firecracker:** x86_64 and the production hosts; snapshot restore (mock API only; pause
+  and resume were run on aarch64 through the twin agent); XFS; cgroup v1; taps without slots; the farm's use of slots. The life cycle, the
   refusals and the sweep are also tested with a fake launcher and stand-in processes
   (`tests/vm_drivers.rs`, Linux).
 - **QEMU:** no QEMU. QMP against a mock endpoint; life cycle, leftover sweep and the
@@ -551,6 +624,12 @@ Not verified against a real system:
 
 ## Known gaps
 
+- **Agent:** it runs the Firecracker driver only. The farm sizes a kind's limits down to the
+  desired pool's (`apply_pool_sizing` in `rsh-farm`), and the agent then refuses that spec: it
+  takes only its own. An agent away for longer than `retry_ms` while the farm holds twins
+  leaves them as zombies and freezes the pool until an operator re-arms it. A `resume` or
+  `pause` asked of a restarted agent fails as for an unknown twin. Nothing authenticates the
+  agent to the farm beyond the socket's path and permissions.
 - **Without a gateway** nothing but the internal network holds the twin, and with
   `isolated_gateway_mode: false` the host's address on the twin bridge is reachable.
 - **Ends** are seen through the Docker events stream: while it is being reopened after a break
