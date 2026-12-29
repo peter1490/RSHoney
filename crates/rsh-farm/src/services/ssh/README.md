@@ -276,6 +276,10 @@ twin image have to agree.
   password they used. The password is in the credential event and nowhere else. The farm
   greets the twin with a captured OpenSSH client's identification and algorithms, asks for no
   agent, and sends only the environment variables the persona accepted from the client.
+- **What the twin opens.** The farm asked for no agent, no X11 and no forwarding: every channel
+  the twin opens towards it is refused (`open failed`), with the anomaly `twin_opened_channel`,
+  and after a few the link is ended. Global requests are refused by russh (a keepalive is
+  answered); they are not counted.
 - **Channels.** Shell and exec, the pty with its size and modes, window changes, signals, end
   of input, stdout and stderr apart, exit status and exit signal as the twin gives them,
   back-pressure both ways. A client that closes its channel or goes away closes the twin's

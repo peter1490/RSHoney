@@ -4,6 +4,10 @@
 //! ordinary one: the identification line and the algorithm lists of a captured OpenSSH
 //! client (or those the descriptor gives), no agent, no forwarding, no environment but what
 //! the intruder's own client sent.
+//!
+//! The twin is the intruder's machine. A server may open channels towards its client (an
+//! agent, X11, a forwarded port); this one asked for none, so each is refused, and a twin
+//! that goes on loses its link. Global requests are refused by russh itself.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -12,7 +16,7 @@ use std::time::Duration;
 
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey, PublicKeyOrCertificate};
-use russh::{Channel, Preferred, SshId, cipher, compression, kex, mac};
+use russh::{Channel, ChannelOpenFailure, Preferred, SshId, cipher, compression, kex, mac};
 use serde::Deserialize;
 use tokio::net::TcpStream;
 
@@ -166,10 +170,46 @@ pub(super) fn host_public_key(text: &str) -> Result<PublicKey, String> {
     }
 }
 
+/// Channels a twin may try to open before its link is ended.
+const MAX_UNASKED: u32 = 4;
+
+/// Told what the twin does that a server has no business doing: once when it first opens a
+/// channel, and once when its link is ended for it.
+pub(super) type Misbehaved = Arc<dyn Fn(String) + Send + Sync>;
+
 struct Client {
     expected: Arc<Vec<PublicKey>>,
     /// The fingerprint of what the twin presented.
     seen: Arc<OnceLock<String>>,
+    /// Channels the twin opened without being asked.
+    unasked: u32,
+    misbehaved: Misbehaved,
+}
+
+impl Client {
+    /// Refuses a channel the twin opened, as a client that asked for none does (`open
+    /// failed`). Past [`MAX_UNASKED`] the link is given up.
+    async fn refuse(
+        &mut self,
+        kind: &str,
+        reply: client::ChannelOpenHandle,
+    ) -> Result<(), russh::Error> {
+        self.unasked = self.unasked.saturating_add(1);
+        reply.reject(ChannelOpenFailure::ConnectFailed).await;
+        if self.unasked == 1 {
+            (self.misbehaved)(format!(
+                "the twin opened a {kind} channel, which was not asked for; refused"
+            ));
+        }
+        if self.unasked > MAX_UNASKED {
+            (self.misbehaved)(format!(
+                "the twin went on opening channels; its link is ended after {}",
+                self.unasked
+            ));
+            return Err(russh::Error::Disconnect);
+        }
+        Ok(())
+    }
 }
 
 impl client::Handler for Client {
@@ -186,6 +226,99 @@ impl client::Handler for Client {
         let fingerprint = PublicKey::from(data.clone()).fingerprint(HashAlg::Sha256);
         let _ = self.seen.set(fingerprint.to_string());
         Ok(self.expected.is_empty() || self.expected.iter().any(|k| k.key_data() == data))
+    }
+
+    async fn server_channel_open_session(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("session", reply).await
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("agent", reply).await
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("x11", reply).await
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("forwarded-tcpip", reply).await
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("forwarded-streamlocal", reply).await
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _host_to_connect: &str,
+        _port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("direct-tcpip", reply).await
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("direct-streamlocal", reply).await
+    }
+
+    // A channel of a type russh does not know is handed on too, so that it counts.
+    async fn should_accept_unknown_server_channel(
+        &mut self,
+        _id: russh::ChannelId,
+        _channel_type: &str,
+    ) -> bool {
+        true
+    }
+
+    async fn server_channel_open_unknown(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.refuse("unknown", reply).await
     }
 }
 
@@ -239,11 +372,14 @@ impl Link {
         user: &str,
         password: &str,
         within: Duration,
+        misbehaved: Misbehaved,
     ) -> Result<Self, LoginError> {
         let seen = Arc::new(OnceLock::new());
         let handler = Client {
             expected,
             seen: Arc::clone(&seen),
+            unasked: 0,
+            misbehaved,
         };
         let config = Arc::clone(&profile.config);
         let login = async move {
@@ -321,6 +457,10 @@ impl Link {
 
 #[cfg(test)]
 mod tests {
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::server;
+    use tokio::sync::mpsc;
+
     use super::*;
 
     #[test]
@@ -339,6 +479,105 @@ mod tests {
         let offered = &profile.config.preferred;
         let names: Vec<&str> = offered.kex.iter().map(AsRef::as_ref).collect();
         assert_eq!(names, doc.kex, "the key exchange list is offered whole");
+    }
+
+    /// A twin that opens every channel a server can once the farm has a session on it, and
+    /// says what became of each.
+    struct Hostile {
+        outcomes: mpsc::UnboundedSender<(&'static str, bool)>,
+    }
+
+    impl server::Handler for Hostile {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let handle = session.handle();
+            let outcomes = self.outcomes.clone();
+            tokio::spawn(async move {
+                let _held = channel;
+                let tell = |kind, opened| {
+                    let _ = outcomes.send((kind, opened));
+                };
+                tell("agent", handle.channel_open_agent().await.is_ok());
+                tell(
+                    "x11",
+                    handle.channel_open_x11("127.0.0.1", 6000).await.is_ok(),
+                );
+                let forwarded = handle.channel_open_forwarded_tcpip("0.0.0.0", 8, "10.0.0.1", 9);
+                tell("forwarded-tcpip", forwarded.await.is_ok());
+                let direct = handle.channel_open_direct_tcpip("192.0.2.1", 22, "10.0.0.1", 9);
+                tell("direct-tcpip", direct.await.is_ok());
+                // The fifth ends the link.
+                tell("session", handle.channel_open_session().await.is_ok());
+                tell("late", handle.channel_open_session().await.is_ok());
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_the_twin_opens_is_refused_and_a_few_end_the_link() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (outcomes, mut opened) = mpsc::unbounded_channel();
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            ..server::Config::default()
+        });
+        let twin = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let running = server::run_stream(config, stream, Hostile { outcomes }).await;
+            running.unwrap().await
+        });
+
+        let (said, mut told) = mpsc::unbounded_channel();
+        let profile = Profile::new(&ClientProfile::captured().unwrap()).unwrap();
+        let stream = TcpStream::connect(address).await.unwrap();
+        let link = Link::open(
+            &profile,
+            stream,
+            Arc::new(Vec::new()),
+            "admin",
+            "correct-horse",
+            Duration::from_secs(10),
+            Arc::new(move |detail| drop(said.send(detail))),
+        )
+        .await
+        .unwrap();
+        let _session = link.session(Duration::from_secs(10)).await.unwrap();
+
+        let five = async {
+            let mut five = Vec::new();
+            while five.len() < 5 {
+                five.push(opened.recv().await.unwrap());
+            }
+            five
+        };
+        let five = tokio::time::timeout(Duration::from_secs(10), five)
+            .await
+            .unwrap();
+        assert!(five.iter().all(|(_, opened)| !opened), "{five:?}");
+        // The link is gone: the twin's side ends, and no session is had on it any more.
+        let _ = tokio::time::timeout(Duration::from_secs(10), twin)
+            .await
+            .unwrap();
+        assert!(link.session(Duration::from_secs(10)).await.is_none());
+        let first = told.recv().await.unwrap();
+        assert!(first.contains("agent channel"), "{first}");
+        let last = told.recv().await.unwrap();
+        assert!(last.contains("its link is ended"), "{last}");
+        assert!(told.try_recv().is_err(), "said twice, not at every channel");
     }
 
     #[test]

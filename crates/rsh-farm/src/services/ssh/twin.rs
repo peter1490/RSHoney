@@ -37,7 +37,7 @@ use tokio::sync::OnceCell;
 
 use self::channel::{Stops, Streams};
 pub(crate) use self::client::ClientProfile;
-use self::client::{Link, Profile};
+use self::client::{Link, Misbehaved, Profile};
 use self::evidence::{Evidence, EvidenceLimits, Origin};
 use self::files::TwinFs;
 use self::record::Tape;
@@ -375,6 +375,14 @@ impl TwinConn {
         let id = slot.lease.twin_id().to_string();
         let failed = |why: String| (Some(id.clone()), why);
         let user = super::account(&login.principal, &login.username);
+        let telemetry = self.telemetry.clone();
+        let misbehaved: Misbehaved = Arc::new(move |detail| {
+            telemetry.send(Note::Anomaly {
+                protocol: "service",
+                code: "twin_opened_channel".into(),
+                detail,
+            });
+        });
         let login = async {
             let stream = rsh_twin::relay::connect_service(
                 &slot.lease,
@@ -390,6 +398,7 @@ impl TwinConn {
                 &user,
                 password,
                 shared.login_timeout,
+                misbehaved,
             )
             .await
             .map_err(|e| failed(e.to_string()))
