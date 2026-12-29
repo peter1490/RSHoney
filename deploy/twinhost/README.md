@@ -216,6 +216,14 @@ farm. Boot order: nftables, `rsh-twin-net`, `rsh-twin-agent`, `rsh-farm`.
 
 The limits hold the jailer and the VMMs too: they are the unit's children.
 
+**These settings are not a wall around the agent.** Code that runs in the agent, or in the
+jailer before it has dropped its privileges, is root on this host: with `CAP_SYS_ADMIN`,
+`@mount` and `CAP_SYS_PTRACE` it writes where it likes through `/proc/1/root`, remounts `/`
+read-write and freezes other services. The settings guard against mistakes and narrow the ways
+in. What keeps a farm that has been taken over out of the host is the protocol: the farm
+chooses one of the agent's own kinds, with its limits or lower ones, and an id, and gives no
+path, command or argument.
+
 | Capability | For |
 |---|---|
 | `CAP_SYS_ADMIN` | the jailer's mount namespace and new root, and joining the slot's network namespace |
@@ -230,7 +238,7 @@ The limits hold the jailer and the VMMs too: they are the unit's children.
 | Setting | Effect, and what follows from it |
 |---|---|
 | no `User=` | with one, even `root`, systemd takes `CAP_SETUID` from a service that has a system call filter, and the jailer fails |
-| `ProtectSystem=strict`, `ReadWritePaths=-/srv/rsh-jail` | read-only but the jail, the two runtime directories, `/proc`, `/sys` (the cgroups) and `/dev`. The jail is then a mount of its own, so the kernel and initrd are **copied** into each jail, not linked: the images stay read-only to all of the unit |
+| `ProtectSystem=strict`, `ReadWritePaths=-/srv/rsh-jail` | a mistake writes only to the jail, the two runtime directories, `/proc`, `/sys` (the cgroups) and `/dev`; code run as root in the unit is not held by it (above). The jail is then a mount of its own, so the kernel and initrd are **copied** into each jail, not linked: a VMM is never given the originals |
 | `ProtectHome`, `PrivateTmp` | the images, kinds files and configuration cannot be under `/home`, `/root`, `/tmp` or `/var/tmp` |
 | `DevicePolicy=closed`, `DeviceAllow` | `/dev/kvm`, `/dev/net/tun`, `/dev/userfaultfd` only, with `m` because the jailer makes the nodes |
 | `SystemCallFilter=@system-service @mount` | the jailer mounts; other calls get `EPERM` |
@@ -238,6 +246,7 @@ The limits hold the jailer and the VMMs too: they are the unit's children.
 | `RestrictAddressFamilies=AF_UNIX AF_INET` | the socket and Firecracker's API socket; the health checks |
 | `IPAddressDeny=any`, `IPAddressAllow=10.99.0.0/16` | health checks of the slots only. **Change it with `RANGE`** |
 | `NoNewPrivileges`, `ProtectKernel*`, `ProtectClock`, `ProtectHostname`, `LockPersonality`, `MemoryDenyWriteExecute`, `RestrictRealtime`, `RestrictSUIDSGID`, `SystemCallArchitectures=native` | restrictions nothing needs an exception from |
+| no `ProtectControlGroups=private` | tried, and no twin boots: systemd roots the cgroup namespace at the agent's own `supervisor` group, which has no controller to give a twin |
 | `Delegate=yes`, `DelegateSubgroup=supervisor`, `Slice=-.slice` | the twins' cgroups are under the unit's, beside the agent's. The jailer names them from the root of the hierarchy, hence the slice |
 | `KillMode=mixed`, `TimeoutStopSec=90s` | SIGTERM reaches the agent alone, which destroys every twin; what is left is killed. VMMs of an agent that dies are killed with the unit |
 | `RuntimeDirectoryPreserve=yes` | the next agent finds, and removes, what this one left |
@@ -256,7 +265,9 @@ start kills the surviving VMM), stop with a running twin, abandonment. Nothing w
 any of them. A user that is not allowed was refused. From inside the unit's cgroup an address
 outside the allowed range was not reached. Each capability was taken away in turn, and so were
 `/dev/userfaultfd`, the devices' `m`, `@mount` and the network namespace: without any of those
-kept, a twin did not boot, end or get swept up.
+kept, a twin did not boot, end or get swept up. With exactly these settings, a command run by
+the unit was refused a direct write, then wrote through `/proc/1/root`, remounted `/`
+read-write and froze another service.
 
 Not verified: a real twin host, its boot order, and this unit with `rsh-farm` beside it; amd64;
 several twins at once; restoring from a snapshot.

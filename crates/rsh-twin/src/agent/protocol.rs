@@ -38,6 +38,9 @@ pub enum Request {
     Prepare {
         id: TwinId,
         spec: Box<TwinSpec>,
+        /// The [`Description::instance`] the caller counts on: another is refused
+        /// ([`ErrorKind::Restarted`]).
+        instance: String,
     },
     Start {
         id: TwinId,
@@ -127,6 +130,9 @@ pub enum Reply {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
+    /// Drawn at random when the agent starts, and again when it destroys its twins on its
+    /// own: a twin of another instance is gone, and its slot may be given again.
+    pub instance: String,
     /// The driver behind the agent (`firecracker`).
     pub driver: String,
     /// What it does for each kind it runs.
@@ -161,6 +167,8 @@ pub enum ErrorKind {
     NoCapacity,
     /// The agent is too busy, or stopping: the same request may work later.
     Busy,
+    /// The `prepare` counted on another [`Description::instance`].
+    Restarted,
     /// A frame or request the agent does not understand.
     Protocol,
 }
@@ -231,9 +239,11 @@ impl WireError {
                 after: Duration::from_millis(self.after_ms.unwrap_or(0)),
             },
             ErrorKind::Busy => TwinError::driver(driver, op, format!("busy: {}", self.detail)),
-            ErrorKind::UnknownService | ErrorKind::Driver | ErrorKind::Io | ErrorKind::Protocol => {
-                TwinError::driver(driver, op, self.detail)
-            }
+            ErrorKind::UnknownService
+            | ErrorKind::Driver
+            | ErrorKind::Io
+            | ErrorKind::Protocol
+            | ErrorKind::Restarted => TwinError::driver(driver, op, self.detail),
         }
     }
 }

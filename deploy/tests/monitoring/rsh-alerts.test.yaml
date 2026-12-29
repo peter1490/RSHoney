@@ -269,7 +269,17 @@ tests:
       - { series: 'rsh_farm_kill_scan_failing{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
       - { series: 'rsh_farm_kill_switch_unknown_targets{instance="farm-1",job="rsh-farm"}', values: '0 0 2x40' }
       - { series: 'rsh_farm_twin_pools_refused{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
+      - { series: 'rsh_farm_twin_pool_frozen{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
+      - { series: 'rsh_farm_twin_agent_answers{instance="farm-1",job="rsh-farm"}', values: '1 1 0x40' }
+      # Away for under two minutes, and a pool that was frozen as briefly: said of neither.
+      - { series: 'rsh_farm_twin_pool_frozen{instance="farm-2",job="rsh-farm"}', values: '0 1 1 0x40' }
+      - { series: 'rsh_farm_twin_agent_answers{instance="farm-2",job="rsh-farm"}', values: '1 0 0 1x40' }
     promql_expr_test:
+      - expr: 'count by (alertname, instance) (ALERTS{alertname=~"RshTwinPoolFrozen|RshTwinAgentAway",alertstate="firing"})'
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{alertname="RshTwinAgentAway", instance="farm-1"}', value: 1 }
+          - { labels: '{alertname="RshTwinPoolFrozen", instance="farm-1"}', value: 1 }
       - expr: 'count by (alertname) (ALERTS{alertname=~"RshKill.*|RshTwinPoolsRefused",alertstate="firing"})'
         eval_time: 15m
         exp_samples:

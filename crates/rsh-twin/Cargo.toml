@@ -12,6 +12,7 @@ rsh-base = { workspace = true }
 
 bytes = { workspace = true }
 futures = { workspace = true }
+getrandom = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

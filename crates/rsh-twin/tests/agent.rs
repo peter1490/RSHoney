@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use proptest::prelude::*;
 use rsh_base::{BoxFuture, TestEnv};
 use rsh_twin::agent::protocol::{
-    ErrorKind, Reply, Request, decode_reply, decode_request, encode_request, read_frame,
-    write_frame,
+    Description, ErrorKind, Reply, Request, WireError, decode_reply, decode_request, encode_reply,
+    encode_request, read_frame, write_frame,
 };
 use rsh_twin::agent::{Server, ServerOptions, SocketConfig};
 use rsh_twin::driver::agent::{AgentBackend, AgentDriver, AgentDriverConfig};
@@ -43,11 +43,21 @@ struct TestDriver {
     /// While set, a `prepare` waits for a permit.
     gate: Mutex<Option<Arc<Semaphore>>>,
     preparing: AtomicUsize,
+    /// While set, a `destroy` waits for a permit.
+    destroy_gate: Mutex<Option<Arc<Semaphore>>>,
+    /// The `destroy`s that reached the driver.
+    destroys: AtomicUsize,
+    /// While set, a `sweep` waits for a permit.
+    sweep_gate: Mutex<Option<Arc<Semaphore>>>,
+    /// The `sweep`s that reached the driver.
+    sweeps: AtomicUsize,
     identity: Mutex<Option<TwinNetworkIdentity>>,
     /// The spec of the last `prepare`.
     given: Mutex<Option<TwinSpec>>,
     health_panics: AtomicBool,
     sweep_fails: AtomicBool,
+    /// What the driver lists as its own, when a test says so.
+    owned: Mutex<Option<Vec<TwinId>>>,
 }
 
 impl TestDriver {
@@ -120,8 +130,15 @@ impl TwinDriver for TestDriver {
     }
 
     fn destroy<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
-        self.called();
-        self.memory.destroy(id)
+        Box::pin(async move {
+            self.called();
+            self.destroys.fetch_add(1, Ordering::SeqCst);
+            let gate = self.destroy_gate.lock().clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("gate").forget();
+            }
+            self.memory.destroy(id).await
+        })
     }
 
     fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
@@ -135,7 +152,20 @@ impl TwinDriver for TestDriver {
                 })
             });
         }
-        self.memory.sweep()
+        let gate = self.sweep_gate.lock().clone();
+        match gate {
+            Some(gate) => Box::pin(async move {
+                self.sweeps.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.expect("gate").forget();
+                self.memory.sweep().await
+            }),
+            None => self.memory.sweep(),
+        }
+    }
+
+    fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
+        let owned = self.owned.lock().clone();
+        Box::pin(async move { Ok(owned) })
     }
 
     fn sweep_unattributed(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
@@ -186,7 +216,7 @@ struct Agent {
 }
 
 impl Agent {
-    fn start(options: ServerOptions, driver: Arc<TestDriver>) -> Self {
+    fn start(options: ServerOptions, driver: Arc<dyn TwinDriver>) -> Self {
         let server = Server::new(
             options,
             driver,
@@ -290,10 +320,19 @@ async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("never: {what}"));
 }
 
-fn prepare_of(n: u32) -> Request {
+async fn instance_of(socket: &Path) -> String {
+    match ask(socket, &Request::Describe).await {
+        Reply::Description(d) => d.instance,
+        other => panic!("not a description: {other:?}"),
+    }
+}
+
+/// A `prepare` for the agent that answers on `socket` now.
+async fn prepare_of(socket: &Path, n: u32) -> Request {
     Request::Prepare {
         id: id(n),
         spec: Box::new(docker_spec("web")),
+        instance: instance_of(socket).await,
     }
 }
 
@@ -656,7 +695,7 @@ async fn a_twin_made_for_a_caller_that_left_is_destroyed() {
     let agent = Agent::start(options(&socket), driver.clone());
 
     let mut io = UnixStream::connect(&socket).await.expect("connect");
-    let body = encode_request(&prepare_of(1)).expect("request");
+    let body = encode_request(&prepare_of(&socket, 1).await).expect("request");
     write_frame(&mut io, &body, MAX).await.expect("sent");
     until("the prepare runs", || {
         driver.preparing.load(Ordering::SeqCst) == 1
@@ -706,12 +745,20 @@ async fn without_requests_every_twin_is_destroyed() {
     o.abandon_after = Duration::from_millis(400);
     let agent = Agent::start(o, driver.clone());
     // No client that says it is there.
-    assert_eq!(ask(&socket, &prepare_of(1)).await, Reply::Done);
+    let before = instance_of(&socket).await;
+    assert_eq!(
+        ask(&socket, &prepare_of(&socket, 1).await).await,
+        Reply::Done
+    );
     assert_eq!(driver.memory.live_twins(), [id(1)]);
     until("abandoned", || {
         driver.memory.live_twins().is_empty() && agent.server.twins().is_empty()
     })
     .await;
+
+    // Its slots are free again, so it is another instance: who counted on the one before is
+    // told so.
+    assert_ne!(instance_of(&socket).await, before);
 
     // A farm that holds a twin and asks nothing about it still says it is there.
     let farm = client(&socket);
@@ -876,7 +923,7 @@ async fn a_client_rides_through_a_restart_of_the_agent() {
     ));
     assert_eq!(
         watching.await.expect("watch"),
-        "the twin agent has no twin of this id"
+        "the twin agent was restarted"
     );
     client.destroy(&id(1)).await.expect("nothing to destroy");
     client.prepare(&id(3), &spec).await.expect("prepare");
@@ -899,6 +946,31 @@ async fn a_prepare_that_never_arrived_needs_no_destroy() {
     assert!(client.start(&id(7)).await.is_err());
     assert!(client.owned_twins().await.is_err());
     assert_eq!(client.network_identity(&id(7)).await, None);
+}
+
+#[tokio::test]
+async fn an_id_whose_prepare_did_arrive_is_destroyed_for_real() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let client = client(&socket);
+    let spec = docker_spec("web");
+    assert!(client.prepare(&id(1), &spec).await.is_err());
+    let driver = Arc::new(TestDriver::default());
+    let agent = Agent::start(options(&socket), driver.clone());
+    // The same id again, and this time it arrives: there is a twin now.
+    client.prepare(&id(1), &spec).await.expect("prepare");
+    client.destroy(&id(1)).await.expect("destroyed");
+    assert!(driver.memory.live_twins().is_empty());
+
+    // The other way round: one that does not arrive does not undo one that did.
+    client.prepare(&id(2), &spec).await.expect("prepare");
+    drop(agent);
+    until("the socket is dead", || {
+        std::os::unix::net::UnixStream::connect(&socket).is_err()
+    })
+    .await;
+    assert!(client.prepare(&id(2), &spec).await.is_err());
+    assert!(client.destroy(&id(2)).await.is_err(), "it may be running");
 }
 
 #[tokio::test]
@@ -1074,6 +1146,208 @@ async fn a_dropped_pool_lets_go_of_its_client_and_its_watches() {
     client(&socket).describe().await.expect("a place is free");
 }
 
+/// The reviewer's case: the agent restarts and gives its slots out from the first again,
+/// while the pool still holds a lease on a twin that was in one.
+#[tokio::test]
+async fn after_a_restart_no_slot_is_given_again_while_its_lease_lives() {
+    // Every twin of this agent is in its only slot.
+    let slot_driver = || {
+        let driver = Arc::new(TestDriver::default());
+        *driver.identity.lock() = Some(TwinNetworkIdentity {
+            source_addresses: vec!["10.99.0.2".parse().expect("address")],
+            ..Default::default()
+        });
+        driver
+    };
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let agent = Agent::start(options(&socket), slot_driver());
+    let mut on_demand = kind_config("web", 0, 4);
+    on_demand.on_demand = true;
+    let rig = pool_over(&socket, pool_config(vec![on_demand], 4));
+    let web = kind("web");
+    rig.pool.maintain().await;
+    let x = rig.pool.acquire(&web, "intruder-x").await.expect("x");
+    let address = rig.pool.driver().network_identity(x.twin_id()).await;
+    assert!(address.is_some());
+
+    drop(agent);
+    until("the socket is dead", || {
+        std::os::unix::net::UnixStream::connect(&socket).is_err()
+    })
+    .await;
+    // Long enough for the watch of x to be asking the agent only now and then.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let _agent = Agent::start(options(&socket), slot_driver());
+
+    let y = timeout(Duration::from_secs(20), async {
+        loop {
+            match rig.pool.acquire(&web, "intruder-y").await {
+                Ok(y) => break y,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("the pool serves again");
+    assert_eq!(
+        rig.pool.driver().network_identity(y.twin_id()).await,
+        address
+    );
+    assert!(x.is_revoked(), "y is in the slot of a lease that lives");
+    assert_eq!(rig.pool.mode(), PoolMode::Running);
+}
+
+#[tokio::test]
+async fn a_prepare_that_counts_on_another_instance_is_refused() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let agent = Agent::start(options(&socket), driver.clone());
+    let stale = prepare_of(&socket, 1).await;
+    let first = instance_of(&socket).await;
+    assert_eq!(first.len(), 32);
+
+    agent.stop().await.expect("stops");
+    let fresh = Arc::new(TestDriver::default());
+    let _agent = Agent::start(options(&socket), fresh.clone());
+    assert_ne!(instance_of(&socket).await, first);
+    let (why, _) = refused(ask(&socket, &stale).await);
+    assert_eq!(why, ErrorKind::Restarted);
+    assert_eq!(fresh.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn one_destroy_of_an_id_runs_at_a_time_and_the_id_is_not_given_out_meanwhile() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let gate = Arc::new(Semaphore::new(0));
+    *driver.destroy_gate.lock() = Some(gate.clone());
+    let _agent = Agent::start(options(&socket), driver.clone());
+    let destroy = |n: u32| {
+        let socket = socket.clone();
+        tokio::spawn(async move { ask(&socket, &Request::Destroy { id: id(n) }).await })
+    };
+    let reached = || driver.destroys.load(Ordering::SeqCst);
+
+    // A twin the agent does not know: the driver still looks for what is left of it.
+    let first = destroy(1);
+    until("the driver destroys", || reached() == 1).await;
+    let second = destroy(1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(reached(), 1, "the second waits for the first");
+    // Another id is not held up.
+    let other = destroy(2);
+    until("the other is destroyed beside it", || reached() == 2).await;
+    // What is still being removed must not be the new twin's.
+    let (why, detail) = refused(ask(&socket, &prepare_of(&socket, 1).await).await);
+    assert_eq!(why, ErrorKind::Busy, "{detail}");
+
+    gate.add_permits(8);
+    for done in [first, second, other] {
+        assert_eq!(done.await.expect("task"), Reply::Done);
+    }
+    assert_eq!(reached(), 3);
+    assert_eq!(
+        ask(&socket, &prepare_of(&socket, 1).await).await,
+        Reply::Done
+    );
+}
+
+#[tokio::test]
+async fn a_sweep_that_leaves_something_is_not_a_success() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let agent = Agent::start(options(&socket), driver.clone());
+    let client = client(&socket);
+    client
+        .prepare(&id(1), &docker_spec("web"))
+        .await
+        .expect("prepare");
+    driver.sweep_fails.store(true, Ordering::SeqCst);
+    driver.memory.set_destroy_failure(true);
+    let e = client.sweep().await.expect_err("nothing was destroyed");
+    assert!(e.to_string().contains("something is left"), "{e}");
+    assert_eq!(agent.server.twins(), [id(1)]);
+    // The agent's own twins go, and the driver still has one the agent does not know.
+    driver.memory.set_destroy_failure(false);
+    *driver.owned.lock() = Some(vec![id(9)]);
+    let e = client.sweep().await.expect_err("one is left");
+    assert!(e.to_string().contains("something is left"), "{e}");
+    *driver.owned.lock() = Some(Vec::new());
+    assert_eq!(client.sweep().await.expect("nothing is left"), 0);
+}
+
+/// An agent whose answers the test chooses. It never answers a watch.
+fn scripted_agent(socket: &Path, instance: Arc<Mutex<String>>) {
+    let listener = tokio::net::UnixListener::bind(socket).expect("bind");
+    tokio::spawn(async move {
+        let mut watched = Vec::new();
+        loop {
+            let (mut io, _) = listener.accept().await.expect("accept");
+            let body = read_frame(&mut io, MAX).await.expect("a request");
+            let reply = match decode_request(&body).expect("decodes") {
+                Request::Describe => Reply::Description(Description {
+                    instance: instance.lock().clone(),
+                    driver: "memory".into(),
+                    abandon_after_ms: 600_000,
+                    ..Default::default()
+                }),
+                Request::Prepare { .. } => Reply::Done,
+                Request::Destroy { .. } => {
+                    Reply::Error(WireError::new(ErrorKind::UnknownTwin, "no such twin"))
+                }
+                _ => {
+                    watched.push(io);
+                    continue;
+                }
+            };
+            let body = encode_reply(&reply).expect("reply");
+            write_frame(&mut io, &body, MAX).await.expect("sent");
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_new_instance_ends_the_watches_and_is_given_nothing_until_the_old_twins_are_destroyed() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let instance = Arc::new(Mutex::new("first".to_owned()));
+    scripted_agent(&socket, instance.clone());
+    let client = Arc::new(client(&socket));
+    let spec = docker_spec("web");
+    let mut watches = Vec::new();
+    for n in 1..=2 {
+        client.prepare(&id(n), &spec).await.expect("prepare");
+        let client = client.clone();
+        watches.push(tokio::spawn(async move { client.watch(&id(n)).await }));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(watches.iter().all(|w| !w.is_finished()));
+
+    // The agent's watch connections are still open: the new name alone ends the watches.
+    *instance.lock() = "second".to_owned();
+    client.describe().await.expect("describe");
+    for watch in watches {
+        let reason = timeout(Duration::from_secs(5), watch)
+            .await
+            .expect("ends at once")
+            .expect("watch");
+        assert_eq!(reason, "the twin agent was restarted");
+    }
+
+    let e = client.prepare(&id(3), &spec).await.expect_err("held");
+    assert!(e.to_string().contains("destroyed first"), "{e}");
+    client.destroy(&id(3)).await.expect("nothing was made");
+    // An agent that does not know a twin holds nothing of it.
+    client.destroy(&id(1)).await.expect("destroyed");
+    assert!(client.prepare(&id(4), &spec).await.is_err());
+    client.destroy(&id(2)).await.expect("destroyed");
+    client.prepare(&id(5), &spec).await.expect("prepare");
+}
+
 #[test]
 fn a_socket_path_that_cannot_be_one_is_refused() {
     for path in [
@@ -1100,6 +1374,9 @@ async fn a_real_agent() {
     let var = |name: &str| std::env::var(name).ok();
     let (Some(socket), Some(step)) = (var("RSH_TWIN_AGENT_SOCKET"), var("RSH_TWIN_AGENT_STEP"))
     else {
+        eprintln!(
+            "SKIPPED a_real_agent: RSH_TWIN_AGENT_SOCKET and RSH_TWIN_AGENT_STEP are not set"
+        );
         return;
     };
     let client = AgentDriver::new(AgentDriverConfig::new(socket)).expect("client");
@@ -1140,4 +1417,72 @@ async fn a_real_agent() {
         "sweep" => println!("sweep: {:?}", client.sweep().await),
         other => panic!("unknown step {other}"),
     }
+}
+
+#[tokio::test]
+async fn reads_wait_for_a_turn_and_a_destroy_never_does() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let mut options = options(&socket);
+    options.limits.max_requests = 1;
+    options.limits.request_timeout_ms = 200;
+    let _agent = Agent::start(options, driver.clone());
+    // A driver call that does not return holds the only turn.
+    let gate = driver.hold_prepares();
+    let request = prepare_of(&socket, 1).await;
+    let held = tokio::spawn({
+        let socket = socket.clone();
+        async move { ask(&socket, &request).await }
+    });
+    until("the driver prepares", || {
+        driver.preparing.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    for request in [
+        Request::Endpoints { id: id(2) },
+        Request::NetworkIdentity { id: id(2) },
+        Request::OwnedTwins,
+    ] {
+        let (kind, why) = refused(ask(&socket, &request).await);
+        assert_eq!(kind, ErrorKind::Busy, "{request:?}: {why}");
+    }
+    let reply = ask(&socket, &Request::Destroy { id: id(3) }).await;
+    assert!(matches!(reply, Reply::Done), "{reply:?}");
+
+    gate.add_permits(1);
+    assert!(matches!(held.await.expect("task"), Reply::Done));
+    let reply = ask(&socket, &Request::Endpoints { id: id(1) }).await;
+    assert!(matches!(reply, Reply::Endpoints(_)), "{reply:?}");
+}
+
+#[tokio::test]
+async fn one_sweep_runs_at_a_time() {
+    let d = dir();
+    let socket = d.path().join("a.sock");
+    let driver = Arc::new(TestDriver::default());
+    let gate = Arc::new(Semaphore::new(0));
+    *driver.sweep_gate.lock() = Some(gate.clone());
+    let agent = Agent::start(options(&socket), driver.clone());
+    let sweep = || {
+        let socket = socket.clone();
+        tokio::spawn(async move { ask(&socket, &Request::Sweep).await })
+    };
+    let reached = || driver.sweeps.load(Ordering::SeqCst);
+
+    let first = sweep();
+    until("the driver sweeps", || reached() == 1).await;
+    let second = sweep();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(reached(), 1, "the second waits for the first");
+
+    // One for each of the two, and one for the agent's own as it stops.
+    gate.add_permits(3);
+    for reply in [first, second] {
+        let reply = reply.await.expect("task");
+        assert!(matches!(reply, Reply::Count(_)), "{reply:?}");
+    }
+    assert_eq!(reached(), 2);
+    drop(agent);
 }
