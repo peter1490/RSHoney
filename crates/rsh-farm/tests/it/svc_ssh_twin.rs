@@ -2370,9 +2370,6 @@ async fn openssh_sftp_and_scp_work_on_the_twins_files() {
             .await
             .unwrap();
         assert!(out.status.success(), "{flag}: {out:?}");
-        let written = twin.files.get(name).expect("uploaded to the twin");
-        assert_eq!(written.data, b"#!/bin/sh\n");
-        assert_eq!(written.mode & 0o7777, 0o777, "{flag}: kept past the umask");
         let source = std::fs::metadata(local.join("old.sh")).unwrap();
         let mtime = source
             .modified()
@@ -2380,7 +2377,19 @@ async fn openssh_sftp_and_scp_work_on_the_twins_files() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        // The mode and the times go to the twin after the answer to the client, which may be
+        // gone by then.
+        let start = std::time::Instant::now();
+        let written = loop {
+            let written = twin.files.get(name).expect("uploaded to the twin");
+            if u64::from(written.mtime) == mtime || start.elapsed() > WAIT {
+                break written;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(written.data, b"#!/bin/sh\n");
         assert_eq!(u64::from(written.mtime), mtime, "{flag}");
+        assert_eq!(written.mode & 0o7777, 0o777, "{flag}: kept past the umask");
     }
     let out = tool(
         &ssh,
