@@ -1548,7 +1548,7 @@ async fn the_jail_gets_a_copy_of_what_its_user_owns() {
 async fn an_image_is_linked_only_when_the_jail_cannot_write_it() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
     if !rustix::process::geteuid().is_root() {
-        eprintln!("skipped: needs root");
+        eprintln!("skipped: files of several owners need root");
         return;
     }
     const JAIL: u32 = 65010;

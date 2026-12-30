@@ -86,7 +86,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -436,9 +436,21 @@ jobs:
         run: |
           mkdir -p target
           cargo test --locked -p rsh-twin --test docker_containment -- --show-output 2>&1 | tee target/twin-docker.log
+      # Which files of an image a jail may share is decided by their owners: only root can
+      # make files of several.
+      - name: Image files of several owners, as root
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p target
+          bin=$(cargo test --locked -p rsh-twin --test vm_drivers --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "vm_drivers") | .executable')
+          sudo "$bin" --exact an_image_is_linked_only_when_the_jail_cannot_write_it --show-output 2>&1 \
+            | tee target/twin-root.log
+          grep -qE 'test result: ok\. 1 passed' target/twin-root.log
       - name: Skipped tests
         if: ${{ !cancelled() }}
-        run: python3 .github/ci/skips.py twin-docker target/twin-docker.log
+        run: python3 .github/ci/skips.py twin-docker target/twin-docker.log target/twin-root.log
 
   deploy:
     name: deployment checks
