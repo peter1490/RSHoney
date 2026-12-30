@@ -466,6 +466,26 @@ impl FirecrackerDriver {
                 .map_err(|e| TwinError::config(format!("{}: {e}", j.chroot_base_dir.display())))?;
             j.parent_cgroup = Some(parent_cgroup_of(&base));
         }
+        Ok(Self::assemble(config, launcher, held))
+    }
+
+    /// A driver to check a configuration against, never to run twins with: its settings are
+    /// validated, and no directory is created or held, so that a check works for any user and
+    /// beside the driver that is running.
+    pub fn for_check(config: FirecrackerDriverConfig) -> Result<Self, TwinError> {
+        config.validate()?;
+        Ok(Self::assemble(
+            config,
+            Arc::new(ProcessLauncher),
+            Vec::new(),
+        ))
+    }
+
+    fn assemble(
+        config: FirecrackerDriverConfig,
+        launcher: SharedLauncher,
+        held: Vec<File>,
+    ) -> Self {
         let links: Vec<Link> = if config.slots.is_empty() {
             let taps: BTreeSet<&String> = config.tap_devices.iter().collect();
             taps.into_iter().map(|t| Link::Tap(t.clone())).collect()
@@ -476,7 +496,7 @@ impl FirecrackerDriver {
             free: (0..links.len()).collect(),
             addresses: HashMap::new(),
         };
-        Ok(Self {
+        Self {
             config,
             launcher,
             links,
@@ -484,7 +504,7 @@ impl FirecrackerDriver {
             ledger: Arc::new(Ledger::default()),
             twins: parking_lot::Mutex::new(HashMap::new()),
             held: Arc::new(held),
-        })
+        }
     }
 
     fn timeout(&self) -> Duration {

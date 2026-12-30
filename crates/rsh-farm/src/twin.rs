@@ -1086,6 +1086,20 @@ fn configured_driver(driver: &TwinDriverConfig) -> Result<Arc<dyn TwinDriver>, S
     })
 }
 
+/// The driver a configuration is checked against. The Firecracker driver creates and locks its
+/// directories when it is made to run twins; a check does neither, for it may run as another
+/// user, and beside the farm that holds them.
+fn driver_to_check(driver: &TwinDriverConfig) -> Result<Arc<dyn TwinDriver>, String> {
+    #[cfg(target_os = "linux")]
+    if let TwinDriverConfig::Firecracker { config } = driver {
+        return Ok(Arc::new(
+            rsh_twin::driver::firecracker::FirecrackerDriver::for_check(config.clone())
+                .map_err(|e| e.to_string())?,
+        ));
+    }
+    configured_driver(driver)
+}
+
 /// What would stop [`TwinManager::start`] that the configuration alone shows: the driver's
 /// settings, the pool's kinds against that driver, and the fake internet's settings. Nothing
 /// is started and no driver is asked for anything.
@@ -1094,7 +1108,7 @@ pub(crate) fn check_start(
     fakenet: Option<&FakeNetSection>,
     env: Arc<dyn Env>,
 ) -> Result<(), String> {
-    let driver = configured_driver(&cfg.driver).map_err(|e| format!("twins.driver: {e}"))?;
+    let driver = driver_to_check(&cfg.driver).map_err(|e| format!("twins.driver: {e}"))?;
     // Start gives the pool these probes among others; here they only have to be there.
     let probes: Vec<Arc<dyn ContainmentProbe>> = vec![Arc::new(GateProbe(TwinGate::new()))];
     TwinPool::new(cfg.pool.clone(), driver, env, Arc::new(LogObserver), probes)
@@ -3659,16 +3673,43 @@ mod tests {
         };
         #[cfg(target_os = "linux")]
         assert!(
-            configured_driver(&TwinDriverConfig::Firecracker {
+            driver_to_check(&TwinDriverConfig::Firecracker {
                 config: config.clone()
             })
             .is_ok()
         );
         config.slots.clear();
-        let e = configured_driver(&TwinDriverConfig::Firecracker { config })
-            .err()
-            .unwrap_or_default();
-        assert!(e.contains("slots"), "{e}");
+        let refused = TwinDriverConfig::Firecracker { config };
+        for driver in [configured_driver(&refused), driver_to_check(&refused)] {
+            let e = driver.err().unwrap_or_default();
+            assert!(e.contains("slots"), "{e}");
+        }
+    }
+
+    /// `check` is run beside a farm, and by users who may not write where it does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_check_of_a_firecracker_driver_takes_no_directory() {
+        let TwinDriverConfig::Firecracker { mut config } = firecracker_config() else {
+            panic!("driver");
+        };
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        config.runtime_dir = dir.path().join("run");
+        if let Some(j) = &mut config.jailer {
+            j.chroot_base_dir = dir.path().join("jail");
+        }
+        let mut cfg = section("unused", serde_json::json!({}));
+        cfg.pool.kinds.clear();
+        cfg.driver = TwinDriverConfig::Firecracker { config };
+        let check = || check_start(&cfg, None, Arc::new(TestEnv::default()));
+        assert_eq!(check(), Ok(()));
+        let made = std::fs::read_dir(dir.path()).map(Iterator::count);
+        assert!(matches!(made, Ok(0)), "{made:?}");
+        // The farm's own driver, running: a second one is refused, a check is not.
+        let _running = configured_driver(&cfg.driver).unwrap_or_else(|e| panic!("{e}"));
+        let second = configured_driver(&cfg.driver).err().unwrap_or_default();
+        assert!(second.contains("is held by another"), "{second}");
+        assert_eq!(check(), Ok(()));
     }
 
     fn docker_config() -> TwinDriverConfig {
