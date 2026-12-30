@@ -122,6 +122,22 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} cannot run a desired twin pool"
           runbook: deploy/runbooks/alerts.md#rshtwinpoolsrefused
+      - alert: RshTwinPoolFrozen
+        # Two minutes: a kill switch engaged and released at once is not news.
+        expr: 'rsh_farm_twin_pool_frozen == 1'
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "The twin pool of {{ $labels.instance }} is frozen: no session gets a twin"
+          runbook: deploy/runbooks/alerts.md#rshtwinpoolfrozen
+      - alert: RshTwinAgentAway
+        # Two minutes: an agent that is upgraded or restarted is back sooner.
+        expr: 'rsh_farm_twin_agent_answers == 0'
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "The twin agent does not answer {{ $labels.instance }}: no new twin"
+          runbook: deploy/runbooks/alerts.md#rshtwinagentaway
 
   - name: rsh-evidence
     rules:

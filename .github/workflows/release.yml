@@ -153,7 +153,8 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
-          args=()
+          # The twin agent runs as root on the host, beside the farm: no image of it.
+          args=(--package rsh-twin --bin rsh-twin-agent)
           for s in $(jq -r '.[]' <<<"$SERVICES"); do args+=(--package "$s" --bin "$s"); done
           # The farm that is deployed has every service; without the feature it
           # serves HTTP only.
@@ -163,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for s in $(jq -r '.[]' <<<"$SERVICES"); do
+          for s in $(jq -r '.[]' <<<"$SERVICES") rsh-twin-agent; do
             name="${s}-${VERSION}-${{ matrix.target }}"
             tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH}" \
               -C target/release -cf - "$s" | gzip -n -9 > "dist/${name}.tar.gz"

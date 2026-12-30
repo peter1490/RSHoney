@@ -36,7 +36,7 @@ use rsh_recorder::{
     DirSink, FailurePolicy, FileCheckpointStore, ManifestSigner, MemorySink, ObjectSink,
     ObjectSource, Recorder, TrustedKey, recover_chain,
 };
-use rsh_twin::{ContainmentProbe, TwinDriver};
+use rsh_twin::{ContainmentProbe, PoolMode, TwinDriver};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -63,6 +63,7 @@ use crate::kill_list::{self, KillListManager, KillListSource, KillReport, KillSt
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::objects::{ObjectUploader, SpoolingObjectSink, StoreUploader, s3_store};
 use crate::ops::{self, OpsSource};
+use crate::outbound::Binding;
 use crate::reconcile::{ReconcileReport, Reconciler, node_entry, node_stopped, select};
 use crate::refusals::{RefusalNotice, RefusalReporter, RefusedBy};
 use crate::safety::Safety;
@@ -753,6 +754,7 @@ impl Node {
             Some(t) => Arc::new(crate::twin::ActorFactsSink::new(sink, t.clone())),
             None => sink,
         };
+        let pipeline_metrics = metrics.clone();
         let pipeline = Arc::new(Pipeline::new(
             config.node.name.clone(),
             sink,
@@ -785,6 +787,18 @@ impl Node {
             );
         }
         pipeline.set_safety(safety.clone());
+        if let Some(t) = &twins {
+            t.outbound().bind(
+                config.outbound.clone(),
+                Binding {
+                    sink: pipeline.sink().clone(),
+                    recorder: recorder.clone(),
+                    node: config.node.name.clone(),
+                    metrics: pipeline_metrics,
+                },
+            );
+            pipeline.set_outbound(t.outbound().clone());
+        }
         let plan = config.kill_list_plan().or_else(|| {
             options.kill_source.as_ref().map(|_| {
                 config
@@ -1728,6 +1742,18 @@ impl Inner {
                 "Desired twin pools this node's kinds cannot honour",
                 f(u64::try_from(t.refused_pools().len()).unwrap_or(u64::MAX)),
             ));
+            g.push((
+                "twin_pool_frozen",
+                "The twin pool is frozen: it gives no twin",
+                f(u64::from(matches!(m.mode, PoolMode::Frozen { .. }))),
+            ));
+            if let Some(answers) = t.agent_answers() {
+                g.push((
+                    "twin_agent_answers",
+                    "The twin agent answered when last asked",
+                    f(u64::from(answers)),
+                ));
+            }
         }
         if let Some(k) = &self.kill_list {
             let counts = k.counts();
@@ -1967,6 +1993,9 @@ impl NodeHandle {
                 sessions = left,
                 "drain deadline passed; cancelling sessions"
             );
+            if let Some(t) = &inner.twins {
+                t.node_stopping();
+            }
             inner.sessions.cancel();
             let _ = tokio::time::timeout(CANCEL_GRACE, inner.tracker.wait()).await;
             left

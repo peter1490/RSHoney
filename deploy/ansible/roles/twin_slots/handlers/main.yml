@@ -1,0 +1,22 @@
+---
+- name: Reload systemd for the slots
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+# Restarting the slots ends every twin (the agent requires the slots' unit): a
+# configuration change is a maintenance step.
+- name: Restart the twin slots
+  ansible.builtin.systemd_service:
+    name: rsh-twin-net.service
+    state: restarted
+    daemon_reload: true
+  when: not (twin_slots_container_test or twin_slots_contained)
+
+- name: Restart the twin agent
+  ansible.builtin.systemd_service:
+    name: rsh-twin-agent.service
+    state: restarted
+    daemon_reload: true
+  when: >-
+    twin_slots_agent and twin_slots_install_binaries
+    and not (twin_slots_container_test or twin_slots_contained)

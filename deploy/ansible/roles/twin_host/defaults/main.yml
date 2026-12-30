@@ -8,6 +8,11 @@
 twin_host_networks: []
 #  - { name: rshtw0, subnet: 10.77.0.0/24, gateway: 10.77.0.1 }
 
+# true: the Firecracker twins of this host run in the network slots of
+# deploy/twinhost (role twin_slots; needs `twin_slots` with host z2_twin_host in
+# the environment file) instead of on bridges; twin_host_networks is not used.
+twin_host_slots_enabled: false
+
 # Drivers whose prerequisites are installed: qemu, firecracker, docker.
 twin_host_drivers: [qemu]
 twin_host_packages_qemu: [qemu-system-x86, qemu-utils, ovmf]

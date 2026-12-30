@@ -167,6 +167,32 @@ image or template, a driver not configured).
 1. `journalctl -u rsh-farm` names the pool and the reason.
 2. Fix the pool in the fleet definition or the node's `twin` configuration.
 
+## RshTwinPoolFrozen
+
+`rsh_farm_twin_pool_frozen` is 1 for two minutes: the pool gives no twin. The
+replica keeps serving.
+
+1. The farm log says why the pool froze: a containment probe, a twin that could
+   not be destroyed, or a kill switch.
+2. A kill switch: nothing to do, the pool resumes when it is released. A
+   containment failure is an incident: [containment-breach.md](containment-breach.md).
+3. A twin that could not be destroyed may still run: on the twin host, the twin
+   agent's log and its machines, before anything else.
+4. Unless `twins.auto_rearm` is set, the pool stays frozen until rsh-farm
+   restarts. Fix the cause first: a restart cuts the node's sessions after the
+   drain deadline.
+
+## RshTwinAgentAway
+
+`rsh_farm_twin_agent_answers` is 0 for two minutes: the farm cannot reach
+`rsh-twin-agent`. It gets no new twin; the replica keeps serving.
+
+1. `systemctl status rsh-twin-agent` and its log on the node.
+2. An agent that runs and still does not answer: its socket's path, group and
+   `allow_uids` against the user of rsh-farm.
+3. Its machines: a service that stopped or died took them with it, and an agent
+   that runs but hears nothing destroys them after its `abandon_after_secs`.
+
 ## RshRecorderFailing
 
 The node cannot store sessions. It closes its twin gate; replica sessions that

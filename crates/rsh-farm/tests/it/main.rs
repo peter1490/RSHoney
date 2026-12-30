@@ -26,6 +26,7 @@ mod e2e_http;
 mod ends_table;
 mod kill_switches;
 mod mysql_marks;
+mod outbound;
 mod proptests;
 mod raw_requests;
 mod reconcile;
@@ -34,6 +35,8 @@ mod safety;
 mod secrets_table;
 mod state_store;
 mod twin;
+#[cfg(unix)]
+mod twin_agent;
 
 // Service groups: each module starts with `#![cfg(feature = "svc-<group>")]`; its helpers are
 // declared here behind the same feature so the module can `use crate::svc_<group>_support;`.
@@ -70,6 +73,8 @@ mod svc_shell_support;
 mod svc_smb_captured;
 mod svc_smtp_captured;
 mod svc_ssh_captured;
+#[cfg(feature = "svc-shell")]
+mod svc_ssh_twin;
 mod svc_tds;
 #[cfg(feature = "svc-tds")]
 mod svc_tds_support;

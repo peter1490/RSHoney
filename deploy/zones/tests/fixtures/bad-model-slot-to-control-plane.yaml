@@ -1,0 +1,10 @@
+# Deliberately bad: a twin is allowed to reach the control plane and the internet.
+fixture: model
+schema: rsh-zone-model/1
+extends: ../../zones.yaml
+add_flows:
+  - { id: slot-to-api, from: z2_slot, to: z3_api, proto: tcp, ports: [8443], via: private, purpose: bad }
+  - { id: slot-to-web, from: z2_slot, to: internet, proto: tcp, ports: [443], via: public, purpose: bad }
+expect:
+  - "invariant slots-reach-their-fakenet-only: flow slot-to-api"
+  - "invariant farm-and-twins-no-internet: flow slot-to-web"

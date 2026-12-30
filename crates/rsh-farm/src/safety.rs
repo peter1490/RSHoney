@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::SafetySection;
 use crate::reconcile::RoutingTable;
-use crate::twin::{TwinGate, TwinManager};
+use crate::twin::{NODE_KILL_SWITCH, TwinGate, TwinManager};
 
 /// Most entries read from the decoy kill directory. More than this engages the node switch:
 /// the entries that were not read could name any decoy.
@@ -460,7 +460,7 @@ impl Safety {
             // Under the lock, so that nobody sees a switch engaged with the twin gate still
             // open.
             if let Some(r) = s.operator_reason() {
-                self.gate.trip(format!("node kill switch: {r}"));
+                self.gate.trip(format!("{NODE_KILL_SWITCH}: {r}"));
             }
             self.gate
                 .set_disabled(s.twins_off().map(|r| format!("kill switch: {r}")));
@@ -470,7 +470,28 @@ impl Safety {
             (out, s.enforce())
         };
         self.end_twins(&stopped);
+        self.end_kept_twins();
         out
+    }
+
+    /// A twin kept for an actor has no session to stop: a stopped decoy's go by name.
+    fn end_kept_twins(&self) {
+        let Some(twins) = self.twins.get() else {
+            return;
+        };
+        let kept = twins.kept_decoys();
+        if kept.is_empty() {
+            return;
+        }
+        let stopped: BTreeSet<String> = {
+            let s = self.state.lock();
+            kept.into_iter()
+                .filter(|d| s.decoy_reason(d).is_some())
+                .collect()
+        };
+        if !stopped.is_empty() {
+            twins.end_kept("kill switch", |decoy, _| stopped.contains(decoy));
+        }
     }
 
     fn end_twins(&self, sessions: &[String]) {

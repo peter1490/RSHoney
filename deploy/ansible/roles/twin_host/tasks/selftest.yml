@@ -44,14 +44,10 @@
     group: root
     mode: "0755"
 
-- name: The twin agent never starts without a passing self-test
-  ansible.builtin.copy:
+- name: The twin agent never starts without a passing self-test, nor while contained
+  ansible.builtin.template:
+    src: rsh-twin-agent-containment.conf.j2
     dest: "/etc/systemd/system/{{ twin_host_agent_unit }}.d/50-rsh-containment.conf"
-    content: |
-      # Managed by Ansible (role twin_host).
-      [Unit]
-      Requires=rsh-twin-egress-selftest.service
-      After=rsh-twin-egress-selftest.service nftables.service systemd-networkd.service
     owner: root
     group: root
     mode: "0644"

@@ -1316,10 +1316,16 @@ impl DockerDriver {
     }
 
     /// Waits until the egress agent has installed its rules, so that the twin starts behind
-    /// them. An agent that ends before is reported with the end of what it said.
+    /// them, and until it listens: what the twin opened before would be refused, which no
+    /// internet does. An agent that ends before is reported with the end of what it said.
     async fn await_egress_rules(&self, agent: &str) -> Result<(), TwinError> {
         const OP: &str = "egress rules";
-        let script = format!("test -e /tmp/rules-ready && {FILTER_SCRIPT}");
+        let listening = self
+            .config
+            .gateway
+            .as_ref()
+            .map_or(String::new(), docker_gateway::agent_listens);
+        let script = format!("test -e /tmp/rules-ready && {listening}{FILTER_SCRIPT}");
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(self.config.command_timeout_ms);
         loop {
@@ -1350,7 +1356,7 @@ impl DockerDriver {
                 return Err(TwinError::driver(
                     DRIVER,
                     OP,
-                    "the egress agent did not install its rules in time",
+                    "the egress agent did not install its rules, or did not listen, in time",
                 ));
             }
             tokio::time::sleep(RULES_POLL).await;

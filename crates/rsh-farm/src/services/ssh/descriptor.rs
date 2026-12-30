@@ -96,11 +96,165 @@ pub struct ServiceDescriptor {
     /// the persona decides everything (no policy is handed to the engine).
     #[serde(default)]
     pub forwarding: ForwardingSpec,
+    /// SSH: hands the sessions of an accepted honey login to the decoy's twin. Absent: the
+    /// command line of this descriptor serves every session.
+    #[serde(default)]
+    pub twin_shell: Option<TwinShellSpec>,
     /// Telnet: the TLS persona and certificate `START_TLS` upgrades to (the surface's `tls`
     /// block wins). Absent: `START_TLS` subnegotiations are recorded only, as the persona's
     /// `negotiation.start_tls` allows.
     #[serde(default)]
     pub tls: Option<crate::shared::tls::TlsRef>,
+}
+
+/// What a connection of an actor the emulator answered before gets (`twin_shell`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterEmulator {
+    /// The emulator: who met it keeps it for a while.
+    #[default]
+    Emulator,
+    /// A twin, when one can be had.
+    Twin,
+}
+
+/// What answers a session that gets no twin.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TwinFallback {
+    /// The command line of this descriptor.
+    #[default]
+    Emulator,
+    /// Nothing: session channels are refused.
+    Refuse,
+}
+
+/// Sessions on the decoy's twin (`twin_shell`).
+///
+/// ```yaml
+/// # UNVERIFIED example
+/// twin_shell:
+///   service: ssh                      # the twin kind's service that speaks SSH
+///   fallback: emulator                # emulator | refuse: when no twin can be had
+///   fallback_after_twin: refuse       # the same, for an actor already given a twin here
+///   host_keys: [twin-ed25519]         # ssh-hostkey/<name>: the keys the twin may present
+///   connect_timeout_ms: 5000
+///   login_timeout_ms: 10000
+/// ```
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TwinShellSpec {
+    /// The service of the twin's kind that speaks SSH.
+    pub service: String,
+    /// What answers when no twin can be had.
+    #[serde(default)]
+    pub fallback: TwinFallback,
+    /// The same for an actor this decoy gave a twin before, who would meet another machine.
+    #[serde(default = "refuse")]
+    pub fallback_after_twin: TwinFallback,
+    /// What an actor the emulator answered gets afterwards: the emulator again, or a twin like
+    /// anybody.
+    #[serde(default)]
+    pub fallback_after_emulator: AfterEmulator,
+    /// How long after the emulator last answered an actor that holds. Zero: not at all.
+    #[serde(default = "default_emulator_memory")]
+    pub emulator_memory_secs: u64,
+    /// How long an actor's twin is kept after its last connection, for its next one; within
+    /// the pool's session and idle limits. Zero: it goes with the last connection.
+    #[serde(default = "default_keep")]
+    pub keep_secs: u64,
+    /// Names of `ssh-hostkey` documents (public key lines): the keys the twin may present.
+    /// Empty: whatever it presents is recorded and not checked.
+    #[serde(default)]
+    pub host_keys: Vec<String>,
+    /// Time to connect to the twin's SSH service.
+    #[serde(default = "default_twin_connect")]
+    pub connect_timeout_ms: u64,
+    /// Time to log in to it.
+    #[serde(default = "default_twin_login")]
+    pub login_timeout_ms: u64,
+    /// The identification line and algorithms the twin is greeted with. Absent: those of a
+    /// captured OpenSSH client.
+    #[serde(default)]
+    pub client: Option<crate::services::ssh::twin::ClientProfile>,
+    /// Bounds.
+    #[serde(default)]
+    pub limits: TwinShellLimits,
+}
+
+/// Bounds of the sessions on a twin.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TwinShellLimits {
+    /// Time the pool may take to give a twin.
+    pub acquire_timeout_ms: u64,
+    /// Time one request on the twin may take: opening a channel, one file operation.
+    pub request_timeout_ms: u64,
+    /// How long a terminal is quiet before the command it answered is reported, when the
+    /// shell does not say that it reads the next.
+    pub line_quiet_ms: u64,
+    /// Longest command line reported; also what is kept of what was typed for it.
+    pub max_line_bytes: usize,
+    /// Most command lines reported for one channel.
+    pub max_commands: usize,
+    /// Most lines reported for one channel that were entered on the alternate screen.
+    pub max_alternate_lines: usize,
+    /// Most bytes of what was typed on one shell channel that are kept: the last ones.
+    pub max_typed_bytes: usize,
+    /// Work reading one terminal's command lines may take at once, in screen cells and bytes
+    /// touched; also what the reader starts with. Past what its bytes earn it stops.
+    pub reader_work: u64,
+    /// What each byte typed or drawn earns it.
+    pub reader_work_per_byte: u64,
+    /// Largest SFTP packet taken from the twin.
+    pub sftp_max_packet_bytes: usize,
+    /// Most names of one directory of the twin.
+    pub sftp_max_names: usize,
+    /// Most bytes held for one directory's listing: the names, their `ls -l` lines and the
+    /// entries.
+    pub sftp_max_listing_bytes: usize,
+    /// Time uploads have to be completed on the twin when the connection ends.
+    pub flush_timeout_ms: u64,
+}
+
+impl Default for TwinShellLimits {
+    fn default() -> Self {
+        Self {
+            acquire_timeout_ms: 30_000,
+            request_timeout_ms: 10_000,
+            line_quiet_ms: 3_000,
+            max_line_bytes: 8 * 1024,
+            max_commands: 4_096,
+            max_alternate_lines: 512,
+            max_typed_bytes: 1024 * 1024,
+            reader_work: 8 * 1024 * 1024,
+            reader_work_per_byte: 512,
+            sftp_max_packet_bytes: 256 * 1024,
+            sftp_max_names: 20_000,
+            sftp_max_listing_bytes: 8 * 1024 * 1024,
+            flush_timeout_ms: 5_000,
+        }
+    }
+}
+
+fn refuse() -> TwinFallback {
+    TwinFallback::Refuse
+}
+
+fn default_emulator_memory() -> u64 {
+    3600
+}
+
+fn default_keep() -> u64 {
+    900
+}
+
+fn default_twin_connect() -> u64 {
+    5_000
+}
+
+fn default_twin_login() -> u64 {
+    10_000
 }
 
 /// SSH forwarding decisions (`forwarding`).
@@ -378,8 +532,13 @@ pub struct CaptureSpec {
     /// Telemetry queue length (items beyond it are dropped and counted).
     pub queue: usize,
     /// File content waiting in the telemetry queue (beyond it, captures are dropped and
-    /// counted).
+    /// counted), and, apart from it, content waiting to be stored.
     pub max_queued_bytes: u64,
+    /// Objects waiting to be stored, or being stored. Past it, or past
+    /// [`Self::max_queued_bytes`], an object is not stored and its event says so.
+    pub max_queued_objects: usize,
+    /// Longest one object is waited for, and all of those queued when the session ends.
+    pub store_timeout_ms: u64,
     /// SFTP and SCP requests reported as command events per session (beyond it, they are
     /// counted and reported once).
     pub max_file_operations: u64,
@@ -395,6 +554,8 @@ impl Default for CaptureSpec {
             max_forward_bytes: 64 * 1024,
             queue: 4096,
             max_queued_bytes: 32 * 1024 * 1024,
+            max_queued_objects: 256,
+            store_timeout_ms: 5_000,
             max_file_operations: 4096,
         }
     }

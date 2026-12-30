@@ -12,7 +12,9 @@
 #   kill_scope=zone                          cut the decoy plane: farm hub port dropped
 #                                            and rsh-farm's node kill file, twin bridges cut
 #   kill_scope=all                           the same, on every farm and twin host
-#   kill_scope=clear                         lift every kill (after review)
+#   kill_scope=clear                         lift every kill (after review). Contained
+#                                            twins stay contained unless kill_clear_twins=true
+#                                            is given as well
 #
 # Every measure is tried whatever the others did, the drop rules first; the run fails at the
 # end and says what was not done. Drop rules added by hand (the runbook's `nft add`) are
@@ -30,6 +32,11 @@
     kill_scope: ""
     kill_decoys: []
     kill_addresses: []
+    # With kill_scope=clear: lift the containment of the twins too.
+    kill_clear_twins: false
+    # Written by rsh-twin-contain; while it is there the slots and the agent do not start.
+    kill_twin_marker: /var/lib/rsh-twin-contained
+    kill_twin_agent_unit: "{{ twin_host_agent_unit | default('rsh-twin-agent.service') }}"
     kill_zone: decoy-plane
     kill_file: /etc/nftables.d/10-rsh-kill.nft
     kill_hub_port: "{{ farm_hub_port | default(51820) }}"
@@ -192,6 +199,44 @@
               {{ kill_failures + ['node kill file NOT made (' ~ kill_node_file ~ '): '
                  ~ (ansible_failed_result.msg | default('unknown error'))] }}
 
+    # Containment is lifted by its own word only: a clear of the other switches, a
+    # converge or a reboot leaves a contained host as it is.
+    - name: Lift the containment of the twins
+      when: kill_scope == 'clear' and kill_clear_twins | bool
+      block:
+        - name: Remove the containment marker
+          ansible.builtin.file:
+            path: "{{ kill_twin_marker }}"
+            state: absent
+
+        - name: Look for the units of the twins
+          ansible.builtin.stat:
+            path: "/etc/systemd/system/{{ item }}"
+          loop: ["rsh-twin-net.service", "{{ kill_twin_agent_unit }}"]
+          register: kill_twin_units
+
+        - name: Bring the bridges of a bridge host up
+          ansible.builtin.command: /usr/sbin/ip link set {{ item.name }} up
+          loop: >-
+            {{ twin_host_networks | default([])
+               if 'twin_host' in group_names and not (twin_host_slots_enabled | default(false) | bool) else [] }}
+          changed_when: true
+          tags: [service]
+
+        - name: Start the slots and the agent again
+          ansible.builtin.systemd_service:
+            name: "{{ item.item }}"
+            state: started
+          loop: "{{ kill_twin_units.results | selectattr('stat.exists') }}"
+          loop_control:
+            label: "{{ item.item }}"
+          tags: [service]
+      rescue:
+        - name: Note that the twins are not back
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['twins NOT started again: ' ~ (ansible_failed_result.msg | default('unknown error'))] }}
+
     - name: Lift the kill files of rsh-farm
       when: "'farm' in group_names and kill_scope == 'clear'"
       block:
@@ -230,8 +275,26 @@
             kill_failures: >-
               {{ kill_failures + ['NOT all lifted: ' ~ (ansible_failed_result.msg | default('unknown error'))] }}
 
-    - name: Contain the twins as well (agent stopped, bridges down)
-      when: kill_scope in ['zone', 'all'] and 'twin_host' in group_names
+    # A farm node may run its own twins (farm_twin_slots_enabled): the unit is
+    # there, whatever this inventory says.
+    - name: Look for twins to contain on this host
+      when: kill_scope in ['zone', 'all']
+      block:
+        - name: Look for the containment unit
+          ansible.builtin.stat:
+            path: /etc/systemd/system/rsh-twin-contain.service
+          register: kill_contain_unit
+      rescue:
+        - name: Note that this host's twins may not be contained
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['could not look for rsh-twin-contain.service, twins here are NOT contained: '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
+
+    - name: Contain the twins as well (agent stopped, slots or bridges down)
+      when: >-
+        kill_scope in ['zone', 'all']
+        and ('twin_host' in group_names or (kill_contain_unit.stat.exists | default(false)))
       block:
         - name: Start the containment unit
           ansible.builtin.systemd_service:
@@ -288,6 +351,27 @@
             kill_failures: >-
               {{ kill_failures + ['could not check that rsh-farm reads the kill files ('
                  ~ kill_farm_yaml_path ~ ')'] }}
+
+    - name: Look whether this host's twins are contained
+      when: kill_scope == 'clear'
+      block:
+        - name: Look for the containment marker
+          ansible.builtin.stat:
+            path: "{{ kill_twin_marker }}"
+          register: kill_twin_contained
+      rescue:
+        - name: Note that nobody knows whether the twins are contained
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['could not look whether the twins are contained (' ~ kill_twin_marker ~ '): '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
+
+    - name: Say that the twins stay contained
+      ansible.builtin.debug:
+        msg: >-
+          TWINS STAY CONTAINED ON THIS HOST ({{ kill_twin_marker }}). After review, run
+          the same command with -e kill_clear_twins=true.
+      when: kill_scope == 'clear' and kill_twin_contained.stat.exists | default(false)
 
     - name: Say what did not work
       ansible.builtin.fail:

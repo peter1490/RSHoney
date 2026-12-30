@@ -1,0 +1,10 @@
+# Deliberately bad: a second input chain ahead of the generated one. nft merges the
+# two, so its accept is judged first and the drop policy never reached.
+fixture: nft
+env: gcp
+zone: z1_farm
+replace:
+  old: "  chain input {\n"
+  new: "  chain input {\n    type filter hook input priority filter; policy drop;\n    accept\n  }\n  chain input {\n"
+expect:
+  - "chain input is defined twice"

@@ -1,0 +1,62 @@
+---
+# What the slots mean for rsh-farm: the image's SSH host keys in its catalogue
+# (the decoy shows the key of the machine behind it) and the settings merged
+# into farm.yaml. Run by role farm, after the account and directories exist and
+# before farm.yaml is written; the host side is tasks/main.yml.
+- name: Preconditions
+  ansible.builtin.import_tasks: preconditions.yml
+
+- name: Check the image
+  ansible.builtin.include_tasks: image.yml
+  when: twin_slots_image_checked is not defined
+
+- name: Directory of the SSH host keys in the catalogue
+  ansible.builtin.file:
+    path: "{{ farm_config_dir }}/catalog/descriptors/ssh-hostkey"
+    state: directory
+    owner: root
+    group: "{{ twin_slots_farm_user }}"
+    mode: "0750"
+
+- name: Install the image's SSH host keys in the catalogue
+  no_log: true
+  ansible.builtin.copy:
+    src: "{{ twin_slots_image_dir }}/host-keys/ssh_host_{{ item }}_key"
+    remote_src: true
+    dest: "{{ farm_config_dir }}/catalog/descriptors/ssh-hostkey/twin-{{ item }}.txt"
+    owner: root
+    group: "{{ twin_slots_farm_user }}"
+    mode: "0640"
+  loop: [ed25519, ecdsa, rsa]
+  notify: Restart rsh-farm
+
+- name: Read the listeners of the fake internet
+  ansible.builtin.set_fact:
+    twin_slots_listeners: "{{ lookup('ansible.builtin.file', twin_slots_twinhost_dir ~ '/fakenet-listen.yaml') | from_yaml }}"
+
+- name: Settings of rsh-farm for the slots
+  vars:
+    twin_slots_identity:
+      image: "{{ twin_slots_image_name | default(twin_slots_manifest.kind, true) }}"
+      image_sha256: "{{ twin_slots_manifest.files['disk.img'].sha256 }}"
+  ansible.builtin.set_fact:
+    twin_slots_farm_config:
+      twins:
+        driver:
+          kind: agent
+          config:
+            socket: "{{ twin_slots_agent_socket }}"
+        pool:
+          kinds: "{{ twin_slots_kinds }}"
+          # One twin per slot, unless farm_twins says less or more.
+          max_total_twins: "{{ (farm_twins.pool | default({})).max_total_twins | default(twin_slots_count | int) }}"
+          # One intruder cannot hold every slot; farm_twins' own quotas win.
+          quotas: >-
+            {{ {'max_twins_per_source': twin_slots_quota | int, 'max_twins_per_actor': twin_slots_quota | int}
+               | combine((farm_twins.pool | default({})).quotas | default({}, true)) }}
+          timeouts:
+            ready_ms: "{{ twin_slots_ready_ms | int }}"
+          state_file: "{{ farm_state_dir }}/twin-pool.json"
+        identities: "{{ {twin_slots_manifest.kind: twin_slots_identity} }}"
+      fakenet:
+        config: "{{ farm_config_fetch | combine(twin_slots_listeners, recursive=True) }}"

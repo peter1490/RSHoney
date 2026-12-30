@@ -13,6 +13,19 @@
         cmd: ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key
         creates: /etc/ssh/ssh_host_ed25519_key
 
+    # The default is a placeholder: writing it would replace the authority the
+    # host was installed with, and lock every administrator out.
+    - name: Refuse the placeholder SSH user CA
+      ansible.builtin.assert:
+        that:
+          - "'PLACEHOLDER' not in base_ssh_user_ca_public_key"
+          - base_ssh_user_ca_public_key is match('^ssh-ed25519 [A-Za-z0-9+/]{60,}')
+        fail_msg: >-
+          Set base_ssh_user_ca_public_key in the inventory to the public key of your
+          SSH user CA (one `ssh-ed25519 …` line).
+        quiet: true
+      when: not base_container_test
+
     - name: Trust the SSH user CA
       ansible.builtin.copy:
         dest: /etc/ssh/rsh_user_ca.pub

@@ -54,6 +54,15 @@ impl ResourceLimits {
         (u64::from(self.bandwidth_kbit) * 1000 / 8).max(1)
     }
 
+    /// Whether no limit is above `max`'s.
+    pub fn within(&self, max: &Self) -> bool {
+        self.cpu_millis <= max.cpu_millis
+            && self.memory_mib <= max.memory_mib
+            && self.disk_mib <= max.disk_mib
+            && self.bandwidth_kbit <= max.bandwidth_kbit
+            && self.max_pids <= max.max_pids
+    }
+
     /// Checks every limit is non-zero and within sane bounds.
     pub fn validate(&self) -> Result<(), TwinError> {
         let checks: [(&str, u32, u32); 5] = [
@@ -273,6 +282,24 @@ pub struct TwinSpec {
 }
 
 impl TwinSpec {
+    /// Why `limits.disk_mib` must not be lowered to `to`, when it must not: a twin's disks
+    /// have sizes the limit does not set, and a limit under them refuses every twin.
+    pub fn disk_held_above(&self, to: u32) -> Option<String> {
+        if to >= self.limits.disk_mib {
+            return None;
+        }
+        match &self.backend {
+            BackendSpec::Firecracker(fc) => fc.fixed_disk().map(str::to_owned),
+            BackendSpec::Docker(d) => {
+                let tmpfs: u64 = d.tmpfs.iter().map(|t| u64::from(t.size_mib)).sum();
+                (d.read_only_root && tmpfs > u64::from(to))
+                    .then(|| format!("its tmpfs mounts take {tmpfs} MiB"))
+            }
+            // The limit bounds what an overlay may grow to.
+            BackendSpec::Qemu(_) => None,
+        }
+    }
+
     /// Validates the generic part and the backend descriptor.
     pub fn validate(&self) -> Result<(), TwinError> {
         self.limits.validate()?;

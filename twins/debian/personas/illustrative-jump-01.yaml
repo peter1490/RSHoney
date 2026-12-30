@@ -1,0 +1,131 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Persona of a Debian 13 jump host: the Linux behind the decoy `jump-01` of the single-host
+# deployment (deploy/compose/catalog/personas, whose `jump-01` has these logins). Every name,
+# address and file here is invented.
+#
+# The passwords are honey passwords. They are meant to be guessed and used, they open nothing
+# but a throwaway VM with no way out, and they must never be a real password of anyone. The
+# farm logs into the VM with the password the intruder used, so the accounts and passwords
+# here have to be those of the farm's persona.
+schema: rsh-twin-persona/1
+
+# The twin kind's name (rsh-twin) and the OS family it is built from.
+kind: debian-jump-01
+
+host:
+  hostname: jump-01
+  fqdn: jump-01.demo.example.test
+  timezone: Etc/UTC
+  locale: en_US.UTF-8
+
+# When the machine claims to have been installed. Dates of the files the build writes (accounts,
+# home directories, package database) follow it; see the README. It cannot be earlier than
+# the packages (the build's snapshot date): the catalogue's `jump-01` says 2025-11-02, which no
+# image of these packages can.
+install_date: 2026-12-21T09:00:00Z
+
+# The address the VM configures itself with. The twin host's slots must use the same values
+# (deploy/twinhost: GUEST_ADDRESS, GUEST_PREFIX, GATEWAY).
+network:
+  address: 10.20.4.12
+  prefix: 24
+  gateway: 10.20.4.1
+  resolvers: [10.20.0.10]
+
+machine:
+  # Two, so that the pool gives a booting twin two CPUs' time (limits.cpu_millis: 2000).
+  vcpus: 2
+  memory_mib: 1024
+  disk_gib: 8
+  bandwidth_kbit: 20000
+
+# The captured SSH engine the farm puts in front of this VM. The build reads its banner and
+# fails unless the installed openssh-server reports the same version.
+ssh:
+  engine_persona: ../../../crates/rsh-proto-ssh/tests/fixtures/captured-openssh-10.0p1/persona.yaml
+
+accounts:
+  - name: admin
+    uid: 1000
+    gecos: Site administration
+    shell: /bin/bash
+    groups: [adm, systemd-journal]
+    password: correct-horse
+    sudo: true
+  # Debian has a system group `operator`, so this account cannot have a group of its own name.
+  - name: operator
+    uid: 1001
+    gecos: Night operator
+    shell: /bin/bash
+    primary_group: users
+    groups: []
+    password: battery-staple
+    sudo: false
+
+root_password: "Vm-Jump01-root!"
+
+motd: |
+  jump-01: maintenance jump host. Authorised administrators only.
+  Sessions are logged.
+
+# Files laid down in addition to what the packages install.
+files:
+  - path: /home/admin/maintenance.txt
+    owner: admin:admin
+    mode: "0640"
+    content: |
+      Monthly checks (first Monday)
+      - apt list --upgradable
+      - df -h /, clean /var/log if above 80%
+      - rotate the operator password after on-call changes
+  - path: /home/operator/todo.txt
+    owner: operator:users
+    mode: "0644"
+    content: |
+      call the desk if disk alerts come back
+
+# Debian packages installed on top of the `important` set. The cloud kernel of the build's
+# architecture (linux-image-cloud-<arch>) is added by the build. No compiler on a jump host.
+packages:
+  - openssh-server
+  - openssh-sftp-server
+  - openssh-client
+  - sudo
+  - cron
+  - rsyslog
+  - logrotate
+  - curl
+  - wget
+  - ca-certificates
+  - python3
+  - perl
+  - iproute2
+  - net-tools
+  - iputils-ping
+  - netcat-openbsd
+  - bind9-host
+  - rsync
+  - procps
+  - psmisc
+  - pciutils
+  - lsof
+  - less
+  - file
+  - vim-tiny
+  - nano
+  - man-db
+  - manpages
+  - bash-completion
+  - tar
+  - gzip
+  - bzip2
+  - xz-utils
+  - zstd
+  - unzip
+  - locales
+  - dbus
+  - libpam-systemd
+  - systemd-timesyncd
+  - wtmpdb
+  - libpam-wtmpdb

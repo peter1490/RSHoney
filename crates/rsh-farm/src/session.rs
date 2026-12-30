@@ -40,6 +40,7 @@ use crate::decoy::BuiltDecoy;
 use crate::events::{DecoyStamp, Emitter};
 use crate::frontend::{Accepted, Datagram, DatagramReply};
 use crate::metrics::{DecoyCounter, Metrics};
+use crate::outbound::{Outbound, SessionIdentity};
 use crate::safety::{LiveSession, Safety};
 use crate::services::{DatagramIn, DatagramOut, ServiceInstance, SessionCtx, SessionEnd};
 
@@ -192,7 +193,7 @@ pub fn actor_for(key: ActorKey, ip: IpAddr) -> Option<String> {
 /// Puts the recording on the last event of a session: the digest of its manifest, and that
 /// this node marks the bytes it offers to the store again. Retention deletes no recorded
 /// object while the last event of a recent recording lacks the mark.
-fn recorded(event: &mut Event, manifest_sha256: &str) {
+pub(crate) fn recorded(event: &mut Event, manifest_sha256: &str) {
     let extra = &mut event
         .rshoney
         .capture
@@ -231,6 +232,7 @@ pub struct Pipeline {
     telemetry: DatagramTelemetry,
     data: std::sync::OnceLock<Arc<crate::frontend::data::DataListenerHub>>,
     safety: std::sync::OnceLock<Arc<Safety>>,
+    outbound: std::sync::OnceLock<Arc<Outbound>>,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -266,12 +268,19 @@ impl Pipeline {
             telemetry,
             data: std::sync::OnceLock::new(),
             safety: std::sync::OnceLock::new(),
+            outbound: std::sync::OnceLock::new(),
         }
     }
 
     /// Registers every session with `safety` (set once, at node start).
     pub fn set_safety(&self, safety: Arc<Safety>) {
         let _ = self.safety.set(safety);
+    }
+
+    /// Tells `outbound` who each stream session is, so that the traffic of its twin is named
+    /// for it (set once, at node start).
+    pub fn set_outbound(&self, outbound: Arc<Outbound>) {
+        let _ = self.outbound.set(outbound);
     }
 
     /// Registers a session with the kill switches; `Err` when one keeps it from being served.
@@ -573,6 +582,16 @@ impl Pipeline {
             actor: actor_for(self.actor_key, ctx.conn.peer.ip()),
             ..ctx
         };
+        // Held until the session's last event is out.
+        let _named = self.outbound.get().map(|o| {
+            o.session(SessionIdentity {
+                stamp: ctx.emitter.stamp().clone(),
+                conn: ctx.conn.clone(),
+                actor: ctx.actor.clone(),
+                recorder: ctx.recorder.clone(),
+                auth: decoy.auth.clone(),
+            })
+        });
         let max = Duration::from_millis(self.limits.max_session_ms.max(1));
         let (end, panicked, timed_out) = if cancel.is_cancelled() {
             // A switch came between: the service never sees the stream.

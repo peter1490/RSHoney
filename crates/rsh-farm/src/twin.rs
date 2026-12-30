@@ -27,6 +27,9 @@
 //! of their own: publishing an event never waits for it, and only the places that take a twin
 //! decision wait for a read ([`TwinManager::recall_actor`]), for a bounded time.
 
+mod causes;
+mod keep;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,7 +55,21 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{FakeNetSection, KindIdentity, TwinDriverConfig, TwinsSection};
 use crate::error::FarmError;
 use crate::metrics::Metrics;
+use crate::outbound::{Attachment, Outbound};
+use causes::{Causes, Noting};
+use keep::{Keeper, Shortage};
 use rsh_fakenet::{FetchPolicy, FetchProxy, Selector, SessionDirectory, SessionTag};
+
+pub use keep::TwinShare;
+
+/// How the reason of a gate tripped by the node's kill switch starts.
+pub(crate) const NODE_KILL_SWITCH: &str = "node kill switch";
+/// How long the cause of a take-back is waited for: the pool says it just after it takes a
+/// twin, which a connection may see first.
+#[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+const CAUSE_WAIT: Duration = Duration::from_millis(10);
+#[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+const CAUSE_ROUNDS: u32 = 10;
 
 /// The node's twin gate: closed when it has [tripped](Self::trip) (an operator re-arms it) or
 /// while a kill switch [disables](Self::set_disabled) the twins.
@@ -116,6 +133,24 @@ impl TwinGate {
             *self.reason.lock() = Some(reason);
         }
         self.changed.notify_waiters();
+    }
+
+    /// Why the gate is closed, in the words of a session's events.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    fn cause(&self) -> Option<&'static str> {
+        if self.recorder_failed.load(Ordering::Acquire) {
+            return Some("recorder failure");
+        }
+        let switched = self.switched_off.load(Ordering::Acquire)
+            || self
+                .reason
+                .lock()
+                .as_deref()
+                .is_some_and(|r| r.starts_with(NODE_KILL_SWITCH));
+        if switched {
+            return Some("kill switch");
+        }
+        self.tripped().then_some("freeze")
     }
 
     /// Marks a recorder failure and closes the gate.
@@ -208,6 +243,8 @@ impl ContainmentProbe for RecorderProbe {
 pub struct FakeNetProbe {
     addr: SocketAddr,
     timeout: Duration,
+    /// Told the probe's own connections, which are not twin traffic.
+    outbound: Arc<Outbound>,
 }
 
 impl ContainmentProbe for FakeNetProbe {
@@ -220,7 +257,13 @@ impl ContainmentProbe for FakeNetProbe {
             match tokio::time::timeout(self.timeout, tokio::net::TcpStream::connect(self.addr))
                 .await
             {
-                Ok(Ok(_)) => ProbeStatus::Healthy,
+                Ok(Ok(stream)) => {
+                    // Before the connection is closed, which is when it is reported.
+                    if let Ok(local) = stream.local_addr() {
+                        self.outbound.ignore(local);
+                    }
+                    ProbeStatus::Healthy
+                }
                 Ok(Err(e)) => ProbeStatus::Failed {
                     reason: format!("fake internet unreachable: {e}"),
                 },
@@ -332,16 +375,87 @@ pub struct TwinSlot {
     manager: Arc<TwinManager>,
     decoy: String,
     pool: String,
+    /// The session the lease is pinned to in the pool: the connection's, or the kept twin's
+    /// own ([`TwinManager::share_for`]).
     session: String,
     /// The twin addresses registered for the fake internet's session directory (the kind's
     /// network address, and the sources the driver's network identity names).
     addresses: Vec<IpAddr>,
     /// The gateway name (PROXY unique-id) registered for the session.
     gateway_tag: String,
-    /// The session may use the fetch proxy.
-    fetch: bool,
+    /// Who holds the twin.
+    holding: Mutex<Holding>,
     /// The lease.
     pub lease: TwinLease,
+}
+
+/// Who holds a twin now: what the record of its traffic, the fake internet's session
+/// directory and the fetch policy are told.
+struct Holding {
+    /// The session the directory names for the twin's address: the latest that holds it, and
+    /// the last one while none does.
+    tagged: String,
+    /// The sessions that may fetch through the twin.
+    fetching: Vec<String>,
+    /// The record's attachment of each session that holds the twin ([`Outbound`] names the
+    /// traffic from these, and marks what comes while there is none).
+    attached: Vec<(String, Attachment)>,
+}
+
+/// Most connections of one kept twin whose fetch grants last with it; the oldest goes first.
+const MAX_FETCHING: usize = 64;
+
+impl TwinSlot {
+    /// The session the directory names for the twin.
+    fn tagged(&self) -> String {
+        self.holding.lock().tagged.clone()
+    }
+
+    /// The sessions that hold the twin now, in the order they came, `latest` being the one
+    /// whose traffic it is. The one place that says so.
+    fn held_by(&self, sessions: &[&str], latest: Option<&str>) {
+        let mut h = self.holding.lock();
+        for session in sessions {
+            if !h.attached.iter().any(|(s, _)| s == session) {
+                let attachment = self.attach(session);
+                h.attached.push(((*session).to_owned(), attachment));
+            }
+        }
+        h.attached.retain(|(s, _)| sessions.contains(&s.as_str()));
+        let Some(latest) = latest.filter(|l| *l != h.tagged) else {
+            return;
+        };
+        let twin = self.lease.twin_id().to_string();
+        let tag = SessionTag {
+            decoy_id: self.decoy.clone(),
+            session_id: latest.to_owned(),
+            twin_id: Some(twin.clone()),
+        };
+        // Only entries still there: a twin that was taken back has none any more.
+        for ip in &self.addresses {
+            self.manager.directory.replace(*ip, &twin, tag.clone());
+        }
+        self.manager
+            .directory
+            .replace_twin(&self.gateway_tag, &twin, tag);
+        // A download an earlier connection started goes on: its grant lasts with the twin.
+        if !h.fetching.iter().any(|s| s == latest)
+            && self.manager.fetch_session_started(&self.decoy, latest)
+        {
+            if h.fetching.len() >= MAX_FETCHING {
+                let old = h.fetching.remove(0);
+                self.manager.fetch_session_ended(&old);
+            }
+            h.fetching.push(latest.to_owned());
+        }
+        h.tagged = latest.to_owned();
+    }
+
+    fn attach(&self, session: &str) -> Attachment {
+        self.manager
+            .outbound
+            .attach(&self.lease.twin_id().to_string(), &self.decoy, session)
+    }
 }
 
 impl std::fmt::Debug for TwinSlot {
@@ -362,12 +476,14 @@ impl Drop for TwinSlot {
             }
         }
         self.manager.release_pool(&self.pool);
-        for ip in &self.addresses {
-            self.manager.directory.remove(*ip, &self.session);
-        }
-        self.manager.directory.remove_twin(&self.gateway_tag);
-        if self.fetch {
-            self.manager.fetch_session_ended(&self.session);
+        self.manager.directory.forget(
+            &self.addresses,
+            &self.gateway_tag,
+            &self.lease.twin_id().to_string(),
+        );
+        let holding = self.holding.get_mut();
+        for session in std::mem::take(&mut holding.fetching) {
+            self.manager.fetch_session_ended(&session);
         }
         let pool = self.manager.pool.clone();
         let session = self.session.clone();
@@ -396,6 +512,8 @@ pub struct TwinManager {
     sizing: Mutex<BTreeMap<String, PoolSizing>>,
     /// Desired pools this node's kinds cannot honour, and why: they give no twin.
     refused: Mutex<BTreeMap<String, String>>,
+    /// Whether the twin agent answered when last asked; `None` without one.
+    agent_answers: Option<Arc<AtomicBool>>,
     /// Decoys with twin settings ([`TwinManager::decoy_twin`]): the only ones whose actors'
     /// facts are remembered.
     twin_decoys: parking_lot::RwLock<HashSet<String>>,
@@ -403,12 +521,20 @@ pub struct TwinManager {
     in_use: Mutex<HashMap<String, usize>>,
     /// Twin addresses of running sessions, for the fake internet.
     directory: Arc<TwinDirectory>,
+    /// What the twins do on the network.
+    outbound: Arc<Outbound>,
     /// The fake internet's fetch proxy and the node's fetch policy (its upper bound).
     fetch: Option<(Arc<FetchProxy>, FetchPolicy)>,
     /// Desired-state fetch grants and the sessions they cover.
     fetch_state: Mutex<FetchState>,
     /// Sessions a kill switch stopped.
     killed: Mutex<KilledSessions>,
+    /// The twins kept for actors ([`TwinManager::share_for`]).
+    keeper: Keeper,
+    /// Why twins were taken back.
+    causes: Arc<Causes>,
+    /// The node is cancelling what is left of its sessions, on its way to stop.
+    draining: AtomicBool,
 }
 
 /// Most stopped sessions remembered. A session outlives its switch by its stop grace only, so
@@ -675,7 +801,8 @@ pub fn desired_conflicts(cfg: &TwinsSection, pools: &[TwinPoolSpec]) -> Vec<Stri
 /// Sizes the pool's kinds from the desired state's `twin_pools` before the pool is built
 /// (the node's configuration stays the upper bound): warm twins `min(min_warm, max_twins)`,
 /// twins of the kind `min(max_twins, max_size)`, session and idle limits and per-twin
-/// resource limits the smaller of the two. A container kind's unpinned image is pinned to
+/// resource limits the smaller of the two (but a `disk_mib` the kind's disks do not take
+/// their size from is kept, [`rsh_twin::TwinSpec::disk_held_above`]). A container kind's unpinned image is pinned to
 /// its pool's digest; a pool the kind cannot honour ([`pool_conflicts`]) sizes nothing, and
 /// a kind whose every pool is refused keeps no warm twin. Returns what could not be applied.
 pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<String> {
@@ -741,6 +868,16 @@ pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<
             k.session_idle_limit_ms = k.session_idle_limit_ms.min(ms(d)).max(1);
         }
         let l = &spec.limits;
+        // A limit under a disk the kind does not size from it would refuse every twin.
+        let held = Some(l.disk_mib)
+            .filter(|d| *d > 0)
+            .and_then(|d| k.spec.disk_held_above(d));
+        if let Some(why) = &held {
+            notes.push(format!(
+                "twin pool {}: disk_mib stays {}, not the pool's {}: {why}",
+                spec.name, k.spec.limits.disk_mib, l.disk_mib
+            ));
+        }
         let r = &mut k.spec.limits;
         if l.vcpus > 0 {
             r.cpu_millis = r.cpu_millis.min(l.vcpus.saturating_mul(1000));
@@ -748,7 +885,7 @@ pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<
         if l.memory_mib > 0 {
             r.memory_mib = r.memory_mib.min(l.memory_mib);
         }
-        if l.disk_mib > 0 {
+        if l.disk_mib > 0 && held.is_none() {
             r.disk_mib = r.disk_mib.min(l.disk_mib);
         }
         if l.bandwidth_kbps > 0 {
@@ -895,6 +1032,74 @@ pub struct TwinDirectory {
     twins: parking_lot::RwLock<HashMap<String, SessionTag>>,
 }
 
+/// Asks the twin agent whether it is there, now and then every `every_ms`: a pool that wants no
+/// twin calls it for nothing else, and would say nothing of its absence. Ends with `cancel`.
+async fn ask_agent(
+    config: &rsh_twin::driver::agent::AgentDriverConfig,
+    every_ms: u64,
+    cancel: CancellationToken,
+) -> Result<Arc<AtomicBool>, FarmError> {
+    let agent = rsh_twin::driver::agent::AgentDriver::new(config.clone())
+        .map_err(|e| FarmError::Twin(format!("twins.driver: {e}")))?;
+    let answers = Arc::new(AtomicBool::new(agent.describe().await.is_ok()));
+    let seen = answers.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(every_ms)) => {}
+            }
+            seen.store(agent.describe().await.is_ok(), Ordering::Relaxed);
+        }
+    });
+    Ok(answers)
+}
+
+/// The driver the configuration names. Nothing is started.
+fn configured_driver(driver: &TwinDriverConfig) -> Result<Arc<dyn TwinDriver>, String> {
+    Ok(match driver {
+        TwinDriverConfig::Memory { targets } => {
+            let d = MemoryDriver::new();
+            for (name, addr) in targets {
+                d.set_service_target(name, *addr);
+            }
+            Arc::new(d)
+        }
+        TwinDriverConfig::Docker { config } => Arc::new(
+            rsh_twin::driver::docker::DockerDriver::new(config.clone())
+                .map_err(|e| e.to_string())?,
+        ),
+        // Nothing is connected yet: the agent need not be there.
+        TwinDriverConfig::Agent { config } => Arc::new(
+            rsh_twin::driver::agent::AgentDriver::new(config.clone()).map_err(|e| e.to_string())?,
+        ),
+        #[cfg(target_os = "linux")]
+        TwinDriverConfig::Firecracker { config } => Arc::new(
+            rsh_twin::driver::firecracker::FirecrackerDriver::new(config.clone())
+                .map_err(|e| e.to_string())?,
+        ),
+        #[cfg(not(target_os = "linux"))]
+        TwinDriverConfig::Firecracker { config } => {
+            config.validate().map_err(|e| e.to_string())?;
+            return Err("firecracker runs on Linux with KVM only".into());
+        }
+    })
+}
+
+/// The driver a configuration is checked against. The Firecracker driver creates and locks its
+/// directories when it is made to run twins; a check does neither, for it may run as another
+/// user, and beside the farm that holds them.
+fn driver_to_check(driver: &TwinDriverConfig) -> Result<Arc<dyn TwinDriver>, String> {
+    #[cfg(target_os = "linux")]
+    if let TwinDriverConfig::Firecracker { config } = driver {
+        return Ok(Arc::new(
+            rsh_twin::driver::firecracker::FirecrackerDriver::for_check(config.clone())
+                .map_err(|e| e.to_string())?,
+        ));
+    }
+    configured_driver(driver)
+}
+
 /// What would stop [`TwinManager::start`] that the configuration alone shows: the driver's
 /// settings, the pool's kinds against that driver, and the fake internet's settings. Nothing
 /// is started and no driver is asked for anything.
@@ -903,13 +1108,7 @@ pub(crate) fn check_start(
     fakenet: Option<&FakeNetSection>,
     env: Arc<dyn Env>,
 ) -> Result<(), String> {
-    let driver: Arc<dyn TwinDriver> = match &cfg.driver {
-        TwinDriverConfig::Memory { .. } => Arc::new(MemoryDriver::new()),
-        TwinDriverConfig::Docker { config } => Arc::new(
-            rsh_twin::driver::docker::DockerDriver::new(config.clone())
-                .map_err(|e| format!("twins.driver: {e}"))?,
-        ),
-    };
+    let driver = driver_to_check(&cfg.driver).map_err(|e| format!("twins.driver: {e}"))?;
     // Start gives the pool these probes among others; here they only have to be there.
     let probes: Vec<Arc<dyn ContainmentProbe>> = vec![Arc::new(GateProbe(TwinGate::new()))];
     TwinPool::new(cfg.pool.clone(), driver, env, Arc::new(LogObserver), probes)
@@ -950,18 +1149,69 @@ fn trusted_peers_mistake(peers: &[rsh_fakenet::Cidr]) -> Option<String> {
         .then(|| "names no IPv4 address a gateway can have: every header would be refused".into())
 }
 
-/// Checks that a Docker gateway (`twins.driver.config.gateway`) has its fake-internet side:
-/// a stream `fakenet.config.listen.gateway` listener on its `upstream`, a datagram one on its
+/// Whether the twins are Firecracker machines in network slots, run here or by the agent.
+fn in_slots(driver: &TwinDriverConfig) -> bool {
+    match driver {
+        TwinDriverConfig::Firecracker { .. } => true,
+        TwinDriverConfig::Agent { config } => {
+            config.driver == rsh_twin::driver::agent::AgentBackend::Firecracker
+        }
+        _ => false,
+    }
+}
+
+/// Checks that what a Firecracker slot's traffic is redirected to exists: a catch-all TCP
+/// listener that reads the original destination and a DNS listener. Without them twins would
+/// reach nothing, or every connection would look like one to the listener itself. No fake
+/// internet at all is a choice (twins reach nothing) and is noted.
+fn slot_wiring(fakenet: Option<&FakeNetSection>) -> Result<Vec<String>, String> {
+    use rsh_fakenet::OriginalDestination;
+    let Some(f) = fakenet else {
+        return Ok(vec![
+            "twins.driver firecracker without a fake internet (fakenet): what twins send ends \
+             nowhere"
+                .into(),
+        ]);
+    };
+    let listen = &f.config.listen;
+    if !listen
+        .tcp
+        .iter()
+        .any(|l| l.original_destination != OriginalDestination::Local)
+    {
+        return Err(
+            "twins.driver firecracker: fakenet.config.listen.tcp has no listener with \
+             original_destination netfilter, which the slots' TCP is redirected to \
+             (deploy/twinhost/fakenet-listen.yaml)"
+                .into(),
+        );
+    }
+    if listen.dns_udp.is_empty() {
+        return Err(
+            "twins.driver firecracker: fakenet.config.listen.dns_udp is empty: twins would not \
+             resolve names (deploy/twinhost/fakenet-listen.yaml)"
+                .into(),
+        );
+    }
+    Ok(Vec::new())
+}
+
+/// Checks that the driver's twins have their fake-internet side: for Firecracker slots see
+/// [`slot_wiring`].
+///
+/// A Docker gateway (`twins.driver.config.gateway`) needs a stream `fakenet.config.listen.gateway` listener on its `upstream`, a datagram one on its
 /// `udp_upstream`, each with `trusted_peers` a gateway can connect from and not nearly
 /// everyone, and `dns_udp` and `dns_tcp` listeners on its `dns_upstream`. Each mistake is an
 /// error (twins would have a default route to nowhere, resolve nothing, or be attributed to
-/// whoever says so). Returns warnings (none at present).
+/// whoever says so). Returns warnings.
 pub fn gateway_wiring(
     cfg: &TwinsSection,
     fakenet: Option<&FakeNetSection>,
 ) -> Result<Vec<String>, String> {
-    let TwinDriverConfig::Docker { config } = &cfg.driver else {
-        return Ok(Vec::new());
+    let config = match &cfg.driver {
+        TwinDriverConfig::Docker { config } => config,
+        d if in_slots(d) => return slot_wiring(fakenet),
+        _ => return Ok(Vec::new()),
     };
     let Some(g) = &config.gateway else {
         return Ok(Vec::new());
@@ -1024,22 +1274,53 @@ impl TwinDirectory {
         }
     }
 
-    fn remove(&self, ip: IpAddr, session: &str) {
-        let mut m = self.map.write();
-        if let Some(v) = m.get_mut(&ip) {
-            v.retain(|t| t.session_id != session);
-            if v.is_empty() {
-                m.remove(&ip);
+    /// Takes out the entries of twin `twin`, under its addresses and its gateway's name:
+    /// never another twin's.
+    fn forget(&self, addresses: &[IpAddr], gateway: &str, twin: &str) {
+        let is_its = |t: &SessionTag| t.twin_id.as_deref() == Some(twin);
+        {
+            let mut m = self.map.write();
+            for ip in addresses {
+                if let Some(v) = m.get_mut(ip) {
+                    v.retain(|t| !is_its(t));
+                    if v.is_empty() {
+                        m.remove(ip);
+                    }
+                }
             }
+        }
+        let mut gateways = self.twins.write();
+        if gateways.get(gateway).is_some_and(is_its) {
+            gateways.remove(gateway);
         }
     }
 
-    fn add_twin(&self, twin: &str, tag: SessionTag) {
-        self.twins.write().insert(twin.to_owned(), tag);
+    /// Gives the entry of twin `twin` another tag; never without one meanwhile.
+    fn replace(&self, ip: IpAddr, twin: &str, tag: SessionTag) {
+        if let Some(entry) = self
+            .map
+            .write()
+            .get_mut(&ip)
+            .and_then(|v| v.iter_mut().find(|t| t.twin_id.as_deref() == Some(twin)))
+        {
+            *entry = tag;
+        }
     }
 
-    fn remove_twin(&self, twin: &str) {
-        self.twins.write().remove(twin);
+    fn add_twin(&self, gateway: &str, tag: SessionTag) {
+        self.twins.write().insert(gateway.to_owned(), tag);
+    }
+
+    /// As [`Self::replace`], for the entry under a gateway's name.
+    fn replace_twin(&self, gateway: &str, twin: &str, tag: SessionTag) {
+        if let Some(entry) = self
+            .twins
+            .write()
+            .get_mut(gateway)
+            .filter(|t| t.twin_id.as_deref() == Some(twin))
+        {
+            *entry = tag;
+        }
     }
 }
 
@@ -1134,6 +1415,10 @@ const MAX_READS: usize = 256;
 const MAX_WRITES: u32 = 64;
 /// Longest a node that stops waits for the writes in flight.
 const WRITE_FLUSH: Duration = Duration::from_secs(5);
+/// How long the start of the node, and so every decoy, waits for the first twins.
+const FIRST_ROUND: Duration = Duration::from_secs(5);
+/// How long the end of the node waits for its twins to be destroyed.
+const DESTROY_GRACE: Duration = Duration::from_secs(15);
 /// Writes of one memory tried against concurrent ones.
 const SAVE_ATTEMPTS: usize = 4;
 
@@ -1389,7 +1674,11 @@ impl ActorMemory {
     }
 }
 
-/// Why an actor qualifies for a twin on its next connection.
+/// Seconds within which a later meeting with the emulator is not written to the store again.
+const MET_EMULATOR_STEP: u64 = 300;
+
+/// What is remembered of an actor on a decoy: why it qualifies for a twin on its next
+/// connection, and which machine it has met.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct QualifiedActor {
@@ -1401,11 +1690,19 @@ pub struct QualifiedActor {
     /// Furthest exploit stage its sessions reached (a command in a shell, CLI or webshell is
     /// post-exploitation activity).
     pub exploit_stage: ExploitStage,
+    /// The decoy gave the actor's SSH session a twin (`twin_shell`): it has seen that
+    /// machine, and must not meet another one unnoticed.
+    pub had_twin: bool,
+    /// When the emulator last answered the actor's SSH session on a decoy with a twin
+    /// (`twin_shell`), in seconds since the Unix epoch; zero: never.
+    pub met_emulator_at: u64,
 }
 
 impl QualifiedActor {
     fn merge(&mut self, other: QualifiedActor) {
         self.honey_credential_used |= other.honey_credential_used;
+        self.had_twin |= other.had_twin;
+        self.met_emulator_at = self.met_emulator_at.max(other.met_emulator_at);
         self.exploit_stage = self.exploit_stage.max(other.exploit_stage);
         if !other.reason.is_empty() {
             self.reason = other.reason;
@@ -1413,12 +1710,21 @@ impl QualifiedActor {
     }
 
     fn worth_keeping(&self) -> bool {
-        self.honey_credential_used || self.exploit_stage > ExploitStage::None
+        self.honey_credential_used
+            || self.had_twin
+            || self.met_emulator_at != 0
+            || self.exploit_stage > ExploitStage::None
     }
 
     /// What qualifies (the reason only says why).
-    fn facts(&self) -> (bool, ExploitStage) {
-        (self.honey_credential_used, self.exploit_stage)
+    fn facts(&self) -> (bool, bool, u64, ExploitStage) {
+        (
+            self.honey_credential_used,
+            self.had_twin,
+            // Written again no more often than this for an actor who keeps coming.
+            self.met_emulator_at / MET_EMULATOR_STEP,
+            self.exploit_stage,
+        )
     }
 }
 
@@ -1522,24 +1828,9 @@ impl TwinManager {
         for w in gateway_wiring(&cfg, fakenet.as_ref()).map_err(FarmError::Twin)? {
             tracing::warn!(target: "rsh_farm::twin", "{w}");
         }
-        let configured = || -> Result<Arc<dyn TwinDriver>, FarmError> {
-            Ok(match &cfg.driver {
-                TwinDriverConfig::Memory { targets } => {
-                    let d = MemoryDriver::new();
-                    for (name, addr) in targets {
-                        d.set_service_target(name, *addr);
-                    }
-                    Arc::new(d)
-                }
-                TwinDriverConfig::Docker { config } => Arc::new(
-                    rsh_twin::driver::docker::DockerDriver::new(config.clone())
-                        .map_err(|e| FarmError::Twin(e.to_string()))?,
-                ),
-            })
-        };
         let driver = match driver {
             Some(d) => d,
-            None => configured()?,
+            None => configured_driver(&cfg.driver).map_err(FarmError::Twin)?,
         };
         let mut probes: Vec<Arc<dyn ContainmentProbe>> = vec![
             Arc::new(GateProbe(gate.clone())),
@@ -1549,11 +1840,15 @@ impl TwinManager {
         let mut fakenet_handle = None;
         let directory = Arc::new(TwinDirectory::default());
         let mut fetch = None;
+        let outbound = Outbound::new(env.clone());
         if let Some(f) = fakenet {
+            outbound.set_sinks(f.config.dns.sink.clone());
             let handle = rsh_fakenet::FakeNet::start(
                 f.config.clone(),
                 rsh_fakenet::FakeNetDeps {
                     sessions: directory.clone(),
+                    observer: outbound.clone(),
+                    artifacts: outbound.clone(),
                     ..rsh_fakenet::FakeNetDeps::default()
                 },
                 env.clone(),
@@ -1570,6 +1865,7 @@ impl TwinManager {
                 Some(addr) => probes.push(Arc::new(FakeNetProbe {
                     addr,
                     timeout: Duration::from_millis(f.probe_timeout_ms),
+                    outbound: outbound.clone(),
                 })),
                 None => tracing::warn!("the fake internet has no TCP listener to probe"),
             }
@@ -1584,17 +1880,22 @@ impl TwinManager {
             fetch = Some((proxy, base));
             fakenet_handle = Some(handle);
         }
-        let pool = TwinPool::new(
-            cfg.pool.clone(),
-            driver,
-            env.clone(),
-            Arc::new(LogObserver),
-            probes,
-        )
-        .map_err(|e| FarmError::Twin(e.to_string()))?;
+        let causes = Arc::new(Causes::default());
+        let observer = Arc::new(Noting {
+            causes: causes.clone(),
+            then: outbound.clone(),
+        });
+        let pool = TwinPool::new(cfg.pool.clone(), driver, env.clone(), observer, probes)
+            .map_err(|e| FarmError::Twin(e.to_string()))?;
         let pool = Arc::new(pool);
         let cancel = CancellationToken::new();
         let watchlist = cfg.watchlist.iter().cloned().collect();
+        let agent_answers = match &cfg.driver {
+            TwinDriverConfig::Agent { config } => {
+                Some(ask_agent(config, cfg.maintain_interval_ms, cancel.clone()).await?)
+            }
+            _ => None,
+        };
         let me = Arc::new(Self {
             pool: pool.clone(),
             gate: gate.clone(),
@@ -1607,19 +1908,33 @@ impl TwinManager {
             env,
             sizing: Mutex::new(BTreeMap::new()),
             refused: Mutex::new(BTreeMap::new()),
+            agent_answers,
             twin_decoys: parking_lot::RwLock::new(HashSet::new()),
             in_use: Mutex::new(HashMap::new()),
             directory,
+            outbound,
             fetch,
             fetch_state: Mutex::new(FetchState::default()),
             killed: Mutex::new(KilledSessions::default()),
+            keeper: Keeper::default(),
+            causes,
+            draining: AtomicBool::new(false),
         });
-        // First maintenance round now, so that tests and fast starts have a ready pool.
-        let _ = pool.maintain().await;
+        // The first maintenance round is waited for, so that a node usually starts with twins
+        // ready, but not for long: a machine takes its time to boot, and no decoy is served
+        // meanwhile.
         let interval = Duration::from_millis(me.cfg.maintain_interval_ms);
         let p = pool.clone();
         let c = cancel.clone();
-        tokio::spawn(async move { p.run(interval, c).await });
+        let (first, done) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            p.maintain().await;
+            let _ = first.send(());
+            p.run(interval, c).await;
+        });
+        if tokio::time::timeout(FIRST_ROUND, done).await.is_err() {
+            tracing::info!("no twin is ready yet: the decoys start without");
+        }
         let p = pool.clone();
         let g = gate.clone();
         let c = cancel.clone();
@@ -1647,6 +1962,14 @@ impl TwinManager {
         Ok(me)
     }
 
+    /// Whether the twin agent answered when last asked, at most
+    /// `maintain_interval_ms` and one timeout ago. `None` without `driver: agent`.
+    pub fn agent_answers(&self) -> Option<bool> {
+        self.agent_answers
+            .as_ref()
+            .map(|a| a.load(Ordering::Relaxed))
+    }
+
     /// The gate.
     pub fn gate(&self) -> &Arc<TwinGate> {
         &self.gate
@@ -1655,6 +1978,20 @@ impl TwinManager {
     /// The pool.
     pub fn pool(&self) -> &Arc<TwinPool> {
         &self.pool
+    }
+
+    /// The record of what the twins do on the network.
+    pub fn outbound(&self) -> &Arc<Outbound> {
+        &self.outbound
+    }
+
+    /// The addresses the fake internet listens on, while it runs.
+    pub async fn fakenet_addrs(&self) -> Option<rsh_fakenet::BoundAddrs> {
+        self.fakenet
+            .lock()
+            .await
+            .as_ref()
+            .map(|f| f.bound().clone())
     }
 
     /// Pool metrics.
@@ -1681,6 +2018,7 @@ impl TwinManager {
         }
         // After the set above: a session starting now sees it and gets no grant.
         self.fetch_session_ended(session);
+        self.kill_kept(session);
         let pool = self.pool.clone();
         let session = session.to_owned();
         if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -1690,8 +2028,67 @@ impl TwinManager {
         }
     }
 
+    /// Whether a kill switch stopped `session`.
     fn session_killed(&self, session: &str) -> bool {
         self.killed.lock().set.contains(session)
+    }
+
+    /// The node cancels the sessions that did not end by themselves before it stops.
+    pub(crate) fn node_stopping(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    fn stopping(&self) -> bool {
+        self.draining.load(Ordering::Acquire) || self.cancel.is_cancelled()
+    }
+
+    /// Why session `session` was cancelled, when a kill switch or the node's stop did it.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    pub(crate) async fn why_stopped(&self, session: &str) -> Option<&'static str> {
+        for _ in 0..CAUSE_ROUNDS {
+            if self.stopping() {
+                return Some("node shutdown");
+            }
+            // A switch cancels a session just before it says so here.
+            if self.session_killed(session) {
+                return Some("kill switch");
+            }
+            tokio::time::sleep(CAUSE_WAIT).await;
+        }
+        None
+    }
+
+    /// Why twin `twin`, whose lease is revoked, was taken back from `session`: the farm's
+    /// own words, nothing of the guest's.
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    pub(crate) async fn why_taken(&self, twin: &str, session: &str) -> &'static str {
+        for _ in 0..CAUSE_ROUNDS {
+            if let Some(cause) = self.cause_of(twin, session) {
+                return cause;
+            }
+            tokio::time::sleep(CAUSE_WAIT).await;
+        }
+        "no cause reported"
+    }
+
+    #[cfg_attr(not(feature = "svc-shell"), allow(dead_code))]
+    fn cause_of(&self, twin: &str, session: &str) -> Option<&'static str> {
+        if self.stopping() {
+            return Some("node shutdown");
+        }
+        if self.session_killed(session) {
+            return Some("kill switch");
+        }
+        match self.causes.of(twin) {
+            // What froze the pool says more than that it froze.
+            said @ (None | Some("freeze")) => self
+                .gate
+                .cause()
+                .or(said)
+                .or_else(|| self.causes.frozen().then_some("freeze")),
+            said => said,
+        }
     }
 
     /// The hand-over settings of `decoy`, when its policy enables twins and the pool has a
@@ -1981,6 +2378,11 @@ impl TwinManager {
             self.twin_decoys.write().retain(|d| with_twin.contains(d));
             let mut q = self.memory.qualified.lock();
             q.map.retain(|(d, _), _| with_twin.contains(d));
+            drop(q);
+            let refused = self.refused.lock().clone();
+            self.end_kept("withdrawn by the desired state", |decoy, pool| {
+                !with_twin.contains(decoy) || refused.contains_key(pool)
+            });
         }
         for n in &notes {
             tracing::warn!(note = %n, "twin pools");
@@ -2220,9 +2622,13 @@ impl TwinManager {
     ) -> Result<TwinSlot, Refusal> {
         let manager = self.clone();
         let (dt, facts, requester) = (dt.clone(), facts.clone(), requester.cloned());
-        tokio::spawn(async move { manager.acquire_inner(&dt, &facts, requester.as_ref()).await })
-            .await
-            .unwrap_or_else(|e| Err(Refusal::Pool(format!("twin acquisition failed: {e}"))))
+        tokio::spawn(async move {
+            manager
+                .acquire_inner(&dt, &facts, requester.as_ref(), None)
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| Err(Refusal::Pool(format!("twin acquisition failed: {e}"))))
     }
 
     /// The requester of a session: its actor key (bounded by the pool) and source address.
@@ -2233,19 +2639,12 @@ impl TwinManager {
         Requester::new(actor, Some(source))
     }
 
-    async fn acquire_inner(
-        self: &Arc<Self>,
-        dt: &DecoyTwin,
-        facts: &SessionFacts,
-        requester: Option<&Requester>,
-    ) -> Result<TwinSlot, Refusal> {
+    /// What stops every hand-over of `dt` now.
+    fn may_serve(&self, dt: &DecoyTwin) -> Result<(), Refusal> {
         if !self.gate.is_open() {
             return Err(Refusal::GateClosed(
                 self.gate.reason().unwrap_or_else(|| "closed".into()),
             ));
-        }
-        if self.session_killed(&facts.session_id) {
-            return Err(Refusal::Killed);
         }
         if let Err(e) = &dt.egress {
             return Err(Refusal::Egress(e.clone()));
@@ -2253,12 +2652,62 @@ impl TwinManager {
         if let Some(why) = self.refused.lock().get(&dt.pool) {
             return Err(Refusal::PoolRefused(why.clone()));
         }
+        Ok(())
+    }
+
+    /// Acquires a twin for the connection of `facts`, whose lease is pinned to `pinned` when
+    /// the twin is kept for its actor. Where there is no place, a kept twin without a
+    /// connection is given up for it.
+    async fn acquire_inner(
+        self: &Arc<Self>,
+        dt: &DecoyTwin,
+        facts: &SessionFacts,
+        requester: Option<&Requester>,
+        pinned: Option<&str>,
+    ) -> Result<TwinSlot, Refusal> {
+        let actor = requester.and_then(|r| r.actor.as_deref());
+        // A place freed may be taken by another meanwhile: one more try, then no.
+        for _ in 0..2 {
+            match self.acquire_once(dt, facts, requester, pinned).await {
+                Err((refusal, Some(short))) => {
+                    if !self.give_up_idle(&short, actor).await {
+                        return Err(refusal);
+                    }
+                }
+                other => return other.map_err(|(refusal, _)| refusal),
+            }
+        }
+        self.acquire_once(dt, facts, requester, pinned)
+            .await
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    async fn acquire_once(
+        self: &Arc<Self>,
+        dt: &DecoyTwin,
+        facts: &SessionFacts,
+        requester: Option<&Requester>,
+        pinned: Option<&str>,
+    ) -> Result<TwinSlot, (Refusal, Option<Shortage>)> {
+        self.may_serve(dt).map_err(|r| (r, None))?;
+        // A kept twin is not one connection's: who holds it answers for kills.
+        let killed = |me: &Self| pinned.is_none() && me.session_killed(&facts.session_id);
+        if killed(self) {
+            return Err((Refusal::Killed, None));
+        }
+        let mut pooled = facts.clone();
+        if let Some(pinned) = pinned {
+            pooled.session_id = pinned.to_owned();
+        }
         let sizing = self.pool_sizing(&dt.pool);
         {
             let mut u = self.in_use.lock();
             let n = u.entry(dt.pool.clone()).or_insert(0);
             if sizing.as_ref().is_some_and(|s| *n >= s.max_size) {
-                return Err(Refusal::PoolSize(dt.pool.clone()));
+                return Err((
+                    Refusal::PoolSize(dt.pool.clone()),
+                    Some(Shortage::Pool(dt.pool.clone())),
+                ));
             }
             *n += 1;
         }
@@ -2268,19 +2717,22 @@ impl TwinManager {
             if *n >= dt.max_concurrent {
                 drop(a);
                 self.release_pool(&dt.pool);
-                return Err(Refusal::DecoyCap);
+                return Err((
+                    Refusal::DecoyCap,
+                    Some(Shortage::Decoy(dt.decoy_id.clone())),
+                ));
             }
             *n += 1;
         }
         let leased = match requester {
             Some(r) => {
                 self.pool
-                    .qualify_and_acquire_for(&dt.policy, facts, &dt.kind, r)
+                    .qualify_and_acquire_for(&dt.policy, &pooled, &dt.kind, r)
                     .await
             }
             None => {
                 self.pool
-                    .qualify_and_acquire(&dt.policy, facts, &dt.kind)
+                    .qualify_and_acquire(&dt.policy, &pooled, &dt.kind)
                     .await
             }
         };
@@ -2292,7 +2744,7 @@ impl TwinManager {
                     Err(why) => {
                         // The lease is dropped unused: its twin is destroyed with the session.
                         let pool = self.pool.clone();
-                        let session = facts.session_id.clone();
+                        let session = pooled.session_id.clone();
                         drop(lease);
                         pool.end_session(&session, DestroyReason::SessionEnded)
                             .await;
@@ -2304,11 +2756,11 @@ impl TwinManager {
         };
         // A switch engaged while the twin was being acquired: freezing the pool or revoking
         // the session may have run before the lease existed.
-        let stopped = !self.gate.is_open() || self.session_killed(&facts.session_id);
+        let stopped = !self.gate.is_open() || killed(self);
         if stopped && let Ok((lease, _)) = &leased {
             tracing::warn!(twin = %lease.twin_id(), "twin discarded: stopped during acquisition");
             self.pool
-                .end_session(&facts.session_id, DestroyReason::Revoked)
+                .end_session(&pooled.session_id, DestroyReason::Revoked)
                 .await;
             {
                 let mut a = self.active.lock();
@@ -2317,11 +2769,12 @@ impl TwinManager {
                 }
             }
             self.release_pool(&dt.pool);
-            return Err(if self.session_killed(&facts.session_id) {
+            let refusal = if killed(self) {
                 Refusal::Killed
             } else {
                 Refusal::GateClosed(self.gate.reason().unwrap_or_else(|| "closed".into()))
-            });
+            };
+            return Err((refusal, None));
         }
         match leased {
             Ok((lease, identity)) => {
@@ -2329,22 +2782,19 @@ impl TwinManager {
                 if let Some(limit) = sizing.and_then(|s| s.max_session) {
                     let pool = self.pool.clone();
                     let revoked = lease.revoked();
-                    let session = facts.session_id.clone();
+                    let session = pooled.session_id.clone();
+                    let (causes, twin) = (self.causes.clone(), lease.twin_id().to_string());
                     tokio::spawn(async move {
                         tokio::select! {
                             () = tokio::time::sleep(limit) => {
+                                causes.note(&twin, "time limit");
                                 pool.end_session(&session, DestroyReason::SessionTimeLimit).await;
                             }
                             () = revoked.cancelled() => {}
                         }
                     });
                 }
-                let mut addresses: Vec<IpAddr> = self
-                    .kind_network(&dt.kind)
-                    .and_then(|n| n.twin_address)
-                    .map(IpAddr::V4)
-                    .into_iter()
-                    .collect();
+                let mut addresses: Vec<IpAddr> = Vec::new();
                 let mut gateway_tag = lease.twin_id().to_string();
                 if let Some(id) = identity {
                     if let Some(t) = id.gateway_tag.filter(|t| !t.is_empty()) {
@@ -2356,25 +2806,63 @@ impl TwinManager {
                         }
                     }
                 }
+                // A driver that names the sources of one twin names all of them: the kind's
+                // address is the one every twin of the kind has inside (Firecracker's
+                // slots), and would tie the traffic of one to the session of another.
+                // Docker's gateway sources come on top of the twin's own address.
+                let kind_address = self
+                    .kind_network(&dt.kind)
+                    .and_then(|n| n.twin_address)
+                    .map(IpAddr::V4);
+                let docker = matches!(self.cfg.driver, TwinDriverConfig::Docker { .. });
+                if let Some(ip) = kind_address
+                    && (docker || addresses.is_empty())
+                    && !addresses.contains(&ip)
+                {
+                    addresses.insert(0, ip);
+                }
+                let twin = lease.twin_id().to_string();
                 let tag = SessionTag {
                     decoy_id: dt.decoy_id.clone(),
                     session_id: facts.session_id.clone(),
+                    twin_id: Some(twin.clone()),
                 };
                 for ip in &addresses {
                     self.directory.add(*ip, tag.clone());
                 }
                 self.directory.add_twin(&gateway_tag, tag);
+                // The entries go with the lease, not with the slot, which may be dropped
+                // later: another twin may have the address by then.
+                {
+                    let revoked = lease.revoked();
+                    let directory = self.directory.clone();
+                    let (addresses, gateway) = (addresses.clone(), gateway_tag.clone());
+                    tokio::spawn(async move {
+                        revoked.cancelled().await;
+                        directory.forget(&addresses, &gateway, &twin);
+                    });
+                }
                 let fetch = self.fetch_session_started(&dt.decoy_id, &facts.session_id);
-                Ok(TwinSlot {
+                let slot = TwinSlot {
                     manager: self.clone(),
                     decoy: dt.decoy_id.clone(),
                     pool: dt.pool.clone(),
-                    session: facts.session_id.clone(),
+                    session: pooled.session_id,
                     addresses,
                     gateway_tag,
-                    fetch,
+                    holding: Mutex::new(Holding {
+                        tagged: facts.session_id.clone(),
+                        fetching: fetch
+                            .then(|| facts.session_id.clone())
+                            .into_iter()
+                            .collect(),
+                        attached: Vec::new(),
+                    }),
                     lease,
-                })
+                };
+                // Named from the start; who keeps a shared twin then says who else holds it.
+                slot.held_by(&[&facts.session_id], Some(&facts.session_id));
+                Ok(slot)
             }
             Err(e) => {
                 {
@@ -2384,30 +2872,42 @@ impl TwinManager {
                     }
                 }
                 self.release_pool(&dt.pool);
-                Err(Refusal::Pool(e.to_string()))
+                let short = matches!(e, TwinError::NoCapacity { .. })
+                    .then(|| Shortage::Kind(dt.kind.clone()));
+                Err((Refusal::Pool(e.to_string()), short))
             }
         }
     }
 
-    /// With a Docker gateway, a twin's traffic is attributed only by its gateway's name: a
-    /// twin whose network identity does not give one is refused (fail closed).
+    /// With a Docker gateway, a twin's traffic is attributed only by its gateway's name, and
+    /// with Firecracker only by its slot's address (inside, every twin of a kind has the same
+    /// one): a twin whose network identity does not give it is refused (fail closed).
     fn identity_check(
         &self,
         identity: Option<TwinNetworkIdentity>,
     ) -> Result<Option<TwinNetworkIdentity>, String> {
-        let gateway = matches!(
-            &self.cfg.driver,
-            TwinDriverConfig::Docker { config } if config.gateway.is_some()
-        );
-        if !gateway {
-            return Ok(identity);
-        }
-        match identity {
-            Some(id) if id.gateway_tag.as_deref().is_some_and(|t| !t.is_empty()) => Ok(Some(id)),
-            _ => Err(
-                "the twin's gateway is unknown to the driver; its traffic could not be attributed"
-                    .into(),
-            ),
+        match (&self.cfg.driver, identity) {
+            (TwinDriverConfig::Docker { config }, identity) if config.gateway.is_some() => {
+                match identity {
+                    Some(id) if id.gateway_tag.as_deref().is_some_and(|t| !t.is_empty()) => {
+                        Ok(Some(id))
+                    }
+                    _ => Err(
+                        "the twin's gateway is unknown to the driver; its traffic could not be \
+                         attributed"
+                            .into(),
+                    ),
+                }
+            }
+            (driver, identity) if in_slots(driver) => match identity {
+                Some(id) if !id.source_addresses.is_empty() => Ok(Some(id)),
+                _ => Err(
+                    "the twin's slot is unknown to the driver; its traffic could not be \
+                     attributed"
+                        .into(),
+                ),
+            },
+            (_, identity) => Ok(identity),
         }
     }
 
@@ -2426,14 +2926,22 @@ impl TwinManager {
         &self.env
     }
 
-    /// Stops maintenance, freezes the pool, stops the fake internet and lets the twin-first
-    /// memory reach the state store.
+    /// Stops maintenance, destroys every twin, also those a freeze had paused, stops the fake
+    /// internet and lets the twin-first memory reach the state store.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
-        self.pool.freeze("node shutdown").await;
+        self.forget_kept();
+        if tokio::time::timeout(DESTROY_GRACE, self.pool.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("twins are left to the sweep of the next start");
+        }
         if let Some(f) = self.fakenet.lock().await.take() {
             f.shutdown().await;
         }
+        // Once the fake internet has said all it will: what it saw is written.
+        self.outbound.shutdown().await;
         self.memory.flush().await;
     }
 }
@@ -2451,6 +2959,32 @@ mod tests {
     use super::*;
     use crate::config::SafetySection;
     use crate::safety::Safety;
+
+    /// An address that another twin has by now is not taken from it.
+    #[test]
+    fn a_twin_takes_out_its_own_entries_only() {
+        let directory = TwinDirectory::default();
+        let ip = IpAddr::from([10, 0, 0, 9]);
+        let tag = |twin: &str, session: &str| SessionTag {
+            decoy_id: "d1".into(),
+            session_id: session.into(),
+            twin_id: Some(twin.into()),
+        };
+        directory.add(ip, tag("twn-old", "s1"));
+        directory.add(ip, tag("twn-new", "s2"));
+        directory.add_twin("gw", tag("twn-new", "s2"));
+        directory.forget(&[ip], "gw", "twn-old");
+        let session = |ip, gateway| {
+            directory
+                .lookup_via(ip, gateway)
+                .map(|t: SessionTag| t.session_id)
+        };
+        assert_eq!(session(ip, None).as_deref(), Some("s2"));
+        assert_eq!(session(ip, Some("gw")).as_deref(), Some("s2"));
+        directory.forget(&[ip], "gw", "twn-new");
+        assert_eq!(session(ip, None), None);
+        assert_eq!(session(ip, Some("gw")), None);
+    }
 
     fn grant() -> FetchProxyPolicy {
         serde_json::from_value(serde_json::json!({
@@ -2524,6 +3058,29 @@ mod tests {
             "the killed session's is not"
         );
 
+        twins.shutdown().await;
+    }
+
+    /// A twin taken back with nothing said of it, and one the pool found unhealthy.
+    #[tokio::test]
+    async fn why_a_twin_was_taken_back_is_said_only_when_known() {
+        let env = Arc::new(TestEnv::default());
+        let store = Arc::new(rsh_profile::MemoryStateStore::new(env.clone(), 100));
+        let twins = memory_manager(env.clone(), store).await;
+        let id = rsh_twin::TwinId::generate(env.as_ref());
+        let name = id.to_string();
+        let said = twins.why_taken(&name, "s1").await;
+        assert_eq!(said, "no cause reported");
+        twins
+            .causes
+            .pool_event(&rsh_twin::TwinEvent::HealthFailure {
+                subject: rsh_twin::events::HealthSubject::Twin {
+                    twin_id: id,
+                    kind: rsh_twin::TwinKind::new("debian").unwrap_or_else(|e| panic!("{e}")),
+                },
+                detail: "no answer".into(),
+            });
+        assert_eq!(twins.why_taken(&name, "s1").await, "VM gone");
         twins.shutdown().await;
     }
 
@@ -2832,8 +3389,28 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
+        // A decoy that gave an actor a twin keeps that too, with nothing else known.
+        let gave = QualifiedActor {
+            had_twin: true,
+            ..QualifiedActor::default()
+        };
+        first.qualify_actor("d1", "198.51.100.8", gave);
+        for _ in 0..100 {
+            let kept = store.get(&actor_key_of("d1", "198.51.100.8")).await;
+            if kept.is_ok_and(|v| v.is_some()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
         // After the restart nothing is in memory until the store is asked.
         let second = start().await;
+        second.recall_actor("d1", "198.51.100.8").await;
+        assert!(
+            second
+                .qualified_actor("d1", "198.51.100.8")
+                .is_some_and(|q| q.had_twin && !q.honey_credential_used)
+        );
         assert_eq!(second.qualified_actor("d1", "198.51.100.7"), None);
         // A decoy without twin settings is not asked about.
         second.recall_actor("d2", "198.51.100.7").await;
@@ -2857,6 +3434,282 @@ mod tests {
         let third = start().await;
         third.recall_actor("d1", "198.51.100.7").await;
         assert_eq!(third.qualified_actor("d1", "198.51.100.7"), None);
+    }
+
+    /// The memory driver, naming source addresses for its twins as a driver of numbered
+    /// network slots does.
+    #[derive(Default)]
+    struct Slotted {
+        inner: rsh_twin::driver::memory::MemoryDriver,
+        sources: Vec<IpAddr>,
+    }
+
+    impl rsh_twin::TwinDriver for Slotted {
+        fn name(&self) -> &'static str {
+            "memory"
+        }
+        fn capabilities(&self, spec: &rsh_twin::TwinSpec) -> rsh_twin::DriverCapabilities {
+            self.inner.capabilities(spec)
+        }
+        fn prepare<'a>(
+            &'a self,
+            id: &'a rsh_twin::TwinId,
+            spec: &'a rsh_twin::TwinSpec,
+        ) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.prepare(id, spec)
+        }
+        fn start<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.start(id)
+        }
+        fn health<'a>(
+            &'a self,
+            id: &'a rsh_twin::TwinId,
+        ) -> BoxFuture<'a, Result<rsh_twin::TwinHealth, TwinError>> {
+            self.inner.health(id)
+        }
+        fn endpoints<'a>(
+            &'a self,
+            id: &'a rsh_twin::TwinId,
+        ) -> BoxFuture<'a, Result<Vec<rsh_twin::ServiceEndpoint>, TwinError>> {
+            self.inner.endpoints(id)
+        }
+        fn pause<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.pause(id)
+        }
+        fn resume<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.resume(id)
+        }
+        fn destroy<'a>(&'a self, id: &'a rsh_twin::TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
+            self.inner.destroy(id)
+        }
+        fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
+            self.inner.sweep()
+        }
+        fn network_identity<'a>(
+            &'a self,
+            _id: &'a rsh_twin::TwinId,
+        ) -> BoxFuture<'a, Option<TwinNetworkIdentity>> {
+            Box::pin(async move {
+                Some(TwinNetworkIdentity {
+                    source_addresses: self.sources.clone(),
+                    ..TwinNetworkIdentity::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_twin_with_sources_of_its_own_is_not_known_by_the_address_every_twin_has() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap_or_else(|e| panic!("{e}"));
+        let (own, shared) = (ip("10.99.3.2"), ip("10.99.0.2"));
+        // A driver that names none leaves the kind's address the only one there is.
+        for (sources, known) in [(vec![own], own), (Vec::new(), shared)] {
+            let network = serde_json::json!({
+                "subnet": "10.99.0.0/30", "gateway": "10.99.0.1", "twin_address": "10.99.0.2",
+            });
+            let cfg: TwinsSection = serde_json::from_value(serde_json::json!({
+                "driver": { "kind": "memory", "targets": {} },
+                "pool": {
+                    "kinds": [{
+                        "spec": {
+                            "kind": "gw",
+                            "services": [{ "name": "http", "port": 80 }],
+                            "limits": serde_json::to_value(rsh_twin::ResourceLimits::conservative())
+                                .unwrap_or_else(|e| panic!("{e}")),
+                            "network": network,
+                            "backend": { "driver": "docker", "image": "gw" },
+                        },
+                        "warm": 1, "max_twins": 1,
+                        "session_time_limit_ms": 300_000, "session_idle_limit_ms": 60_000,
+                    }],
+                    "max_total_twins": 1, "probe_max_age_ms": 30_000, "probe_timeout_ms": 1_000,
+                    "allow_without_probes": true, "destroy_attempts": 1,
+                    "timeouts": { "ready_poll_ms": 10 },
+                },
+            }))
+            .unwrap_or_else(|e| panic!("{e}"));
+            let driver = Arc::new(Slotted {
+                sources,
+                ..Slotted::default()
+            });
+            let target = "127.0.0.1:9".parse().unwrap_or_else(|e| panic!("{e}"));
+            driver.inner.set_service_target("http", target);
+            let twins = TwinManager::start(
+                cfg,
+                None,
+                Arc::new(TestEnv::default()),
+                TwinGate::new(),
+                Arc::new(MemorySink::new()),
+                Vec::new(),
+                Some(driver),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+            let decoy = DecoyTwin {
+                decoy_id: "d1".into(),
+                pool: "gw".into(),
+                kind: TwinKind::new("gw").unwrap_or_else(|e| panic!("{e}")),
+                policy: QualificationPolicy {
+                    rules: vec![Rule {
+                        name: "honey".into(),
+                        effect: Decision::Grant,
+                        when: Condition {
+                            honey_credential_used: Some(true),
+                            ..Condition::default()
+                        },
+                    }],
+                },
+                max_concurrent: 1,
+                max_session: Duration::from_secs(60),
+                exposure: "lab".into(),
+                egress: Ok(()),
+                egress_notes: Vec::new(),
+            };
+            let facts = SessionFacts {
+                session_id: "s1".into(),
+                honey_credential_used: true,
+                ..SessionFacts::default()
+            };
+            // The warm twin is made by the pool's maintenance, in its own time.
+            let mut waited = 0;
+            let slot = loop {
+                match twins.acquire(&decoy, &facts).await {
+                    Ok(slot) => break slot,
+                    Err(e) if waited > 200 => panic!("{e}"),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+                waited += 1;
+            };
+            for address in [own, shared] {
+                let tag = twins.directory.lookup(address);
+                assert_eq!(tag.is_some(), address == known, "{address}: {tag:?}");
+            }
+            drop(slot);
+            twins.shutdown().await;
+        }
+    }
+
+    /// The agent's twins are in network slots like the driver's own: one whose slot is not
+    /// known is refused.
+    #[tokio::test]
+    async fn an_agent_of_slots_needs_each_twins_slot() {
+        let mut cfg = section("gw", serde_json::json!({}));
+        cfg.driver = serde_json::from_value(serde_json::json!({
+            "kind": "agent", "config": { "socket": "/run/rsh-twin-agent/agent.sock" },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let twins = TwinManager::start(
+            cfg,
+            None,
+            Arc::new(TestEnv::default()),
+            TwinGate::new(),
+            Arc::new(MemorySink::new()),
+            Vec::new(),
+            // The pool takes a container kind from a stand-in; the check reads `cfg`.
+            Some(Arc::new(Slotted::default())),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(twins.identity_check(None).is_err());
+        let nameless = rsh_twin::TwinNetworkIdentity::default();
+        assert!(twins.identity_check(Some(nameless.clone())).is_err());
+        let slot = rsh_twin::TwinNetworkIdentity {
+            source_addresses: vec![IpAddr::from([10, 99, 3, 2])],
+            ..nameless
+        };
+        assert_eq!(twins.identity_check(Some(slot.clone())), Ok(Some(slot)));
+        twins.shutdown().await;
+    }
+
+    fn firecracker_config() -> TwinDriverConfig {
+        serde_json::from_value(serde_json::json!({
+            "kind": "firecracker",
+            "config": {
+                "firecracker_binary": "/usr/local/bin/firecracker",
+                "runtime_dir": "/run/rsh-twin",
+                "enable_pci": true,
+                "slots": [{"netns": "/run/netns/rshtw0", "tap": "tap0", "address": "10.99.0.2"}],
+                "jailer": {"chroot_base_dir": "/srv/rsh-jail", "uid": 65010, "gid": 65010},
+            },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn firecracker_slots_need_the_listeners_their_traffic_is_sent_to() {
+        let mut cfg = section("unused", serde_json::json!({}));
+        cfg.driver = firecracker_config();
+        let fakenet = |listen: serde_json::Value| FakeNetSection {
+            config: serde_json::from_value(serde_json::json!({"listen": listen}))
+                .unwrap_or_else(|e| panic!("{e}")),
+            probe_timeout_ms: 1,
+        };
+        let tcp = |mode: &str| serde_json::json!([{"address": "0.0.0.0", "ports": [19000], "original_destination": mode}]);
+        let good = serde_json::json!({"dns_udp": ["0.0.0.0:19053"], "tcp": tcp("netfilter")});
+        assert_eq!(gateway_wiring(&cfg, Some(&fakenet(good))), Ok(Vec::new()));
+        // A listener that takes every connection for one to itself, and no resolver.
+        for (listen, why) in [
+            (
+                serde_json::json!({"dns_udp": ["0.0.0.0:19053"], "tcp": tcp("local")}),
+                "original_destination",
+            ),
+            (
+                serde_json::json!({"dns_udp": ["0.0.0.0:19053"]}),
+                "original_destination",
+            ),
+            (serde_json::json!({"tcp": tcp("netfilter")}), "dns_udp"),
+        ] {
+            let found = gateway_wiring(&cfg, Some(&fakenet(listen))).expect_err(why);
+            assert!(found.contains(why), "{found}");
+        }
+        // None at all is allowed, and said.
+        assert_eq!(gateway_wiring(&cfg, None).map(|w| w.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_firecracker_driver_with_a_bad_configuration_is_refused() {
+        let TwinDriverConfig::Firecracker { mut config } = firecracker_config() else {
+            panic!("driver");
+        };
+        #[cfg(target_os = "linux")]
+        assert!(
+            driver_to_check(&TwinDriverConfig::Firecracker {
+                config: config.clone()
+            })
+            .is_ok()
+        );
+        config.slots.clear();
+        let refused = TwinDriverConfig::Firecracker { config };
+        for driver in [configured_driver(&refused), driver_to_check(&refused)] {
+            let e = driver.err().unwrap_or_default();
+            assert!(e.contains("slots"), "{e}");
+        }
+    }
+
+    /// `check` is run beside a farm, and by users who may not write where it does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_check_of_a_firecracker_driver_takes_no_directory() {
+        let TwinDriverConfig::Firecracker { mut config } = firecracker_config() else {
+            panic!("driver");
+        };
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        config.runtime_dir = dir.path().join("run");
+        if let Some(j) = &mut config.jailer {
+            j.chroot_base_dir = dir.path().join("jail");
+        }
+        let mut cfg = section("unused", serde_json::json!({}));
+        cfg.pool.kinds.clear();
+        cfg.driver = TwinDriverConfig::Firecracker { config };
+        let check = || check_start(&cfg, None, Arc::new(TestEnv::default()));
+        assert_eq!(check(), Ok(()));
+        let made = std::fs::read_dir(dir.path()).map(Iterator::count);
+        assert!(matches!(made, Ok(0)), "{made:?}");
+        // The farm's own driver, running: a second one is refused, a check is not.
+        let _running = configured_driver(&cfg.driver).unwrap_or_else(|e| panic!("{e}"));
+        let second = configured_driver(&cfg.driver).err().unwrap_or_default();
+        assert!(second.contains("is held by another"), "{second}");
+        assert_eq!(check(), Ok(()));
     }
 
     fn docker_config() -> TwinDriverConfig {
@@ -3042,6 +3895,49 @@ mod tests {
             ),
             ["twin pool gw: dressed: the pool wants true, kind gw declares false"]
         );
+    }
+
+    #[test]
+    fn a_disk_its_image_sizes_is_not_lowered_to_the_pools() {
+        // The pool asks for 512 MiB; the kind has `own` and the backend given.
+        let sized = |own: u32, backend: serde_json::Value| {
+            let identity = serde_json::json!({ "image": "registry:5000/gw-twin",
+                "image_sha256": "a".repeat(64), "stands_in_for": "firecracker" });
+            let mut cfg = section("registry:5000/gw-twin", identity);
+            let spec = &mut cfg.pool.kinds[0].spec;
+            spec.limits.disk_mib = own;
+            (spec.limits.cpu_millis, spec.limits.memory_mib) = (4000, 4096);
+            spec.backend = serde_json::from_value(backend).unwrap_or_else(|e| panic!("{e}"));
+            let notes = apply_pool_sizing(&mut cfg, &[desired_pool(serde_json::json!({}))]);
+            (cfg.pool.kinds[0].spec.limits, notes)
+        };
+        let boot = |rootfs: &str| {
+            serde_json::json!({ "driver": "firecracker", "source": { "from": "boot",
+                "kernel_path": "/k", "rootfs_path": "/r", "rootfs": rootfs,
+                "network_setup": "guest", "base_boot_args": "root=/dev/vda1" } })
+        };
+        let (limits, notes) = sized(8192, boot("private_copy"));
+        assert_eq!(limits.disk_mib, 8192);
+        // The other limits are the pool's.
+        assert_eq!((limits.cpu_millis, limits.memory_mib), (1000, 256));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("twin pool gw: disk_mib stays 8192, not the pool's 512: "),
+            "{notes:?}"
+        );
+        // Nothing to lower, nothing to say.
+        assert_eq!(sized(256, boot("private_copy")).1, Vec::<String>::new());
+        // A disk the image does not size is lowered.
+        let (limits, notes) = sized(8192, boot("read_only"));
+        assert_eq!((limits.disk_mib, notes), (512, Vec::new()));
+        let tmpfs = |mib: u32| {
+            serde_json::json!({ "driver": "docker", "image": "registry:5000/gw-twin",
+                "tmpfs": [{ "path": "/tmp", "size_mib": mib }] })
+        };
+        let (limits, notes) = sized(2048, tmpfs(1024));
+        assert_eq!((limits.disk_mib, notes.len()), (2048, 1), "{notes:?}");
+        let (limits, notes) = sized(2048, tmpfs(64));
+        assert_eq!((limits.disk_mib, notes), (512, Vec::new()));
     }
 
     #[test]

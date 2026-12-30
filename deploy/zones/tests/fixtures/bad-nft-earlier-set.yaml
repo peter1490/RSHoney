@@ -1,0 +1,10 @@
+# Deliberately bad: an earlier set of the same name holding the metadata address.
+# nft takes the union: the slots' rules then reach the metadata service.
+fixture: nft
+env: gcp
+zone: z1_farm
+replace:
+  old: "  set z2_slot_fakenet_loc4 {\n"
+  new: "  set z2_slot_fakenet_loc4 {\n    type ipv4_addr; flags interval;\n    elements = { 169.254.169.254/32 }\n  }\n  set z2_slot_fakenet_loc4 {\n"
+expect:
+  - "set z2_slot_fakenet_loc4 is defined twice"

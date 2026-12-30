@@ -25,6 +25,9 @@
 #                   fake-internet listeners, the farm's decoy stack); its rules
 #                   are rendered into the hosting host's ruleset
 #         k8s       pods selected by namespace + labels (NetworkPolicy)
+#   slot: guest|host  a hostnet zone that lives on the host an environment names
+#                   in `twin_slots.host` (one of `hosted_on`); its addresses are
+#                   derived from that section, never written in the environment
 #   flow.plane: infra (default) — connections between platform components
 #               decoy — attacker traffic to decoy addresses and its replies;
 #                       never initiated by the platform
@@ -66,6 +69,14 @@ zones:
     doc: OPS
     kind: external
     description: Provider instance-metadata service (cloud-init). Reachable by root only.
+  provider_resolver:
+    doc: OPS
+    kind: external
+    description: >-
+      The provider's resolver and time server where they are not the mirror's: on
+      Google Compute Engine, the metadata address (udp and tcp 53, udp 123). Kept
+      apart from ops_mirror, whose HTTP rules would open the metadata service to
+      every account.
   idp:
     doc: Z5
     kind: external
@@ -138,9 +149,9 @@ zones:
     hosted_on: z2_twin_host
     interfaces: ["rshtw*"]
     description: >-
-      Twin VM networks: one isolated bridge per twin network. Assumed
-      compromised at all times. Every packet a twin sends is redirected to the
-      fake internet on its own bridge.
+      Twin networks: one isolated bridge per container twin network, one link per
+      Firecracker slot (deploy/twinhost). Assumed compromised at all times. A
+      twin's traffic is redirected to the fake internet on its own link.
   z2_fakenet:
     doc: Z2
     kind: hostnet
@@ -148,8 +159,8 @@ zones:
     interfaces: ["rshtw*"]
     redirect_all: true
     description: >-
-      Fake-internet listeners (rsh-fakenet) on each twin bridge's gateway
-      address. Every connection a twin opens, to any destination, lands here.
+      Fake-internet listeners (rsh-fakenet) on each twin link's host address.
+      Every connection a twin opens, to any destination, lands here.
   z2_fetch_egress:
     doc: Z2
     kind: host
@@ -158,6 +169,27 @@ zones:
       Fetch-proxy egress host with its own public address, unrelated to any
       decoy. The only host allowed to open connections to the internet, and
       only on 80 and 443 to public addresses.
+
+  z2_slot:
+    doc: Z2
+    kind: hostnet
+    slot: guest
+    hosted_on: [z1_farm, z2_twin_host]
+    interfaces: ["rshtw*"]
+    description: >-
+      Firecracker twin slots (deploy/twinhost): a network namespace and a veth per
+      twin, on the host the environment names. A twin is the address of its slot
+      (10.99.<i>.2). Assumed compromised at all times.
+  z2_slot_fakenet:
+    doc: Z2
+    kind: hostnet
+    slot: host
+    hosted_on: [z1_farm, z2_twin_host]
+    interfaces: ["rshtw*"]
+    description: >-
+      The host's end of each slot's link (10.99.<i>.1), where the fake internet
+      listens. deploy/twinhost/twin-net.sh redirects everything a twin sends over
+      TCP, and its DNS, to the listeners there.
 
   # ---------------------------------------------------------------- Z3 (Kubernetes)
   z3_gateway:
@@ -302,6 +334,11 @@ services:
   api_people: { proto: tcp, ports: [8080] }
   api_nodes: { proto: tcp, ports: [8443] }
   twin_agent: { proto: tcp, ports: [7443] }
+  # The twin slots of deploy/twinhost: SERVICE_PORTS of the image, and the fake
+  # internet's listeners (FAKENET_TCP_PORT, FAKENET_DNS_PORT).
+  twin_ssh: { proto: tcp, ports: [22] }
+  fakenet_slot_tcp: { proto: tcp, ports: [19000] }
+  fakenet_slot_dns: { proto: udp, ports: [19053] }
   fetch_proxy: { proto: tcp, ports: [3128] }
   kube_api: { proto: tcp, ports: [443, 6443] }
   gateway_https: { proto: tcp, ports: [10443] }
@@ -560,6 +597,68 @@ flows:
     purpose: Ansible lookups of node credentials and keys (short-lived token).
     ref: docs/07 §4 secrets
 
+  # ================================================================ twin slots
+  # Only where an environment has `twin_slots`, and only on the host it names.
+  - id: slot-to-fakenet
+    from: z2_slot
+    to: z2_slot_fakenet
+    service: fakenet_slot_tcp
+    via: local
+    purpose: >-
+      Every TCP connection a twin opens, to any address, redirected by twin-net.sh
+      to the fake internet's listener on the slot's link.
+    ref: docs/07 §2.2; deploy/twinhost
+  - id: slot-to-fakenet-dns
+    from: z2_slot
+    to: z2_slot_fakenet
+    service: fakenet_slot_dns
+    via: local
+    purpose: >-
+      A twin's DNS queries, redirected by twin-net.sh. Other UDP and ICMP are
+      dropped.
+    ref: docs/07 §2.2; deploy/twinhost
+  - id: slot-host-to-twin
+    from: [z1_farm, z2_twin_host]
+    to: z2_slot
+    service: twin_ssh
+    via: local
+    purpose: >-
+      The relay and the health probes of the host that holds the slots reach a
+      twin's service ports. Only on that host.
+    ref: docs/02 §2.6; deploy/twinhost
+  - id: farm-to-remote-slot
+    from: z1_farm
+    to: z2_slot
+    service: twin_ssh
+    via: private
+    purpose: >-
+      A farm on another machine than the slots reaches their service ports, routed
+      by the slot host (RELAY_SOURCES of twin-net.conf).
+    ref: docs/02 §2.6; deploy/twinhost
+
+  # ================================================================ provider services
+  - id: ops-resolver-dns
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: provider_resolver
+    service: dns
+    via: local
+    purpose: The provider's resolver (Google Compute Engine, the metadata address).
+    ref: docs/07 §4 operations
+  - id: ops-resolver-dns-tcp
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: provider_resolver
+    service: dns_tcp
+    via: local
+    purpose: The provider's resolver over TCP (truncated answers).
+    ref: docs/07 §4 operations
+  - id: ops-resolver-ntp
+    from: [z0_sensor, z1_farm, z2_twin_host, z2_fetch_egress, z5_bastion]
+    to: provider_resolver
+    service: ntp
+    via: local
+    purpose: The provider's time server.
+    ref: docs/07 §4 operations
+
   # ================================================================ inside Z3
   - id: gateway-sso
     from: z3_gateway
@@ -751,7 +850,7 @@ invariants:
     rule: >-
       Farm, twin hosts, twins and the fake internet have no route to the
       internet; the fetch path goes through the egress host.
-    forbid: { from: ["z1_*", "z2_twin", "z2_twin_host", "z2_fakenet"], to: ["internet"] }
+    forbid: { from: ["z1_*", "z2_twin", "z2_twin_host", "z2_fakenet", "z2_slot", "z2_slot_fakenet"], to: ["internet"] }
   - id: fetch-egress-web-only
     ref: docs/07 §2.2
     rule: The egress host reaches the internet on 80 and 443 to public addresses only.
@@ -769,6 +868,35 @@ invariants:
       Everything a twin sends terminates in the fake internet: no flow to the
       farm's management plane, to the twin host, to another twin or anywhere else.
     only: { from: z2_twin, allow: [{ to: z2_fakenet }] }
+  - id: slots-reach-their-fakenet-only
+    ref: docs/07 §2.1 Z2, §2.2; deploy/twinhost
+    rule: >-
+      Everything a Firecracker twin sends terminates in the fake internet's two
+      listeners on its own link: not the host's other ports, not the metadata
+      address, not another slot, not anything else.
+    only:
+      from: z2_slot
+      allow:
+        - { to: z2_slot_fakenet, service: fakenet_slot_tcp }
+        - { to: z2_slot_fakenet, service: fakenet_slot_dns }
+  - id: slots-reachable-on-their-service-ports-only
+    ref: docs/07 §2.1 Z2; deploy/twinhost
+    rule: >-
+      A twin is reached on its service ports, by the host that holds its slot and
+      by the farm, and by nothing else.
+    only:
+      to: z2_slot
+      allow:
+        - { from: z1_farm, service: twin_ssh }
+        - { from: z2_twin_host, service: twin_ssh }
+  - id: slot-fakenet-takes-twins-only
+    ref: deploy/twinhost
+    rule: The listeners on the slot links take what twins send and nothing else.
+    only: { to: z2_slot_fakenet, allow: [{ from: z2_slot }] }
+  - id: slot-fakenet-never-initiates
+    ref: docs/07 §2.2
+    rule: The fake internet answers on the slot links; it never initiates from them.
+    only: { from: z2_slot_fakenet, allow: [] }
   - id: twins-reachable-from-farm-only
     ref: docs/07 §2.1 Z2
     rule: Twins are reachable only from the farm's relay.
@@ -785,7 +913,9 @@ invariants:
       Management services (SSH, Kubernetes API) are reached only from the
       bastion, and the bastion only from the admin clients.
     management:
-      - { service: ssh, allow_from: [z5_bastion, admin_clients] }
+      # A twin's SSH port is the decoy itself, not administration; who may reach
+      # it is slots-reachable-on-their-service-ports-only.
+      - { service: ssh, allow_from: [z5_bastion, admin_clients], except_to: [z2_slot] }
       # In-cluster components (CloudNativePG's instance manager) talk to their
       # own API server; that is not administration.
       - { service: kube_api, to: z3_kube_api, allow_from: [z5_bastion, "z3_*"] }
@@ -801,7 +931,7 @@ invariants:
   - id: no-twin-to-twin
     ref: docs/07 §2.1 Z2
     rule: Twins cannot reach each other across twin networks.
-    forbid: { from: ["z2_twin"], to: ["z2_twin"] }
+    forbid: { from: ["z2_twin", "z2_slot"], to: ["z2_twin", "z2_slot"] }
   - id: decoy-plane-targets-decoys-only
     ref: docs/07 §2.1, §3
     rule: >-

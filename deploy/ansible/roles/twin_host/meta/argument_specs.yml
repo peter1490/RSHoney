@@ -12,10 +12,11 @@ argument_specs:
       twin_host_networks:
         type: list
         elements: dict
-        required: true
+        default: []
         description: >-
           Twin networks (name rshtwN, subnet, gateway); must equal twin_networks of the environment
-          file.
+          file. Required unless twin_host_slots_enabled.
+      twin_host_slots_enabled: {type: bool, default: false, description: "Network slots of deploy/twinhost (role twin_slots) instead of bridges."}
       twin_host_drivers: {type: list, elements: str, default: [qemu], description: "Drivers whose prerequisites are installed: qemu, firecracker, docker."}
       twin_host_packages_qemu: {type: list, elements: str, description: Packages for the QEMU driver.}
       twin_host_packages_docker: {type: list, elements: str, description: Packages for the Docker driver (daemon kept off the firewall and bridges).}

@@ -1,0 +1,40 @@
+---
+# Used by deploy/tests/config only: checks the settings and a twin image as the
+# role does, and renders the files it installs into rsh_render_dir without
+# touching the host.
+- name: Preconditions
+  ansible.builtin.import_tasks: preconditions.yml
+
+- name: Check the image
+  ansible.builtin.import_tasks: image.yml
+
+- name: Render the slot configuration and the containment unit
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ rsh_render_dir }}/{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - { src: twin-net.conf.j2, dest: twin-net.conf }
+    - { src: rsh-twin-contain.service.j2, dest: rsh-twin-contain.service }
+    - { src: rsh-twin-net-contain.conf.j2, dest: rsh-twin-net.service.conf }
+
+- name: Render the agent's configuration
+  when: twin_slots_agent
+  block:
+    - name: Look up the farm's group
+      ansible.builtin.getent:
+        database: group
+        key: "{{ twin_slots_farm_user }}"
+
+    - name: Remember its number
+      ansible.builtin.set_fact:
+        twin_slots_farm_gid: "{{ ansible_facts['getent_group'][twin_slots_farm_user][1] }}"
+
+    - name: Render it, and the drop-in of its unit
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ rsh_render_dir }}/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - { src: twin-agent.yaml.j2, dest: twin-agent.yaml }
+        - { src: rsh-twin-agent-slots.conf.j2, dest: rsh-twin-agent.service.conf }

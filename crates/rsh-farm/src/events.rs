@@ -641,8 +641,13 @@ pub(crate) mod tests {
     use serde_json::Value;
 
     pub(crate) fn emitter() -> Emitter {
+        emitter_to(Arc::new(MemoryEventSink::new(16)))
+    }
+
+    /// The same, its events kept in `sink`.
+    pub(crate) fn emitter_to(sink: Arc<MemoryEventSink>) -> Emitter {
         Emitter::new(
-            Arc::new(MemoryEventSink::new(16)),
+            sink,
             Arc::new(rsh_base::SystemEnv::new()),
             "farm-test",
             DecoyStamp {

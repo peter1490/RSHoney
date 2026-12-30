@@ -1,0 +1,18 @@
+[Unit]
+Description=Check the twin network slots, and take them down when they are not as made
+After=rsh-twin-net.service
+Requisite=rsh-twin-net.service
+# A failure of this unit means a check found something (role twin_slots then contains
+# the twins until an operator looks): being started often is not one.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# Stopped while it runs (the slots or nftables restarted, a shutdown), it found nothing.
+# systemd takes SIGTERM for a clean end of other services, not of a oneshot.
+SuccessExitStatus=SIGTERM
+# One that hangs has proved nothing: it fails. The script waits 60 s for its lock at most.
+TimeoutStartSec=3min
+ExecStart=/usr/local/sbin/twin-net.sh check
+# Fail closed: a slot that cannot be proved is removed.
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || systemctl stop --no-block rsh-twin-net.service'

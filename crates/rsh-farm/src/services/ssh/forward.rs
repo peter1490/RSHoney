@@ -26,10 +26,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::descriptor::{ForwardAction, ForwardingSpec, RemoteForwardAction};
+use super::twin::SharedSlot;
 use crate::events::Emitter;
 use crate::services::{DecoyContext, SessionCtx};
 use crate::shared::auth::HoneyAuth;
-use crate::twin::{DecoyTwin, TwinManager, TwinSlot};
+use crate::twin::{DecoyTwin, TwinManager, TwinShare};
+use rsh_twin::ActivityHandle;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// Longest host name matched against the rules' patterns (longer ones match only `*`).
 const MAX_MATCHED_HOST: usize = 1024;
@@ -45,6 +48,8 @@ pub struct Forwarding {
     spec: ForwardingSpec,
     twin: Option<TwinPath>,
     auth: Arc<HoneyAuth>,
+    /// How long an actor's twin is kept without a connection (`twin_shell.keep_secs`).
+    keep: Duration,
 }
 
 impl std::fmt::Debug for Forwarding {
@@ -60,6 +65,7 @@ impl Forwarding {
     /// policy is handed to the engine then, as before).
     pub fn build(
         spec: &ForwardingSpec,
+        keep: Duration,
         ctx: &DecoyContext<'_>,
         warnings: &mut Vec<String>,
     ) -> Option<Arc<Self>> {
@@ -87,14 +93,21 @@ impl Forwarding {
             spec: spec.clone(),
             twin,
             auth: Arc::new(ctx.auth.clone()),
+            keep,
         }))
     }
 
-    /// The policy of one connection.
-    pub fn for_connection(self: &Arc<Self>, ctx: SessionCtx) -> Arc<ConnForward> {
+    /// The policy of one connection. `slot`: the twin its sessions hold too, when they are
+    /// carried to one (`twin_shell`).
+    pub fn for_connection(
+        self: &Arc<Self>,
+        ctx: SessionCtx,
+        slot: Option<Arc<SharedSlot>>,
+    ) -> Arc<ConnForward> {
         Arc::new(ConnForward {
             shared: self.clone(),
             ctx,
+            slot,
         })
     }
 }
@@ -139,6 +152,7 @@ fn wildcard(pattern: &str, text: &str) -> bool {
 pub struct ConnForward {
     shared: Arc<Forwarding>,
     ctx: SessionCtx,
+    slot: Option<Arc<SharedSlot>>,
 }
 
 impl std::fmt::Debug for ConnForward {
@@ -207,12 +221,16 @@ impl ConnForward {
             return None;
         }
         // Counted by the pool's quotas against the actor key and the source address.
-        let requester = TwinManager::requester(self.ctx.actor.as_deref(), self.ctx.conn.peer.ip());
-        let slot = match twin
-            .manager
-            .acquire_for(&twin.decoy, &facts, &requester)
-            .await
-        {
+        let actor = self.ctx.actor.as_deref();
+        let requester = TwinManager::requester(actor, self.ctx.conn.peer.ip());
+        let acquiring =
+            twin.manager
+                .share_for(&twin.decoy, actor, &facts, &requester, self.shared.keep);
+        let acquired = match &self.slot {
+            Some(shared) => shared.acquire(acquiring).await,
+            None => acquiring.await.map(Arc::new),
+        };
+        let slot = match acquired {
             Ok(s) => s,
             Err(refusal) => {
                 let event = self.twin_event(
@@ -226,8 +244,8 @@ impl ConnForward {
             }
         };
         let timeout = Duration::from_millis(self.shared.spec.direct_tcpip.twin_connect_timeout_ms);
-        let id = slot.lease.twin_id().to_string();
-        let stream = match rsh_twin::relay::connect_service(&slot.lease, service, timeout).await {
+        let id = slot.lease().twin_id().to_string();
+        let stream = match rsh_twin::relay::connect_service(slot.lease(), service, timeout).await {
             Ok(s) => s,
             Err(e) => {
                 let event = self.twin_event(
@@ -237,9 +255,11 @@ impl ConnForward {
                     Some(format!("direct-tcpip to twin service {service}: {e}")),
                 );
                 self.ctx.emitter.emit(event).await;
+                slot.failed();
                 return None;
             }
         };
+        slot.shown();
         let mut detail = TwinDetail {
             id: Some(id.clone()),
             pool: Some(twin.decoy.pool.clone()),
@@ -252,12 +272,18 @@ impl ConnForward {
         );
         let event = self.ctx.emitter.event(Payload::Twin(detail));
         self.ctx.emitter.emit(event).await;
+        let revoked = slot.lease().revoked();
         Some(Box::new(TwinChannel {
             stream,
+            gone: Box::pin(revoked.clone().cancelled_owned()),
+            revoked,
+            activity: slot.lease().activity(),
             slot: Some(slot),
             emitter: self.ctx.emitter.clone(),
             pool: twin.decoy.pool.clone(),
             id,
+            manager: twin.manager.clone(),
+            session: self.ctx.conn.session_id.clone(),
         }))
     }
 }
@@ -298,25 +324,41 @@ impl ForwardPolicy for ConnForward {
 /// engine drops the stream.
 struct TwinChannel {
     stream: TcpStream,
-    slot: Option<TwinSlot>,
+    /// What passes either way keeps the twin's session from being idle.
+    activity: ActivityHandle,
+    /// The twin was taken back: the channel ends, though the machine may say nothing more.
+    revoked: CancellationToken,
+    gone: Pin<Box<WaitForCancellationFutureOwned>>,
+    slot: Option<Arc<TwinShare>>,
     emitter: Arc<Emitter>,
     pool: String,
     id: String,
+    /// Who says why the twin was taken back, and from which session.
+    manager: Arc<TwinManager>,
+    session: String,
 }
 
 impl Drop for TwinChannel {
     fn drop(&mut self) {
         let slot = self.slot.take();
         let emitter = self.emitter.clone();
-        let event = emitter.event(Payload::Twin(TwinDetail {
-            id: Some(self.id.clone()),
-            pool: Some(self.pool.clone()),
-            state: Some(TwinState::Detached),
-            reason: Some("ssh direct-tcpip channel closed".into()),
-            ..TwinDetail::default()
-        }));
+        let revoked = self.revoked.is_cancelled();
+        let (manager, session) = (self.manager.clone(), self.session.clone());
+        let (id, pool) = (self.id.clone(), self.pool.clone());
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
+                let mut reason = String::from("ssh direct-tcpip channel closed");
+                if revoked {
+                    let cause = manager.why_taken(&id, &session).await;
+                    reason = format!("{reason}: the twin was taken back: {cause}");
+                }
+                let event = emitter.event(Payload::Twin(TwinDetail {
+                    id: Some(id),
+                    pool: Some(pool),
+                    state: Some(TwinState::Detached),
+                    reason: Some(reason),
+                    ..TwinDetail::default()
+                }));
                 emitter.emit(event).await;
                 drop(slot);
             });
@@ -330,7 +372,16 @@ impl AsyncRead for TwinChannel {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        // The token first: a future that has resolved is not polled again.
+        if self.revoked.is_cancelled() || self.gone.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.activity.touch();
+        }
+        read
     }
 }
 
@@ -340,7 +391,14 @@ impl AsyncWrite for TwinChannel {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        if self.revoked.is_cancelled() {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+            self.activity.touch();
+        }
+        written
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

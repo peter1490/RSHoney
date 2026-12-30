@@ -1,0 +1,26 @@
+---
+# Shared settings of every host. Placeholders only: no secret here, ever;
+# secrets are references resolved by the rsh_secret lookup at run time.
+rsh_env: gcp
+# The account the first boot of each VM makes (tofu root core-gcp,
+# ssh_admin_user); no key is stored in the project or the instance.
+ansible_user: rsh-admin
+ansible_become: true
+ansible_ssh_common_args: >-
+  -o ProxyJump=rsh-admin@203.0.113.5
+  -o StrictHostKeyChecking=yes
+  -o UserKnownHostsFile=~/.ssh/known_hosts.rsh
+
+# The SSH user CA: the same line as ssh_user_ca of the OpenTofu root core-gcp,
+# which the first boot trusts. Required (role base refuses the placeholder):
+# base_ssh_user_ca_public_key: "ssh-ed25519 AAAA… rsh-ssh-user-ca"
+base_ssh_principals: ["rsh-admin"]
+# The Kubernetes machine, where the intake listens.
+base_log_target_host: "203.0.113.100"
+base_log_target_name: "intake.rsh.internal.example"
+# The apt mirror or caching proxy you run (zone ops_mirror of the environment
+# file): the hosts have no other way to Debian. Required before the first run.
+base_apt_mirror_url: "http://203.0.113.200/debian"
+base_apt_security_mirror_url: "http://203.0.113.200/debian-security"
+# Compute Engine's time server, at the metadata address (flow ops-resolver-ntp).
+base_ntp_servers: [metadata.google.internal]

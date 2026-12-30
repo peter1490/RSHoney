@@ -1,0 +1,49 @@
+---
+- name: Install the containment unit
+  ansible.builtin.template:
+    src: rsh-twin-contain.service.j2
+    dest: /etc/systemd/system/rsh-twin-contain.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for the slots
+
+- name: Directory of the check's drop-in
+  ansible.builtin.file:
+    path: /etc/systemd/system/rsh-twin-net-check.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: A slot check that fails also contains
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/rsh-twin-net-check.service.d/50-rsh-contain.conf
+    content: |
+      # Managed by Ansible (role twin_slots).
+      [Unit]
+      OnFailure=rsh-twin-contain.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for the slots
+
+- name: Load the units before they are started
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the slots and their check
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: "{{ (twin_slots_container_test or twin_slots_contained) | ternary(omit, 'started') }}"
+    daemon_reload: true
+  loop:
+    - rsh-twin-net.service
+    - rsh-twin-net-check.timer
+
+# The unit's ExecStartPost has checked already; this one fails the play.
+- name: Check the slots now
+  ansible.builtin.command:
+    cmd: /usr/local/sbin/twin-net.sh check
+  changed_when: false
+  when: not (twin_slots_container_test or twin_slots_contained)

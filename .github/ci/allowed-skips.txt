@@ -27,3 +27,6 @@ test	needs Docker with the (nginx|httpd) \S+ and (relay|gateway) images|the http
 test	RSH_LAB_E2E_MEASURE	opt-in: a score and drift run of minutes against a lab reference
 test	strace cannot run here	strace may be missing on the hosted runner
 test	owner check of a secret file needs root	the hosted runner is not root, and only root can create a file of another user
+test	RSH_TWIN_AGENT_SOCKET	drives a real agent on a twin host, which CI has none of
+test	RSH_TWIN_FC_DIR|RSH_FARM_FC	starts real Firecracker twins: needs KVM, root and a built guest image (lab/kvm)
+test	files of several owners need root	run as root by the twin-docker job

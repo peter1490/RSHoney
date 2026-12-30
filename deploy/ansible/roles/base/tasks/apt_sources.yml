@@ -1,0 +1,37 @@
+---
+# The host has one APT source, the one written here. Provider images bring their
+# own (Google's carry sources.list.d/google-cloud.list, for a host the zone
+# blocks), and the first apt action would fail on them. apt reads
+# sources.list and the *.list and *.sources files of sources.list.d: all of
+# those but ours are removed. Keyrings stay.
+- name: Point APT at the provider-local mirror only
+  ansible.builtin.template:
+    src: debian.sources.j2
+    dest: /etc/apt/sources.list.d/debian.sources
+    owner: root
+    group: root
+    mode: "0644"
+  register: base_apt_written
+
+- name: List the APT sources of the host
+  ansible.builtin.find:
+    paths: /etc/apt/sources.list.d
+    patterns: ["*.list", "*.sources"]
+    file_type: any
+  register: base_apt_found
+
+- name: Remove every APT source the role did not write
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{ (base_apt_found.files | map(attribute='path')
+        | reject('equalto', '/etc/apt/sources.list.d/debian.sources') | sort)
+       + ['/etc/apt/sources.list'] }}
+  register: base_apt_removed
+
+# Package lists of other sources are of no use: fetch ours, however recent the
+# last update looks.
+- name: Note whether the APT sources changed
+  ansible.builtin.set_fact:
+    base_apt_sources_changed: "{{ base_apt_written is changed or base_apt_removed is changed }}"

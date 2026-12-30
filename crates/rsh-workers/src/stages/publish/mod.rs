@@ -355,6 +355,10 @@ struct Snapshot {
     obs: Observations,
     outbox: OutboxState,
     awaiting: Bounded<String, Vec<Parked>>,
+    /// The own addresses hold no client of an outbound event. Absent in the snapshots of
+    /// releases that learned them.
+    #[serde(default)]
+    own_without_clients: bool,
 }
 
 /// The stage instance (one lane: the partition is `Single`).
@@ -1185,6 +1189,7 @@ impl Stage for Publish {
             obs: self.obs.clone(),
             outbox,
             awaiting: self.awaiting.clone(),
+            own_without_clients: true,
         };
         serde_json::to_vec(&snap)
             .map(Some)
@@ -1233,6 +1238,9 @@ impl Stage for Publish {
         self.clock_ms = snap.clock_ms;
         self.obs = snap.obs;
         self.obs.set_limits(limits);
+        if !snap.own_without_clients {
+            self.obs.forget_clients_as_own();
+        }
         self.outbox = snap.outbox;
         self.outbox.set_limits(limits);
         self.awaiting = snap.awaiting;
@@ -1281,5 +1289,24 @@ mod tests {
         assert!(
             Tlp::Clear < Tlp::Green && Tlp::Amber < Tlp::AmberStrict && Tlp::AmberStrict < Tlp::Red
         );
+    }
+
+    #[test]
+    fn only_snapshots_of_releases_that_learned_clients_lack_the_mark() {
+        let limits = config::StateLimits::default();
+        let snap = Snapshot {
+            version: SNAPSHOT_VERSION,
+            clock_ms: 0,
+            obs: Observations::new(&limits),
+            outbox: OutboxState::new(&limits),
+            awaiting: Bounded::new(1),
+            own_without_clients: true,
+        };
+        let mut v = serde_json::to_value(&snap).unwrap();
+        let read =
+            |v: &serde_json::Value| -> Snapshot { serde_json::from_value(v.clone()).unwrap() };
+        assert!(read(&v).own_without_clients);
+        v.as_object_mut().unwrap().remove("own_without_clients");
+        assert!(!read(&v).own_without_clients);
     }
 }

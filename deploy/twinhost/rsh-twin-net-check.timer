@@ -1,0 +1,13 @@
+[Unit]
+Description=Check the twin network slots every half minute
+# Stops with the unit, also when the unit fails.
+BindsTo=rsh-twin-net.service
+
+[Timer]
+OnActiveSec=30s
+OnUnitActiveSec=30s
+# systemd may delay a timer by up to this: keep it small, it adds to the time to notice.
+AccuracySec=1s
+
+[Install]
+WantedBy=rsh-twin-net.service

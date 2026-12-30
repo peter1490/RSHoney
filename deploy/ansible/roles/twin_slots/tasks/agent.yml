@@ -1,0 +1,119 @@
+---
+- name: Look for the agent's unit in this checkout
+  ansible.builtin.stat:
+    path: "{{ twin_slots_agent_unit_src }}"
+  delegate_to: localhost
+  become: false
+  register: twin_slots_unit_src
+
+- name: Refuse to go on without the agent
+  ansible.builtin.assert:
+    that:
+      - twin_slots_unit_src.stat.exists
+    fail_msg: >-
+      {{ twin_slots_agent_unit_src }} is not in this checkout: the twin agent has
+      not landed. Update the checkout, or set farm_twin_slots_enabled: false.
+    quiet: true
+
+- name: Read the agent's unit
+  ansible.builtin.set_fact:
+    twin_slots_unit_text: "{{ lookup('ansible.builtin.file', twin_slots_agent_unit_src) }}"
+
+- name: Refuse a unit that starts something else than this role installs
+  ansible.builtin.assert:
+    that:
+      - "'/usr/local/bin/rsh-twin-agent --config /etc/rsh/twin-agent.yaml' in twin_slots_unit_text"
+    fail_msg: "{{ twin_slots_agent_unit_src }} does not start /usr/local/bin/rsh-twin-agent --config /etc/rsh/twin-agent.yaml"
+    quiet: true
+
+- name: Install rsh-twin-agent
+  when: twin_slots_install_binaries
+  block:
+    - name: Verify the release artefact on the controller
+      ansible.builtin.stat:
+        path: "{{ twin_slots_agent_artifact }}"
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      register: twin_slots_agent_file
+
+    - name: Refuse an artefact whose digest is not the pinned one
+      ansible.builtin.assert:
+        that:
+          - twin_slots_agent_file.stat.exists
+          - twin_slots_agent_file.stat.checksum == twin_slots_agent_sha256
+        fail_msg: "{{ twin_slots_agent_artifact }} is missing or does not match twin_slots_agent_sha256"
+        quiet: true
+
+    - name: Copy the agent
+      ansible.builtin.copy:
+        src: "{{ twin_slots_agent_artifact }}"
+        dest: /usr/local/bin/rsh-twin-agent
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart the twin agent
+
+- name: Look up the farm's group
+  ansible.builtin.getent:
+    database: group
+    key: "{{ twin_slots_farm_user }}"
+
+- name: Remember its number
+  ansible.builtin.set_fact:
+    twin_slots_farm_gid: "{{ ansible_facts['getent_group'][twin_slots_farm_user][1] }}"
+
+- name: Write the agent's configuration
+  ansible.builtin.template:
+    src: twin-agent.yaml.j2
+    dest: /etc/rsh/twin-agent.yaml
+    owner: root
+    group: root
+    mode: "0640"
+    validate: "{{ '/usr/local/bin/rsh-twin-agent --config %s --check' if twin_slots_install_binaries else omit }}"
+  notify: Restart the twin agent
+
+- name: Install the agent's unit
+  ansible.builtin.copy:
+    content: "{{ twin_slots_unit_text }}\n"
+    dest: /etc/systemd/system/rsh-twin-agent.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd for the slots
+    - Restart the twin agent
+
+- name: Directory of the agent's drop-in
+  ansible.builtin.file:
+    path: /etc/systemd/system/rsh-twin-agent.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# The farm runs as another user and must reach the socket (mode 0660, its
+# group) through the directory. The agent cannot run without the slots, and
+# stops when they are removed. The unit names the default directories and
+# address range: the configured ones replace them here.
+- name: Tie the agent to the slots and open its directory
+  ansible.builtin.template:
+    src: rsh-twin-agent-slots.conf.j2
+    dest: /etc/systemd/system/rsh-twin-agent.service.d/50-rsh-slots.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd for the slots
+    - Restart the twin agent
+
+- name: Load the agent's unit before it is started
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the twin agent
+  ansible.builtin.systemd_service:
+    name: rsh-twin-agent.service
+    enabled: true
+    state: "{{ twin_slots_contained | ternary(omit, 'started') }}"
+    daemon_reload: true
+  when: twin_slots_install_binaries and not twin_slots_container_test

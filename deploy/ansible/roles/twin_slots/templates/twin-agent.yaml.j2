@@ -1,0 +1,29 @@
+# {{ ansible_managed }} (role twin_slots)
+# rsh-twin-agent's configuration (crates/rsh-twin). The agent starts only what
+# the kind files here describe, and answers only the farm's user.
+# It reads them at its start and only their path is written below: these digests
+# make a new image or a changed kind change this file, which restarts the agent.
+# manifest.json sha256 {{ twin_slots_manifest_stat.stat.checksum }}
+# kind.yaml sha256 {{ twin_slots_texts.results[1].content | b64decode | hash('sha256') }}
+socket:
+  path: {{ twin_slots_agent_socket }}
+  group: {{ twin_slots_farm_gid }}
+  mode: "0660"
+  allow_uids: [{{ twin_slots_farm_uid }}]
+driver:
+  kind: firecracker
+  config:
+    firecracker_binary: /usr/local/bin/firecracker
+    runtime_dir: {{ twin_slots_runtime_dir }}
+    enable_pci: true
+    slots:
+{% for i in range(twin_slots_count | int) %}
+      - { netns: /run/netns/rshtw{{ i }}, tap: tap0, address: {{ twin_slots_range.split('.')[0:2] | join('.') }}.{{ i }}.2, uid: {{ twin_slots_uid | int + i }} }
+{% endfor %}
+    jailer:
+      jailer_binary: /usr/local/bin/jailer
+      chroot_base_dir: {{ twin_slots_jail_dir }}
+      uid: {{ twin_slots_uid }}
+      gid: {{ twin_slots_gid }}
+kinds_files: [{{ twin_slots_image_dir }}/kind.yaml]
+abandon_after_secs: 120

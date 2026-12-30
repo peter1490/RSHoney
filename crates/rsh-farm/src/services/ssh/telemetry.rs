@@ -3,14 +3,18 @@
 //! The engines report synchronously (SSH and Telnet handlers, the command line's observer,
 //! the filesystem's write capture) and must never block. Each report becomes a [`Note`] on a
 //! bounded queue; one [`Pump`] per session turns the notes into typed rsh-core events
-//! (credential, command, file, honeytoken, outbound, anomaly, `ssh`, `line`) and stores the
+//! (credential, command, file, honeytoken, outbound, anomaly, `ssh`, `line`) and has the
 //! bodies that go with them (file content, command output, the client's key-exchange
-//! proposal, forwarded data) with the session recorder. A full queue drops the note and counts
-//! it; the count is reported as an anomaly when the session ends.
+//! proposal, forwarded data) stored with the session recorder, by a task of their own
+//! (`bodies`): a slow store holds up no note. A full queue drops the note and counts it; the
+//! count is reported as an anomaly when the session ends.
+
+mod bodies;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rsh_base::{AuthDecision, BoxFuture, CapturedCredential, CapturedSecret};
 use rsh_clishell::event::ParsedLine;
@@ -30,6 +34,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
+use self::bodies::{Bodies, Bounds, Place};
 use super::descriptor::CaptureSpec;
 use crate::events::{Basis, annotate_response};
 use crate::services::SessionCtx;
@@ -103,6 +108,35 @@ pub enum Note {
         channel: u32,
         /// Exit code (exec requests).
         exit_code: Option<i64>,
+    },
+    /// More of the detail of the command pending on `channel`: one run on a twin.
+    CommandExtra {
+        /// The channel.
+        channel: u32,
+        /// Keys added to the command's detail.
+        extra: Box<Map<String, Value>>,
+    },
+    /// A secret typed on a twin's channel: at a prompt that showed nothing, or one that asked
+    /// for a password.
+    TwinSecret {
+        /// The channel.
+        channel: u32,
+        /// The prompt, or the command that reads it; empty when nothing stood before the
+        /// cursor.
+        context: String,
+        /// The command line that was running, as far as known.
+        command: Option<String>,
+        /// What was typed.
+        credential: Box<CapturedCredential>,
+    },
+    /// What was typed on a `shell` channel carried to a twin.
+    TwinTyped {
+        /// The channel.
+        channel: u32,
+        /// The last of it.
+        data: Vec<u8>,
+        /// Bytes typed in all.
+        bytes: u64,
     },
     /// A ready event (the TLS event of a `START_TLS` handshake), emitted in order.
     Event(Box<rsh_core::event::Event>),
@@ -276,7 +310,7 @@ const MAX_FILES_PER_COMMAND: usize = 256;
 const MAX_FORWARD_SCANS: usize = 64;
 
 struct StoredBody {
-    object: Option<ObjectRef>,
+    place: Place,
     sha256: String,
     size: u64,
     truncated: bool,
@@ -285,11 +319,36 @@ struct StoredBody {
     holds: bool,
 }
 
+impl StoredBody {
+    /// Stored, or waiting to be.
+    fn kept(&self) -> bool {
+        self.place.get().is_none_or(Option::is_some)
+    }
+}
+
+fn len_of(data: &[u8]) -> u64 {
+    u64::try_from(data.len()).unwrap_or(u64::MAX)
+}
+
+/// The object at `place`, when it was stored.
+fn stored_at(place: &Place) -> Option<ObjectRef> {
+    place.get().cloned().flatten()
+}
+
+/// Says in `extra` that the content an event is about was not stored.
+fn not_stored(extra: &mut Map<String, Value>, sha256: &str, size: u64) {
+    extra.insert("stored".into(), json!(false));
+    extra.insert("body_sha256".into(), json!(sha256));
+    extra.insert("body_size".into(), json!(size));
+}
+
 /// Turns one session's notes into events.
 pub struct Pump {
     ctx: SessionCtx,
     cfg: PumpConfig,
     stored_bytes: u64,
+    /// The objects waiting for the store.
+    objects: Bodies,
     /// The password scan of each forwarded channel.
     forwards: BTreeMap<u32, PasswordScan>,
     pending: BTreeMap<u32, PendingCommand>,
@@ -368,10 +427,21 @@ fn ssh_detail() -> SshDetail {
 impl Pump {
     /// A pump for one session.
     pub fn new(ctx: SessionCtx, cfg: PumpConfig) -> Self {
+        let objects = Bodies::start(
+            ctx.recorder.clone(),
+            ctx.emitter.clone(),
+            Bounds {
+                objects: cfg.capture.max_queued_objects,
+                bytes: cfg.capture.max_queued_bytes,
+                timeout: Duration::from_millis(cfg.capture.store_timeout_ms),
+            },
+            ctx.cancel.clone(),
+        );
         Self {
             ctx,
             cfg,
             stored_bytes: 0,
+            objects,
             forwards: BTreeMap::new(),
             pending: BTreeMap::new(),
             bodies: HashMap::new(),
@@ -400,6 +470,18 @@ impl Pump {
             self.flush(c, None).await;
         }
         self.unreferenced_bodies().await;
+        let lost = self.objects.finish().await;
+        if lost > 0 {
+            self.anomaly(
+                "service",
+                "bodies_not_stored",
+                format!(
+                    "{lost} objects of the session were not stored: the store refused them or \
+                     did not keep up"
+                ),
+            )
+            .await;
+        }
         if self.file_ops_dropped > 0 {
             self.anomaly(
                 "service",
@@ -431,6 +513,7 @@ impl Pump {
     /// on the heap and not in the frames of the handlers' many arms.
     fn emit_payload(&self, payload: Payload) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            self.objects.settle().await;
             let event = self.ctx.emitter.event(payload);
             self.ctx.emitter.emit(event).await;
         })
@@ -439,6 +522,7 @@ impl Pump {
     /// The same for a command (a transaction), with the basis of its answer.
     fn emit_command(&self, payload: Payload, source: Option<ShellSource>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            self.objects.settle().await;
             let mut event = self.ctx.emitter.transaction_event(payload);
             if let Some(s) = source {
                 annotate_response(&mut event, basis(s), None);
@@ -457,38 +541,70 @@ impl Pump {
         .await;
     }
 
-    /// Stores `data` within the session budget; `None` when over budget or on failure. `holds`:
-    /// it may hold a password, and is marked so.
-    async fn store(
-        &mut self,
-        role: BodyRole,
-        label: &str,
-        data: &[u8],
-        holds: bool,
-    ) -> Option<ObjectRef> {
-        if data.is_empty() {
-            return None;
-        }
-        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        if self.stored_bytes.saturating_add(size) > self.cfg.capture.max_session_bytes {
-            return None;
+    /// Queues `data` to be stored, within the session budget. The place is filled with
+    /// nothing when it is not stored: no data, over the budget, or a store that does not keep
+    /// up. `holds`: it may hold a password, and is marked so.
+    async fn store(&mut self, role: BodyRole, label: &str, data: Vec<u8>, holds: bool) -> Place {
+        let size = len_of(&data);
+        if data.is_empty()
+            || self.stored_bytes.saturating_add(size) > self.cfg.capture.max_session_bytes
+        {
+            let nowhere = Place::default();
+            nowhere.set(None);
+            return nowhere;
         }
         self.stored_bytes = self.stored_bytes.saturating_add(size);
         let mut meta = BodyMeta::new(role);
         meta.label = Some(access::label(label, holds));
         meta.media_type = Some("application/octet-stream".into());
-        match self.ctx.recorder.store_body(meta, data).await {
-            Ok(entry) => Some(ObjectRef {
-                sha256: Some(entry.sha256.to_hex()),
-                size: Some(entry.size),
-                truncated: entry.truncated.then_some(true),
-                ..ObjectRef::default()
-            }),
-            Err(e) => {
-                tracing::debug!(error = %e, "body not stored");
-                None
+        self.objects.keep(meta, data).await
+    }
+
+    /// The `ssh` event `d` of `data`, of which `total` bytes were received: the object as
+    /// `<what>_data` once it is stored, and `<what>_truncated` when that holds not all of
+    /// them. `holds`: it may hold a password.
+    #[allow(clippy::too_many_arguments)]
+    async fn ssh_body(
+        &mut self,
+        mut d: SshDetail,
+        what: &'static str,
+        role: BodyRole,
+        label: &str,
+        data: Vec<u8>,
+        total: u64,
+        holds: bool,
+    ) {
+        let size = len_of(&data);
+        let short = size < total;
+        if data.is_empty() {
+            if short {
+                d.extra.insert(format!("{what}_truncated"), json!(true));
             }
+            return self.ssh_event(d).await;
         }
+        let sha256 = hex_sha256(&data);
+        let place = self.store(role, label, data, holds).await;
+        let mut event = self.ctx.emitter.event(Payload::Ssh(d));
+        let at = place.clone();
+        let later = Box::new(move || {
+            let stored = stored_at(&at);
+            if let Some(d) = event.rshoney.ssh.as_mut() {
+                if short || stored.is_none() {
+                    d.extra.insert(format!("{what}_truncated"), json!(true));
+                }
+                match stored.and_then(|o| serde_json::to_value(o).ok()) {
+                    Some(o) => {
+                        d.extra.insert(format!("{what}_data"), o);
+                        if holds {
+                            d.extra.insert("access".into(), json!("credential"));
+                        }
+                    }
+                    None => not_stored(&mut d.extra, &sha256, size),
+                }
+            }
+            event
+        });
+        self.objects.emit(Some(&place), later).await;
     }
 
     async fn credential(
@@ -527,15 +643,50 @@ impl Pump {
                 channel,
                 data,
                 bytes,
-            } => self.exec_input(channel, &data, bytes).await,
+            } => self.exec_input(channel, data, bytes).await,
             Note::RefusedData {
                 channel,
                 data,
                 bytes,
                 messages,
-            } => self.refused_data(channel, &data, bytes, messages).await,
+            } => self.refused_data(channel, data, bytes, messages).await,
             Note::Flush { channel, exit_code } => self.flush(channel, exit_code).await,
-            Note::Event(event) => self.ctx.emitter.emit(*event).await,
+            Note::CommandExtra { channel, extra } => {
+                if let Some(p) = self.pending.get_mut(&channel) {
+                    p.extra.extend(*extra);
+                }
+            }
+            Note::TwinSecret {
+                channel,
+                context,
+                command,
+                credential,
+            } => {
+                // No decision: whether the machine took it is not known.
+                let mut c = CredentialAttempt::from_captured(self.cfg.protocol, &credential, None);
+                c.credential.honey_account = Some(self.cfg.auth.is_honey_credential(&credential));
+                c.credential
+                    .extra
+                    .insert("context".into(), json!(cut(&context)));
+                if let Some(command) = command {
+                    c.credential
+                        .extra
+                        .insert("command".into(), json!(cut(&command)));
+                }
+                c.credential.extra.insert("in_session".into(), json!(true));
+                c.credential.extra.insert("channel".into(), json!(channel));
+                c.credential.extra.insert("twin".into(), json!(true));
+                self.emit_payload(Payload::Credential(c)).await;
+            }
+            Note::TwinTyped {
+                channel,
+                data,
+                bytes,
+            } => self.twin_typed(channel, data, bytes).await,
+            Note::Event(event) => {
+                self.objects.settle().await;
+                self.ctx.emitter.emit(*event).await;
+            }
             Note::Anomaly {
                 protocol,
                 code,
@@ -557,42 +708,58 @@ impl Pump {
     /// there was. It is where `sudo -S`, `passwd` and the like take a password from, so the
     /// object is marked, unless the same bytes were stored as a file (`cat > file`): those are
     /// one object, and a file is marked only when it holds a password of the persona.
-    async fn exec_input(&mut self, channel: u32, data: &[u8], bytes: u64) {
-        let sha256 = hex_sha256(data);
-        let filed = self
-            .bodies
-            .values()
-            .any(|b| b.sha256 == sha256 && b.object.is_some());
-        let holds = !filed || self.cfg.auth.contains_password(data);
-        let object = self
-            .store(BodyRole::Upload, "ssh-exec-input", data, holds)
-            .await;
+    async fn exec_input(&mut self, channel: u32, data: Vec<u8>, bytes: u64) {
+        let sha256 = hex_sha256(&data);
+        let filed = self.bodies.values().any(|b| b.sha256 == sha256 && b.kept());
+        let holds = !filed || self.cfg.auth.contains_password(&data);
         let mut d = ssh_detail();
         d.channel = Some(SshChannel {
             id: Some(channel),
             ..SshChannel::default()
         });
         d.extra.insert("input_bytes".into(), json!(bytes));
-        // Cut before it got here, or no object for what did: over the session's storage
-        // budget, or the recorder failed.
-        let lost = object.is_none() && !data.is_empty();
-        if lost || u64::try_from(data.len()).unwrap_or(u64::MAX) < bytes {
-            d.extra.insert("input_truncated".into(), json!(true));
-        }
-        if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
-            d.extra.insert("input_data".into(), o);
-            if holds {
-                d.extra.insert("access".into(), json!("credential"));
-            }
-        }
-        self.ssh_event(d).await;
+        // Truncated: cut before it got here, or no object for what did.
+        self.ssh_body(
+            d,
+            "input",
+            BodyRole::Upload,
+            "ssh-exec-input",
+            data,
+            bytes,
+            holds,
+        )
+        .await;
+    }
+
+    /// What was typed on a shell carried to a twin, raw: what was kept of it as an object,
+    /// marked as holding what was typed at password prompts, and how much there was.
+    async fn twin_typed(&mut self, channel: u32, data: Vec<u8>, bytes: u64) {
+        let mut d = ssh_detail();
+        d.channel = Some(SshChannel {
+            id: Some(channel),
+            ..SshChannel::default()
+        });
+        d.extra.insert("typed_bytes".into(), json!(bytes));
+        self.ssh_body(
+            d,
+            "typed",
+            BodyRole::Upload,
+            "ssh-twin-typed",
+            data,
+            bytes,
+            true,
+        )
+        .await;
     }
 
     /// Data no program was given: what was kept of it as an object, and how much there was.
-    async fn refused_data(&mut self, channel: Option<u32>, data: &[u8], bytes: u64, messages: u64) {
-        let object = self
-            .store(BodyRole::Other, "ssh-refused-data", data, true)
-            .await;
+    async fn refused_data(
+        &mut self,
+        channel: Option<u32>,
+        data: Vec<u8>,
+        bytes: u64,
+        messages: u64,
+    ) {
         let mut d = ssh_detail();
         d.channel = Some(SshChannel {
             id: channel,
@@ -600,15 +767,16 @@ impl Pump {
         });
         d.extra.insert("refused_bytes".into(), json!(bytes));
         d.extra.insert("refused_messages".into(), json!(messages));
-        let lost = object.is_none() && !data.is_empty();
-        if lost || u64::try_from(data.len()).unwrap_or(u64::MAX) < bytes {
-            d.extra.insert("refused_truncated".into(), json!(true));
-        }
-        if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
-            d.extra.insert("refused_data".into(), o);
-            d.extra.insert("access".into(), json!("credential"));
-        }
-        self.ssh_event(d).await;
+        self.ssh_body(
+            d,
+            "refused",
+            BodyRole::Other,
+            "ssh-refused-data",
+            data,
+            bytes,
+            true,
+        )
+        .await;
     }
 
     async fn ssh(&mut self, e: SshEvent) {
@@ -641,8 +809,9 @@ impl Pump {
                 rekey,
                 trailing_bytes,
             } => {
-                let object = self
-                    .store(BodyRole::Other, "ssh-client-kexinit", &raw, false)
+                let (sha256, size) = (hex_sha256(&raw), len_of(&raw));
+                let place = self
+                    .store(BodyRole::Other, "ssh-client-kexinit", raw.to_vec(), false)
                     .await;
                 let mut d = ssh_detail();
                 d.hassh = Some(hassh);
@@ -658,14 +827,24 @@ impl Pump {
                     compression_client_to_server: Some(parsed.compression_client_to_server),
                     compression_server_to_client: Some(parsed.compression_server_to_client),
                     first_kex_follows: Some(parsed.first_kex_packet_follows),
-                    raw: object,
                     ..SshKexInit::default()
                 });
                 d.extra.insert("rekey".into(), json!(rekey));
                 if trailing_bytes {
                     d.extra.insert("trailing_bytes".into(), json!(true));
                 }
-                self.ssh_event(d).await;
+                let mut event = self.ctx.emitter.event(Payload::Ssh(d));
+                let at = place.clone();
+                let later = Box::new(move || {
+                    if let Some(d) = event.rshoney.ssh.as_mut() {
+                        match (stored_at(&at), d.kex.as_mut()) {
+                            (Some(o), Some(kex)) => kex.raw = Some(o),
+                            _ => not_stored(&mut d.extra, &sha256, size),
+                        }
+                    }
+                    event
+                });
+                self.objects.emit(Some(&place), later).await;
             }
             SshEvent::Negotiated {
                 algorithms,
@@ -801,14 +980,6 @@ impl Pump {
                     .entry(channel)
                     .or_insert_with(|| PasswordScan::new(self.cfg.auth.clone()))
                     .feed(&data);
-                let object = self
-                    .store(
-                        BodyRole::Other,
-                        "ssh-forward-data",
-                        data.get(..keep).unwrap_or_default(),
-                        holds,
-                    )
-                    .await;
                 let mut d = ssh_detail();
                 d.channel = Some(SshChannel {
                     id: Some(channel),
@@ -816,13 +987,18 @@ impl Pump {
                     ..SshChannel::default()
                 });
                 d.extra.insert("forward_bytes".into(), json!(data.len()));
-                if let Some(o) = object.and_then(|o| serde_json::to_value(o).ok()) {
-                    d.extra.insert("forward_data".into(), o);
-                    if holds {
-                        d.extra.insert("access".into(), json!("credential"));
-                    }
-                }
-                self.ssh_event(d).await;
+                let total = len_of(&data);
+                let kept = data.get(..keep).unwrap_or_default().to_vec();
+                self.ssh_body(
+                    d,
+                    "forward",
+                    BodyRole::Other,
+                    "ssh-forward-data",
+                    kept,
+                    total,
+                    holds,
+                )
+                .await;
             }
             SshEvent::RemoteForward {
                 request,
@@ -1183,12 +1359,12 @@ impl Pump {
     ) {
         let (dir, name, ext) = split_path(path);
         let mut holds = false;
-        let (object, digest, stored, truncated) = match self.bodies.get_mut(path) {
+        let (place, digest, stored, truncated) = match self.bodies.get_mut(path) {
             Some(b) if b.sha256 == sha256 => {
                 b.referenced = true;
                 holds = b.holds;
                 (
-                    b.object.clone(),
+                    Some(b.place.clone()),
                     b.sha256.clone(),
                     Some(b.size),
                     b.truncated,
@@ -1201,13 +1377,9 @@ impl Pump {
             origin: Some(ArtifactOrigin::Upload),
             names: Some(vec![cut(path)]),
             via: Some(via.to_owned()),
-            object,
             ..ArtifactDetail::default()
         };
         artifact.extra = extra;
-        if holds && artifact.object.is_some() {
-            artifact.extra.insert("access".into(), json!("credential"));
-        }
         if truncated {
             artifact
                 .extra
@@ -1225,8 +1397,30 @@ impl Pump {
             }),
             ..rsh_core::event::File::default()
         };
-        self.emit_payload(Payload::File(FileArtifact { file, artifact }))
+        self.file_with_object(FileArtifact { file, artifact }, place, holds)
             .await;
+    }
+
+    /// Emits the event of a file, naming the object at `place` once it is stored. `holds`:
+    /// the content has a password of the persona.
+    async fn file_with_object(&mut self, file: FileArtifact, place: Option<Place>, holds: bool) {
+        let mut event = self.ctx.emitter.event(Payload::File(file));
+        let at = place.clone();
+        let later = Box::new(move || {
+            let size = event.file.as_ref().and_then(|f| f.size).unwrap_or_default();
+            if let (Some(at), Some(artifact)) = (at, event.rshoney.artifact.as_mut()) {
+                artifact.object = stored_at(&at);
+                if artifact.object.is_none() {
+                    if size > 0 {
+                        artifact.extra.insert("stored".into(), json!(false));
+                    }
+                } else if holds {
+                    artifact.extra.insert("access".into(), json!("credential"));
+                }
+            }
+            event
+        });
+        self.objects.emit(place.as_ref(), later).await;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1583,17 +1777,14 @@ impl Pump {
 
     async fn written(&mut self, path: String, data: Vec<u8>, truncated: bool) {
         let sha256 = hex_sha256(&data);
-        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let size = len_of(&data);
         let same = self
             .bodies
             .get(&path)
-            .is_some_and(|b| b.sha256 == sha256 && b.object.is_some());
+            .is_some_and(|b| b.sha256 == sha256 && b.kept());
         if same {
             return;
         }
-        let label = format!("file:{path}");
-        let holds = self.cfg.auth.contains_password(&data);
-        let object = self.store(BodyRole::Upload, &label, &data, holds).await;
         let pending = self.pending.values().any(|p| p.files.contains_key(&path));
         if let Some(prev) = self.bodies.get(&path)
             && !prev.referenced
@@ -1602,10 +1793,13 @@ impl Pump {
             // An earlier version was never reported by the command line: report it now.
             self.file_event(&path, None, None).await;
         }
+        let label = format!("file:{path}");
+        let holds = self.cfg.auth.contains_password(&data);
+        let place = self.store(BodyRole::Upload, &label, data, holds).await;
         self.bodies.insert(
             path,
             StoredBody {
-                object,
+                place,
                 sha256,
                 size,
                 truncated,
@@ -1619,12 +1813,12 @@ impl Pump {
         let (dir, name, ext) = split_path(path);
         let body = self.bodies.get_mut(path);
         let mut holds = false;
-        let (object, sha256, size, truncated) = match body {
+        let (place, sha256, size, truncated) = match body {
             Some(b) => {
                 b.referenced = true;
                 holds = b.holds;
                 (
-                    b.object.clone(),
+                    Some(b.place.clone()),
                     Some(b.sha256.clone()),
                     Some(b.size),
                     b.truncated,
@@ -1637,7 +1831,6 @@ impl Pump {
             origin: Some(ArtifactOrigin::Dropped),
             names: Some(vec![cut(path)]),
             via: Some(self.cfg.protocol.to_owned()),
-            object,
             ..ArtifactDetail::default()
         };
         if let Some(c) = cause {
@@ -1645,9 +1838,6 @@ impl Pump {
         }
         if let Some(n) = written {
             artifact.extra.insert("bytes_written".into(), json!(n));
-        }
-        if holds && artifact.object.is_some() {
-            artifact.extra.insert("access".into(), json!("credential"));
         }
         if truncated {
             artifact
@@ -1666,7 +1856,7 @@ impl Pump {
             }),
             ..rsh_core::event::File::default()
         };
-        self.emit_payload(Payload::File(FileArtifact { file, artifact }))
+        self.file_with_object(FileArtifact { file, artifact }, place, holds)
             .await;
     }
 
@@ -1732,17 +1922,19 @@ impl Pump {
             return;
         };
         let files = std::mem::take(&mut p.files);
-        let output = if self.cfg.capture.store_command_output {
+        let bytes = std::mem::take(&mut p.output);
+        let output_bytes = bytes.len();
+        let output = if self.cfg.capture.store_command_output && !bytes.is_empty() {
             let label = format!("command-output:{}", p.seq);
-            self.store(BodyRole::Response, &label, &p.output, false)
-                .await
+            let (sha256, size) = (hex_sha256(&bytes), len_of(&bytes));
+            let place = self.store(BodyRole::Response, &label, bytes, false).await;
+            Some((place, sha256, size))
         } else {
             None
         };
         let mut detail = CommandDetail {
             interface: Some(p.interface.to_owned()),
             sequence: Some(p.seq),
-            output,
             synthetic: Some(p.source == Some(ShellSource::Synthetic)),
             ..CommandDetail::default()
         };
@@ -1750,7 +1942,7 @@ impl Pump {
         detail.extra.insert("channel".into(), json!(channel));
         detail
             .extra
-            .insert("output_bytes".into(), json!(p.output.len()));
+            .insert("output_bytes".into(), json!(output_bytes));
         if p.output_truncated {
             detail.extra.insert("output_truncated".into(), json!(true));
         }
@@ -1758,21 +1950,39 @@ impl Pump {
             command_line: Some(p.line),
             name: p.words.first().map(|w| cut(w)),
             args: Some(p.words.iter().take(256).map(|w| cut(w)).collect()),
-            working_directory: (p.interface == "shell").then_some(p.context.clone()),
+            // A command run on a twin does not say where it ran.
+            working_directory: (p.interface == "shell" && !p.context.is_empty())
+                .then_some(p.context.clone()),
             exit_code,
             ..Process::default()
         };
         if p.interface == "cli" {
             detail.extra.insert("mode".into(), json!(p.context));
         }
-        self.emit_command(
-            Payload::Command(CommandExecution {
-                process,
-                detail: Some(detail),
-            }),
-            p.source,
-        )
-        .await;
+        let command = Payload::Command(CommandExecution {
+            process,
+            detail: Some(detail),
+        });
+        match output {
+            None => self.emit_command(command, p.source).await,
+            Some((place, sha256, size)) => {
+                let mut event = self.ctx.emitter.transaction_event(command);
+                if let Some(s) = p.source {
+                    annotate_response(&mut event, basis(s), None);
+                }
+                let at = place.clone();
+                let later = Box::new(move || {
+                    if let Some(d) = event.rshoney.command.as_mut() {
+                        d.output = stored_at(&at);
+                        if d.output.is_none() {
+                            not_stored(&mut d.extra, &sha256, size);
+                        }
+                    }
+                    event
+                });
+                self.objects.emit(Some(&place), later).await;
+            }
+        }
         for (path, (cause, bytes)) in files {
             self.file_event(&path, cause, Some(bytes)).await;
         }

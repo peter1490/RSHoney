@@ -254,6 +254,17 @@ fn helper_flags(memory_mib: u32, caps: &[&str]) -> Vec<OsString> {
     a
 }
 
+/// Shell conditions, each followed by `&&`, that hold once the egress agent listens on its two
+/// ports. (The kernel's tables write 127.0.0.1 as `0100007F` on the little-endian machines
+/// twins run on; `0A` is a listener.)
+pub(crate) fn agent_listens(cfg: &GatewayConfig) -> String {
+    format!(
+        "grep -q ' 0100007F:{:04X} 00000000:0000 0A ' /proc/net/tcp && \
+         grep -q ' 0100007F:{:04X} ' /proc/net/udp && ",
+        cfg.egress_port, cfg.dns_port
+    )
+}
+
 /// haproxy configuration of the egress agent: local listener → gateway, PROXY v2 carrying the
 /// original destination.
 pub(crate) fn agent_haproxy(cfg: &GatewayConfig, plan: &GatewayPlan) -> String {

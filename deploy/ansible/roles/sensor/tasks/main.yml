@@ -37,7 +37,6 @@
         owner: root
         group: root
         mode: "0755"
-        checksum: "{{ sensor_edge_sha256 }}"
       notify: Restart rsh-edge
 
 - name: Account, directories, secrets and configuration
